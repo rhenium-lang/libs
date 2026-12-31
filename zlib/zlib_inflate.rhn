@@ -1,0 +1,1276 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module zlib.inflate;
+import zlib.checksum;
+// ============================================================================
+// Pure-Rhenium RFC 1951 Deflate + RFC 1950 Zlib Decoder (Fast 11-bit LUT)
+//
+// Proved statically before LLVM codegen:
+//  - Zero out-of-bounds reads/writes (bit stream, Huffman LUTs, 32 KiB window)
+//  - Zero integer overflows in length/distance/bit-buffer arithmetic
+//  - Strict RFC 1951 Kraft-inequality validation on dynamic Huffman trees
+//  - Guaranteed termination on arbitrary malformed streams (`decreases`)
+//  - Zero `@abort` allocations (`--no-abort-alloc`)
+//  - Verified Adler-32 trailer on Zlib streams
+// ============================================================================
+pub type InflateSize = usize where 0 ..= 67_108_864;
+pub enum ZlibError: u8 {
+    invalid_header = 1, unsupported_dict = 2, truncated_input = 3, invalid_block_type = 4, bad_stored_length = 5, invalid_huffman_tree = 6, invalid_symbol = 7, invalid_distance = 8, output_too_small = 9, checksum_mismatch = 10, out_of_memory = 11,
+}
+
+must_use pub union InflateResult {
+    InflateSize written;
+    ZlibError err;
+}
+
+const u16[29] kLenBase = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+};
+const u8[29] kLenExtra = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+};
+const u16[30] kDistBase = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+};
+const u8[30] kDistExtra = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+};
+const u8[19] kCodeLenOrder = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+};
+// Bit-reader state (up to 64 buffered bits, LSB-first per RFC 1951).
+struct BitReader {
+    usize pos;
+    u64 buf;
+    u32 bits;
+    invariant bits <= 64;
+}
+
+// Fast 11-bit primary lookup table (2048 entries, 4 KiB) + canonical 12..15-bit fallback.
+// Each `fast` entry packs `(symbol << 4) | code_len` for 1..11-bit codes, or 0 for slow path.
+struct HuffTable {
+    u16[2048] fast;
+    u32[16] count;
+    u32[16] first_code;
+    u32[16] first_sym;
+    u16[288] symbols;
+}
+
+inline u32 reverse_bits(u32 code, u32 len)
+requires len >= 1 && len <= 15
+{
+    return bitreverse32(code) >> (32 - len);
+}
+
+inline void br_refill(const u8[] src, out BitReader br)
+requires src.len <= 67_108_864
+requires br.pos <= src.len
+ensures br.pos <= src.len
+ensures br.bits <= 64
+{
+    // Fast 64-bit little-endian refill when >= 8 input bytes remain:
+    // loads an unaligned 64-bit word and advances `br.bits` to 56..63.
+    if (br.bits <= 56 && br.pos + 8 <= src.len) {
+        const usize limit = br.pos + 8;
+        assert limit <= src.len;
+        const u64 w = load_le64(src, br.pos);
+        const u32 sh = br.bits;
+        wrapping {
+            br.buf |= w << u64(sh);
+        }
+        const usize step = usize((63 - sh) >> 3);
+        assert step <= 7;
+        const usize next_pos = br.pos + step;
+        assert next_pos <= limit;
+        br.pos = next_pos;
+        br.bits = sh | 56;
+        return;
+    }
+    while (br.bits <= 56 && br.pos < src.len)
+    invariant br.pos <= src.len
+    invariant br.bits <= 64
+    decreases src.len - br.pos {
+        const u64 b = u64(src[br.pos]);
+        const u32 sh = br.bits;
+        wrapping {
+            br.buf |= b << u64(sh);
+        }
+        br.pos++;
+        br.bits = sh + 8;
+    }
+}
+
+inline bool br_read_bits(const u8[] src, out BitReader br, u32 n, out u32 out_val)
+requires src.len <= 67_108_864
+requires br.pos <= src.len
+requires n <= 16
+ensures br.pos <= src.len
+ensures br.bits <= 64
+{
+    out_val = 0;
+    if (n == 0) {
+        return true;
+    }
+    if (br.bits < n) {
+        br_refill(src, br);
+        if (br.bits < n) {
+            return false;
+        }
+    }
+    u64 mask = 0;
+    wrapping {
+        mask = (u64(1) << u64(n)) - 1;
+    }
+    out_val = u32(br.buf & mask);
+    br.buf >>= u64(n);
+    br.bits -= n;
+    return true;
+}
+
+inline void br_align_byte(out BitReader br)
+ensures br.bits <= 64
+{
+    const u32 drop = br.bits & 7;
+    if (drop > 0 && drop <= br.bits) {
+        br.buf >>= u64(drop);
+        br.bits -= drop;
+    }
+}
+
+void fill_u8(u8[] dst, u8 val) {
+    for (usize i = 0; i < dst.len; i++)
+    invariant i <= dst.len
+    decreases dst.len - i {
+        dst[i] = val;
+    }
+}
+
+void copy_bytes(const u8[] src, u8[] dst)
+requires src.len == dst.len
+{
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len
+    decreases src.len - i {
+        dst[i] = src[i];
+    }
+}
+
+bool huff_build(const u8[] lengths, bool allow_incomplete, out HuffTable tbl)
+requires lengths.len <= 288
+{
+    for (usize i = 0; i < 2048; i++)
+    invariant i <= 2048
+    decreases 2048 - i {
+        tbl.fast[i] = 0;
+    }
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        tbl.count[i] = 0;
+        tbl.first_code[i] = 0;
+        tbl.first_sym[i] = 0;
+    }
+    for (usize i = 0; i < 288; i++)
+    invariant i <= 288
+    decreases 288 - i {
+        tbl.symbols[i] = 0;
+    }
+    for (usize i = 0; i < lengths.len; i++)
+    invariant i <= lengths.len
+    decreases lengths.len - i {
+        const u8 l = lengths[i];
+        if (l > 15) {
+            return false;
+        }
+        if (l > 0) {
+            if (tbl.count[usize(l)] >= 288) {
+                return false;
+            }
+            tbl.count[usize(l)] += 1;
+        }
+    }
+    // Check Kraft inequality & compute canonical `first_code[L]` and `first_sym[L]`.
+    u32 left = 1;
+    u32 code = 0;
+    u32 sym_offset = 0;
+    for (u32 len = 1; len <= 15; len++)
+    invariant len >= 1 && len <= 16
+    invariant left <= 65536
+    invariant code <= 65536
+    invariant sym_offset <= 288
+    decreases 16 - len {
+        const u32 c = tbl.count[usize(len)];
+        if (c > 288 || sym_offset > 288 - c) {
+            return false;
+        }
+        if (left > 32768) {
+            return false;
+        }
+        const u32 shifted_left = left << 1;
+        if (c > shifted_left) {
+            return false;
+        }
+        left = shifted_left - c;
+        tbl.first_code[usize(len)] = code;
+        tbl.first_sym[usize(len)] = sym_offset;
+        if (code > 32768 || c > 32768 || code + c > 32768) {
+            return false;
+        }
+        code = (code + c) << 1;
+        sym_offset += c;
+    }
+    if (left != 0 && !allow_incomplete) {
+        return false;
+    }
+    u32[16] next_sym;
+    u32[16] next_code;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        next_sym[i] = tbl.first_sym[i];
+        next_code[i] = tbl.first_code[i];
+    }
+    for (usize sym = 0; sym < lengths.len; sym++)
+    invariant sym <= lengths.len
+    decreases lengths.len - sym {
+        const u32 l = u32(lengths[sym]);
+        if (l > 0 && l <= 15) {
+            const u32 idx = next_sym[usize(l)];
+            if (idx >= 288) {
+                return false;
+            }
+            tbl.symbols[usize(idx)] = u16(sym);
+            next_sym[usize(l)] = idx + 1;
+            const u32 cur_code = next_code[usize(l)];
+            if (cur_code < 65536) {
+                next_code[usize(l)] = cur_code + 1;
+            }
+            if (l <= 11) {
+                const u32 rev = reverse_bits(cur_code, l) & 2047;
+                const u32 step = u32(1) << l;
+                const u16 packed = (u16(sym) << 4) | u16(l);
+                u32 slot = rev;
+                while (slot < 2048)
+                invariant slot <= 2048 + 2048
+                decreases 4096 - slot {
+                    tbl.fast[usize(slot)] = packed;
+                    slot += step;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool huff_decode_slow(const u8[] src, out BitReader br, const HuffTable tbl, out u16 out_sym)
+requires src.len <= 67_108_864
+requires br.pos <= src.len
+ensures br.pos <= src.len
+ensures br.bits <= 64
+{
+    out_sym = 0;
+    u32 code = 0;
+    for (u32 len = 1; len <= 15; len++)
+    invariant len >= 1 && len <= 16
+    invariant br.pos <= src.len
+    invariant br.bits <= 64
+    invariant code < 65536
+    decreases 16 - len {
+        if (br.bits == 0) {
+            br_refill(src, br);
+            if (br.bits == 0) {
+                return false;
+            }
+        }
+        const u32 bit = u32(br.buf & 1);
+        br.buf >>= 1;
+        br.bits -= 1;
+        if (code >= 32768) {
+            return false;
+        }
+        code = (code << 1) | bit;
+        const u32 fc = tbl.first_code[usize(len)];
+        const u32 cnt = tbl.count[usize(len)];
+        if (code >= fc && code - fc < cnt) {
+            const u32 fs = tbl.first_sym[usize(len)];
+            const u32 diff = code - fc;
+            if (fs <= 288 && diff < 288 - fs) {
+                out_sym = tbl.symbols[usize(fs + diff)];
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+inline bool huff_decode(const u8[] src, out BitReader br, const HuffTable tbl, out u16 out_sym)
+requires src.len <= 67_108_864
+requires br.pos <= src.len
+ensures br.pos <= src.len
+ensures br.bits <= 64
+{
+    if (br.bits < 15) {
+        br_refill(src, br);
+    }
+    // Fast path: 11-bit primary LUT lookup for codes of length 1..11.
+    const u16 fast_entry = tbl.fast[usize(br.buf & 2047)];
+    const u32 fast_len = u32(fast_entry & 15);
+    if (fast_len >= 1 && fast_len <= 11 && fast_len <= br.bits) {
+        out_sym = fast_entry >> 4;
+        br.buf >>= u64(fast_len);
+        br.bits -= fast_len;
+        return true;
+    }
+    return huff_decode_slow(src, br, tbl, out_sym);
+}
+
+bool build_fixed_tables(out HuffTable lit_tbl, out HuffTable dist_tbl) {
+    u8[288] lit_lens;
+    for (usize i = 0; i < 144; i++)
+    invariant i <= 144
+    decreases 144 - i {
+        lit_lens[i] = 8;
+    }
+    for (usize i = 144; i < 256; i++)
+    invariant i >= 144 && i <= 256
+    decreases 256 - i {
+        lit_lens[i] = 9;
+    }
+    for (usize i = 256; i < 280; i++)
+    invariant i >= 256 && i <= 280
+    decreases 280 - i {
+        lit_lens[i] = 7;
+    }
+    for (usize i = 280; i < 288; i++)
+    invariant i >= 280 && i <= 288
+    decreases 288 - i {
+        lit_lens[i] = 8;
+    }
+    if (!huff_build(lit_lens, false, lit_tbl)) {
+        return false;
+    }
+    u8[32] dist_lens;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        dist_lens[i] = 5;
+    }
+    return huff_build(dist_lens, false, dist_tbl);
+}
+
+bool read_dynamic_tables(const u8[] src, out BitReader br, out HuffTable lit_tbl, out HuffTable dist_tbl)
+requires src.len <= 67_108_864
+requires br.pos <= src.len
+ensures br.pos <= src.len
+ensures br.bits <= 64
+{
+    u32 hlit_raw = 0;
+    u32 hdist_raw = 0;
+    u32 hclen_raw = 0;
+    if (!br_read_bits(src, br, 5, hlit_raw)) {
+        return false;
+    }
+    if (!br_read_bits(src, br, 5, hdist_raw)) {
+        return false;
+    }
+    if (!br_read_bits(src, br, 4, hclen_raw)) {
+        return false;
+    }
+    const usize hlit = usize(hlit_raw) + 257;
+    const usize hdist = usize(hdist_raw) + 1;
+    const usize hclen = usize(hclen_raw) + 4;
+    if (hlit > 286 || hdist > 30 || hclen > 19) {
+        return false;
+    }
+    u8[19] cl_lens;
+    for (usize i = 0; i < 19; i++)
+    invariant i <= 19
+    decreases 19 - i {
+        cl_lens[i] = 0;
+    }
+    for (usize i = 0; i < hclen; i++)
+    invariant i <= hclen
+    invariant br.pos <= src.len
+    invariant br.bits <= 64
+    decreases hclen - i {
+        u32 v = 0;
+        if (!br_read_bits(src, br, 3, v)) {
+            return false;
+        }
+        const usize slot = usize(kCodeLenOrder[i]);
+        cl_lens[slot] = u8(v & 7);
+    }
+    HuffTable cl_tbl;
+    if (!huff_build(cl_lens, true, cl_tbl)) {
+        return false;
+    }
+    const usize total = hlit + hdist;
+    assert total <= 316;
+    u8[316] all_lens;
+    for (usize i = 0; i < 316; i++)
+    invariant i <= 316
+    decreases 316 - i {
+        all_lens[i] = 0;
+    }
+    usize idx = 0;
+    while (idx < total)
+    invariant idx <= total
+    invariant br.pos <= src.len
+    invariant br.bits <= 64
+    decreases total - idx {
+        u16 sym = 0;
+        if (!huff_decode(src, br, cl_tbl, sym)) {
+            return false;
+        }
+        if (sym < 16) {
+            all_lens[idx] = u8(sym);
+            const usize next_idx = idx + 1;
+            assert next_idx <= total;
+            assert next_idx > idx;
+            idx = next_idx;
+        } else if (sym == 16) {
+            if (idx == 0) {
+                return false;
+            }
+            u32 extra = 0;
+            if (!br_read_bits(src, br, 2, extra)) {
+                return false;
+            }
+            const usize rep = usize(extra & 3) + 3;
+            if (rep > total - idx || idx + rep > total || idx + rep > 316) {
+                return false;
+            }
+            const usize next_idx = idx + rep;
+            assert rep >= 3;
+            assert next_idx > idx;
+            const u8 prev_len = all_lens[idx - 1];
+            fill_u8(all_lens[idx..next_idx], prev_len);
+            idx = next_idx;
+        } else if (sym == 17) {
+            u32 extra = 0;
+            if (!br_read_bits(src, br, 3, extra)) {
+                return false;
+            }
+            const usize rep = usize(extra & 7) + 3;
+            if (rep > total - idx || idx + rep > total || idx + rep > 316) {
+                return false;
+            }
+            const usize next_idx = idx + rep;
+            assert rep >= 3;
+            assert next_idx > idx;
+            fill_u8(all_lens[idx..next_idx], 0);
+            idx = next_idx;
+        } else if (sym == 18) {
+            u32 extra = 0;
+            if (!br_read_bits(src, br, 7, extra)) {
+                return false;
+            }
+            const usize rep = usize(extra & 127) + 11;
+            if (rep > total - idx || idx + rep > total || idx + rep > 316) {
+                return false;
+            }
+            const usize next_idx = idx + rep;
+            assert rep >= 11;
+            assert next_idx > idx;
+            fill_u8(all_lens[idx..next_idx], 0);
+            idx = next_idx;
+        } else {
+            return false;
+        }
+    }
+    // EOB symbol 256 must have a nonzero code length per RFC 1951.
+    if (all_lens[256] == 0) {
+        return false;
+    }
+    if (!huff_build(all_lens[0..hlit], false, lit_tbl)) {
+        return false;
+    }
+    return huff_build(all_lens[hlit..total], true, dist_tbl);
+}
+
+inline void copy_match_bytes(u8[] dst, usize cur_out, usize match_start, usize match_len, usize dist)
+requires dst.len <= 67_108_864
+requires cur_out <= dst.len
+requires match_start < cur_out
+requires match_len >= 1 && match_len <= dst.len - cur_out
+requires dist >= 1 && dist <= 32768
+{
+    const usize next_out = cur_out + match_len;
+    assert next_out <= dst.len;
+    const usize match_end = match_start + match_len;
+    assert match_end <= next_out;
+    if (dist >= 8 && match_len >= 8) {
+        usize k = 0;
+        while (k + 8 <= match_len)
+        invariant k <= match_len
+        decreases match_len - k {
+            const usize next_k = k + 8;
+            assert next_k <= match_len;
+            const usize w = cur_out + k;
+            const usize r = match_start + k;
+            assert w + 8 <= next_out;
+            assert r + 8 <= match_end;
+            store_le64(dst, w, load_le64(dst, r));
+            k = next_k;
+        }
+        while (k < match_len)
+        invariant k <= match_len
+        decreases match_len - k {
+            const usize w = cur_out + k;
+            const usize r = match_start + k;
+            assert w < next_out;
+            assert r < match_end;
+            dst[w] = dst[r];
+            k++;
+        }
+    } else if (dist == 1) {
+        const u8 fill = dst[match_start];
+        const u64 fill8 = u64(fill) * 0x0101010101010101;
+        usize k = 0;
+        while (k + 8 <= match_len)
+        invariant k <= match_len
+        decreases match_len - k {
+            const usize next_k = k + 8;
+            assert next_k <= match_len;
+            const usize w = cur_out + k;
+            assert w + 8 <= next_out;
+            store_le64(dst, w, fill8);
+            k = next_k;
+        }
+        while (k < match_len)
+        invariant k <= match_len
+        decreases match_len - k {
+            const usize w = cur_out + k;
+            assert w < next_out;
+            dst[w] = fill;
+            k++;
+        }
+    } else {
+        for (usize k = 0; k < match_len; k++)
+        invariant k <= match_len
+        decreases match_len - k {
+            const usize w = cur_out + k;
+            const usize r = match_start + k;
+            assert w < next_out;
+            assert r < match_end;
+            dst[w] = dst[r];
+        }
+    }
+}
+
+// Fast 8-byte overrun copy for `dist >= 8` when `cur_out + match_len + 8 <= dst.len`.
+// Copies any 3..8 byte match in ONE load_le64 + ONE store_le64 with zero tail loop!
+inline void copy_match_overrun8(u8[] dst, usize cur_out, usize match_start, usize match_len)
+requires dst.len <= 67_108_864
+requires cur_out <= dst.len
+requires match_start < cur_out
+requires match_len >= 1 && match_len <= 289
+requires cur_out + match_len + 8 <= dst.len
+{
+    const usize limit = cur_out + match_len + 8;
+    const usize r_limit = match_start + match_len + 8;
+    assert limit <= dst.len;
+    assert r_limit <= limit;
+    usize k = 0;
+    while (k < match_len)
+    invariant k <= match_len + 8
+    decreases match_len + 8 - k {
+        const usize w = cur_out + k;
+        const usize r = match_start + k;
+        assert w + 8 <= limit;
+        assert r + 8 <= r_limit;
+        store_le64(dst, w, load_le64(dst, r));
+        k += 8;
+    }
+}
+
+// libdeflate-style fast inner Huffman loop while >= 16 input bytes and >= 300 output
+// bytes remain. Returns: 0 = EOB reached, 255 = exited fast region (continue in safe
+// tail loop), or ZlibError code (1..254) on corrupt stream.
+u8 inflate_huffman_fast(
+    const u8[] src,
+    out BitReader br,
+    const HuffTable lit_tbl,
+    const HuffTable dist_tbl,
+    u8[] dst,
+    out usize out_pos
+)
+requires src.len <= 67_108_864
+requires dst.len <= 67_108_864
+requires br.pos <= src.len
+requires out_pos <= dst.len
+ensures br.pos <= src.len
+ensures br.bits <= 64
+ensures out_pos <= dst.len
+{
+    usize in_pos = br.pos;
+    u64 bitbuf = br.buf;
+    u32 bitcnt = br.bits;
+    usize cur_out = out_pos;
+    const usize max_syms = (src.len - in_pos) * 8 + usize(bitcnt) + 1;
+    usize iter = 0;
+    while (iter < max_syms && in_pos + 16 <= src.len && cur_out + 300 <= dst.len)
+    invariant iter <= max_syms
+    invariant in_pos <= src.len
+    invariant bitcnt <= 64
+    invariant cur_out <= dst.len
+    decreases max_syms - iter {
+        iter++;
+        const usize out_limit = cur_out + 300;
+        const usize cur_cap = cur_out + 1;
+        assert out_limit <= dst.len;
+        assert cur_cap + 299 == out_limit;
+        // Fast 64-bit refill to 56..63 bits using an unaligned 64-bit load.
+        if (bitcnt < 48) {
+            const usize lim = in_pos + 8;
+            assert lim <= src.len;
+            const u64 w = load_le64(src, in_pos);
+            wrapping {
+                bitbuf |= w << u64(bitcnt);
+            }
+            const usize step = usize((63 - bitcnt) >> 3);
+            assert step <= 7;
+            const usize next_in = in_pos + step;
+            assert next_in <= lim;
+            in_pos = next_in;
+            assert in_pos <= src.len;
+            bitcnt = bitcnt | 56;
+        }
+        // Fast 11-bit primary literal/length LUT lookup (and 2nd literal back-to-back!).
+        u16 sym = 0;
+        const u16 fe = lit_tbl.fast[usize(bitbuf & 2047)];
+        const u32 fl = u32(fe & 15);
+        if (fl >= 1 && fl <= 11 && fl <= bitcnt) {
+            sym = fe >> 4;
+            bitbuf >>= u64(fl);
+            bitcnt -= fl;
+            if (sym < 256) {
+                dst[cur_out] = u8(sym);
+                cur_out++;
+                // Immediately decode a 2nd literal while >= 11 bits remain (no refill check!).
+                const u16 fe2 = lit_tbl.fast[usize(bitbuf & 2047)];
+                const u32 fl2 = u32(fe2 & 15);
+                if (fl2 >= 1 && fl2 <= 11 && fl2 <= bitcnt) {
+                    const u16 sym2 = fe2 >> 4;
+                    if (sym2 < 256) {
+                        dst[cur_out] = u8(sym2);
+                        cur_out++;
+                        bitbuf >>= u64(fl2);
+                        bitcnt -= fl2;
+                        continue;
+                    }
+                    sym = sym2;
+                    bitbuf >>= u64(fl2);
+                    bitcnt -= fl2;
+                    assert cur_out <= cur_cap;
+                } else {
+                    continue;
+                }
+            }
+        } else {
+            br.pos = in_pos;
+            br.buf = bitbuf;
+            br.bits = bitcnt;
+            if (!huff_decode_slow(src, br, lit_tbl, sym)) {
+                out_pos = cur_out;
+                return u8(ZlibError.truncated_input);
+            }
+            in_pos = br.pos;
+            bitbuf = br.buf;
+            bitcnt = br.bits;
+            if (sym < 256) {
+                dst[cur_out] = u8(sym);
+                cur_out++;
+                continue;
+            }
+        }
+        if (sym == 256) {
+            br.pos = in_pos;
+            br.buf = bitbuf;
+            br.bits = bitcnt;
+            out_pos = cur_out;
+            return 0;
+        }
+        if (sym > 285) {
+            br.pos = in_pos;
+            br.buf = bitbuf;
+            br.bits = bitcnt;
+            out_pos = cur_out;
+            return u8(ZlibError.invalid_symbol);
+        }
+        // Ensure >= 33 bits remain (covering 5 lextra + 15 dist + 13 dextra) in 1 load!
+        if (bitcnt < 33 && in_pos + 8 <= src.len) {
+            const usize lim = in_pos + 8;
+            assert lim <= src.len;
+            const u64 w = load_le64(src, in_pos);
+            wrapping {
+                bitbuf |= w << u64(bitcnt);
+            }
+            const usize step = usize((63 - bitcnt) >> 3);
+            assert step <= 7;
+            const usize next_in = in_pos + step;
+            assert next_in <= lim;
+            in_pos = next_in;
+            assert in_pos <= src.len;
+            bitcnt = bitcnt | 56;
+        }
+        const usize len_idx = usize(sym - 257);
+        const u32 extra_bits = u32(kLenExtra[len_idx]);
+        u32 extra_val = 0;
+        if (extra_bits > 0) {
+            if (bitcnt < extra_bits) {
+                br.pos = in_pos;
+                br.buf = bitbuf;
+                br.bits = bitcnt;
+                out_pos = cur_out;
+                return u8(ZlibError.truncated_input);
+            }
+            u64 mask = 0;
+            wrapping {
+                mask = (u64(1) << u64(extra_bits)) - 1;
+            }
+            extra_val = u32(bitbuf & mask);
+            bitbuf >>= u64(extra_bits);
+            bitcnt -= extra_bits;
+        }
+        const usize match_len = usize(kLenBase[len_idx]) + usize(extra_val & 31);
+        // Fast 11-bit distance LUT lookup.
+        u16 dsym = 0;
+        const u16 dfe = dist_tbl.fast[usize(bitbuf & 2047)];
+        const u32 dfl = u32(dfe & 15);
+        if (dfl >= 1 && dfl <= 11 && dfl <= bitcnt) {
+            dsym = dfe >> 4;
+            bitbuf >>= u64(dfl);
+            bitcnt -= dfl;
+        } else {
+            br.pos = in_pos;
+            br.buf = bitbuf;
+            br.bits = bitcnt;
+            if (!huff_decode_slow(src, br, dist_tbl, dsym)) {
+                out_pos = cur_out;
+                return u8(ZlibError.truncated_input);
+            }
+            in_pos = br.pos;
+            bitbuf = br.buf;
+            bitcnt = br.bits;
+        }
+        if (dsym >= 30) {
+            br.pos = in_pos;
+            br.buf = bitbuf;
+            br.bits = bitcnt;
+            out_pos = cur_out;
+            return u8(ZlibError.invalid_distance);
+        }
+        const usize dist_idx = usize(dsym);
+        const u32 dextra_bits = u32(kDistExtra[dist_idx]);
+        u32 dextra_val = 0;
+        if (dextra_bits > 0) {
+            if (bitcnt < dextra_bits) {
+                br.pos = in_pos;
+                br.buf = bitbuf;
+                br.bits = bitcnt;
+                if (!br_read_bits(src, br, dextra_bits, dextra_val)) {
+                    out_pos = cur_out;
+                    return u8(ZlibError.truncated_input);
+                }
+                in_pos = br.pos;
+                bitbuf = br.buf;
+                bitcnt = br.bits;
+            } else {
+                u64 dmask = 0;
+                wrapping {
+                    dmask = (u64(1) << u64(dextra_bits)) - 1;
+                }
+                dextra_val = u32(bitbuf & dmask);
+                bitbuf >>= u64(dextra_bits);
+                bitcnt -= dextra_bits;
+            }
+        }
+        const usize dist = usize(kDistBase[dist_idx]) + usize(dextra_val & 8191);
+        if (dist > cur_out) {
+            br.pos = in_pos;
+            br.buf = bitbuf;
+            br.bits = bitcnt;
+            out_pos = cur_out;
+            return u8(ZlibError.invalid_distance);
+        }
+        const usize match_start = cur_out - dist;
+        const usize next_out = cur_out + match_len;
+        const usize bound = cur_cap + 289;
+        assert match_len <= 289;
+        assert cur_out <= cur_cap;
+        assert next_out <= cur_out + 289;
+        assert cur_out + 289 <= bound;
+        assert next_out <= bound;
+        assert bound + 8 <= out_limit;
+        assert next_out + 8 <= bound + 8;
+        assert next_out + 8 <= out_limit;
+        assert next_out + 8 <= dst.len;
+        assert match_start < cur_out;
+        if (dist >= 8) {
+            copy_match_overrun8(dst, cur_out, match_start, match_len);
+        } else {
+            copy_match_bytes(dst, cur_out, match_start, match_len, dist);
+        }
+        cur_out = next_out;
+    }
+    br.pos = in_pos;
+    br.buf = bitbuf;
+    br.bits = bitcnt;
+    out_pos = cur_out;
+    return 255;
+}
+
+// Decode a single Huffman-coded Deflate block (type 1 fixed or type 2 dynamic).
+// Returns 0 on EOB success, or ZlibError code (> 0) on error.
+u8 inflate_huffman_block(
+    const u8[] src,
+    out BitReader br,
+    const HuffTable lit_tbl,
+    const HuffTable dist_tbl,
+    u8[] dst,
+    out usize out_pos
+)
+requires src.len <= 67_108_864
+requires dst.len <= 67_108_864
+requires br.pos <= src.len
+requires out_pos <= dst.len
+ensures br.pos <= src.len
+ensures br.bits <= 64
+ensures out_pos <= dst.len
+{
+    const u8 fast_rc = inflate_huffman_fast(src, br, lit_tbl, dist_tbl, dst, out_pos);
+    if (fast_rc != 255) {
+        return fast_rc;
+    }
+    // Safe tail loop for the final <= 300 output bytes or <= 16 input bytes.
+    usize in_pos = br.pos;
+    u64 bitbuf = br.buf;
+    u32 bitcnt = br.bits;
+    usize cur_out = out_pos;
+    // Cap iterations by total remaining bits (each symbol consumes >= 1 bit).
+    const usize max_syms = (src.len - in_pos) * 8 + usize(bitcnt) + 1;
+    usize iter = 0;
+    while (iter < max_syms)
+    invariant iter <= max_syms
+    invariant in_pos <= src.len
+    invariant bitcnt <= 64
+    invariant cur_out <= dst.len
+    decreases max_syms - iter {
+        iter++;
+        // Branchless 64-bit refill guarantees >= 56 bits (covers lit+lextra+dist+dextra!).
+        if (bitcnt < 48) {
+            if (in_pos + 8 <= src.len) {
+                const usize limit = in_pos + 8;
+                assert limit <= src.len;
+                const u64 w = load_le64(src, in_pos);
+                wrapping {
+                    bitbuf |= w << u64(bitcnt);
+                }
+                const usize step = usize((63 - bitcnt) >> 3);
+                assert step <= 7;
+                const usize next_in = in_pos + step;
+                assert next_in <= limit;
+                in_pos = next_in;
+                assert in_pos <= src.len;
+                bitcnt = bitcnt | 56;
+            } else {
+                while (bitcnt <= 56 && in_pos < src.len)
+                invariant in_pos <= src.len
+                invariant bitcnt <= 64
+                decreases src.len - in_pos {
+                    wrapping {
+                        bitbuf |= u64(src[in_pos]) << u64(bitcnt);
+                    }
+                    in_pos++;
+                    bitcnt += 8;
+                }
+            }
+        }
+        // Fast 11-bit primary literal/length LUT lookup.
+        u16 sym = 0;
+        const u16 fe = lit_tbl.fast[usize(bitbuf & 2047)];
+        const u32 fl = u32(fe & 15);
+        if (fl >= 1 && fl <= 11 && fl <= bitcnt) {
+            sym = fe >> 4;
+            bitbuf >>= u64(fl);
+            bitcnt -= fl;
+        } else {
+            br.pos = in_pos;
+            br.buf = bitbuf;
+            br.bits = bitcnt;
+            if (!huff_decode_slow(src, br, lit_tbl, sym)) {
+                out_pos = cur_out;
+                return u8(ZlibError.truncated_input);
+            }
+            in_pos = br.pos;
+            bitbuf = br.buf;
+            bitcnt = br.bits;
+        }
+        if (sym < 256) {
+            if (cur_out >= dst.len) {
+                br.pos = in_pos;
+                br.buf = bitbuf;
+                br.bits = bitcnt;
+                out_pos = cur_out;
+                return u8(ZlibError.output_too_small);
+            }
+            dst[cur_out] = u8(sym);
+            cur_out++;
+        } else if (sym == 256) {
+            br.pos = in_pos;
+            br.buf = bitbuf;
+            br.bits = bitcnt;
+            out_pos = cur_out;
+            return 0;
+        } else if (sym <= 285) {
+            const usize len_idx = usize(sym - 257);
+            const u32 extra_bits = u32(kLenExtra[len_idx]);
+            u32 extra_val = 0;
+            if (extra_bits > 0) {
+                if (bitcnt < extra_bits) {
+                    br.pos = in_pos;
+                    br.buf = bitbuf;
+                    br.bits = bitcnt;
+                    out_pos = cur_out;
+                    return u8(ZlibError.truncated_input);
+                }
+                u64 mask = 0;
+                wrapping {
+                    mask = (u64(1) << u64(extra_bits)) - 1;
+                }
+                extra_val = u32(bitbuf & mask);
+                bitbuf >>= u64(extra_bits);
+                bitcnt -= extra_bits;
+            }
+            const usize match_len = usize(kLenBase[len_idx]) + usize(extra_val & 31);
+            if (match_len > dst.len - cur_out) {
+                br.pos = in_pos;
+                br.buf = bitbuf;
+                br.bits = bitcnt;
+                out_pos = cur_out;
+                return u8(ZlibError.output_too_small);
+            }
+            // Fast 11-bit distance LUT lookup (already have >= 36 bits in register!).
+            u16 dsym = 0;
+            const u16 dfe = dist_tbl.fast[usize(bitbuf & 2047)];
+            const u32 dfl = u32(dfe & 15);
+            if (dfl >= 1 && dfl <= 11 && dfl <= bitcnt) {
+                dsym = dfe >> 4;
+                bitbuf >>= u64(dfl);
+                bitcnt -= dfl;
+            } else {
+                br.pos = in_pos;
+                br.buf = bitbuf;
+                br.bits = bitcnt;
+                if (!huff_decode_slow(src, br, dist_tbl, dsym)) {
+                    out_pos = cur_out;
+                    return u8(ZlibError.truncated_input);
+                }
+                in_pos = br.pos;
+                bitbuf = br.buf;
+                bitcnt = br.bits;
+            }
+            if (dsym >= 30) {
+                br.pos = in_pos;
+                br.buf = bitbuf;
+                br.bits = bitcnt;
+                out_pos = cur_out;
+                return u8(ZlibError.invalid_distance);
+            }
+            const usize dist_idx = usize(dsym);
+            const u32 dextra_bits = u32(kDistExtra[dist_idx]);
+            u32 dextra_val = 0;
+            if (dextra_bits > 0) {
+                if (bitcnt < dextra_bits) {
+                    br.pos = in_pos;
+                    br.buf = bitbuf;
+                    br.bits = bitcnt;
+                    if (!br_read_bits(src, br, dextra_bits, dextra_val)) {
+                        out_pos = cur_out;
+                        return u8(ZlibError.truncated_input);
+                    }
+                    in_pos = br.pos;
+                    bitbuf = br.buf;
+                    bitcnt = br.bits;
+                } else {
+                    u64 dmask = 0;
+                    wrapping {
+                        dmask = (u64(1) << u64(dextra_bits)) - 1;
+                    }
+                    dextra_val = u32(bitbuf & dmask);
+                    bitbuf >>= u64(dextra_bits);
+                    bitcnt -= dextra_bits;
+                }
+            }
+            const usize dist = usize(kDistBase[dist_idx]) + usize(dextra_val & 8191);
+            if (dist > cur_out) {
+                br.pos = in_pos;
+                br.buf = bitbuf;
+                br.bits = bitcnt;
+                out_pos = cur_out;
+                return u8(ZlibError.invalid_distance);
+            }
+            const usize match_start = cur_out - dist;
+            const usize next_out = cur_out + match_len;
+            assert next_out <= dst.len;
+            assert match_start < cur_out;
+            copy_match_bytes(dst, cur_out, match_start, match_len, dist);
+            cur_out = next_out;
+        } else {
+            br.pos = in_pos;
+            br.buf = bitbuf;
+            br.bits = bitcnt;
+            out_pos = cur_out;
+            return u8(ZlibError.invalid_symbol);
+        }
+    }
+    br.pos = in_pos;
+    br.buf = bitbuf;
+    br.bits = bitcnt;
+    out_pos = cur_out;
+    return u8(ZlibError.truncated_input);
+}
+
+// Raw RFC 1951 Deflate decoder also returning exact byte position after final block.
+pub InflateResult deflate_decompress_ex(const u8[] src, u8[] dst, out usize src_consumed)
+requires src.len <= 67_108_864
+requires dst.len <= 67_108_864
+ensures src_consumed <= src.len
+{
+    src_consumed = 0;
+    BitReader br = { .pos = 0, .buf = 0, .bits = 0 };
+    usize out_pos = 0;
+    // Each Deflate block consumes >= 3 header bits, bounding total blocks strictly.
+    const usize max_blocks = src.len * 3 + 1;
+    usize block_count = 0;
+    bool is_final = false;
+    while (!is_final && block_count < max_blocks)
+    invariant block_count <= max_blocks
+    invariant br.pos <= src.len
+    invariant br.bits <= 64
+    invariant out_pos <= dst.len
+    decreases max_blocks - block_count {
+        block_count++;
+        u32 bfinal = 0;
+        u32 btype = 0;
+        if (!br_read_bits(src, br, 1, bfinal)) {
+            return .err(.truncated_input);
+        }
+        if (!br_read_bits(src, br, 2, btype)) {
+            return .err(.truncated_input);
+        }
+        is_final = (bfinal != 0);
+        if (btype == 0) {
+            // Stored (uncompressed) block: drop partial byte (br.pos preserved automatically!).
+            br_align_byte(br);
+            const usize unread_bytes = usize(br.bits / 8);
+            if (unread_bytes > br.pos) {
+                return .err(.truncated_input);
+            }
+            br.pos -= unread_bytes;
+            br.buf = 0;
+            br.bits = 0;
+            if (src.len - br.pos < 4) {
+                return .err(.truncated_input);
+            }
+            const u16 len = u16(src[br.pos]) | (u16(src[br.pos + 1]) << 8);
+            const u16 nlen = u16(src[br.pos + 2]) | (u16(src[br.pos + 3]) << 8);
+            br.pos += 4;
+            u16 expected_nlen = 0;
+            wrapping {
+                expected_nlen = ~len;
+            }
+            if (nlen != expected_nlen) {
+                return .err(.bad_stored_length);
+            }
+            const usize block_len = usize(len);
+            if (block_len > src.len - br.pos || br.pos + block_len > src.len) {
+                return .err(.truncated_input);
+            }
+            if (block_len > dst.len - out_pos || out_pos + block_len > dst.len) {
+                return .err(.output_too_small);
+            }
+            const usize next_in = br.pos + block_len;
+            const usize next_out = out_pos + block_len;
+            copy_bytes(src[br.pos..next_in], dst[out_pos..next_out]);
+            br.pos = next_in;
+            out_pos = next_out;
+        } else if (btype == 1) {
+            HuffTable lit_tbl;
+            HuffTable dist_tbl;
+            if (!build_fixed_tables(lit_tbl, dist_tbl)) {
+                return .err(.invalid_huffman_tree);
+            }
+            const u8 rc = inflate_huffman_block(src, br, lit_tbl, dist_tbl, dst, out_pos);
+            if (rc != 0) {
+                if (rc == 9) {
+                    return .err(.output_too_small);
+                }
+                if (rc == 8) {
+                    return .err(.invalid_distance);
+                }
+                if (rc == 7) {
+                    return .err(.invalid_symbol);
+                }
+                return .err(.truncated_input);
+            }
+        } else if (btype == 2) {
+            HuffTable lit_tbl;
+            HuffTable dist_tbl;
+            if (!read_dynamic_tables(src, br, lit_tbl, dist_tbl)) {
+                return .err(.invalid_huffman_tree);
+            }
+            const u8 rc = inflate_huffman_block(src, br, lit_tbl, dist_tbl, dst, out_pos);
+            if (rc != 0) {
+                if (rc == 9) {
+                    return .err(.output_too_small);
+                }
+                if (rc == 8) {
+                    return .err(.invalid_distance);
+                }
+                if (rc == 7) {
+                    return .err(.invalid_symbol);
+                }
+                return .err(.truncated_input);
+            }
+        } else {
+            return .err(.invalid_block_type);
+        }
+    }
+    if (!is_final) {
+        return .err(.truncated_input);
+    }
+    br_align_byte(br);
+    const usize trailing_bytes = usize(br.bits / 8);
+    if (trailing_bytes <= br.pos) {
+        src_consumed = br.pos - trailing_bytes;
+    } else {
+        src_consumed = br.pos;
+    }
+    return .written(out_pos);
+}
+
+pub InflateResult deflate_decompress(const u8[] src, u8[] dst)
+requires src.len <= 67_108_864
+requires dst.len <= 67_108_864
+{
+    usize consumed = 0;
+    return deflate_decompress_ex(src, dst, consumed);
+}
+
+// Complete RFC 1950 Zlib stream decoder that defers Adler-32 verification to the caller
+// (allowing cache-hot streaming fusion with PNG scanline reconstruction).
+pub InflateResult zlib_decompress_deferred_adler_ex(
+    const u8[] src,
+    u8[] dst,
+    bool allow_trailing,
+    out u32 out_expected_adler
+)
+requires src.len <= 67_108_864
+requires dst.len <= 67_108_864
+{
+    out_expected_adler = 0;
+    if (src.len < 6) {
+        return .err(.invalid_header);
+    }
+    const u8 cmf = src[0];
+    const u8 flg = src[1];
+    if ((cmf & 15) != 8) {
+        return .err(.invalid_header);
+    }
+    if ((cmf >> 4) > 7) {
+        return .err(.invalid_header);
+    }
+    if (((u32(cmf) << 8) | u32(flg)) % 31 != 0) {
+        return .err(.invalid_header);
+    }
+    if ((flg & 32) != 0) {
+        return .err(.unsupported_dict);
+    }
+    const usize payload_end = src.len - 4;
+    usize consumed = 0;
+    match (deflate_decompress_ex(src[2..payload_end], dst, consumed)) {
+        .err(e) => {
+            return .err(e);
+        }
+        .written(n) => {
+            if (n > dst.len) {
+                return .err(.output_too_small);
+            }
+            const usize trailer_pos = 2 + consumed;
+            if (!allow_trailing && trailer_pos + 4 != src.len) {
+                return .err(.invalid_header);
+            }
+            out_expected_adler = bswap32(load_le32(src, trailer_pos));
+            return .written(n);
+        }
+    }
+}
+
+pub InflateResult zlib_decompress_deferred_adler(const u8[] src, u8[] dst, out u32 out_expected_adler)
+requires src.len <= 67_108_864
+requires dst.len <= 67_108_864
+{
+    return zlib_decompress_deferred_adler_ex(src, dst, false, out_expected_adler);
+}
+
+// Complete RFC 1950 Zlib stream decoder with header FCHECK and Adler-32 verification.
+pub InflateResult zlib_decompress_allow_trailing(const u8[] src, u8[] dst)
+requires src.len <= 67_108_864
+requires dst.len <= 67_108_864
+{
+    u32 expected_adler = 0;
+    match (zlib_decompress_deferred_adler_ex(src, dst, true, expected_adler)) {
+        .err(e) => {
+            return .err(e);
+        }
+        .written(n) => {
+            if (n > dst.len) {
+                return .err(.output_too_small);
+            }
+            const u32 actual_adler = checksum.adler32(dst[0..n]);
+            if (actual_adler != expected_adler) {
+                return .err(.checksum_mismatch);
+            }
+            return .written(n);
+        }
+    }
+}
+
+pub InflateResult zlib_decompress(const u8[] src, u8[] dst)
+requires src.len <= 67_108_864
+requires dst.len <= 67_108_864
+{
+    u32 expected_adler = 0;
+    match (zlib_decompress_deferred_adler_ex(src, dst, false, expected_adler)) {
+        .err(e) => {
+            return .err(e);
+        }
+        .written(n) => {
+            if (n > dst.len) {
+                return .err(.output_too_small);
+            }
+            const u32 actual_adler = checksum.adler32(dst[0..n]);
+            if (actual_adler != expected_adler) {
+                return .err(.checksum_mismatch);
+            }
+            return .written(n);
+        }
+    }
+}
+
+export c i64 rhn_zlib_decompress(noalias const u8[] src, noalias u8[] dst) {
+    if (src.len > 67_108_864 || dst.len > 67_108_864) {
+        return -i64(u8(ZlibError.output_too_small));
+    }
+    match (zlib_decompress(src, dst)) {
+        .written(n) => {
+            return i64(n);
+        }
+        .err(e) => {
+            return -i64(u8(e));
+        }
+    }
+}

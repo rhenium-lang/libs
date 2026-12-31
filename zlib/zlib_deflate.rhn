@@ -1,0 +1,2116 @@
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND Zlib
+//
+// ALTERED SOURCE VERSION:
+// This Rhenium module is a translated and modified adaptation derived in part
+// from zlib 1.2.11 (`deflate.c` and `trees.c`) by Jean-loup Gailly and Mark Adler.
+// It has been ported to statically verified Rhenium with SIMD-accelerated match
+// extension (`load_le64`/`ctz64`/`u8x32` AVX2/`simd_mismatch_u8x16`), optional
+// fast-encode presets (`--cfg fast_encode`), and zero-`unsafe` proof annotations.
+// It is NOT the original C zlib software distribution.
+//
+// Original zlib 1.2.11 copyright and license notice (preserved unaltered per
+// clause 3 of the zlib license):
+//
+//   Copyright (C) 1995-2017 Jean-loup Gailly and Mark Adler
+//
+//   This software is provided 'as-is', without any express or implied
+//   warranty.  In no event will the authors be held liable for any damages
+//   arising from the use of this software.
+//
+//   Permission is granted to anyone to use this software for any purpose,
+//   including commercial applications, and to alter it and redistribute it
+//   freely, subject to the following restrictions:
+//
+//   1. The origin of this software must not be misrepresented; you must not
+//      claim that you wrote the original software. If you use this software
+//      in a product, an acknowledgment in the product documentation would be
+//      appreciated but is not required.
+//   2. Altered source versions must be plainly marked as such, and must not be
+//      misrepresented as being the original software.
+//   3. This notice may not be removed or altered from any source distribution.
+//
+//   Jean-loup Gailly        Mark Adler
+//   jloup@gzip.org          madler@alumni.caltech.edu
+//
+module zlib.deflate;
+import zlib.checksum;
+// ============================================================================
+// Pure-Rhenium RFC 1951 Deflate + RFC 1950 Zlib Encoder
+//
+// Two verified compile-time / runtime modes (single-threaded):
+//  - Default (Path A, `cfg("fast_encode") == false`):
+//      Exact mechanical translation of zlib 1.2.11 (`deflate.c` + `trees.c`),
+//      producing SHA-256 byte-for-byte identical Zlib streams across levels 0..9
+//      and both Z_DEFAULT_STRATEGY (0) and Z_FILTERED (1), while accelerating
+//      match extension with portable `load_le64` + `ctz64` + `simd_mismatch_u8x16`,
+//      Huffman code reversal with `bitreverse32`, and 4-byte `store_le32` flushes.
+//  - Fast mode (Path B, `--cfg fast_encode` or explicit `*_fast` entry points):
+//      Tuned single-threaded chain limits + 32K token blocks + Z_FILTERED lazy
+//      matching trading modest size overhead on some inputs for higher throughput.
+//
+// Zero `unsafe`, zero `@abort` (`--no-abort-alloc`), 100% proved memory/UB safety.
+// ============================================================================
+const bool kCompileFastEncode = cfg("fast_encode");
+pub type DeflateSize = usize where 0 ..= 67_108_864;
+pub enum DeflateError: u8 {
+    output_too_small = 1, out_of_memory = 2, internal_error = 3,
+}
+
+must_use pub union DeflateResult {
+    DeflateSize written;
+    DeflateError err;
+}
+
+const u16[29] kLenBase = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+};
+const u8[29] kLenExtra = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+};
+const u16[30] kDistBase = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+};
+const u8[30] kDistExtra = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+};
+// RFC 1951 Section 3.2.6 fixed Huffman tables (precomputed read-only LUTs).
+const u8[288] kStaticLitLens = {
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8,
+};
+const u16[288] kStaticLitCodes = {
+    12, 140, 76, 204, 44, 172, 108, 236, 28, 156, 92, 220, 60, 188, 124, 252, 2, 130, 66, 194, 34, 162, 98, 226, 18,
+    146, 82, 210, 50, 178, 114, 242, 10, 138, 74, 202, 42, 170, 106, 234, 26, 154, 90, 218, 58, 186, 122, 250, 6, 134,
+    70, 198, 38, 166, 102, 230, 22, 150, 86, 214, 54, 182, 118, 246, 14, 142, 78, 206, 46, 174, 110, 238, 30, 158, 94,
+    222, 62, 190, 126, 254, 1, 129, 65, 193, 33, 161, 97, 225, 17, 145, 81, 209, 49, 177, 113, 241, 9, 137, 73, 201, 41,
+    169, 105, 233, 25, 153, 89, 217, 57, 185, 121, 249, 5, 133, 69, 197, 37, 165, 101, 229, 21, 149, 85, 213, 53, 181,
+    117, 245, 13, 141, 77, 205, 45, 173, 109, 237, 29, 157, 93, 221, 61, 189, 125, 253, 19, 275, 147, 403, 83, 339, 211,
+    467, 51, 307, 179, 435, 115, 371, 243, 499, 11, 267, 139, 395, 75, 331, 203, 459, 43, 299, 171, 427, 107, 363, 235,
+    491, 27, 283, 155, 411, 91, 347, 219, 475, 59, 315, 187, 443, 123, 379, 251, 507, 7, 263, 135, 391, 71, 327, 199,
+    455, 39, 295, 167, 423, 103, 359, 231, 487, 23, 279, 151, 407, 87, 343, 215, 471, 55, 311, 183, 439, 119, 375, 247,
+    503, 15, 271, 143, 399, 79, 335, 207, 463, 47, 303, 175, 431, 111, 367, 239, 495, 31, 287, 159, 415, 95, 351, 223,
+    479, 63, 319, 191, 447, 127, 383, 255, 511, 0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120, 4, 68,
+    36, 100, 20, 84, 52, 116, 3, 131, 67, 195, 35, 163, 99, 227,
+};
+const u8[30] kStaticDistLens = {
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+};
+const u16[30] kStaticDistCodes = {
+    0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23,
+};
+const u8[19] kBlExtra = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7,
+};
+const u8[19] kCodeLenOrder = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+};
+// O(1) RFC 1951 length code table indexed by `len - 3` (`0..255`), values `0..28`.
+const u8[256] kLenCode = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+    16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19,
+    19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+    21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+    25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 28,
+};
+// O(1) RFC 1951 distance code tables indexed by `dist - 1` (`0..255` and `(dist-1)>>7`).
+const u8[256] kDistToCodeLow = {
+    0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+};
+const u8[256] kDistToCodeHigh = {
+    16, 16, 16, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23,
+    23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+    25, 25, 25, 25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+};
+// Exact zlib 1.2.11 `configuration_table[0..9]` (deflate.c).
+const usize[10] kZlibGoodLen = { 0, 4, 4, 4, 4, 8, 8, 8, 32, 32 };
+const usize[10] kZlibMaxLazy = { 0, 4, 5, 6, 4, 16, 16, 32, 128, 258 };
+const usize[10] kZlibNiceLen = { 0, 8, 16, 32, 16, 32, 128, 128, 258, 258 };
+const usize[10] kZlibMaxChain = { 0, 4, 8, 32, 16, 32, 128, 256, 1024, 4096 };
+// Path B (`fast_encode`) tuned single-threaded chain/nice table (speed-oriented preset).
+const usize[10] kFastGoodLen = { 0, 4, 4, 4, 4, 8, 8, 8, 16, 32 };
+const usize[10] kFastMaxLazy = { 0, 4, 5, 6, 4, 12, 16, 24, 64, 128 };
+const usize[10] kFastNiceLen = { 0, 8, 16, 24, 16, 32, 64, 96, 128, 258 };
+const usize[10] kFastMaxChain = { 0, 4, 6, 12, 8, 16, 32, 64, 128, 256 };
+struct BitWriter {
+    usize pos;
+    u64 buf;
+    u32 bits;
+    invariant bits <= 64;
+}
+
+pub usize zlib_compress_bound(usize src_len)
+requires src_len <= 33_554_432
+ensures result >= src_len + 16
+{
+    return src_len + (src_len / 16384) * 5 + 64;
+}
+
+inline u32 reverse_bits(u32 code, u32 len)
+requires len >= 1 && len <= 15
+{
+    return bitreverse32(code) >> (32 - len);
+}
+
+inline usize dist_to_code_idx(usize dist_minus_1)
+requires dist_minus_1 <= 32767
+ensures result < 30
+{
+    if (dist_minus_1 < 256) {
+        return usize(kDistToCodeLow[dist_minus_1]);
+    }
+    return usize(kDistToCodeHigh[dist_minus_1 >> 7]);
+}
+
+inline bool bw_flush(u8[] dst, out BitWriter bw)
+requires dst.len <= 67_108_864
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+{
+    while (bw.bits >= 8)
+    invariant bw.pos <= dst.len
+    invariant bw.bits <= 64
+    decreases bw.bits {
+        if (bw.pos >= dst.len) {
+            return false;
+        }
+        dst[bw.pos] = u8(bw.buf & 255);
+        bw.pos++;
+        bw.buf >>= 8;
+        bw.bits -= 8;
+    }
+    return true;
+}
+
+inline bool bw_put_bits(u8[] dst, out BitWriter bw, u32 val, u32 count)
+requires dst.len <= 67_108_864
+requires bw.pos <= dst.len
+requires count <= 16
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+{
+    if (count == 0) {
+        return true;
+    }
+    if (bw.bits > 48) {
+        if (!bw_flush(dst, bw)) {
+            return false;
+        }
+    }
+    if (bw.bits > 48) {
+        return false;
+    }
+    const u32 sh = bw.bits;
+    wrapping {
+        bw.buf |= u64(val) << u64(sh);
+    }
+    bw.bits = sh + count;
+    if (bw.bits >= 48) {
+        return bw_flush(dst, bw);
+    }
+    return true;
+}
+
+bool bw_windup(u8[] dst, out BitWriter bw)
+requires dst.len <= 67_108_864
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+{
+    if (!bw_flush(dst, bw)) {
+        return false;
+    }
+    if (bw.bits > 0) {
+        if (bw.pos >= dst.len) {
+            return false;
+        }
+        dst[bw.pos] = u8(bw.buf & 255);
+        bw.pos++;
+        bw.buf = 0;
+        bw.bits = 0;
+    }
+    return true;
+}
+
+// ============================================================================
+// Exact zlib 1.2.11 `trees.c` implementation (`pqdownheap`, `build_tree`,
+// `gen_bitlen`, `gen_codes`, `scan_tree`, `send_tree`, `_tr_flush_block`)
+// ============================================================================
+inline bool heap_smaller(const u32[] freq, const u8[] depth, usize n, usize m)
+requires freq.len == 573
+requires depth.len == 573
+requires n < 573
+requires m < 573
+{
+    const u32 fn = freq[n];
+    const u32 fm = freq[m];
+    return fn < fm || (fn == fm && depth[n] <= depth[m]);
+}
+
+void pqdownheap(u16[] heap, usize heap_len, const u32[] freq, const u8[] depth, usize start_k)
+requires heap.len == 574
+requires freq.len == 573
+requires depth.len == 573
+requires heap_len <= 286
+requires start_k >= 1 && start_k <= 286
+{
+    usize k = start_k;
+    const u16 v = heap[k];
+    if (usize(v) >= 573) {
+        return;
+    }
+    for (usize step = 0; step < 16; step++)
+    invariant step <= 16
+    invariant k >= 1 && k <= 286
+    decreases 16 - step {
+        usize j = k << 1;
+        if (j > heap_len) {
+            break;
+        }
+        if (j < heap_len) {
+            const usize h_j1 = usize(heap[j + 1]);
+            const usize h_j = usize(heap[j]);
+            if (h_j1 < 573 && h_j < 573 && heap_smaller(freq, depth, h_j1, h_j)) {
+                j++;
+            }
+        }
+        const usize hj = usize(heap[j]);
+        if (hj >= 573 || heap_smaller(freq, depth, usize(v), hj)) {
+            break;
+        }
+        heap[k] = heap[j];
+        k = j;
+    }
+    heap[k] = v;
+}
+
+void gen_codes(const u8[] lens, usize max_code, const u16[] bl_count, u16[] out_codes)
+requires lens.len <= 288
+requires out_codes.len == lens.len
+requires max_code < lens.len
+requires bl_count.len == 16
+{
+    u32[16] next_code;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        next_code[i] = 0;
+    }
+    u32 code = 0;
+    for (usize bits = 1; bits <= 15; bits++)
+    invariant bits >= 1 && bits <= 16
+    decreases 16 - bits {
+        wrapping {
+            code = (code + u32(bl_count[bits - 1])) << 1;
+        }
+        next_code[bits] = code;
+    }
+    for (usize i = 0; i < out_codes.len; i++)
+    invariant i <= out_codes.len
+    decreases out_codes.len - i {
+        out_codes[i] = 0;
+    }
+    for (usize n = 0; n <= max_code; n++)
+    invariant n <= max_code + 1
+    decreases max_code + 1 - n {
+        const u32 l = u32(lens[n]);
+        if (l >= 1 && l <= 15) {
+            const u32 c = next_code[usize(l)];
+            wrapping {
+                next_code[usize(l)] = c + 1;
+            }
+            out_codes[n] = u16(reverse_bits(c, l) & 65535);
+        }
+    }
+}
+
+// Exact port of zlib 1.2.11 `build_tree` + `gen_bitlen`.
+// Accumulates exact `opt_len` and `static_len` bit costs (matching zlib's `opt_len`/`static_len`).
+usize build_zlib_tree(
+    const u32[] in_freqs,
+    usize max_length,
+    const u8[] extra_bits,
+    usize extra_base,
+    const u8[] static_lens,
+    bool has_static,
+    u8[] out_lens,
+    u16[] out_codes,
+    out i64 opt_len,
+    out i64 static_len
+)
+requires in_freqs.len >= 3 && in_freqs.len <= 286
+requires out_lens.len == in_freqs.len
+requires out_codes.len == in_freqs.len
+requires max_length >= 7 && max_length <= 15
+requires extra_base <= 257
+requires extra_bits.len >= 19 && extra_bits.len <= 30
+requires !has_static || static_lens.len >= in_freqs.len
+requires opt_len >= -100_000_000 && opt_len <= 100_000_000
+requires static_len >= -100_000_000 && static_len <= 100_000_000
+ensures result < in_freqs.len
+ensures opt_len >= -100_000_000 && opt_len <= 100_000_000
+ensures static_len >= -100_000_000 && static_len <= 100_000_000
+{
+    const usize elems = in_freqs.len;
+    const usize heap_cap = 2 * elems + 1;
+    assert heap_cap <= 573;
+    u32[573] freq;
+    u16[573] dad;
+    u8[573] length;
+    u8[573] depth;
+    u16[574] heap;
+    for (usize i = 0; i < 573; i++)
+    invariant i <= 573
+    decreases 573 - i {
+        freq[i] = 0;
+        dad[i] = 0;
+        length[i] = 0;
+        depth[i] = 0;
+        heap[i] = 0;
+    }
+    heap[573] = 0;
+    usize heap_len = 0;
+    usize heap_max = heap_cap;
+    usize max_code = 0;
+    bool has_any = false;
+    for (usize n = 0; n < elems; n++)
+    invariant n <= elems
+    invariant heap_len <= elems
+    invariant max_code < elems
+    decreases elems - n {
+        const u32 f = in_freqs[n];
+        if (f != 0) {
+            freq[n] = f <= 100_000 ? f : 100_000;
+            if (heap_len < elems) {
+                heap_len++;
+                heap[heap_len] = u16(n);
+            }
+            max_code = n;
+            has_any = true;
+            depth[n] = 0;
+        } else {
+            length[n] = 0;
+        }
+    }
+    // zlib ensures >= 2 active symbols in every Huffman tree.
+    while (heap_len < 2)
+    invariant heap_len <= elems
+    invariant max_code < elems
+    invariant opt_len >= -100_000_000 && opt_len <= 100_000_000
+    invariant static_len >= -100_000_000 && static_len <= 100_000_000
+    decreases 2 - heap_len {
+        usize node = 0;
+        if (!has_any) {
+            max_code = 0;
+            has_any = true;
+            node = 0;
+            assert max_code < elems;
+        } else if (max_code < 2) {
+            const usize next_mc = max_code + 1;
+            assert next_mc < elems;
+            max_code = next_mc;
+            node = max_code;
+            assert max_code < elems;
+        } else {
+            node = 0;
+        }
+        heap_len++;
+        heap[heap_len] = u16(node);
+        freq[node] = 1;
+        depth[node] = 0;
+        if (opt_len > -90_000_000) {
+            opt_len -= 1;
+        }
+        if (has_static && node < static_lens.len && static_len > -90_000_000) {
+            static_len -= i64(static_lens[node]);
+        }
+    }
+    assert max_code < elems;
+    // Build initial binary min-heap.
+    usize init_k = heap_len >> 1;
+    while (init_k >= 1)
+    invariant init_k <= 286
+    decreases init_k {
+        pqdownheap(heap, heap_len, freq, depth, init_k);
+        init_k--;
+    }
+    // Construct Huffman tree by repeated extraction of the two least-frequent nodes.
+    usize next_node = elems;
+    while (heap_len >= 2 && next_node < 573 && heap_max >= 2)
+    invariant heap_len <= 286
+    invariant next_node <= 573
+    invariant heap_max <= 573
+    decreases heap_len {
+        const usize n = usize(heap[1]);
+        heap[1] = heap[heap_len];
+        heap_len--;
+        if (heap_len >= 1) {
+            pqdownheap(heap, heap_len, freq, depth, 1);
+        }
+        const usize m = usize(heap[1]);
+        heap_max--;
+        heap[heap_max] = u16(n);
+        heap_max--;
+        heap[heap_max] = u16(m);
+        if (n < 573 && m < 573) {
+            u32 combined = 0;
+            wrapping {
+                combined = freq[n] + freq[m];
+            }
+            freq[next_node] = combined;
+            const u8 dn = depth[n];
+            const u8 dm = depth[m];
+            const u8 dmax = dn >= dm ? dn : dm;
+            depth[next_node] = dmax < 254 ? (dmax + 1) : 254;
+            dad[n] = u16(next_node);
+            dad[m] = u16(next_node);
+        }
+        heap[1] = u16(next_node);
+        next_node++;
+        pqdownheap(heap, heap_len, freq, depth, 1);
+    }
+    if (heap_max >= 1) {
+        heap_max--;
+        heap[heap_max] = heap[1];
+    }
+    // Exact `gen_bitlen`: assign bit lengths from root down, clamp to `max_length`.
+    u16[16] bl_count;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        bl_count[i] = 0;
+    }
+    const usize root = usize(heap[heap_max]);
+    if (root < 573) {
+        length[root] = 0;
+    }
+    usize overflow = 0;
+    if (heap_max < heap_cap) {
+        for (usize h = heap_max + 1; h < heap_cap; h++)
+        invariant h <= heap_cap
+        invariant overflow <= 573
+        invariant opt_len >= -100_000_000 && opt_len <= 100_000_000
+        invariant static_len >= -100_000_000 && static_len <= 100_000_000
+        decreases heap_cap - h {
+            const usize n = usize(heap[h]);
+            if (n >= 573) {
+                continue;
+            }
+            const usize d = usize(dad[n]);
+            usize bits = d < 573 ? (usize(length[d]) + 1) : 1;
+            if (bits > max_length) {
+                bits = max_length;
+                if (overflow < 573) {
+                    overflow++;
+                }
+            }
+            length[n] = u8(bits);
+            if (n > max_code) {
+                continue;
+            }
+            if (bits < 16) {
+                const u16 c_b = bl_count[bits];
+                if (c_b < 600) {
+                    bl_count[bits] = c_b + 1;
+                }
+            }
+            usize xbits = 0;
+            if (n >= extra_base) {
+                const usize xi = n - extra_base;
+                if (xi < extra_bits.len) {
+                    xbits = usize(extra_bits[xi]);
+                }
+            }
+            const i64 f = i64(freq[n] <= 100_000 ? freq[n] : 100_000);
+            const i64 add_opt = f * i64(bits + xbits);
+            if (opt_len <= 90_000_000 && add_opt <= 5_000_000) {
+                opt_len += add_opt;
+            }
+            if (has_static && n < static_lens.len) {
+                const i64 add_st = f * i64(usize(static_lens[n]) + xbits);
+                if (static_len <= 90_000_000 && add_st <= 5_000_000) {
+                    static_len += add_st;
+                }
+            }
+        }
+    }
+    // Exact zlib overflow redistribution loop whenever depth clamping triggered.
+    if (overflow != 0) {
+        for (usize guard = 0; guard < 573; guard++)
+        invariant guard <= 573
+        decreases 573 - guard {
+            if (overflow == 0) {
+                break;
+            }
+            usize bits = max_length - 1;
+            while (bits > 0 && bl_count[bits] == 0)
+            invariant bits < max_length
+            decreases bits {
+                bits--;
+            }
+            const u16 c_bits = bl_count[bits];
+            const u16 c_next = bl_count[bits + 1];
+            if (c_bits > 0 && c_next < 600) {
+                bl_count[bits] = c_bits - 1;
+                bl_count[bits + 1] = c_next + 2;
+                const u16 c_max = bl_count[max_length];
+                if (c_max > 0) {
+                    bl_count[max_length] = c_max - 1;
+                }
+            }
+            if (overflow >= 2) {
+                overflow -= 2;
+            } else {
+                overflow = 0;
+            }
+        }
+        usize h = heap_cap;
+        for (usize rev = 0; rev < max_length; rev++)
+        invariant rev <= max_length
+        invariant h <= heap_cap
+        invariant opt_len >= -100_000_000 && opt_len <= 100_000_000
+        decreases max_length - rev {
+            const usize bits = max_length - rev;
+            usize cnt = usize(bl_count[bits]);
+            while (cnt > 0 && h > 0)
+            invariant h <= heap_cap
+            invariant opt_len >= -100_000_000 && opt_len <= 100_000_000
+            decreases h {
+                h--;
+                const usize m = usize(heap[h]);
+                if (m > max_code) {
+                    continue;
+                }
+                if (usize(length[m]) != bits) {
+                    const i64 diff = i64(bits) - i64(length[m]);
+                    const i64 fm = i64(freq[m] <= 100_000 ? freq[m] : 100_000);
+                    const i64 delta = diff * fm;
+                    if (opt_len >= -90_000_000 && opt_len <= 90_000_000 && delta >= -5_000_000 && delta <= 5_000_000) {
+                        opt_len += delta;
+                    }
+                    length[m] = u8(bits);
+                }
+                cnt--;
+            }
+        }
+    }
+    for (usize i = 0; i < elems; i++)
+    invariant i <= elems
+    decreases elems - i {
+        out_lens[i] = length[i];
+    }
+    gen_codes(out_lens, max_code, bl_count, out_codes);
+    return max_code;
+}
+
+// Exact port of zlib 1.2.11 `scan_tree`.
+void scan_zlib_tree(const u8[] lens, usize max_code, u32[] bl_freqs)
+requires lens.len >= 2 && lens.len <= 286
+requires max_code < lens.len
+requires bl_freqs.len == 19
+{
+    i32 prevlen = -1;
+    i32 nextlen = i32(lens[0]);
+    usize count = 0;
+    usize max_count = nextlen == 0 ? 138 : 7;
+    usize min_count = nextlen == 0 ? 3 : 4;
+    for (usize n = 0; n <= max_code; n++)
+    invariant n <= max_code + 1
+    invariant count <= 138
+    decreases max_code + 1 - n {
+        const i32 curlen = nextlen;
+        nextlen = n < max_code ? i32(lens[n + 1]) : 65535;
+        if (count < 138) {
+            count++;
+        }
+        if (count < max_count && curlen == nextlen) {
+            continue;
+        } else if (count < min_count) {
+            if (curlen >= 0 && curlen < 19) {
+                const u32 cur = bl_freqs[usize(curlen)];
+                if (cur <= 50_000) {
+                    bl_freqs[usize(curlen)] = cur + u32(count);
+                }
+            }
+        } else if (curlen != 0) {
+            if (curlen != prevlen && curlen >= 0 && curlen < 19) {
+                const u32 cur = bl_freqs[usize(curlen)];
+                if (cur <= 50_000) {
+                    bl_freqs[usize(curlen)] = cur + 1;
+                }
+            }
+            if (bl_freqs[16] <= 50_000) {
+                bl_freqs[16] += 1;
+            }
+        } else if (count <= 10) {
+            if (bl_freqs[17] <= 50_000) {
+                bl_freqs[17] += 1;
+            }
+        } else {
+            if (bl_freqs[18] <= 50_000) {
+                bl_freqs[18] += 1;
+            }
+        }
+        count = 0;
+        prevlen = curlen;
+        if (nextlen == 0) {
+            max_count = 138;
+            min_count = 3;
+        } else if (curlen == nextlen) {
+            max_count = 6;
+            min_count = 3;
+        } else {
+            max_count = 7;
+            min_count = 4;
+        }
+    }
+}
+
+// Exact port of zlib 1.2.11 `send_tree`.
+bool send_zlib_tree(
+    const u8[] lens,
+    usize max_code,
+    const u8[] bl_lens,
+    const u16[] bl_codes,
+    u8[] dst,
+    out BitWriter bw
+)
+requires lens.len >= 2 && lens.len <= 286
+requires max_code < lens.len
+requires bl_lens.len == 19
+requires bl_codes.len == 19
+requires dst.len <= 67_108_864
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+{
+    i32 prevlen = -1;
+    i32 nextlen = i32(lens[0]);
+    usize count = 0;
+    usize max_count = nextlen == 0 ? 138 : 7;
+    usize min_count = nextlen == 0 ? 3 : 4;
+    for (usize n = 0; n <= max_code; n++)
+    invariant n <= max_code + 1
+    invariant count <= 138
+    invariant bw.pos <= dst.len
+    invariant bw.bits <= 64
+    decreases max_code + 1 - n {
+        const i32 curlen = nextlen;
+        nextlen = n < max_code ? i32(lens[n + 1]) : 65535;
+        if (count < 138) {
+            count++;
+        }
+        if (count < max_count && curlen == nextlen) {
+            continue;
+        } else if (count < min_count) {
+            if (curlen >= 0 && curlen < 19) {
+                const u32 bl = u32(bl_lens[usize(curlen)]);
+                const u32 bc = u32(bl_codes[usize(curlen)]);
+                if (bl <= 15) {
+                    for (usize r = 0; r < count; r++)
+                    invariant r <= count
+                    invariant bw.pos <= dst.len
+                    invariant bw.bits <= 64
+                    decreases count - r {
+                        if (!bw_put_bits(dst, bw, bc, bl)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        } else if (curlen != 0) {
+            if (curlen != prevlen && curlen >= 0 && curlen < 19) {
+                const u32 bl = u32(bl_lens[usize(curlen)]);
+                if (bl <= 15) {
+                    if (!bw_put_bits(dst, bw, u32(bl_codes[usize(curlen)]), bl)) {
+                        return false;
+                    }
+                }
+                if (count > 0) {
+                    count--;
+                }
+            }
+            const u32 bl16 = u32(bl_lens[16]);
+            if (bl16 <= 15) {
+                if (!bw_put_bits(dst, bw, u32(bl_codes[16]), bl16)) {
+                    return false;
+                }
+            }
+            const u32 rep = count >= 3 ? u32((count - 3) & 3) : 0;
+            if (!bw_put_bits(dst, bw, rep, 2)) {
+                return false;
+            }
+        } else if (count <= 10) {
+            const u32 bl17 = u32(bl_lens[17]);
+            if (bl17 <= 15) {
+                if (!bw_put_bits(dst, bw, u32(bl_codes[17]), bl17)) {
+                    return false;
+                }
+            }
+            const u32 rep = count >= 3 ? u32((count - 3) & 7) : 0;
+            if (!bw_put_bits(dst, bw, rep, 3)) {
+                return false;
+            }
+        } else {
+            const u32 bl18 = u32(bl_lens[18]);
+            if (bl18 <= 15) {
+                if (!bw_put_bits(dst, bw, u32(bl_codes[18]), bl18)) {
+                    return false;
+                }
+            }
+            const u32 rep = count >= 11 ? u32((count - 11) & 127) : 0;
+            if (!bw_put_bits(dst, bw, rep, 7)) {
+                return false;
+            }
+        }
+        count = 0;
+        prevlen = curlen;
+        if (nextlen == 0) {
+            max_count = 138;
+            min_count = 3;
+        } else if (curlen == nextlen) {
+            max_count = 6;
+            min_count = 3;
+        } else {
+            max_count = 7;
+            min_count = 4;
+        }
+    }
+    return true;
+}
+
+// Fast register-resident 4-byte-flushing LZ77 token emitter (`compress_block`).
+bool emit_compressed_tokens(
+    const u8[] l_buf,
+    const u16[] d_buf,
+    usize tok_count,
+    const u8[] llens,
+    const u16[] lcodes,
+    const u8[] dlens,
+    const u16[] dcodes,
+    u8[] dst,
+    out BitWriter bw
+)
+requires tok_count <= l_buf.len
+requires tok_count <= d_buf.len
+requires tok_count <= 32768
+requires llens.len >= 286
+requires lcodes.len >= 286
+requires dlens.len == 30
+requires dcodes.len == 30
+requires dst.len <= 67_108_864
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+{
+    if (!bw_flush(dst, bw)) {
+        return false;
+    }
+    usize out_pos = bw.pos;
+    u64 bitbuf = bw.buf;
+    u32 bitcnt = bw.bits;
+    if (bitcnt >= 32) {
+        return false;
+    }
+    for (usize t = 0; t < tok_count; t++)
+    invariant t <= tok_count
+    invariant out_pos <= dst.len
+    invariant bitcnt <= 64
+    decreases tok_count - t {
+        if (bitcnt >= 32) {
+            if (dst.len - out_pos < 4) {
+                bw.pos = out_pos;
+                bw.buf = bitbuf;
+                bw.bits = bitcnt;
+                return false;
+            }
+            store_le32(dst, out_pos, u32(bitbuf & 0xFFFF_FFFF));
+            out_pos += 4;
+            bitbuf >>= 32;
+            bitcnt -= 32;
+        }
+        const u16 dist = d_buf[t];
+        const usize lc = usize(l_buf[t]);
+        if (dist == 0) {
+            const u32 cl = u32(llens[lc]);
+            if (cl > 15) {
+                bw.pos = out_pos;
+                bw.buf = bitbuf;
+                bw.bits = bitcnt;
+                return false;
+            }
+            wrapping {
+                bitbuf |= u64(lcodes[lc]) << u64(bitcnt);
+            }
+            bitcnt += cl;
+        } else if (dist <= 32768) {
+            const usize code = usize(kLenCode[lc]);
+            const usize lsym = 257 + code;
+            const u32 lcl = u32(llens[lsym]);
+            if (lcl > 15) {
+                bw.pos = out_pos;
+                bw.buf = bitbuf;
+                bw.bits = bitcnt;
+                return false;
+            }
+            wrapping {
+                bitbuf |= u64(lcodes[lsym]) << u64(bitcnt);
+            }
+            bitcnt += lcl;
+            const u32 leb = u32(kLenExtra[code]);
+            if (leb > 0) {
+                const usize base_m3 = usize(kLenBase[code]) - 3;
+                if (lc >= base_m3) {
+                    wrapping {
+                        bitbuf |= u64(lc - base_m3) << u64(bitcnt);
+                    }
+                    bitcnt += leb;
+                }
+            }
+            if (bitcnt >= 32) {
+                if (dst.len - out_pos < 4) {
+                    bw.pos = out_pos;
+                    bw.buf = bitbuf;
+                    bw.bits = bitcnt;
+                    return false;
+                }
+                store_le32(dst, out_pos, u32(bitbuf & 0xFFFF_FFFF));
+                out_pos += 4;
+                bitbuf >>= 32;
+                bitcnt -= 32;
+            }
+            const usize dm1 = usize(dist - 1);
+            const usize dcode = dist_to_code_idx(dm1);
+            const u32 dcl = u32(dlens[dcode]);
+            if (dcl > 15) {
+                bw.pos = out_pos;
+                bw.buf = bitbuf;
+                bw.bits = bitcnt;
+                return false;
+            }
+            wrapping {
+                bitbuf |= u64(dcodes[dcode]) << u64(bitcnt);
+            }
+            bitcnt += dcl;
+            const u32 deb = u32(kDistExtra[dcode]);
+            if (deb > 0) {
+                const usize dbase_m1 = usize(kDistBase[dcode]) - 1;
+                if (dm1 >= dbase_m1) {
+                    wrapping {
+                        bitbuf |= u64(dm1 - dbase_m1) << u64(bitcnt);
+                    }
+                    bitcnt += deb;
+                }
+            }
+        }
+    }
+    bw.pos = out_pos;
+    bw.buf = bitbuf;
+    bw.bits = bitcnt;
+    const u32 eob_cl = u32(llens[256]);
+    if (eob_cl > 15) {
+        return false;
+    }
+    return bw_put_bits(dst, bw, u32(lcodes[256]), eob_cl);
+}
+
+bool emit_single_stored_block(const u8[] raw, bool is_final, u8[] dst, out BitWriter bw)
+requires raw.len <= 65535
+requires dst.len <= 67_108_864
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+{
+    if (!bw_put_bits(dst, bw, is_final ? 1 : 0, 3)) {
+        return false;
+    }
+    if (!bw_windup(dst, bw)) {
+        return false;
+    }
+    if (dst.len - bw.pos < 4 + raw.len) {
+        return false;
+    }
+    const u16 l16 = u16(raw.len);
+    u16 nl16 = 0;
+    wrapping {
+        nl16 = ~l16;
+    }
+    dst[bw.pos] = u8(l16 & 255);
+    dst[bw.pos + 1] = u8(l16 >> 8);
+    dst[bw.pos + 2] = u8(nl16 & 255);
+    dst[bw.pos + 3] = u8(nl16 >> 8);
+    bw.pos += 4;
+    const usize next_pos = bw.pos + raw.len;
+    assert next_pos <= dst.len;
+    for (usize i = 0; i < raw.len; i++)
+    invariant i <= raw.len
+    invariant bw.pos + i <= next_pos
+    decreases raw.len - i {
+        dst[bw.pos + i] = raw[i];
+    }
+    bw.pos = next_pos;
+    return true;
+}
+
+// Exact port of zlib 1.2.11 `_tr_flush_block`.
+bool flush_zlib_block(
+    const u8[] raw_block,
+    const u8[] l_buf,
+    const u16[] d_buf,
+    usize tok_count,
+    u32[] lfreqs,
+    const u32[] dfreqs,
+    bool is_final,
+    u8[] dst,
+    out BitWriter bw
+)
+requires raw_block.len <= 33_554_432
+requires tok_count <= l_buf.len
+requires tok_count <= d_buf.len
+requires tok_count <= 32768
+requires lfreqs.len == 286
+requires dfreqs.len == 30
+requires dst.len <= 67_108_864
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+{
+    if (lfreqs[256] < 100_000) {
+        lfreqs[256] += 1;
+    }
+    i64 opt_len = 0;
+    i64 static_len = 0;
+    u8[286] dyn_llens;
+    u16[286] dyn_lcodes;
+    u8[30] dyn_dlens;
+    u16[30] dyn_dcodes;
+    const usize lmax = build_zlib_tree(
+        lfreqs,
+        15,
+        kLenExtra,
+        257,
+        kStaticLitLens[0..286],
+        true,
+        dyn_llens,
+        dyn_lcodes,
+        opt_len,
+        static_len
+    );
+    const usize dmax = build_zlib_tree(
+        dfreqs,
+        15,
+        kDistExtra,
+        0,
+        kStaticDistLens,
+        true,
+        dyn_dlens,
+        dyn_dcodes,
+        opt_len,
+        static_len
+    );
+    u32[19] bl_freqs;
+    for (usize i = 0; i < 19; i++)
+    invariant i <= 19
+    decreases 19 - i {
+        bl_freqs[i] = 0;
+    }
+    scan_zlib_tree(dyn_llens, lmax, bl_freqs);
+    scan_zlib_tree(dyn_dlens, dmax, bl_freqs);
+    u8[19] bl_lens;
+    u16[19] bl_codes;
+    i64 dummy_static = 0;
+    build_zlib_tree(bl_freqs, 7, kBlExtra, 0, bl_lens, false, bl_lens, bl_codes, opt_len, dummy_static);
+    usize max_blindex = 18;
+    while (max_blindex >= 3)
+    invariant max_blindex <= 18
+    decreases max_blindex {
+        if (bl_lens[usize(kCodeLenOrder[max_blindex])] != 0) {
+            break;
+        }
+        if (max_blindex == 3) {
+            break;
+        }
+        max_blindex--;
+    }
+    const i64 hdr_bits = 3 * i64(max_blindex + 1) + 14;
+    if (opt_len <= 90_000_000) {
+        opt_len += hdr_bits;
+    }
+    i64 opt_p10 = 10;
+    if (opt_len > 0) {
+        opt_p10 = opt_len + 10;
+    }
+    i64 static_p10 = 10;
+    if (static_len > 0) {
+        static_p10 = static_len + 10;
+    }
+    assert opt_p10 >= 0;
+    assert static_p10 >= 0;
+    usize opt_lenb = usize(opt_p10) >> 3;
+    const usize static_lenb = usize(static_p10) >> 3;
+    if (static_lenb <= opt_lenb) {
+        opt_lenb = static_lenb;
+    }
+    const u32 fin_bit = is_final ? 1 : 0;
+    if (raw_block.len <= 65535 && raw_block.len + 4 <= opt_lenb) {
+        return emit_single_stored_block(raw_block, is_final, dst, bw);
+    }
+    if (static_lenb == opt_lenb) {
+        if (!bw_put_bits(dst, bw, 2 + fin_bit, 3)) {
+            return false;
+        }
+        return emit_compressed_tokens(
+            l_buf,
+            d_buf,
+            tok_count,
+            kStaticLitLens,
+            kStaticLitCodes,
+            kStaticDistLens,
+            kStaticDistCodes,
+            dst,
+            bw
+        );
+    }
+    // Dynamic Huffman block (type 2).
+    if (!bw_put_bits(dst, bw, 4 + fin_bit, 3)) {
+        return false;
+    }
+    const u32 hlit_v = lmax >= 256 ? u32(lmax - 256) : 0;
+    if (!bw_put_bits(dst, bw, hlit_v & 31, 5)) {
+        return false;
+    }
+    if (!bw_put_bits(dst, bw, u32(dmax) & 31, 5)) {
+        return false;
+    }
+    const u32 hclen_v = max_blindex >= 3 ? u32(max_blindex - 3) : 0;
+    if (!bw_put_bits(dst, bw, hclen_v & 15, 4)) {
+        return false;
+    }
+    for (usize r = 0; r <= max_blindex; r++)
+    invariant r <= max_blindex + 1
+    invariant bw.pos <= dst.len
+    invariant bw.bits <= 64
+    decreases max_blindex + 1 - r {
+        const usize slot = usize(kCodeLenOrder[r]);
+        if (!bw_put_bits(dst, bw, u32(bl_lens[slot] & 7), 3)) {
+            return false;
+        }
+    }
+    if (!send_zlib_tree(dyn_llens, lmax, bl_lens, bl_codes, dst, bw)) {
+        return false;
+    }
+    if (!send_zlib_tree(dyn_dlens, dmax, bl_lens, bl_codes, dst, bw)) {
+        return false;
+    }
+    return emit_compressed_tokens(
+        l_buf,
+        d_buf,
+        tok_count,
+        dyn_llens,
+        dyn_lcodes,
+        dyn_dlens,
+        dyn_dcodes,
+        dst,
+        bw
+    );
+}
+
+// ============================================================================
+// Portable SIMD + 64-bit Bit-Exact LZ77 Match Extension
+//
+// Computes the EXACT same match length (`2..max_len`) as zlib's byte-by-byte
+// `longest_match` inner loop using:
+//  1. 1-instruction `load_le64 ^ load_le64` + `ctz64` for short matches (2..9B)
+//  2. `target_feature("avx2")` 32-byte `u8x32` + `vmovemask` + `ctz32` when available
+//  3. Portable 16-byte `simd_mismatch_u8x16` (SSE2 on x86, NEON on ARM64)
+//  4. Remaining 0..7 tail bytes
+// ============================================================================
+target_feature("avx2") usize extend_match_avx2(
+    const u8[] src,
+    usize cur_match,
+    usize strstart,
+    usize max_len,
+    usize start_m
+)
+requires src.len <= 33_554_432
+requires strstart <= src.len
+requires max_len <= 258
+requires cur_match < strstart
+requires strstart + max_len <= src.len
+requires start_m >= 2 && start_m <= max_len
+ensures result >= start_m && result <= max_len
+{
+    const usize c_end = cur_match + max_len;
+    const usize s_end = strstart + max_len;
+    assert c_end < s_end;
+    assert s_end <= src.len;
+    usize m = start_m;
+    while (m + 32 <= max_len)
+    invariant m >= start_m && m <= max_len
+    decreases max_len - m {
+        const usize next_m = m + 32;
+        assert next_m <= max_len;
+        const usize cp = cur_match + m;
+        const usize sp = strstart + m;
+        assert cp + 32 <= c_end;
+        assert sp + 32 <= s_end;
+        const u8x32 va = vload_bytes(u8x32, src, cp);
+        const u8x32 vb = vload_bytes(u8x32, src, sp);
+        const u32 mm = u32(vmovemask(va != vb) & 0xffffffff);
+        if (mm != 0) {
+            const u32 tz = ctz32(mm);
+            assert tz <= 31;
+            const usize ans = m + usize(tz);
+            assert ans < next_m;
+            assert ans <= max_len;
+            return ans;
+        }
+        m = next_m;
+    }
+    return m;
+}
+
+inline usize extend_match_exact(const u8[] src, usize cur_match, usize strstart, usize max_len)
+requires src.len <= 33_554_432
+requires strstart <= src.len
+requires max_len >= 2 && max_len <= 258
+requires max_len <= src.len - strstart
+requires cur_match < strstart
+ensures result >= 2 && result <= max_len
+{
+    const usize c_end = cur_match + max_len;
+    const usize s_end = strstart + max_len;
+    assert c_end < s_end;
+    assert s_end <= src.len;
+    usize m = 2;
+    // Fast 8-byte word compare for short matches (`2..9` bytes).
+    if (max_len >= 10) {
+        const usize cp = cur_match + 2;
+        const usize sp = strstart + 2;
+        assert cp + 8 <= c_end;
+        assert sp + 8 <= s_end;
+        const u64 diff = load_le64(src, cp) ^ load_le64(src, sp);
+        if (diff != 0) {
+            const u32 tz = ctz64(diff);
+            assert tz <= 63;
+            const usize off = usize(tz >> 3);
+            assert off <= 7;
+            const usize ans = 2 + off;
+            assert ans <= max_len;
+            return ans;
+        }
+        m = 10;
+    }
+    // 32-byte AVX2 SIMD compare for long matches when available!
+    if (m + 32 <= max_len && cpu_has("avx2")) {
+        m = extend_match_avx2(src, cur_match, strstart, max_len, m);
+        if (m + 32 <= max_len) {
+            return m;
+        }
+    }
+    // Portable 16-byte SIMD compare for longer matches!
+    while (m + 16 <= max_len)
+    invariant m >= 2 && m <= max_len
+    decreases max_len - m {
+        const usize next_m = m + 16;
+        assert next_m <= max_len;
+        const usize cp = cur_match + m;
+        const usize sp = strstart + m;
+        assert cp + 16 <= c_end;
+        assert sp + 16 <= s_end;
+        const u32 mm = simd_mismatch_u8x16(src, cp, src, sp);
+        if (mm < 16) {
+            const usize ans = m + usize(mm);
+            assert ans < next_m;
+            assert ans <= max_len;
+            return ans;
+        }
+        m = next_m;
+    }
+    // 8-byte word compare if 8..15 bytes remain.
+    if (m + 8 <= max_len) {
+        const usize next_m = m + 8;
+        assert next_m <= max_len;
+        const usize cp = cur_match + m;
+        const usize sp = strstart + m;
+        assert cp + 8 <= c_end;
+        assert sp + 8 <= s_end;
+        const u64 diff = load_le64(src, cp) ^ load_le64(src, sp);
+        if (diff != 0) {
+            const u32 tz = ctz64(diff);
+            assert tz <= 63;
+            const usize off = usize(tz >> 3);
+            assert off <= 7;
+            const usize ans = m + off;
+            assert ans < next_m;
+            assert ans <= max_len;
+            return ans;
+        }
+        m = next_m;
+    }
+    // Tail 0..7 bytes.
+    while (m < max_len)
+    invariant m >= 2 && m <= max_len
+    decreases max_len - m {
+        const usize cp = cur_match + m;
+        const usize sp = strstart + m;
+        assert cp < c_end;
+        assert sp < s_end;
+        if (src[cp] != src[sp]) {
+            return m;
+        }
+        m++;
+    }
+    return m;
+}
+
+// Exact port of zlib 1.2.11 `longest_match` (with portable SIMD match extension).
+inline usize longest_match_zlib(
+    const u8[] src,
+    const u32[] prev,
+    usize strstart,
+    usize cur_match_init,
+    usize prev_len,
+    usize good_len,
+    usize nice_len,
+    usize max_chain,
+    usize slide_base,
+    out usize out_match_start
+)
+requires src.len <= 33_554_432
+requires prev.len == 32768
+requires strstart < src.len
+requires src.len - strstart >= 3
+requires cur_match_init < strstart
+requires prev_len >= 2 && prev_len <= 258
+requires max_chain >= 1 && max_chain <= 4096
+requires slide_base <= strstart
+ensures result <= 258
+ensures result <= src.len - strstart
+ensures out_match_start < src.len
+{
+    const usize kWinMask = 32767;
+    const usize kMaxDist = 32506;
+    const usize lookahead = src.len - strstart;
+    usize max_len = lookahead;
+    if (max_len > 258) {
+        max_len = 258;
+    }
+    const usize s_end = strstart + max_len;
+    assert s_end <= src.len;
+    const usize nice = nice_len <= lookahead ? nice_len : lookahead;
+    const usize chain_limit = prev_len >= good_len ? (max_chain >> 2) : max_chain;
+    const usize chain_steps = chain_limit >= 1 ? chain_limit : 1;
+    usize limit = strstart > kMaxDist ? (strstart - kMaxDist) : 0;
+    if (limit < slide_base) {
+        limit = slide_base;
+    }
+    usize best_len = prev_len;
+    out_match_start = cur_match_init;
+    const u8 s0 = src[strstart];
+    const u8 s1 = src[strstart + 1];
+    u8 se = 0;
+    u8 se1 = 0;
+    if (best_len < max_len) {
+        assert strstart + best_len < s_end;
+        se = src[strstart + best_len];
+        se1 = src[strstart + best_len - 1];
+    }
+    usize cur_match = cur_match_init;
+    for (usize step = 0; step < chain_steps; step++)
+    invariant step <= chain_steps
+    invariant best_len >= 2 && best_len <= 258
+    invariant cur_match < strstart
+    invariant out_match_start < src.len
+    decreases chain_steps - step {
+        if (best_len < max_len) {
+            const usize c_end = cur_match + max_len;
+            assert c_end < s_end;
+            assert c_end < src.len;
+            if (
+                src[cur_match + best_len] == se && src[cur_match + best_len - 1] == se1 && src[cur_match] == s0 && src[cur_match + 1] == s1
+            ) {
+                const usize ml = extend_match_exact(src, cur_match, strstart, max_len);
+                if (ml > best_len) {
+                    out_match_start = cur_match;
+                    best_len = ml;
+                    if (ml >= nice) {
+                        break;
+                    }
+                    if (best_len < max_len) {
+                        assert strstart + best_len < s_end;
+                        se = src[strstart + best_len];
+                        se1 = src[strstart + best_len - 1];
+                    }
+                }
+            }
+        }
+        const usize next_m = usize(prev[cur_match & kWinMask]);
+        if (next_m <= limit || next_m >= cur_match) {
+            break;
+        }
+        assert next_m < cur_match;
+        assert next_m < strstart;
+        cur_match = next_m;
+    }
+    if (best_len > lookahead) {
+        return lookahead;
+    }
+    return best_len;
+}
+
+inline usize insert_hash_zlib(
+    const u8[] src,
+    u32[] head,
+    u32[] prev,
+    usize pos,
+    usize slide_base,
+    out u32 ins_h
+)
+requires src.len <= 33_554_432
+requires head.len == 32768
+requires prev.len == 32768
+requires pos < src.len
+requires pos + 2 < src.len
+ensures result <= pos
+{
+    u32 h = 0;
+    wrapping {
+        h = ((ins_h << 5) ^ u32(src[pos + 2])) & 32767;
+    }
+    ins_h = h;
+    usize prev_head = usize(head[usize(h)]);
+    if (prev_head <= slide_base || prev_head >= pos) {
+        prev_head = 0;
+    }
+    prev[pos & 32767] = u32(prev_head);
+    head[usize(h)] = u32(pos);
+    return prev_head;
+}
+
+void reset_freqs(u32[] lfreqs, u32[] dfreqs)
+requires lfreqs.len == 286
+requires dfreqs.len == 30
+{
+    for (usize i = 0; i < 286; i++)
+    invariant i <= 286
+    decreases 286 - i {
+        lfreqs[i] = 0;
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    decreases 30 - i {
+        dfreqs[i] = 0;
+    }
+}
+
+// Level 0 (Stored) exact zlib 1.2.11 emitter.
+DeflateResult deflate_stored_exact(const u8[] src, u8[] dst, out BitWriter bw)
+requires src.len <= 33_554_432
+requires dst.len <= 67_108_864
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+{
+    if (src.len == 0) {
+        if (!emit_single_stored_block(src, true, dst, bw)) {
+            return .err(.output_too_small);
+        }
+        return .written(bw.pos);
+    }
+    usize off = 0;
+    while (off < src.len)
+    invariant off <= src.len
+    invariant bw.pos <= dst.len
+    invariant bw.bits <= 64
+    decreases src.len - off {
+        usize chunk = src.len - off;
+        if (chunk > 65535) {
+            chunk = 65535;
+        }
+        const usize next_off = off + chunk;
+        assert next_off <= src.len;
+        assert next_off > off;
+        const bool is_last = (next_off == src.len);
+        if (!emit_single_stored_block(src[off..next_off], is_last, dst, bw)) {
+            return .err(.output_too_small);
+        }
+        off = next_off;
+    }
+    return .written(bw.pos);
+}
+
+// Exact `deflate_fast` (levels 1..3), parameterized by `lit_max` (16383 exact / 32768 fast).
+DeflateResult deflate_fast_core(
+    const u8[] src,
+    u8[] dst,
+    usize good_len,
+    usize max_insert_len,
+    usize nice_len,
+    usize max_chain,
+    usize lit_max,
+    u32[] head,
+    u32[] prev,
+    u8[] l_buf,
+    u16[] d_buf,
+    out BitWriter bw
+)
+requires src.len <= 33_554_432
+requires dst.len <= 67_108_864
+requires max_chain >= 1 && max_chain <= 4096
+requires lit_max >= 16383 && lit_max <= 32768
+requires head.len == 32768
+requires prev.len == 32768
+requires l_buf.len >= lit_max
+requires d_buf.len >= lit_max
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+{
+    const usize kMaxDist = 32506;
+    u32[286] lfreqs;
+    u32[30] dfreqs;
+    reset_freqs(lfreqs, dfreqs);
+    usize slide_base = 0;
+    usize window_end = src.len < 65536 ? src.len : 65536;
+    u32 ins_h = 0;
+    if (src.len >= 2) {
+        wrapping {
+            ins_h = ((u32(src[0]) << 5) ^ u32(src[1])) & 32767;
+        }
+    }
+    usize strstart = 0;
+    usize block_start = 0;
+    usize tok_count = 0;
+    usize match_start = 0;
+    usize match_length = 2;
+    while (strstart < src.len)
+    invariant strstart <= src.len
+    invariant block_start <= strstart
+    invariant slide_base <= strstart
+    invariant tok_count <= lit_max
+    invariant bw.pos <= dst.len
+    invariant bw.bits <= 64
+    decreases src.len - strstart {
+        if (window_end < src.len && window_end >= strstart && window_end - strstart < 262) {
+            if (strstart >= slide_base + 32768 + kMaxDist) {
+                slide_base += 32768;
+                window_end = slide_base + 65536;
+                if (window_end > src.len) {
+                    window_end = src.len;
+                }
+            }
+        }
+        const usize lookahead = src.len - strstart;
+        usize hash_head = 0;
+        if (lookahead >= 3) {
+            hash_head = insert_hash_zlib(src, head, prev, strstart, slide_base, ins_h);
+        }
+        if (hash_head != 0 && hash_head < strstart && strstart - hash_head <= kMaxDist && lookahead >= 3) {
+            match_length = longest_match_zlib(
+                src,
+                prev,
+                strstart,
+                hash_head,
+                2,
+                good_len,
+                nice_len,
+                max_chain,
+                slide_base,
+                match_start
+            );
+        }
+        bool bflush = false;
+        if (
+            match_length >= 3 && match_length <= 258 && match_length <= lookahead && match_start < strstart && strstart - match_start <= 32768
+        ) {
+            const usize dist = strstart - match_start;
+            if (tok_count < lit_max) {
+                l_buf[tok_count] = u8(match_length - 3);
+                d_buf[tok_count] = u16(dist);
+                const usize lsym = 257 + usize(kLenCode[match_length - 3]);
+                if (lfreqs[lsym] < 100_000) {
+                    lfreqs[lsym] += 1;
+                }
+                const usize dsym = dist_to_code_idx(dist - 1);
+                if (dfreqs[dsym] < 100_000) {
+                    dfreqs[dsym] += 1;
+                }
+                tok_count++;
+                bflush = (tok_count == lit_max);
+            }
+            const usize rem_after = lookahead - match_length;
+            const usize next_pos = strstart + match_length;
+            assert next_pos <= src.len;
+            assert next_pos > strstart;
+            assert block_start <= next_pos;
+            assert slide_base <= next_pos;
+            if (match_length <= max_insert_len && rem_after >= 3) {
+                const usize ins_cnt = match_length - 1;
+                for (usize s = 1; s <= ins_cnt; s++)
+                invariant s >= 1 && s <= ins_cnt + 1
+                decreases ins_cnt + 1 - s {
+                    const usize sp = strstart + s;
+                    if (sp < src.len && sp + 2 < src.len) {
+                        insert_hash_zlib(src, head, prev, sp, slide_base, ins_h);
+                    }
+                }
+                strstart = next_pos;
+                match_length = 0;
+            } else {
+                strstart = next_pos;
+                match_length = 0;
+                if (strstart + 1 < src.len) {
+                    wrapping {
+                        ins_h = ((u32(src[strstart]) << 5) ^ u32(src[strstart + 1])) & 32767;
+                    }
+                }
+            }
+        } else {
+            if (tok_count < lit_max) {
+                const u8 lit = src[strstart];
+                l_buf[tok_count] = lit;
+                d_buf[tok_count] = 0;
+                if (lfreqs[usize(lit)] < 100_000) {
+                    lfreqs[usize(lit)] += 1;
+                }
+                tok_count++;
+                bflush = (tok_count == lit_max);
+            }
+            const usize next_pos = strstart + 1;
+            assert next_pos <= src.len;
+            assert block_start <= next_pos;
+            assert slide_base <= next_pos;
+            strstart = next_pos;
+        }
+        if (bflush) {
+            if (
+                !flush_zlib_block(
+                    src[block_start..strstart],
+                    l_buf,
+                    d_buf,
+                    tok_count,
+                    lfreqs,
+                    dfreqs,
+                    false,
+                    dst,
+                    bw
+                )
+            ) {
+                return .err(.output_too_small);
+            }
+            block_start = strstart;
+            tok_count = 0;
+            reset_freqs(lfreqs, dfreqs);
+        }
+    }
+    if (
+        !flush_zlib_block(
+            src[block_start..strstart],
+            l_buf,
+            d_buf,
+            tok_count,
+            lfreqs,
+            dfreqs,
+            true,
+            dst,
+            bw
+        )
+    ) {
+        return .err(.output_too_small);
+    }
+    return .written(bw.pos);
+}
+
+// Exact `deflate_slow` (levels 4..9, 1-step lazy matching + Z_DEFAULT_STRATEGY / Z_FILTERED).
+DeflateResult deflate_slow_core(
+    const u8[] src,
+    u8[] dst,
+    usize good_len,
+    usize max_lazy,
+    usize nice_len,
+    usize max_chain,
+    u8 strategy,
+    usize lit_max,
+    u32[] head,
+    u32[] prev,
+    u8[] l_buf,
+    u16[] d_buf,
+    out BitWriter bw
+)
+requires src.len <= 33_554_432
+requires dst.len <= 67_108_864
+requires max_chain >= 1 && max_chain <= 4096
+requires lit_max >= 16383 && lit_max <= 32768
+requires head.len == 32768
+requires prev.len == 32768
+requires l_buf.len >= lit_max
+requires d_buf.len >= lit_max
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+{
+    const usize kMaxDist = 32506;
+    u32[286] lfreqs;
+    u32[30] dfreqs;
+    reset_freqs(lfreqs, dfreqs);
+    usize slide_base = 0;
+    usize window_end = src.len < 65536 ? src.len : 65536;
+    u32 ins_h = 0;
+    if (src.len >= 2) {
+        wrapping {
+            ins_h = ((u32(src[0]) << 5) ^ u32(src[1])) & 32767;
+        }
+    }
+    usize strstart = 0;
+    usize block_start = 0;
+    usize tok_count = 0;
+    usize match_start = 0;
+    usize match_length = 2;
+    usize prev_match = 0;
+    usize prev_length = 2;
+    bool match_available = false;
+    while (strstart < src.len)
+    invariant strstart <= src.len
+    invariant block_start <= strstart
+    invariant slide_base <= strstart
+    invariant tok_count <= lit_max
+    invariant match_length >= 2 && match_length <= 258
+    invariant bw.pos <= dst.len
+    invariant bw.bits <= 64
+    decreases src.len - strstart {
+        if (window_end < src.len && window_end >= strstart && window_end - strstart < 262) {
+            if (strstart >= slide_base + 32768 + kMaxDist) {
+                slide_base += 32768;
+                window_end = slide_base + 65536;
+                if (window_end > src.len) {
+                    window_end = src.len;
+                }
+            }
+        }
+        const usize lookahead = src.len - strstart;
+        usize hash_head = 0;
+        if (lookahead >= 3) {
+            hash_head = insert_hash_zlib(src, head, prev, strstart, slide_base, ins_h);
+        }
+        prev_length = match_length;
+        prev_match = match_start;
+        match_length = 2;
+        if (
+            hash_head != 0 && prev_length < max_lazy && hash_head < strstart && strstart - hash_head <= kMaxDist && lookahead >= 3
+        ) {
+            const usize ml = longest_match_zlib(
+                src,
+                prev,
+                strstart,
+                hash_head,
+                prev_length,
+                good_len,
+                nice_len,
+                max_chain,
+                slide_base,
+                match_start
+            );
+            if (ml >= 2) {
+                match_length = ml;
+            } else {
+                match_length = 2;
+            }
+            if (
+                match_length <= 5 && (
+                    strategy == 1 || (match_length == 3 && match_start < strstart && strstart - match_start > 4096)
+                )
+            ) {
+                match_length = 2;
+            }
+        }
+        if (
+            prev_length >= 3 && match_length <= prev_length && strstart >= 1 && prev_match < strstart - 1 && (
+                strstart - 1
+            ) - prev_match <= 32768 && prev_length <= 258 && prev_length - 1 <= lookahead
+        ) {
+            const usize dist = (strstart - 1) - prev_match;
+            bool bflush = false;
+            if (tok_count < lit_max) {
+                l_buf[tok_count] = u8(prev_length - 3);
+                d_buf[tok_count] = u16(dist);
+                const usize lsym = 257 + usize(kLenCode[prev_length - 3]);
+                if (lfreqs[lsym] < 100_000) {
+                    lfreqs[lsym] += 1;
+                }
+                const usize dsym = dist_to_code_idx(dist - 1);
+                if (dfreqs[dsym] < 100_000) {
+                    dfreqs[dsym] += 1;
+                }
+                tok_count++;
+                bflush = (tok_count == lit_max);
+            }
+            const usize adv = prev_length - 1;
+            const usize next_pos = strstart + adv;
+            assert next_pos <= src.len;
+            assert next_pos > strstart;
+            assert block_start <= next_pos;
+            assert slide_base <= next_pos;
+            const usize ins_cnt = prev_length - 2;
+            for (usize s = 1; s <= ins_cnt; s++)
+            invariant s >= 1 && s <= ins_cnt + 1
+            decreases ins_cnt + 1 - s {
+                const usize sp = strstart + s;
+                if (sp < src.len && sp + 2 < src.len) {
+                    insert_hash_zlib(src, head, prev, sp, slide_base, ins_h);
+                }
+            }
+            match_available = false;
+            match_length = 2;
+            strstart = next_pos;
+            if (bflush) {
+                if (
+                    !flush_zlib_block(
+                        src[block_start..strstart],
+                        l_buf,
+                        d_buf,
+                        tok_count,
+                        lfreqs,
+                        dfreqs,
+                        false,
+                        dst,
+                        bw
+                    )
+                ) {
+                    return .err(.output_too_small);
+                }
+                block_start = strstart;
+                tok_count = 0;
+                reset_freqs(lfreqs, dfreqs);
+            }
+        } else if (match_available && strstart >= 1) {
+            bool bflush = false;
+            if (tok_count < lit_max) {
+                const u8 lit = src[strstart - 1];
+                l_buf[tok_count] = lit;
+                d_buf[tok_count] = 0;
+                if (lfreqs[usize(lit)] < 100_000) {
+                    lfreqs[usize(lit)] += 1;
+                }
+                tok_count++;
+                bflush = (tok_count == lit_max);
+            }
+            if (bflush) {
+                if (
+                    !flush_zlib_block(
+                        src[block_start..strstart],
+                        l_buf,
+                        d_buf,
+                        tok_count,
+                        lfreqs,
+                        dfreqs,
+                        false,
+                        dst,
+                        bw
+                    )
+                ) {
+                    return .err(.output_too_small);
+                }
+                block_start = strstart;
+                tok_count = 0;
+                reset_freqs(lfreqs, dfreqs);
+            }
+            const usize next_pos = strstart + 1;
+            assert next_pos <= src.len;
+            assert block_start <= next_pos;
+            assert slide_base <= next_pos;
+            strstart = next_pos;
+        } else {
+            match_available = true;
+            const usize next_pos = strstart + 1;
+            assert next_pos <= src.len;
+            assert block_start <= next_pos;
+            assert slide_base <= next_pos;
+            strstart = next_pos;
+        }
+    }
+    if (match_available && strstart >= 1 && tok_count < lit_max) {
+        const u8 lit = src[strstart - 1];
+        l_buf[tok_count] = lit;
+        d_buf[tok_count] = 0;
+        if (lfreqs[usize(lit)] < 100_000) {
+            lfreqs[usize(lit)] += 1;
+        }
+        tok_count++;
+    }
+    if (
+        !flush_zlib_block(
+            src[block_start..strstart],
+            l_buf,
+            d_buf,
+            tok_count,
+            lfreqs,
+            dfreqs,
+            true,
+            dst,
+            bw
+        )
+    ) {
+        return .err(.output_too_small);
+    }
+    return .written(bw.pos);
+}
+
+// Unified inline core: LLVM constant-folds `fast_mode` with zero runtime branch overhead.
+inline DeflateResult deflate_compress_impl(const u8[] src, u8[] dst, u8 level, u8 strategy, bool fast_mode)
+requires src.len <= 33_554_432
+requires dst.len <= 67_108_864
+{
+    BitWriter bw = { .pos = 0, .buf = 0, .bits = 0 };
+    usize lvl = usize(level);
+    if (lvl > 9) {
+        lvl = 9;
+    }
+    if (lvl == 0) {
+        match (deflate_stored_exact(src, dst, bw)) {
+            .err(e) => {
+                return .err(e);
+            }
+            .written(_) => {
+                if (!bw_windup(dst, bw)) {
+                    return .err(.output_too_small);
+                }
+                return .written(bw.pos);
+            }
+        }
+    }
+    // Runtime-sized arrays are zero-initialized on allocation (`calloc`),
+    // so `head` and `prev` are already zeroed without an extra 256 KiB pass.
+    const usize kHashSize = 32768;
+    const usize lit_max = fast_mode ? 32768 : 16383;
+    u32[kHashSize] head else {
+        return .err(.out_of_memory);
+    };
+    u32[kHashSize] prev else {
+        return .err(.out_of_memory);
+    };
+    u8[lit_max] l_buf else {
+        return .err(.out_of_memory);
+    };
+    u16[lit_max] d_buf else {
+        return .err(.out_of_memory);
+    };
+    const usize good_len = fast_mode ? kFastGoodLen[lvl] : kZlibGoodLen[lvl];
+    const usize max_lazy = fast_mode ? kFastMaxLazy[lvl] : kZlibMaxLazy[lvl];
+    const usize nice_len = fast_mode ? kFastNiceLen[lvl] : kZlibNiceLen[lvl];
+    const usize max_chain = fast_mode ? kFastMaxChain[lvl] : kZlibMaxChain[lvl];
+    if (max_chain < 1 || max_chain > 4096) {
+        return .err(.internal_error);
+    }
+    if (lvl <= 3) {
+        match (
+            deflate_fast_core(
+                src,
+                dst,
+                good_len,
+                max_lazy,
+                nice_len,
+                max_chain,
+                lit_max,
+                head,
+                prev,
+                l_buf,
+                d_buf,
+                bw
+            )
+        ) {
+            .err(e) => {
+                return .err(e);
+            }
+            .written(_) => {
+                if (!bw_windup(dst, bw)) {
+                    return .err(.output_too_small);
+                }
+                return .written(bw.pos);
+            }
+        }
+    }
+    match (
+        deflate_slow_core(
+            src,
+            dst,
+            good_len,
+            max_lazy,
+            nice_len,
+            max_chain,
+            strategy,
+            lit_max,
+            head,
+            prev,
+            l_buf,
+            d_buf,
+            bw
+        )
+    ) {
+        .err(e) => {
+            return .err(e);
+        }
+        .written(_) => {
+            if (!bw_windup(dst, bw)) {
+                return .err(.output_too_small);
+            }
+            return .written(bw.pos);
+        }
+    }
+}
+
+// Raw RFC 1951 Deflate encoder (compile-time controlled by `--cfg fast_encode`).
+pub DeflateResult deflate_compress(const u8[] src, u8[] dst, u8 level)
+requires src.len <= 33_554_432
+requires dst.len <= 67_108_864
+{
+    if (kCompileFastEncode) {
+        return deflate_compress_impl(src, dst, level, 0, true);
+    } else {
+        return deflate_compress_impl(src, dst, level, 0, false);
+    }
+}
+
+// Complete RFC 1950 Zlib stream encoder with selectable strategy (`0=DEFAULT`, `1=FILTERED`),
+// optional precomputed Adler-32 (for cache-hot streaming fusion in PNG), and Path A/B mode.
+pub DeflateResult zlib_compress_ex(
+    const u8[] src,
+    u8[] dst,
+    u8 level,
+    u8 strategy,
+    bool has_adler,
+    u32 precomputed_adler,
+    bool fast_mode
+)
+requires src.len <= 33_554_432
+requires dst.len <= 67_108_864
+{
+    if (dst.len < 6) {
+        return .err(.output_too_small);
+    }
+    // Exact zlib 1.2.11 2-byte header (wBits=15, `(CMF*256 + FLG) % 31 == 0`).
+    dst[0] = 0x78;
+    if (level < 2) {
+        dst[1] = 0x01;
+    } else if (level < 6) {
+        dst[1] = 0x5e;
+    } else if (level == 6) {
+        dst[1] = 0x9c;
+    } else {
+        dst[1] = 0xda;
+    }
+    const usize body_end = dst.len - 4;
+    match (deflate_compress_impl(src, dst[2..body_end], level, strategy, fast_mode)) {
+        .err(e) => {
+            return .err(e);
+        }
+        .written(n) => {
+            if (n > body_end - 2) {
+                return .err(.output_too_small);
+            }
+            const usize adler_pos = 2 + n;
+            const u32 adler = has_adler ? precomputed_adler : checksum.adler32(src);
+            store_le32(dst, adler_pos, bswap32(adler));
+            return .written(adler_pos + 4);
+        }
+    }
+}
+
+pub DeflateResult zlib_compress(const u8[] src, u8[] dst, u8 level)
+requires src.len <= 33_554_432
+requires dst.len <= 67_108_864
+{
+    if (kCompileFastEncode) {
+        return zlib_compress_ex(src, dst, level, 0, false, 0, true);
+    } else {
+        return zlib_compress_ex(src, dst, level, 0, false, 0, false);
+    }
+}
+
+pub DeflateResult zlib_compress_fast(
+    const u8[] src,
+    u8[] dst,
+    u8 level,
+    u8 strategy,
+    bool has_adler,
+    u32 adler
+)
+requires src.len <= 33_554_432
+requires dst.len <= 67_108_864
+{
+    return zlib_compress_ex(src, dst, level, strategy, has_adler, adler, true);
+}
+
+export c usize rhn_zlib_compress_bound(usize src_len) {
+    if (src_len > 33_554_432) {
+        return 0;
+    }
+    return zlib_compress_bound(src_len);
+}
+
+export c i64 rhn_zlib_compress(noalias const u8[] src, noalias u8[] dst, u8 level) {
+    if (src.len > 33_554_432 || dst.len > 67_108_864) {
+        return -i64(u8(DeflateError.output_too_small));
+    }
+    match (zlib_compress(src, dst, level)) {
+        .written(n) => {
+            return i64(n);
+        }
+        .err(e) => {
+            return -i64(u8(e));
+        }
+    }
+}
+
+export c i64 rhn_zlib_compress_strategy(noalias const u8[] src, noalias u8[] dst, u8 level, u8 strategy) {
+    if (src.len > 33_554_432 || dst.len > 67_108_864) {
+        return -i64(u8(DeflateError.output_too_small));
+    }
+    match (zlib_compress_ex(src, dst, level, strategy, false, 0, kCompileFastEncode)) {
+        .written(n) => {
+            return i64(n);
+        }
+        .err(e) => {
+            return -i64(u8(e));
+        }
+    }
+}
+
+export c i64 rhn_zlib_compress_fast(noalias const u8[] src, noalias u8[] dst, u8 level, u8 strategy) {
+    if (src.len > 33_554_432 || dst.len > 67_108_864) {
+        return -i64(u8(DeflateError.output_too_small));
+    }
+    match (zlib_compress_ex(src, dst, level, strategy, false, 0, true)) {
+        .written(n) => {
+            return i64(n);
+        }
+        .err(e) => {
+            return -i64(u8(e));
+        }
+    }
+}
