@@ -255,6 +255,67 @@ static void test_adversarial_inputs(void) {
     printf("  [PASS] adversarial/corrupt Zlib torture suite (all rejected cleanly)\n");
 }
 
+static void test_large_payload_over_64mib(void) {
+    /* 68 MiB payload (>32 MiB legacy deflate cap, >64 MiB legacy inflate/checksum cap,
+       and larger than Silesia mozilla 51.2 MB and webster 41.5 MB). */
+    const size_t raw_len = 68u * 1024u * 1024u;
+    uint8_t* raw = (uint8_t*)malloc(raw_len);
+    TEST_CHECK(raw != NULL);
+    /* Realistic mixed-entropy content exercising literal runs, back-references, and hash slides. */
+    uint32_t rng = 0x511e51a1u;
+    for (size_t i = 0; i < raw_len; i++) {
+        size_t blk = i & 4095u;
+        if (blk < 3072u) {
+            raw[i] = (uint8_t)(((i >> 12) + (blk & 63u)) & 0x7fu);
+        } else {
+            raw[i] = (uint8_t)(xorshift32(&rng) & 0xffu);
+        }
+    }
+
+    /* Verify CRC-32 and Adler-32 parity over the >64 MiB buffer. */
+    uint32_t rhn_crc = rhn_crc32(raw, raw_len);
+    uint32_t sys_crc = (uint32_t)crc32(0L, raw, (uInt)raw_len);
+    TEST_CHECK(rhn_crc == sys_crc);
+    uint32_t rhn_adl = rhn_adler32(raw, raw_len);
+    uint32_t sys_adl = (uint32_t)adler32(1L, raw, (uInt)raw_len);
+    TEST_CHECK(rhn_adl == sys_adl);
+
+    size_t bound = rhn_zlib_compress_bound(raw_len);
+    TEST_CHECK(bound >= raw_len + 16u);
+    uint8_t* comp = (uint8_t*)malloc(bound);
+    uint8_t* dec  = (uint8_t*)malloc(raw_len);
+    TEST_CHECK(comp != NULL && dec != NULL);
+
+    const uint8_t levels[2] = {1, 6};
+    for (size_t li = 0; li < 2; li++) {
+        uint8_t lvl = levels[li];
+        int64_t clen = rhn_zlib_compress(raw, raw_len, comp, bound, lvl);
+        TEST_CHECK(clen > 0 && (size_t)clen <= bound);
+
+        /* Verify decompression with pure-Rhenium inflate. */
+        int64_t rdec = rhn_zlib_decompress(comp, (size_t)clen, dec, raw_len);
+        TEST_CHECK(rdec == (int64_t)raw_len);
+        TEST_CHECK(memcmp(dec, raw, raw_len) == 0);
+
+        /* Cross-verify compressed stream with system zlib uncompress(). */
+        memset(dec, 0, raw_len);
+        uLongf sys_len = (uLongf)raw_len;
+        int zrc = uncompress(dec, &sys_len, comp, (uLong)clen);
+        TEST_CHECK(zrc == Z_OK && sys_len == (uLongf)raw_len);
+        TEST_CHECK(memcmp(dec, raw, raw_len) == 0);
+
+        printf(
+            "  [PASS] >64 MiB regression (68 MiB) L%u | comp=%zu B | crc+adler+rhn+sys inflate exact\n",
+            (unsigned)lvl,
+            (size_t)clen
+        );
+    }
+
+    free(dec);
+    free(comp);
+    free(raw);
+}
+
 int main(int argc, char** argv) {
     printf("=== Pure-Rhenium Zlib vs System zlib %s Cross-Verification ===\n", zlibVersion());
 
@@ -332,7 +393,8 @@ int main(int argc, char** argv) {
     check_payload("incompressible rand 200K", rbuf, rand_len);
     free(rbuf);
 
+    test_large_payload_over_64mib();
     test_adversarial_inputs();
-    printf("=== ALL ZLIB CROSS-VERIFICATION TESTS PASSED 100%% (L0..9 EXACT PARITY) ===\n");
+    printf("=== ALL ZLIB CROSS-VERIFICATION TESTS PASSED 100%% (L0..9 EXACT PARITY + 68 MiB L1/L6 REGRESSION) ===\n");
     return 0;
 }

@@ -1,0 +1,2394 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room high-speed RFC 1951 Deflate + RFC 1950 Zlib Encoder (Deflate v2).
+//!
+//! Architecture:
+//!   - Level 0: RFC 1951 stored blocks (`emit_stored_blocks`).
+//!   - Levels 1–3 (`deflate_v2_fast_core`): 1-probe 32K 4-byte hash table with adaptive
+//!     incompressible-run skip acceleration (`miss >> 5`) and 64-bit `load_le64`+`ctz64`
+//!     match extension.
+//!   - Levels 4–7 (`deflate_v2_lazy_core`, including default L6): 16K 3-byte direct hash
+//!     + 32K 4-byte hash-chain matcher with 1-step lazy evaluation and fast 64-bit match
+//!     extension.
+//!   - Levels 8–9 (`deflate_v2_dp_core`): bounded 4 KiB chunk forward-push / backward-DP
+//!     heuristic parser over a 4-way inline bucketed 4-byte hash table + 3-byte direct
+//!     table, adaptive symbol bit-cost updates, and sub-length relaxation.
+//!   - Length-limited canonical Huffman encoder with an explicit post-repair Kraft
+//!     completeness check (falling back to stored blocks if ever violated) and exact
+//!     bit-cost comparison across dynamic, static, and stored RFC 1951 blocks.
+//!   - Reusable caller-provided workspace (`u32[196_608]` = 768 KiB, zero heap allocation),
+//!     256 MiB raw input cap (`268_435_456` bytes — covers all 12 Silesia files), and
+//!     compressed outputs <= 512 MiB (every valid compressed stream decodes cleanly in
+//!     `zlib.inflate_v2`).
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved for memory,
+//! bounds, overflow, and termination safety under `--minimal-tcb` (0 prover-trusted domain
+//! steps) and `--verify-translation`.
+module zlib.deflate_v2;
+
+import zlib.checksum;
+
+pub const u32 ERR_OK = 0;
+pub const u32 ERR_OUTPUT_TOO_SMALL = 1;
+pub const u32 ERR_INPUT_TOO_LARGE = 2;
+pub const u32 ERR_WORKSPACE_TOO_SMALL = 3;
+
+pub const usize MAX_STREAM_SIZE = 268_435_456; // 256 MiB
+pub const usize WORKSPACE_U32_LEN = 196_608;   // 768 KiB reusable scratch
+
+// Flat `ws` layout (total 196_608 u32):
+//   [0       .. 16384)   : ht3 (16K 3-byte direct hash table, stores pos + 1)
+//   [16384   .. 147456)  : ht4 (32K buckets x 4 inline slots = 131072 u32, stores pos + 1)
+//   [147456  .. 180224)  : tok_buf (32768 packed u32 tokens: lit or 0x80000000|(len-3)<<16|(dist-1))
+//   [180224  .. 184324)  : dp_cost (4097 u32 minimum bit costs per 4 KiB chunk)
+//   [184324  .. 188424)  : dp_choice (4097 u32 packed (len << 16) | dist)
+//   [188424  .. 192524)  : dp_rev (4097 u32 traceback tokens)
+const usize WS_HT3_OFF = 0;
+const usize WS_HT3_LEN = 16_384;
+const usize WS_HT4_OFF = 16_384;
+const usize WS_HT4_BUCKETS = 32_768;
+const usize WS_HT4_LEN = 131_072; // 32768 * 4
+const usize WS_TOK_OFF = 147_456;
+const usize WS_TOK_CAP = 32_768;
+const usize WS_DP_COST_OFF = 180_224;
+const usize WS_DP_CHOICE_OFF = 184_324;
+const usize WS_DP_REV_OFF = 188_424;
+
+const usize DP_CHUNK = 4096;
+const usize MAX_DIST = 32_768;
+const usize MAX_MATCH = 258;
+const u32 INF_COST = 0x3fff_ffffu32;
+
+const u16[29] kLenBase = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+};
+const u8[29] kLenExtra = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+};
+const u16[30] kDistBase = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+};
+const u8[30] kDistExtra = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+};
+const u8[19] kCodeLenOrder = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+};
+const u8[19] kBlExtra = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7,
+};
+const u8[256] kLenCode = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+    16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19,
+    19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+    21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+    25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 28,
+};
+const u8[256] kDistToCodeLow = {
+    0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+};
+const u8[256] kDistToCodeHigh = {
+    16, 16, 16, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23,
+    23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+    25, 25, 25, 25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+};
+const u8[288] kStaticLitLens = {
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8,
+};
+const u16[288] kStaticLitCodes = {
+    12, 140, 76, 204, 44, 172, 108, 236, 28, 156, 92, 220, 60, 188, 124, 252, 2, 130, 66, 194, 34, 162, 98, 226, 18,
+    146, 82, 210, 50, 178, 114, 242, 10, 138, 74, 202, 42, 170, 106, 234, 26, 154, 90, 218, 58, 186, 122, 250, 6, 134,
+    70, 198, 38, 166, 102, 230, 22, 150, 86, 214, 54, 182, 118, 246, 14, 142, 78, 206, 46, 174, 110, 238, 30, 158, 94,
+    222, 62, 190, 126, 254, 1, 129, 65, 193, 33, 161, 97, 225, 17, 145, 81, 209, 49, 177, 113, 241, 9, 137, 73, 201, 41,
+    169, 105, 233, 25, 153, 89, 217, 57, 185, 121, 249, 5, 133, 69, 197, 37, 165, 101, 229, 21, 149, 85, 213, 53, 181,
+    117, 245, 13, 141, 77, 205, 45, 173, 109, 237, 29, 157, 93, 221, 61, 189, 125, 253, 19, 275, 147, 403, 83, 339, 211,
+    467, 51, 307, 179, 435, 115, 371, 243, 499, 11, 267, 139, 395, 75, 331, 203, 459, 43, 299, 171, 427, 107, 363, 235,
+    491, 27, 283, 155, 411, 91, 347, 219, 475, 59, 315, 187, 443, 123, 379, 251, 507, 7, 263, 135, 391, 71, 327, 199,
+    455, 39, 295, 167, 423, 103, 359, 231, 487, 23, 279, 151, 407, 87, 343, 215, 471, 55, 311, 183, 439, 119, 375, 247,
+    503, 15, 271, 143, 399, 79, 335, 207, 463, 47, 303, 175, 431, 111, 367, 239, 495, 31, 287, 159, 415, 95, 351, 223,
+    479, 63, 319, 191, 447, 127, 383, 255, 511, 0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120, 4, 68,
+    36, 100, 20, 84, 52, 116, 3, 131, 67, 195, 35, 163, 99, 227,
+};
+const u16[30] kStaticDistCodes = {
+    0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23,
+};
+
+struct BitWriter {
+    usize pos;
+    u64 buf;
+    u32 bits;
+    invariant bits <= 64;
+}
+
+/// Conservative compressed size upper bound for `src_len` bytes (up to 256 MiB).
+pub usize compress_bound(usize src_len)
+{
+    if (src_len > 268_435_456) {
+        return 0;
+    }
+    const usize extra = (src_len / 16384) * 5;
+    return src_len + 64 + extra;
+}
+
+inline u32 reverse_bits(u32 code, u32 len)
+requires len >= 1 && len <= 15
+{
+    return bitreverse32(code) >> (32u32 - len);
+}
+
+inline usize dist_to_code(usize dist_minus_1)
+requires dist_minus_1 <= 32767
+ensures result < 30
+{
+    if (dist_minus_1 < 256) {
+        return usize(kDistToCodeLow[dist_minus_1]);
+    }
+    return usize(kDistToCodeHigh[dist_minus_1 >> 7]);
+}
+
+inline u32 hash3(const u8[] src, usize pos)
+requires pos <= src.len && src.len - pos >= 3
+ensures result < 16384u32
+{
+    const u32 v = u32(src[pos]) | (u32(src[pos + 1]) << 8u32) | (u32(src[pos + 2]) << 16u32);
+    u32 h = 0;
+    wrapping {
+        h = (v * 0x1e35_a7bdu32) >> 18u32;
+    }
+    return h & 16383u32;
+}
+
+inline u32 hash4_word(u32 w)
+ensures result < 32768u32
+{
+    u32 h = 0;
+    wrapping {
+        h = (w * 0x1e35_a7bdu32) >> 17u32;
+    }
+    return h & 32767u32;
+}
+
+inline bool bw_flush_fast(u8[] dst, out BitWriter bw)
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+modifies dst, bw
+{
+    if (bw.bits >= 32u32 && dst.len - bw.pos >= 4) {
+        store_le32(dst, bw.pos, u32(bw.buf & 0xffff_ffffu64));
+        bw.pos += 4;
+        bw.buf >>= 32u64;
+        bw.bits -= 32u32;
+    }
+    while (bw.bits >= 8u32)
+    invariant bw.pos <= dst.len
+    invariant bw.bits <= 64u32
+    decreases bw.bits {
+        if (bw.pos >= dst.len) {
+            return false;
+        }
+        dst[bw.pos] = u8(bw.buf & 255u64);
+        bw.pos += 1;
+        bw.buf >>= 8u64;
+        bw.bits -= 8u32;
+    }
+    return true;
+}
+
+inline bool bw_put_bits(u8[] dst, out BitWriter bw, u32 val, u32 count)
+requires bw.pos <= dst.len
+requires count <= 24
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+modifies dst, bw
+{
+    if (count == 0u32) {
+        return true;
+    }
+    if (bw.bits > 40u32) {
+        if (!bw_flush_fast(dst, bw)) {
+            return false;
+        }
+    }
+    if (bw.bits > 40u32) {
+        return false;
+    }
+    const u32 sh = bw.bits;
+    wrapping {
+        bw.buf |= u64(val) << u64(sh);
+    }
+    bw.bits = sh + count;
+    return true;
+}
+
+inline bool bw_windup(u8[] dst, out BitWriter bw)
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64
+modifies dst, bw
+{
+    if (!bw_flush_fast(dst, bw)) {
+        return false;
+    }
+    if (bw.bits > 0u32) {
+        if (bw.pos >= dst.len) {
+            return false;
+        }
+        dst[bw.pos] = u8(bw.buf & 255u64);
+        bw.pos += 1;
+        bw.buf = 0u64;
+        bw.bits = 0u32;
+    }
+    return true;
+}
+
+// ============================================================================
+// Clean-Room Length-Limited Canonical Huffman Tree Builder (Kraft-Verified)
+// ============================================================================
+
+inline bool heap_less(const u32[] freq, const u16[] depth, usize a, usize b)
+requires a < freq.len && b < freq.len
+requires a < depth.len && b < depth.len
+{
+    if (freq[a] != freq[b]) {
+        return freq[a] < freq[b];
+    }
+    return depth[a] < depth[b];
+}
+
+void build_canonical_codes(const u8[] lens, u16[] codes, usize nsyms)
+requires nsyms <= lens.len && nsyms <= codes.len && nsyms <= 288
+modifies codes
+{
+    u32[16] bl_count;
+    u32[16] next_code;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        bl_count[i] = 0u32;
+        next_code[i] = 0u32;
+    }
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    decreases nsyms - i {
+        const u8 l = lens[i];
+        if (l >= 1u8 && l <= 15u8) {
+            const u32 bc = bl_count[usize(l)];
+            if (bc < 288u32) {
+                bl_count[usize(l)] = bc + 1u32;
+            }
+        }
+    }
+    u32 code = 0u32;
+    for (usize bits = 1; bits <= 15; bits++)
+    invariant bits >= 1 && bits <= 16
+    invariant code <= 65536u32
+    decreases 16 - bits {
+        const u32 prev_cnt = bl_count[bits - 1];
+        if (code <= 32768u32 && prev_cnt <= 32768u32 && code + prev_cnt <= 32768u32) {
+            code = (code + prev_cnt) << 1u32;
+        }
+        next_code[bits] = code;
+    }
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    decreases nsyms - i {
+        const u32 l = u32(lens[i]);
+        if (l >= 1u32 && l <= 15u32) {
+            const u32 c = next_code[usize(l)];
+            if (c < 65536u32) {
+                next_code[usize(l)] = c + 1u32;
+            }
+            codes[i] = u16(reverse_bits(c, l) & 0xffffu32);
+        } else {
+            codes[i] = 0u16;
+        }
+    }
+}
+
+inline void heap_sift_down(
+    const u32[] node_freq,
+    const u16[] node_depth,
+    u16[] heap,
+    usize heap_len,
+    usize start_idx
+)
+requires node_freq.len == 576 && node_depth.len == 576
+requires heap.len == 576 && heap_len <= 286
+requires start_idx < heap_len
+modifies heap
+{
+    usize idx = start_idx;
+    const u16 val = heap[idx];
+    const usize vu = usize(val);
+    for (usize step = 0; step < 12; step++)
+    invariant step <= 12
+    invariant idx < heap_len
+    decreases 12 - step {
+        const usize left = idx * 2 + 1;
+        if (left >= heap_len) {
+            break;
+        }
+        const usize right = left + 1;
+        const usize cl = usize(heap[left]);
+        if (right < heap_len) {
+            const usize cr = usize(heap[right]);
+            if (cr < 576 && cl < 576 && heap_less(node_freq, node_depth, cr, cl)) {
+                if (vu < 576 && heap_less(node_freq, node_depth, cr, vu)) {
+                    heap[idx] = heap[right];
+                    idx = right;
+                    continue;
+                }
+                break;
+            }
+        }
+        if (cl < 576 && vu < 576 && heap_less(node_freq, node_depth, cl, vu)) {
+            heap[idx] = heap[left];
+            idx = left;
+        } else {
+            break;
+        }
+    }
+    heap[idx] = val;
+}
+
+// Builds a Kraft-complete length-limited canonical Huffman code of max length `max_bits` (7 or 15).
+bool build_huff_tree(
+    const u32[] freqs,
+    usize nsyms,
+    u32 max_bits,
+    u8[] out_lens,
+    u16[] out_codes,
+    out usize out_max_sym
+)
+requires nsyms >= 2 && nsyms <= 286
+requires freqs.len >= nsyms
+requires out_lens.len >= nsyms
+requires out_codes.len >= nsyms
+requires max_bits >= 7u32 && max_bits <= 15u32
+requires nsyms <= usize(u32(1) << max_bits)
+ensures out_max_sym < nsyms
+modifies out_lens, out_codes, out_max_sym
+{
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    decreases nsyms - i {
+        out_lens[i] = 0u8;
+        out_codes[i] = 0u16;
+    }
+
+    // Build min-heap over active symbols (node indices 0..572).
+    u32[576] node_freq;
+    u16[576] node_depth;
+    u16[576] node_parent;
+    u16[576] heap;
+    u16[576] order;
+    for (usize i = 0; i < 576; i++)
+    invariant i <= 576
+    decreases 576 - i {
+        node_freq[i] = 0u32;
+        node_depth[i] = 0u16;
+        node_parent[i] = 0u16;
+        heap[i] = 0u16;
+        order[i] = 0u16;
+    }
+
+    usize heap_len = 0;
+    usize max_sym = 0;
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    invariant heap_len <= nsyms
+    invariant max_sym < nsyms
+    decreases nsyms - i {
+        if (freqs[i] > 0u32 && heap_len < nsyms) {
+            max_sym = i;
+            node_freq[i] = freqs[i] <= 1_000_000u32 ? freqs[i] : 1_000_000u32;
+            heap[heap_len] = u16(i);
+            heap_len += 1;
+        }
+    }
+
+    // Ensure at least 2 symbols so every Huffman tree is strictly Kraft-complete (left == 0).
+    if (heap_len == 0) {
+        out_lens[0] = 1u8;
+        out_lens[1] = 1u8;
+        out_codes[0] = 0u16;
+        out_codes[1] = 1u16;
+        out_max_sym = 1;
+        return true;
+    }
+    if (heap_len == 1) {
+        const usize s0 = usize(heap[0]);
+        const usize s1 = (s0 == 0) ? 1 : 0;
+        if (s0 < nsyms) {
+            out_lens[s0] = 1u8;
+        }
+        out_lens[s1] = 1u8;
+        build_canonical_codes(out_lens, out_codes, nsyms);
+        if (max_sym == 0) {
+            out_max_sym = 1;
+            return true;
+        }
+        out_max_sym = max_sym;
+        return true;
+    }
+
+    out_max_sym = max_sym;
+
+    // Heapify 0-indexed `heap[0..heap_len]` (Floyd bottom-up).
+    for (usize k = heap_len / 2; k > 0; k--)
+    invariant k <= heap_len
+    decreases k {
+        heap_sift_down(node_freq, node_depth, heap, heap_len, k - 1);
+    }
+
+    // Iteratively pop two minimum nodes and merge into a new internal node.
+    usize next_node = nsyms;
+    usize ord_cnt = 0;
+    while (heap_len >= 2 && next_node < 575 && ord_cnt + 2 <= 575)
+    invariant heap_len <= 286
+    invariant next_node <= 575
+    invariant ord_cnt <= 575
+    decreases heap_len {
+        // Pop min 1
+        const u16 n1 = heap[0];
+        heap_len -= 1;
+        heap[0] = heap[heap_len];
+        heap_sift_down(node_freq, node_depth, heap, heap_len, 0);
+
+        // Pop min 2
+        const u16 n2 = heap[0];
+        const usize u1 = usize(n1) < 576 ? usize(n1) : 0;
+        const usize u2 = usize(n2) < 576 ? usize(n2) : 0;
+        const u32 nf1 = node_freq[u1];
+        const u32 nf2 = node_freq[u2];
+        const u32 fsum = (nf1 <= 500_000_000u32 && nf2 <= 500_000_000u32)
+            ? (nf1 + nf2) : 1_000_000_000u32;
+        const u16 dmax = node_depth[u1] >= node_depth[u2] ? node_depth[u1] : node_depth[u2];
+        node_freq[next_node] = fsum;
+        node_depth[next_node] = dmax < 500u16 ? (dmax + 1u16) : 500u16;
+        node_parent[u1] = u16(next_node);
+        node_parent[u2] = u16(next_node);
+        order[ord_cnt] = n1;
+        order[ord_cnt + 1] = n2;
+        ord_cnt += 2;
+
+        // Replace root with merged internal node and sift down.
+        heap[0] = u16(next_node);
+        next_node += 1;
+        heap_sift_down(node_freq, node_depth, heap, heap_len, 0);
+    }
+
+    // Compute exact code lengths top-down from root (`order` reversed).
+    u8[576] node_len;
+    for (usize i = 0; i < 576; i++)
+    invariant i <= 576
+    decreases 576 - i {
+        node_len[i] = 0u8;
+    }
+    u32[16] bl_count;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        bl_count[i] = 0u32;
+    }
+    usize overflow = 0;
+    for (usize i = ord_cnt; i > 0; i--)
+    invariant i <= ord_cnt
+    invariant overflow <= 600
+    decreases i {
+        const usize node = usize(order[i - 1]);
+        if (node < 576) {
+            const usize par = usize(node_parent[node]);
+            u8 l = 1u8;
+            if (par < 576) {
+                const u8 pl = node_len[par];
+                if (pl < 250u8) {
+                    l = pl + 1u8;
+                }
+            }
+            if (u32(l) > max_bits) {
+                l = u8(max_bits);
+                if (node < nsyms && overflow < 600) {
+                    overflow += 1;
+                }
+            }
+            node_len[node] = l;
+            if (node < nsyms && l >= 1u8 && l <= 15u8) {
+                const u32 bc = bl_count[usize(l)];
+                if (bc < 288u32) {
+                    bl_count[usize(l)] = bc + 1u32;
+                }
+            }
+        }
+    }
+
+    // Exact 2-phase length-limiting Kraft solver (handles arbitrary tree depths > max_bits!):
+    // Preserves exact leaf count while driving Kraft sum to strictly `2^max_bits`.
+    if (overflow > 0) {
+        const u32 target = u32(1) << max_bits;
+        u32 kraft = 0u32;
+        for (u32 b = 1u32; b <= max_bits; b++)
+        invariant b >= 1u32 && b <= max_bits + 1u32
+        invariant kraft <= u32(b) * 10_000_000u32
+        decreases max_bits + 1u32 - b {
+            const u32 cnt = bl_count[usize(b)];
+            const u32 clamped = cnt <= 288u32 ? cnt : 288u32;
+            kraft += clamped << (max_bits - b);
+        }
+
+        // Phase 1: Reduce oversubscribed Kraft sum to <= target by lengthening deepest `b < max_bits`.
+        for (usize guard = 0; guard < 2000; guard++)
+        invariant guard <= 2000
+        decreases 2000 - guard {
+            if (kraft <= target) {
+                break;
+            }
+            u32 b = max_bits - 1u32;
+            while (b > 1u32 && bl_count[usize(b)] == 0u32)
+            invariant b >= 1u32 && b < max_bits
+            decreases b {
+                b -= 1u32;
+            }
+            if (bl_count[usize(b)] == 0u32) {
+                break;
+            }
+            bl_count[usize(b)] -= 1u32;
+            const u32 bc1 = bl_count[usize(b + 1u32)];
+            if (bc1 < 288u32) {
+                bl_count[usize(b + 1u32)] = bc1 + 1u32;
+            }
+            const u32 delta = u32(1) << (max_bits - 1u32 - b);
+            kraft = kraft >= delta ? (kraft - delta) : 0u32;
+        }
+
+        // Phase 2: Fill any deficit back to exact `target` by shortening shortest fitting `b >= 2`.
+        for (usize guard = 0; guard < 2000; guard++)
+        invariant guard <= 2000
+        decreases 2000 - guard {
+            if (kraft >= target) {
+                break;
+            }
+            bool moved = false;
+            for (u32 b = 2u32; b <= max_bits; b++)
+            invariant b >= 2u32 && b <= max_bits + 1u32
+            decreases max_bits + 1u32 - b {
+                const u32 step = u32(1) << (max_bits - b);
+                const u32 cur_bc = bl_count[usize(b)];
+                if (kraft < target && step <= target - kraft && cur_bc > 0u32) {
+                    bl_count[usize(b)] = cur_bc - 1u32;
+                    const u32 bcm = bl_count[usize(b - 1u32)];
+                    if (bcm < 288u32) {
+                        bl_count[usize(b - 1u32)] = bcm + 1u32;
+                    }
+                    kraft += step;
+                    moved = true;
+                    break;
+                }
+            }
+            if (!moved) {
+                break;
+            }
+        }
+
+        // Reassign lengths from repaired `bl_count` in reverse frequency order (`order` leaves).
+        usize k = 0;
+        const usize mb_u = usize(max_bits);
+        for (usize bi = 0; bi < mb_u; bi++)
+        invariant bi <= mb_u
+        invariant k <= ord_cnt
+        decreases mb_u - bi {
+            const u32 bits = max_bits - u32(bi);
+            u32 cnt = bl_count[usize(bits)];
+            usize inner = 0;
+            while (cnt > 0u32 && k < ord_cnt && inner < 600)
+            invariant inner <= 600
+            invariant k <= ord_cnt
+            decreases 600 - inner {
+                inner += 1;
+                const usize node = usize(order[k]);
+                k += 1;
+                if (node < nsyms) {
+                    out_lens[node] = u8(bits);
+                    cnt -= 1u32;
+                }
+            }
+        }
+    } else {
+        for (usize i = 0; i < nsyms; i++)
+        invariant i <= nsyms
+        decreases nsyms - i {
+            out_lens[i] = node_len[i];
+        }
+    }
+
+    // Independently verify exact Kraft completeness & coverage of every active symbol
+    // before generating canonical codes (guarantees no incomplete dynamic tree can be emitted).
+    const u32 expected_kraft = u32(1) << max_bits;
+    u32 check_kraft = 0u32;
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    invariant check_kraft <= expected_kraft
+    decreases nsyms - i {
+        const u32 l = u32(out_lens[i]);
+        if (freqs[i] > 0u32 && l == 0u32) {
+            return false;
+        }
+        if (l > max_bits) {
+            return false;
+        }
+        if (l > 0u32) {
+            const u32 term = u32(1) << (max_bits - l);
+            if (term > expected_kraft - check_kraft) {
+                return false;
+            }
+            check_kraft += term;
+        }
+    }
+    if (check_kraft != expected_kraft) {
+        return false;
+    }
+
+    build_canonical_codes(out_lens, out_codes, nsyms);
+    return true;
+}
+
+// ============================================================================
+// Dynamic / Fixed / Stored Block Emitter (exact bit-cost comparison across block types)
+// ============================================================================
+
+inline void count_rle_code_lens(const u8[] lens, usize count, u32[] bl_freqs)
+requires count <= lens.len && count <= 316
+requires bl_freqs.len == 19
+modifies bl_freqs
+{
+    usize i = 0;
+    while (i < count)
+    invariant i <= count
+    decreases count - i {
+        const u8 cur = lens[i];
+        usize run = 1;
+        while (i + run < count && lens[i + run] == cur && run < 138)
+        invariant run >= 1 && run <= 138
+        invariant i + run <= count
+        decreases 138 - run {
+            run += 1;
+        }
+        if (cur == 0u8) {
+            if (run >= 11) {
+                if (bl_freqs[18] < 1000u32) {
+                    bl_freqs[18] += 1u32;
+                }
+            } else if (run >= 3) {
+                if (bl_freqs[17] < 1000u32) {
+                    bl_freqs[17] += 1u32;
+                }
+            } else {
+                for (usize k = 0; k < run; k++)
+                invariant k <= run
+                decreases run - k {
+                    if (bl_freqs[0] < 1000u32) {
+                        bl_freqs[0] += 1u32;
+                    }
+                }
+            }
+        } else {
+            const usize c_idx = cur <= 15u8 ? usize(cur) : 15;
+            if (bl_freqs[c_idx] < 1000u32) {
+                bl_freqs[c_idx] += 1u32;
+            }
+            usize rem = run - 1;
+            while (rem >= 3)
+            invariant rem <= run
+            decreases rem {
+                const usize take = rem >= 6 ? 6 : rem;
+                if (bl_freqs[16] < 1000u32) {
+                    bl_freqs[16] += 1u32;
+                }
+                rem -= take;
+            }
+            while (rem > 0)
+            invariant rem <= run
+            decreases rem {
+                if (bl_freqs[c_idx] < 1000u32) {
+                    bl_freqs[c_idx] += 1u32;
+                }
+                rem -= 1;
+            }
+        }
+        i += run;
+    }
+}
+
+bool emit_rle_code_lens(
+    const u8[] lens,
+    usize count,
+    const u8[] bl_lens,
+    const u16[] bl_codes,
+    u8[] dst,
+    out BitWriter bw
+)
+requires count <= lens.len && count <= 316
+requires bl_lens.len == 19 && bl_codes.len == 19
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len && bw.bits <= 64
+modifies dst, bw
+{
+    usize i = 0;
+    while (i < count)
+    invariant i <= count
+    invariant bw.pos <= dst.len && bw.bits <= 64u32
+    decreases count - i {
+        const u8 cur = lens[i];
+        usize run = 1;
+        while (i + run < count && lens[i + run] == cur && run < 138)
+        invariant run >= 1 && run <= 138
+        invariant i + run <= count
+        decreases 138 - run {
+            run += 1;
+        }
+        if (cur == 0u8) {
+            if (run >= 11) {
+                if (!bw_put_bits(dst, bw, u32(bl_codes[18]), u32(bl_lens[18] & 15u8))) {
+                    return false;
+                }
+                if (!bw_put_bits(dst, bw, u32(run - 11), 7u32)) {
+                    return false;
+                }
+            } else if (run >= 3) {
+                if (!bw_put_bits(dst, bw, u32(bl_codes[17]), u32(bl_lens[17] & 15u8))) {
+                    return false;
+                }
+                if (!bw_put_bits(dst, bw, u32(run - 3), 3u32)) {
+                    return false;
+                }
+            } else {
+                for (usize k = 0; k < run; k++)
+                invariant k <= run
+                invariant bw.pos <= dst.len && bw.bits <= 64u32
+                decreases run - k {
+                    if (!bw_put_bits(dst, bw, u32(bl_codes[0]), u32(bl_lens[0] & 15u8))) {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            const usize c_idx = cur <= 15u8 ? usize(cur) : 15;
+            if (!bw_put_bits(dst, bw, u32(bl_codes[c_idx]), u32(bl_lens[c_idx] & 15u8))) {
+                return false;
+            }
+            usize rem = run - 1;
+            while (rem >= 6)
+            invariant rem <= run
+            invariant bw.pos <= dst.len && bw.bits <= 64u32
+            decreases rem {
+                if (!bw_put_bits(dst, bw, u32(bl_codes[16]), u32(bl_lens[16] & 15u8))) {
+                    return false;
+                }
+                if (!bw_put_bits(dst, bw, 3u32, 2u32)) {
+                    return false;
+                }
+                rem -= 6;
+            }
+            if (rem >= 3) {
+                if (!bw_put_bits(dst, bw, u32(bl_codes[16]), u32(bl_lens[16] & 15u8))) {
+                    return false;
+                }
+                if (!bw_put_bits(dst, bw, u32(rem - 3), 2u32)) {
+                    return false;
+                }
+                rem = 0;
+            }
+            while (rem > 0)
+            invariant rem <= 2
+            invariant bw.pos <= dst.len && bw.bits <= 64u32
+            decreases rem {
+                if (!bw_put_bits(dst, bw, u32(bl_codes[c_idx]), u32(bl_lens[c_idx] & 15u8))) {
+                    return false;
+                }
+                rem -= 1;
+            }
+        }
+        i += run;
+    }
+    return true;
+}
+
+bool emit_stored_blocks(const u8[] raw, bool is_final, u8[] dst, out BitWriter bw)
+requires raw.len <= MAX_STREAM_SIZE
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len && bw.bits <= 64
+modifies dst, bw
+{
+    if (raw.len == 0) {
+        if (!bw_put_bits(dst, bw, is_final ? 1u32 : 0u32, 3u32)) {
+            return false;
+        }
+        if (!bw_windup(dst, bw)) {
+            return false;
+        }
+        if (dst.len - bw.pos < 4) {
+            return false;
+        }
+        store_le16(dst, bw.pos, 0u16);
+        store_le16(dst, bw.pos + 2, 0xffffu16);
+        bw.pos += 4;
+        return true;
+    }
+    usize off = 0;
+    while (off < raw.len)
+    invariant off <= raw.len
+    invariant bw.pos <= dst.len && bw.bits <= 64u32
+    decreases raw.len - off {
+        const usize rem = raw.len - off;
+        usize chunk = rem;
+        if (chunk > 65535) {
+            chunk = 65535;
+        }
+        const usize next_off = off + chunk;
+        assert next_off <= raw.len;
+        assert next_off > off;
+        const bool last_chunk = is_final && (next_off == raw.len);
+        if (!bw_put_bits(dst, bw, last_chunk ? 1u32 : 0u32, 3u32)) {
+            return false;
+        }
+        if (!bw_windup(dst, bw)) {
+            return false;
+        }
+        if (dst.len - bw.pos < 4 + chunk) {
+            return false;
+        }
+        const u16 len16 = u16(chunk);
+        u16 nlen16 = 0;
+        wrapping {
+            nlen16 = ~len16;
+        }
+        store_le16(dst, bw.pos, len16);
+        store_le16(dst, bw.pos + 2, nlen16);
+        const usize dst_base = bw.pos + 4;
+        assert dst_base <= dst.len - chunk;
+        const usize n16 = chunk / 16;
+        for (usize q = 0; q < n16; q++)
+        invariant q <= n16
+        decreases n16 - q {
+            const usize k = q * 16;
+            assert k + 16 <= chunk;
+            const usize rp = off + k;
+            const usize wp = dst_base + k;
+            assert rp + 16 <= raw.len;
+            assert wp + 16 <= dst.len;
+            vstore(dst, wp, vload(u8x16, raw, rp));
+        }
+        for (usize k = n16 * 16; k < chunk; k++)
+        invariant k >= n16 * 16 && k <= chunk
+        decreases chunk - k {
+            dst[dst_base + k] = raw[off + k];
+        }
+        bw.pos = dst_base + chunk;
+        off = next_off;
+    }
+    return true;
+}
+
+bool emit_tokens_with_codes(
+    const u32[] tok_buf,
+    usize tok_count,
+    const u8[] lit_lens,
+    const u16[] lit_codes,
+    const u8[] dist_lens,
+    const u16[] dist_codes,
+    u8[] dst,
+    out BitWriter bw
+)
+requires tok_count <= tok_buf.len
+requires lit_lens.len >= 286 && lit_codes.len >= 286
+requires dist_lens.len >= 30 && dist_codes.len >= 30
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len && bw.bits <= 64
+modifies dst, bw
+{
+    for (usize i = 0; i < tok_count; i++)
+    invariant i <= tok_count
+    invariant bw.pos <= dst.len && bw.bits <= 64u32
+    decreases tok_count - i {
+        const u32 tok = tok_buf[i];
+        if ((tok & 0x8000_0000u32) == 0u32) {
+            const usize lit = usize(tok & 255u32);
+            const u32 ll = u32(lit_lens[lit] & 15u8);
+            if (!bw_put_bits(dst, bw, u32(lit_codes[lit]), ll)) {
+                return false;
+            }
+        } else {
+            const usize lm3 = usize((tok >> 16u32) & 255u32);
+            const usize dm1 = usize(tok & 32767u32);
+            const usize lc = usize(kLenCode[lm3]);
+            const usize lsym = 257 + lc;
+            const u32 ll = u32(lit_lens[lsym] & 15u8);
+            const u32 lex = u32(kLenExtra[lc]);
+            const usize lb = usize(kLenBase[lc]);
+            const usize lval = lm3 + 3;
+            const u32 l_extra_val = (lval >= lb && lval - lb < 256) ? u32(lval - lb) : 0u32;
+            // Pack length code + extra bits (<= 15 + 5 = 20 bits) into ONE bw_put_bits call!
+            u32 packed_l = 0;
+            wrapping {
+                packed_l = u32(lit_codes[lsym]) | (l_extra_val << ll);
+            }
+            if (!bw_put_bits(dst, bw, packed_l, ll + lex)) {
+                return false;
+            }
+
+            const usize dc = dist_to_code(dm1);
+            const u32 dl = u32(dist_lens[dc] & 15u8);
+            const u32 dex = u32(kDistExtra[dc]);
+            const usize db = usize(kDistBase[dc]);
+            const usize dval = dm1 + 1;
+            const u32 d_extra_val = (dval >= db && dval - db < 65536) ? u32(dval - db) : 0u32;
+            if (!bw_put_bits(dst, bw, u32(dist_codes[dc]), dl)) {
+                return false;
+            }
+            if (dex > 0u32) {
+                if (!bw_put_bits(dst, bw, d_extra_val, dex)) {
+                    return false;
+                }
+            }
+        }
+    }
+    // Emit EOB symbol 256.
+    return bw_put_bits(dst, bw, u32(lit_codes[256]), u32(lit_lens[256] & 15u8));
+}
+
+// Flushes a block of tokens, choosing the strictly smallest of Dynamic / Fixed / Stored,
+// and writes updated adaptive bit-costs back into `lit_cost` / `len_cost` / `dist_cost`!
+bool flush_block_v2(
+    const u8[] raw_block,
+    const u32[] tok_buf,
+    usize tok_count,
+    u32[] lfreqs,
+    u32[] dfreqs,
+    bool is_final,
+    u32[] lit_cost,
+    u32[] len_cost,
+    u32[] dist_cost,
+    u8[] dst,
+    out BitWriter bw
+)
+requires raw_block.len <= MAX_STREAM_SIZE
+requires tok_count <= tok_buf.len
+requires lfreqs.len == 286 && dfreqs.len == 30
+requires lit_cost.len == 256 && len_cost.len == 29 && dist_cost.len == 30
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len && bw.bits <= 64
+modifies lfreqs, dfreqs, lit_cost, len_cost, dist_cost, dst, bw
+{
+    if (lfreqs[256] == 0u32) {
+        lfreqs[256] = 1u32;
+    }
+
+    u8[286] lit_lens;
+    u16[286] lit_codes;
+    u8[30] dist_lens;
+    u16[30] dist_codes;
+    usize max_lit = 256;
+    usize max_dist = 0;
+
+    const bool lit_ok = build_huff_tree(lfreqs, 286, 15u32, lit_lens, lit_codes, max_lit);
+    const bool dist_ok = build_huff_tree(dfreqs, 30, 15u32, dist_lens, dist_codes, max_dist);
+    if (!lit_ok || !dist_ok) {
+        return emit_stored_blocks(raw_block, is_final, dst, bw);
+    }
+
+    // Update adaptive symbol bit-costs for the next 4 KiB DP chunks!
+    for (usize i = 0; i < 256; i++)
+    invariant i <= 256
+    decreases 256 - i {
+        lit_cost[i] = lit_lens[i] > 0u8 ? u32(lit_lens[i]) : 11u32;
+    }
+    for (usize i = 0; i < 29; i++)
+    invariant i <= 29
+    decreases 29 - i {
+        const u32 b = lit_lens[257 + i] > 0u8 ? u32(lit_lens[257 + i]) : 10u32;
+        len_cost[i] = b + u32(kLenExtra[i]);
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    decreases 30 - i {
+        const u32 b = dist_lens[i] > 0u8 ? u32(dist_lens[i]) : 10u32;
+        dist_cost[i] = b + u32(kDistExtra[i]);
+    }
+
+    const usize hlit = max_lit >= 256 ? (max_lit + 1) : 257;
+    const usize hdist = max_dist + 1;
+
+    // Build RLE-encoded code-length tree (19 symbols, max 7 bits).
+    u8[316] all_lens;
+    for (usize i = 0; i < 316; i++)
+    invariant i <= 316
+    decreases 316 - i {
+        all_lens[i] = 0u8;
+    }
+    for (usize i = 0; i < hlit; i++)
+    invariant i <= hlit
+    decreases hlit - i {
+        all_lens[i] = lit_lens[i];
+    }
+    for (usize i = 0; i < hdist; i++)
+    invariant i <= hdist
+    decreases hdist - i {
+        all_lens[hlit + i] = dist_lens[i];
+    }
+
+    u32[19] bl_freqs;
+    for (usize i = 0; i < 19; i++)
+    invariant i <= 19
+    decreases 19 - i {
+        bl_freqs[i] = 0u32;
+    }
+    count_rle_code_lens(all_lens, hlit + hdist, bl_freqs);
+
+    u8[19] bl_lens;
+    u16[19] bl_codes;
+    usize max_bl_dummy = 0;
+    const bool bl_ok = build_huff_tree(bl_freqs, 19, 7u32, bl_lens, bl_codes, max_bl_dummy);
+    if (!bl_ok) {
+        return emit_stored_blocks(raw_block, is_final, dst, bw);
+    }
+
+    usize hclen = 19;
+    while (hclen > 4 && bl_lens[usize(kCodeLenOrder[hclen - 1])] == 0u8)
+    invariant hclen >= 4 && hclen <= 19
+    decreases hclen {
+        hclen -= 1;
+    }
+
+    // Compute exact dynamic vs static vs stored bit costs!
+    u64 dyn_bits = 3u64 + 14u64 + u64(hclen) * 3u64;
+    for (usize i = 0; i < 19; i++)
+    invariant i <= 19
+    invariant dyn_bits <= 100u64 + u64(i) * 300_000u64
+    decreases 19 - i {
+        const u64 f = u64(bl_freqs[i] <= 1000u32 ? bl_freqs[i] : 1000u32);
+        dyn_bits += f * u64(u32(bl_lens[i]) + u32(kBlExtra[i]));
+    }
+    u64 stat_bits = 3u64;
+    for (usize i = 0; i < 286; i++)
+    invariant i <= 286
+    invariant dyn_bits <= 6_000_000u64 + u64(i) * 60_000_000u64
+    invariant stat_bits <= 10u64 + u64(i) * 60_000_000u64
+    decreases 286 - i {
+        const u64 f = u64(lfreqs[i] <= 200_000u32 ? lfreqs[i] : 200_000u32);
+        const u64 ex = i >= 257 ? u64(kLenExtra[i - 257]) : 0u64;
+        dyn_bits += f * (u64(lit_lens[i]) + ex);
+        stat_bits += f * (u64(kStaticLitLens[i]) + ex);
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    invariant dyn_bits <= 18_000_000_000u64 + u64(i) * 60_000_000u64
+    invariant stat_bits <= 18_000_000_000u64 + u64(i) * 60_000_000u64
+    decreases 30 - i {
+        const u64 f = u64(dfreqs[i] <= 200_000u32 ? dfreqs[i] : 200_000u32);
+        const u64 ex = u64(kDistExtra[i]);
+        dyn_bits += f * (u64(dist_lens[i]) + ex);
+        stat_bits += f * (5u64 + ex);
+    }
+
+    // Exact stored-block bit cost accounting for current bit-writer alignment and 65,535-byte chunks.
+    const u64 cur_rem = u64(bw.bits & 7u32);
+    const u64 first_pad = (8u64 - ((cur_rem + 3u64) & 7u64)) & 7u64;
+    const u64 chunks = raw_block.len == 0 ? 1u64 : ((u64(raw_block.len) + 65534u64) / 65535u64);
+    const u64 stored_bits = 3u64 + first_pad + 32u64 + (chunks - 1u64) * 40u64 + u64(raw_block.len) * 8u64;
+
+    // On the final block, account for byte-boundary windup padding on dynamic/static blocks too.
+    u64 cmp_dyn = dyn_bits;
+    u64 cmp_stat = stat_bits;
+    if (is_final) {
+        cmp_dyn += (8u64 - ((cur_rem + dyn_bits) & 7u64)) & 7u64;
+        cmp_stat += (8u64 - ((cur_rem + stat_bits) & 7u64)) & 7u64;
+    }
+
+    if (stored_bits <= cmp_dyn && stored_bits <= cmp_stat) {
+        return emit_stored_blocks(raw_block, is_final, dst, bw);
+    }
+
+    if (cmp_stat <= cmp_dyn) {
+        u8[30] static_dl;
+        for (usize i = 0; i < 30; i++)
+        invariant i <= 30
+        decreases 30 - i {
+            static_dl[i] = 5u8;
+        }
+        if (!bw_put_bits(dst, bw, is_final ? 3u32 : 2u32, 3u32)) {
+            return false;
+        }
+        return emit_tokens_with_codes(
+            tok_buf, tok_count, kStaticLitLens, kStaticLitCodes, static_dl, kStaticDistCodes, dst, bw
+        );
+    }
+
+    // Emit Dynamic Huffman Block (BTYPE = 2).
+    if (!bw_put_bits(dst, bw, is_final ? 5u32 : 4u32, 3u32)) {
+        return false;
+    }
+    if (!bw_put_bits(dst, bw, u32(hlit - 257), 5u32)) {
+        return false;
+    }
+    if (!bw_put_bits(dst, bw, u32(hdist - 1), 5u32)) {
+        return false;
+    }
+    if (!bw_put_bits(dst, bw, u32(hclen - 4), 4u32)) {
+        return false;
+    }
+    for (usize i = 0; i < hclen; i++)
+    invariant i <= hclen
+    invariant bw.pos <= dst.len && bw.bits <= 64u32
+    decreases hclen - i {
+        const u8 cl = bl_lens[usize(kCodeLenOrder[i])];
+        if (!bw_put_bits(dst, bw, u32(cl & 7u8), 3u32)) {
+            return false;
+        }
+    }
+    if (!emit_rle_code_lens(all_lens, hlit + hdist, bl_lens, bl_codes, dst, bw)) {
+        return false;
+    }
+    return emit_tokens_with_codes(
+        tok_buf, tok_count, lit_lens, lit_codes, dist_lens, dist_codes, dst, bw
+    );
+}
+
+// Fast 64-bit `load_le64` + `ctz64` match length extender (`start_m` bytes already matched).
+inline usize extend_match_fast(const u8[] src, usize cand, usize pos, usize max_len, usize start_m)
+requires src.len <= MAX_STREAM_SIZE
+requires cand < pos && pos <= src.len
+requires max_len <= MAX_MATCH && max_len <= src.len - pos
+requires start_m <= max_len
+ensures result >= start_m && result <= max_len
+{
+    usize m = start_m;
+    while (m + 8 <= max_len)
+    invariant m >= start_m && m <= max_len
+    decreases max_len - m {
+        const usize cp = cand + m;
+        const usize sp = pos + m;
+        assert cp + 8 <= src.len;
+        assert sp + 8 <= src.len;
+        const u64 diff = load_le64(src, cp) ^ load_le64(src, sp);
+        if (diff != 0u64) {
+            const usize off = usize(ctz64(diff) >> 3u32);
+            if (off <= 8 && m + off <= max_len) {
+                return m + off;
+            }
+            return m;
+        }
+        m += 8;
+    }
+    while (m < max_len)
+    invariant m >= start_m && m <= max_len
+    decreases max_len - m {
+        if (src[cand + m] != src[pos + m]) {
+            return m;
+        }
+        m += 1;
+    }
+    return m;
+}
+
+inline void reset_freqs(u32[] lfreqs, u32[] dfreqs)
+requires lfreqs.len == 286 && dfreqs.len == 30
+modifies lfreqs, dfreqs
+{
+    for (usize i = 0; i < 286; i++)
+    invariant i <= 286
+    decreases 286 - i {
+        lfreqs[i] = 0u32;
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    decreases 30 - i {
+        dfreqs[i] = 0u32;
+    }
+}
+
+// ============================================================================
+// Level 1: High-Speed 1-Probe Hash Encoder with Adaptive Miss Acceleration
+// ============================================================================
+
+inline usize fast_match_len(const u8[] src, usize cand, usize pos)
+requires src.len <= MAX_STREAM_SIZE
+requires cand < pos && pos <= src.len && src.len - pos >= 4
+ensures result >= 4 && result <= MAX_MATCH && result <= src.len - pos
+{
+    if (src.len - pos >= MAX_MATCH) {
+        return extend_match_fast(src, cand, pos, MAX_MATCH, 4);
+    }
+    return extend_match_fast(src, cand, pos, src.len - pos, 4);
+}
+
+u32 deflate_v2_fast_core(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] ws,
+    out usize out_written
+)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+ensures out_written <= dst.len
+modifies dst, ws, out_written
+{
+    out_written = 0;
+    BitWriter bw = { .pos = 0, .buf = 0u64, .bits = 0u32 };
+
+    if (src.len == 0) {
+        if (!emit_stored_blocks(src, true, dst, bw) || !bw_windup(dst, bw)) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        out_written = bw.pos;
+        return ERR_OK;
+    }
+
+    // Zero 32K slot-0 entries in ht4 (every 4th entry -> or zero 32K contiguous entries in ws[WS_HT4_OFF..]).
+    for (usize i = 0; i < WS_HT4_BUCKETS; i++)
+    invariant i <= WS_HT4_BUCKETS
+    decreases WS_HT4_BUCKETS - i {
+        ws[WS_HT4_OFF + i] = 0u32;
+    }
+
+    u32[286] lfreqs;
+    u32[30] dfreqs;
+    reset_freqs(lfreqs, dfreqs);
+
+    u32[256] lit_cost;
+    u32[29] len_cost;
+    u32[30] dist_cost;
+    for (usize i = 0; i < 256; i++)
+    invariant i <= 256
+    decreases 256 - i {
+        lit_cost[i] = 8u32;
+    }
+    for (usize i = 0; i < 29; i++)
+    invariant i <= 29
+    decreases 29 - i {
+        len_cost[i] = 5u32 + u32(kLenExtra[i]);
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    decreases 30 - i {
+        dist_cost[i] = 5u32 + u32(kDistExtra[i]);
+    }
+
+    usize pos = 0;
+    usize block_start = 0;
+    usize tok_count = 0;
+    usize miss = 32;
+
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant block_start <= pos
+    invariant tok_count <= WS_TOK_CAP
+    invariant miss >= 32 && miss <= 4096
+    invariant bw.pos <= dst.len && bw.bits <= 64u32
+    decreases src.len - pos {
+        const usize rem = src.len - pos;
+        if (rem >= 4) {
+            const u32 w = load_le32(src, pos);
+            const usize h = usize(hash4_word(w));
+            const usize ref_p1 = usize(ws[WS_HT4_OFF + h]);
+            ws[WS_HT4_OFF + h] = u32(pos + 1);
+
+            if (ref_p1 > 0 && ref_p1 <= pos) {
+                const usize cand = ref_p1 - 1;
+                const usize dist = pos - cand;
+                if (dist >= 1 && dist <= MAX_DIST && cand + 4 <= src.len && load_le32(src, cand) == w) {
+                    const usize ml = fast_match_len(src, cand, pos);
+                    miss = 32;
+                    if (tok_count < WS_TOK_CAP) {
+                        ws[WS_TOK_OFF + tok_count] = 0x8000_0000u32 | (u32(ml - 3) << 16u32) | u32(dist - 1);
+                        const usize lsym = 257 + usize(kLenCode[ml - 3]);
+                        if (lfreqs[lsym] < 200_000u32) {
+                            lfreqs[lsym] += 1u32;
+                        }
+                        const usize dsym = dist_to_code(dist - 1);
+                        if (dfreqs[dsym] < 200_000u32) {
+                            dfreqs[dsym] += 1u32;
+                        }
+                        tok_count += 1;
+                    }
+                    // Seed one interior position near end of match to catch overlaps.
+                    if (ml >= 6 && src.len - pos >= ml + 2) {
+                        const usize hp = pos + ml - 2;
+                        const usize h2 = usize(hash4_word(load_le32(src, hp)));
+                        ws[WS_HT4_OFF + h2] = u32(hp + 1);
+                    }
+                    const usize next_pos = pos + ml;
+                    assert next_pos <= src.len;
+                    assert next_pos > pos;
+                    assert block_start <= next_pos;
+                    pos = next_pos;
+                    if (tok_count >= WS_TOK_CAP - 32 && pos < src.len) {
+                        if (!flush_block_v2(
+                            src[block_start..pos],
+                            ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
+                            tok_count,
+                            lfreqs,
+                            dfreqs,
+                            false,
+                            lit_cost,
+                            len_cost,
+                            dist_cost,
+                            dst,
+                            bw
+                        )) {
+                            return ERR_OUTPUT_TOO_SMALL;
+                        }
+                        block_start = pos;
+                        tok_count = 0;
+                        reset_freqs(lfreqs, dfreqs);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Emit 1..step literal bytes using adaptive incompressible-run skip!
+        usize take = miss >> 5;
+        const usize tok_room = WS_TOK_CAP - tok_count;
+        if (tok_room >= 1 && take > tok_room) {
+            take = tok_room;
+        }
+        if (take > rem) {
+            take = rem;
+        }
+        const usize next_pos = pos + take;
+        assert next_pos <= src.len;
+        assert next_pos > pos;
+        assert block_start <= next_pos;
+        if (miss < 4096) {
+            miss += 1;
+        }
+        for (usize k = 0; k < take; k++)
+        invariant k <= take
+        invariant tok_count <= WS_TOK_CAP
+        decreases take - k {
+            if (tok_count < WS_TOK_CAP) {
+                const u8 b = src[pos + k];
+                ws[WS_TOK_OFF + tok_count] = u32(b);
+                if (lfreqs[usize(b)] < 200_000u32) {
+                    lfreqs[usize(b)] += 1u32;
+                }
+                tok_count += 1;
+            }
+        }
+        pos = next_pos;
+
+        if (tok_count >= WS_TOK_CAP - 32 && pos < src.len) {
+            if (!flush_block_v2(
+                src[block_start..pos],
+                ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
+                tok_count,
+                lfreqs,
+                dfreqs,
+                false,
+                lit_cost,
+                len_cost,
+                dist_cost,
+                dst,
+                bw
+            )) {
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            block_start = pos;
+            tok_count = 0;
+            reset_freqs(lfreqs, dfreqs);
+        }
+    }
+
+    if (!flush_block_v2(
+        src[block_start..src.len],
+        ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
+        tok_count,
+        lfreqs,
+        dfreqs,
+        true,
+        lit_cost,
+        len_cost,
+        dist_cost,
+        dst,
+        bw
+    )) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (!bw_windup(dst, bw)) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    out_written = bw.pos;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Levels 8-9: Bounded 4 KiB Heuristic DP Parser over 4-Way Inline Hash Buckets
+// ============================================================================
+
+inline void relax_match(
+    u32[] dp_cost,
+    u32[] dp_choice,
+    usize i,
+    usize chunk_len,
+    usize ml,
+    usize dist,
+    u32 cur_c,
+    const u32[] len_cost,
+    const u32[] dist_cost
+)
+requires dp_cost.len >= DP_CHUNK + 1 && dp_choice.len >= DP_CHUNK + 1
+requires len_cost.len == 29 && dist_cost.len == 30
+requires i <= chunk_len && chunk_len <= DP_CHUNK
+requires ml >= 3 && ml <= MAX_MATCH
+requires dist >= 1 && dist <= MAX_DIST
+modifies dp_cost, dp_choice
+{
+    if (ml > chunk_len - i) {
+        return;
+    }
+    const usize end_i = i + ml;
+    const u32 lc = len_cost[usize(kLenCode[ml - 3])];
+    const u32 dc = dist_cost[dist_to_code(dist - 1)];
+    if (cur_c < INF_COST && lc < 100u32 && dc < 100u32) {
+        const u32 mcost = lc + dc;
+        const u32 cand_c = cur_c + mcost;
+        if (cand_c < dp_cost[end_i]) {
+            dp_cost[end_i] = cand_c;
+            dp_choice[end_i] = (u32(ml) << 16u32) | u32(dist);
+        }
+    }
+}
+
+u32 deflate_v2_dp_core(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] ws,
+    u8 level,
+    out usize out_written
+)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+ensures out_written <= dst.len
+modifies dst, ws, out_written
+{
+    out_written = 0;
+    BitWriter bw = { .pos = 0, .buf = 0u64, .bits = 0u32 };
+
+    if (src.len == 0) {
+        if (!emit_stored_blocks(src, true, dst, bw) || !bw_windup(dst, bw)) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        out_written = bw.pos;
+        return ERR_OK;
+    }
+
+    // Zero ht3 (16K) + ht4 (128K) = 147456 u32.
+    for (usize i = 0; i < WS_HT3_LEN + WS_HT4_LEN; i++)
+    invariant i <= WS_HT3_LEN + WS_HT4_LEN
+    decreases (WS_HT3_LEN + WS_HT4_LEN) - i {
+        ws[i] = 0u32;
+    }
+
+    u32[286] lfreqs;
+    u32[30] dfreqs;
+    reset_freqs(lfreqs, dfreqs);
+
+    u32[256] lit_cost;
+    u32[29] len_cost;
+    u32[30] dist_cost;
+    for (usize i = 0; i < 256; i++)
+    invariant i <= 256
+    decreases 256 - i {
+        lit_cost[i] = 8u32;
+    }
+    for (usize i = 0; i < 29; i++)
+    invariant i <= 29
+    decreases 29 - i {
+        len_cost[i] = 5u32 + u32(kLenExtra[i]);
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    decreases 30 - i {
+        dist_cost[i] = 5u32 + u32(kDistExtra[i]);
+    }
+
+    const usize max_probes = level >= 7u8 ? 4 : (level >= 4u8 ? 4 : 2);
+    usize chunk_start = 0;
+    usize block_start = 0;
+    usize tok_count = 0;
+
+    while (chunk_start < src.len)
+    invariant chunk_start <= src.len
+    invariant block_start <= chunk_start
+    invariant tok_count <= WS_TOK_CAP
+    invariant bw.pos <= dst.len && bw.bits <= 64u32
+    decreases src.len - chunk_start {
+        const usize rem_file = src.len - chunk_start;
+        usize chunk_len = rem_file;
+        if (chunk_len > DP_CHUNK) {
+            chunk_len = DP_CHUNK;
+        }
+        const usize chunk_end = chunk_start + chunk_len;
+        assert chunk_end <= src.len;
+        assert chunk_end > chunk_start;
+
+        // Initialize 4 KiB DP table: dp_cost[0] = 0, dp_cost[1..=chunk_len] = INF_COST.
+        ws[WS_DP_COST_OFF] = 0u32;
+        ws[WS_DP_CHOICE_OFF] = 0u32;
+        for (usize j = 1; j <= chunk_len; j++)
+        invariant j >= 1 && j <= chunk_len + 1
+        decreases chunk_len + 1 - j {
+            ws[WS_DP_COST_OFF + j] = INF_COST;
+            ws[WS_DP_CHOICE_OFF + j] = 1u32;
+        }
+
+        // Forward-push optimal DP over `i = 0 .. chunk_len - 1`.
+        usize i = 0;
+        usize miss_run = 0;
+        while (i < chunk_len)
+        invariant i <= chunk_len
+        invariant miss_run <= DP_CHUNK
+        decreases chunk_len - i {
+            const usize pos = chunk_start + i;
+            assert pos < chunk_end;
+            const u32 cur_c = ws[WS_DP_COST_OFF + i];
+            const usize rem_chunk = chunk_len - i;
+
+            // 1. Always relax literal edge `i -> i + 1`.
+            const u8 b0 = src[pos];
+            const u32 b0_cost = lit_cost[usize(b0)];
+            if (cur_c < INF_COST && b0_cost < 100u32) {
+                const u32 lc = cur_c + b0_cost;
+                if (lc < ws[WS_DP_COST_OFF + i + 1]) {
+                    ws[WS_DP_COST_OFF + i + 1] = lc;
+                    ws[WS_DP_CHOICE_OFF + i + 1] = 1u32;
+                }
+            }
+
+            // Skip match search if unreachable or fewer than 3 bytes remain in chunk.
+            if (cur_c >= INF_COST || rem_chunk < 3) {
+                i += 1;
+                continue;
+            }
+
+            assert src.len - pos >= rem_chunk;
+            usize max_len = rem_chunk;
+            if (max_len > MAX_MATCH) {
+                max_len = MAX_MATCH;
+            }
+            usize best_ml = 0;
+            usize best_dist = 0;
+
+            // 2. 1-probe 3-byte hash table for short/close matches (dist <= 4096)!
+            const usize h3 = usize(hash3(src, pos));
+            const usize ref3_p1 = usize(ws[WS_HT3_OFF + h3]);
+            ws[WS_HT3_OFF + h3] = u32(pos + 1);
+            if (ref3_p1 > 0 && ref3_p1 <= pos) {
+                const usize c3 = ref3_p1 - 1;
+                const usize d3 = pos - c3;
+                if (d3 >= 1 && d3 <= 4096 && c3 + 3 <= src.len
+                    && src[c3] == b0 && src[c3 + 1] == src[pos + 1] && src[c3 + 2] == src[pos + 2]) {
+                    const usize ml3 = extend_match_fast(src, c3, pos, max_len, 3);
+                    best_ml = ml3;
+                    best_dist = d3;
+                    relax_match(
+                        ws[WS_DP_COST_OFF..(WS_DP_COST_OFF + DP_CHUNK + 1)],
+                        ws[WS_DP_CHOICE_OFF..(WS_DP_CHOICE_OFF + DP_CHUNK + 1)],
+                        i, chunk_len, ml3, d3, cur_c, len_cost, dist_cost
+                    );
+                }
+            }
+
+            // 3. 4-way inline cache-line hash bucket for 4-byte matches (ZERO pointer chasing!).
+            if (rem_chunk >= 4 && max_len >= 4 && best_ml < 128) {
+                const u32 w4 = load_le32(src, pos);
+                const usize bkt = WS_HT4_OFF + usize(hash4_word(w4)) * 4;
+                const u32 s0 = ws[bkt];
+                const u32 s1 = ws[bkt + 1];
+                const u32 s2 = ws[bkt + 2];
+                const u32 s3 = ws[bkt + 3];
+
+                // Rotate bucket (MRU at slot 0, single cache line!).
+                ws[bkt] = u32(pos + 1);
+                ws[bkt + 1] = s0;
+                ws[bkt + 2] = s1;
+                ws[bkt + 3] = s2;
+
+                const u32[4] slots = { s0, s1, s2, s3 };
+                for (usize k = 0; k < max_probes; k++)
+                invariant k <= max_probes
+                decreases max_probes - k {
+                    const usize rp1 = usize(slots[k]);
+                    if (rp1 == 0 || rp1 > pos) {
+                        continue;
+                    }
+                    const usize cand = rp1 - 1;
+                    const usize dist = pos - cand;
+                    if (dist > MAX_DIST || cand + 4 > src.len) {
+                        continue;
+                    }
+                    // Fast reject: check byte at `best_ml` before full 4-byte/64-bit compare!
+                    if (best_ml >= 4 && best_ml < max_len && best_ml < src.len - pos && cand + best_ml < src.len) {
+                        if (src[cand + best_ml] != src[pos + best_ml]) {
+                            continue;
+                        }
+                    }
+                    if (load_le32(src, cand) != w4) {
+                        continue;
+                    }
+                    const usize ml = extend_match_fast(src, cand, pos, max_len, 4);
+                    if (ml > best_ml || (ml == best_ml && dist < best_dist)) {
+                        best_ml = ml;
+                        best_dist = dist;
+                        relax_match(
+                            ws[WS_DP_COST_OFF..(WS_DP_COST_OFF + DP_CHUNK + 1)],
+                            ws[WS_DP_CHOICE_OFF..(WS_DP_CHOICE_OFF + DP_CHUNK + 1)],
+                            i, chunk_len, ml, dist, cur_c, len_cost, dist_cost
+                        );
+                        // Also relax `ml - 1` when `ml >= 5` so overlapping next-byte matches can beat greediness!
+                        if (ml >= 5) {
+                            relax_match(
+                                ws[WS_DP_COST_OFF..(WS_DP_COST_OFF + DP_CHUNK + 1)],
+                                ws[WS_DP_CHOICE_OFF..(WS_DP_CHOICE_OFF + DP_CHUNK + 1)],
+                                i, chunk_len, ml - 1, dist, cur_c, len_cost, dist_cost
+                            );
+                        }
+                        if (ml >= 128) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Fast periodic/long-run skip: when a very long match (>=128B) is found, jump straight over it!
+            if (best_ml >= 128 && best_ml <= rem_chunk) {
+                miss_run = 0;
+                const usize end_i = i + best_ml;
+                assert end_i <= chunk_len;
+                assert end_i > i;
+                // Populate 1 tail position before skipping so post-run matches stay warm.
+                if (end_i >= 2 && end_i + 4 <= chunk_len) {
+                    const usize hp = chunk_start + end_i - 2;
+                    if (hp + 4 <= src.len) {
+                        const usize hb = WS_HT4_OFF + usize(hash4_word(load_le32(src, hp))) * 4;
+                        ws[hb + 1] = ws[hb];
+                        ws[hb] = u32(hp + 1);
+                    }
+                }
+                i = end_i;
+                continue;
+            }
+
+            if (best_ml == 0) {
+                if (miss_run < DP_CHUNK) {
+                    miss_run += 1;
+                }
+                // Sparse incompressible skip when >= 64 consecutive positions had no match!
+                if (miss_run >= 64 && rem_chunk >= 3) {
+                    const u32 c1 = ws[WS_DP_COST_OFF + i + 1];
+                    const u32 b1_cost = lit_cost[usize(src[pos + 1])];
+                    if (c1 < INF_COST && b1_cost < 100u32) {
+                        const u32 lc2 = c1 + b1_cost;
+                        if (lc2 < ws[WS_DP_COST_OFF + i + 2]) {
+                            ws[WS_DP_COST_OFF + i + 2] = lc2;
+                            ws[WS_DP_CHOICE_OFF + i + 2] = 1u32;
+                        }
+                    }
+                    const usize next_i2 = i + 2;
+                    assert next_i2 <= chunk_len;
+                    assert next_i2 > i;
+                    i = next_i2;
+                    continue;
+                }
+            } else {
+                miss_run = 0;
+            }
+            i += 1;
+        }
+
+        // Traceback optimal path from `chunk_len` back to `0` into `dp_rev`.
+        usize rev_cnt = 0;
+        usize p = chunk_len;
+        while (p > 0 && rev_cnt < DP_CHUNK)
+        invariant p <= chunk_len
+        invariant rev_cnt <= DP_CHUNK
+        decreases p {
+            const u32 ch = ws[WS_DP_CHOICE_OFF + p];
+            const usize step_len = usize((ch >> 16u32) & 511u32);
+            const usize dist = usize(ch & 65535u32);
+            if (step_len >= 3 && step_len <= MAX_MATCH && step_len <= p && dist >= 1 && dist <= MAX_DIST) {
+                ws[WS_DP_REV_OFF + rev_cnt] = 0x8000_0000u32 | (u32(step_len - 3) << 16u32) | u32(dist - 1);
+                rev_cnt += 1;
+                p -= step_len;
+            } else {
+                const usize lpos = chunk_start + p - 1;
+                const u8 lit = lpos < src.len ? src[lpos] : 0u8;
+                ws[WS_DP_REV_OFF + rev_cnt] = u32(lit);
+                rev_cnt += 1;
+                p -= 1;
+            }
+        }
+
+        // Replay optimal tokens forward into the block token buffer!
+        for (usize r = rev_cnt; r > 0; r--)
+        invariant r <= rev_cnt
+        invariant tok_count <= WS_TOK_CAP
+        decreases r {
+            const u32 tok = ws[WS_DP_REV_OFF + r - 1];
+            if (tok_count < WS_TOK_CAP) {
+                ws[WS_TOK_OFF + tok_count] = tok;
+                if ((tok & 0x8000_0000u32) == 0u32) {
+                    const usize lit = usize(tok & 255u32);
+                    if (lfreqs[lit] < 200_000u32) {
+                        lfreqs[lit] += 1u32;
+                    }
+                } else {
+                    const usize lm3 = usize((tok >> 16u32) & 255u32);
+                    const usize dm1 = usize(tok & 32767u32);
+                    const usize lsym = 257 + usize(kLenCode[lm3]);
+                    const usize dsym = dist_to_code(dm1);
+                    if (lfreqs[lsym] < 200_000u32) {
+                        lfreqs[lsym] += 1u32;
+                    }
+                    if (dfreqs[dsym] < 200_000u32) {
+                        dfreqs[dsym] += 1u32;
+                    }
+                }
+                tok_count += 1;
+            }
+        }
+
+        assert block_start <= chunk_end;
+        chunk_start = chunk_end;
+
+        // Flush block when approaching 32K tokens (keeping >= 4096 headroom for next chunk!).
+        if (tok_count >= WS_TOK_CAP - DP_CHUNK && chunk_start < src.len) {
+            if (!flush_block_v2(
+                src[block_start..chunk_start],
+                ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
+                tok_count,
+                lfreqs,
+                dfreqs,
+                false,
+                lit_cost,
+                len_cost,
+                dist_cost,
+                dst,
+                bw
+            )) {
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            block_start = chunk_start;
+            tok_count = 0;
+            reset_freqs(lfreqs, dfreqs);
+        }
+    }
+
+    if (!flush_block_v2(
+        src[block_start..src.len],
+        ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
+        tok_count,
+        lfreqs,
+        dfreqs,
+        true,
+        lit_cost,
+        len_cost,
+        dist_cost,
+        dst,
+        bw
+    )) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (!bw_windup(dst, bw)) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    out_written = bw.pos;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Level 4..7 (Default L6): Fast Hash-Chain Cost-Aware Lazy Matcher
+// Uses 16K 3-byte hash + 32K 4-byte hash chain (head4 + prev4) in existing `ws`.
+// ============================================================================
+
+const usize LAZY_HEAD4_OFF = 16_384; // 32K u32 (inside WS_HT4_OFF..WS_HT4_OFF+131072)
+const usize LAZY_PREV4_OFF = 49_152; // 32K u32 (pos & 32767 -> previous pos+1)
+
+inline void lazy_insert_pos(const u8[] src, u32[] ws, usize pos)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+modifies ws
+{
+    if (pos >= src.len) {
+        return;
+    }
+    if (src.len - pos >= 3) {
+        const usize h3 = usize(hash3(src, pos));
+        ws[WS_HT3_OFF + h3] = u32(pos + 1);
+    }
+    if (src.len - pos >= 4) {
+        const usize h4 = usize(hash4_word(load_le32(src, pos)));
+        ws[LAZY_PREV4_OFF + (pos & 32767)] = ws[LAZY_HEAD4_OFF + h4];
+        ws[LAZY_HEAD4_OFF + h4] = u32(pos + 1);
+    }
+}
+
+inline usize fast_match_len3(const u8[] src, usize cand, usize pos)
+requires src.len <= MAX_STREAM_SIZE
+requires cand < pos && pos <= src.len && src.len - pos >= 3
+ensures result >= 3 && result <= MAX_MATCH && result <= src.len - pos
+{
+    if (src.len - pos >= MAX_MATCH) {
+        return extend_match_fast(src, cand, pos, MAX_MATCH, 3);
+    }
+    return extend_match_fast(src, cand, pos, src.len - pos, 3);
+}
+
+inline void lazy_search_pos(
+    const u8[] src,
+    u32[] ws,
+    usize pos,
+    usize prev_len,
+    usize max_chain,
+    usize nice_len,
+    out usize out_len,
+    out usize out_dist
+)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+ensures out_len <= MAX_MATCH
+ensures out_dist <= MAX_DIST
+modifies ws, out_len, out_dist
+{
+    out_len = 0;
+    out_dist = 0;
+    if (pos > src.len || src.len - pos < 3) {
+        return;
+    }
+    usize eff_chain = max_chain;
+    if (eff_chain > 64) {
+        eff_chain = 64;
+    }
+    const usize rem = src.len - pos;
+    usize max_len = rem;
+    if (max_len > MAX_MATCH) {
+        max_len = MAX_MATCH;
+    }
+
+    // 1. 3-byte hash probe + update (close matches dist <= 4096).
+    const usize h3 = usize(hash3(src, pos));
+    const usize ref3_p1 = usize(ws[WS_HT3_OFF + h3]);
+    ws[WS_HT3_OFF + h3] = u32(pos + 1);
+
+    if (prev_len >= rem || prev_len >= MAX_MATCH) {
+        if (rem >= 4) {
+            const usize h4_only = usize(hash4_word(load_le32(src, pos)));
+            ws[LAZY_PREV4_OFF + (pos & 32767)] = ws[LAZY_HEAD4_OFF + h4_only];
+            ws[LAZY_HEAD4_OFF + h4_only] = u32(pos + 1);
+        }
+        return;
+    }
+
+    usize best_len = prev_len;
+    if (best_len < 2) {
+        best_len = 2;
+    }
+    usize best_dist = 0;
+
+    if (best_len < 3 && ref3_p1 > 0 && ref3_p1 <= pos) {
+        const usize c3 = ref3_p1 - 1;
+        const usize d3 = pos - c3;
+        if (d3 >= 1 && d3 <= 4096 && c3 + 3 <= src.len
+            && src[c3] == src[pos] && src[c3 + 1] == src[pos + 1] && src[c3 + 2] == src[pos + 2]) {
+            const usize ml3 = fast_match_len3(src, c3, pos);
+            best_len = ml3;
+            best_dist = d3;
+        }
+    }
+
+
+    // 2. 4-byte hash chain walk + update.
+    if (rem >= 4) {
+        const u32 w4 = load_le32(src, pos);
+        const usize h4 = usize(hash4_word(w4));
+        usize cur_p1 = usize(ws[LAZY_HEAD4_OFF + h4]);
+        ws[LAZY_PREV4_OFF + (pos & 32767)] = u32(cur_p1);
+        ws[LAZY_HEAD4_OFF + h4] = u32(pos + 1);
+
+        if (best_len < nice_len) {
+            u8 tail_b = 0u8;
+            if (best_len < src.len - pos) {
+                tail_b = src[pos + best_len];
+            }
+            for (usize step = 0; step < eff_chain; step++)
+            invariant step <= eff_chain
+            invariant best_len <= MAX_MATCH
+            invariant best_dist <= MAX_DIST
+            decreases eff_chain - step {
+                if (cur_p1 == 0 || cur_p1 > pos) {
+                    break;
+                }
+                const usize cand = cur_p1 - 1;
+                const usize dist = pos - cand;
+                if (dist > MAX_DIST) {
+                    break;
+                }
+                const usize next_p1 = usize(ws[LAZY_PREV4_OFF + (cand & 32767)]);
+                if (cand + 4 <= src.len) {
+                    const bool tail_ok = (best_len >= src.len - pos || cand + best_len >= src.len)
+                        ? true
+                        : (src[cand + best_len] == tail_b);
+                    if (tail_ok && load_le32(src, cand) == w4) {
+                        const usize ml = fast_match_len(src, cand, pos);
+                        if (ml > best_len || (ml == best_len && (best_dist == 0 || dist < best_dist))) {
+                            best_len = ml;
+                            best_dist = dist;
+                            if (best_len >= nice_len || best_len >= max_len) {
+                                break;
+                            }
+                            if (best_len < src.len - pos) {
+                                tail_b = src[pos + best_len];
+                            }
+                        }
+                    }
+                }
+                if (next_p1 >= cur_p1) {
+                    break;
+                }
+                cur_p1 = next_p1;
+            }
+        }
+    }
+
+    if (best_dist >= 1 && best_len >= 3 && best_len <= src.len - pos) {
+        out_len = best_len;
+        out_dist = best_dist;
+        return;
+    }
+    out_len = 0;
+    out_dist = 0;
+}
+
+u32 deflate_v2_lazy_core(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] ws,
+    u8 level,
+    out usize out_written
+)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+ensures out_written <= dst.len
+modifies dst, ws, out_written
+{
+    out_written = 0;
+    BitWriter bw = { .pos = 0, .buf = 0u64, .bits = 0u32 };
+
+    if (src.len == 0) {
+        if (!emit_stored_blocks(src, true, dst, bw) || !bw_windup(dst, bw)) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        out_written = bw.pos;
+        return ERR_OK;
+    }
+
+    // Zero ONLY ht3 (16K) + head4 (32K) = 48K u32 (192 KiB)!
+    for (usize i = 0; i < 49_152; i++)
+    invariant i <= 49_152
+    decreases 49_152 - i {
+        ws[i] = 0u32;
+    }
+
+    u32[286] lfreqs;
+    u32[30] dfreqs;
+    reset_freqs(lfreqs, dfreqs);
+    u32[256] lit_cost;
+    u32[29] len_cost;
+    u32[30] dist_cost;
+    for (usize i = 0; i < 256; i++)
+    invariant i <= 256
+    decreases 256 - i {
+        lit_cost[i] = 8u32;
+    }
+    for (usize i = 0; i < 29; i++)
+    invariant i <= 29
+    decreases 29 - i {
+        len_cost[i] = 5u32 + u32(kLenExtra[i]);
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    decreases 30 - i {
+        dist_cost[i] = 5u32 + u32(kDistExtra[i]);
+    }
+
+    const usize max_chain = level >= 7u8 ? 64 : (level >= 6u8 ? 32 : 12);
+    const usize lazy_chain = level >= 7u8 ? 24 : (level >= 6u8 ? 12 : 6);
+    const usize nice_len = level >= 7u8 ? 128 : (level >= 6u8 ? 64 : 32);
+    const usize max_lazy = level >= 7u8 ? 64 : (level >= 6u8 ? 32 : 12);
+    const usize max_insert = level >= 7u8 ? 128 : (level >= 6u8 ? 64 : 16);
+
+    usize pos = 0;
+    usize block_start = 0;
+    usize tok_count = 0;
+    usize miss = 64;
+
+    bool has_pend = false;
+    usize pend_len = 0;
+    usize pend_dist = 0;
+
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant block_start <= pos
+    invariant tok_count <= WS_TOK_CAP
+    invariant miss >= 64 && miss <= 4096
+    invariant pend_len <= MAX_MATCH
+    invariant pend_dist <= MAX_DIST
+    invariant bw.pos <= dst.len && bw.bits <= 64u32
+    decreases src.len - pos {
+        usize cur_len = 0;
+        usize cur_dist = 0;
+
+        if (has_pend && pend_len >= 3 && pend_dist >= 1 && pend_len <= src.len - pos) {
+            cur_len = pend_len;
+            cur_dist = pend_dist;
+            has_pend = false;
+            pend_len = 0;
+            pend_dist = 0;
+        } else {
+            has_pend = false;
+            pend_len = 0;
+            pend_dist = 0;
+            if (src.len - pos >= 3) {
+                lazy_search_pos(src, ws, pos, 2, max_chain, nice_len, cur_len, cur_dist);
+            }
+        }
+
+        if (cur_len >= 3 && cur_dist >= 1 && cur_len <= src.len - pos) {
+            miss = 64;
+            // Lazy-1 evaluation: check if pos + 1 yields a strictly better match!
+            if (cur_len < max_lazy && src.len - pos >= 4) {
+                const usize pos1 = pos + 1;
+                assert pos1 <= src.len;
+                assert src.len - pos1 >= 3;
+                usize next_len = 0;
+                usize next_dist = 0;
+                const usize lchain = cur_len >= 8 ? (lazy_chain / 2) : lazy_chain;
+                lazy_search_pos(src, ws, pos1, cur_len, lchain, nice_len, next_len, next_dist);
+                const bool take_lazy = next_len >= 3 && next_dist >= 1 && (
+                    next_len > cur_len
+                    || (next_len == cur_len && next_dist < (cur_dist >> 3))
+                );
+                if (take_lazy) {
+                    // Emit literal at `pos` and defer `(next_len, next_dist)` to `pos + 1`!
+                    if (tok_count < WS_TOK_CAP) {
+                        const u8 lb = src[pos];
+                        ws[WS_TOK_OFF + tok_count] = u32(lb);
+                        if (lfreqs[usize(lb)] < 200_000u32) {
+                            lfreqs[usize(lb)] += 1u32;
+                        }
+                        tok_count += 1;
+                    }
+                    has_pend = true;
+                    pend_len = next_len;
+                    pend_dist = next_dist;
+                    const usize next_pos = pos + 1;
+                    assert next_pos <= src.len;
+                    assert block_start <= next_pos;
+                    pos = next_pos;
+                    if (tok_count >= WS_TOK_CAP - 32 && pos < src.len) {
+                        if (!flush_block_v2(
+                            src[block_start..pos],
+                            ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
+                            tok_count, lfreqs, dfreqs, false, lit_cost, len_cost, dist_cost, dst, bw
+                        )) {
+                            return ERR_OUTPUT_TOO_SMALL;
+                        }
+                        block_start = pos;
+                        tok_count = 0;
+                        reset_freqs(lfreqs, dfreqs);
+                    }
+                    continue;
+                }
+                // Match at `pos` won; pos+1 was already inserted by `lazy_search_pos`!
+                if (tok_count < WS_TOK_CAP) {
+                    ws[WS_TOK_OFF + tok_count] = 0x8000_0000u32 | (u32(cur_len - 3) << 16u32) | u32(cur_dist - 1);
+                    const usize lsym = 257 + usize(kLenCode[cur_len - 3]);
+                    if (lfreqs[lsym] < 200_000u32) {
+                        lfreqs[lsym] += 1u32;
+                    }
+                    const usize dsym = dist_to_code(cur_dist - 1);
+                    if (dfreqs[dsym] < 200_000u32) {
+                        dfreqs[dsym] += 1u32;
+                    }
+                    tok_count += 1;
+                }
+                if (cur_len <= max_insert) {
+                    for (usize s = 2; s < cur_len; s++)
+                    invariant s >= 2 && s <= cur_len
+                    decreases cur_len - s {
+                        lazy_insert_pos(src, ws, pos + s);
+                    }
+                } else if (cur_len >= 4) {
+                    lazy_insert_pos(src, ws, pos + cur_len - 2);
+                    lazy_insert_pos(src, ws, pos + cur_len - 1);
+                }
+                const usize next_pos = pos + cur_len;
+                assert next_pos <= src.len;
+                assert next_pos > pos;
+                assert block_start <= next_pos;
+                pos = next_pos;
+            } else {
+                // Match >= max_lazy (or near end): emit directly and skip hashing middle of long runs!
+                if (tok_count < WS_TOK_CAP) {
+                    ws[WS_TOK_OFF + tok_count] = 0x8000_0000u32 | (u32(cur_len - 3) << 16u32) | u32(cur_dist - 1);
+                    const usize lsym = 257 + usize(kLenCode[cur_len - 3]);
+                    if (lfreqs[lsym] < 200_000u32) {
+                        lfreqs[lsym] += 1u32;
+                    }
+                    const usize dsym = dist_to_code(cur_dist - 1);
+                    if (dfreqs[dsym] < 200_000u32) {
+                        dfreqs[dsym] += 1u32;
+                    }
+                    tok_count += 1;
+                }
+                if (cur_len <= max_insert) {
+                    for (usize s = 1; s < cur_len; s++)
+                    invariant s >= 1 && s <= cur_len
+                    decreases cur_len - s {
+                        lazy_insert_pos(src, ws, pos + s);
+                    }
+                } else if (cur_len >= 4) {
+                    lazy_insert_pos(src, ws, pos + cur_len - 2);
+                    lazy_insert_pos(src, ws, pos + cur_len - 1);
+                }
+                const usize next_pos = pos + cur_len;
+                assert next_pos <= src.len;
+                assert next_pos > pos;
+                assert block_start <= next_pos;
+                pos = next_pos;
+            }
+        } else {
+            // Literal miss (with mild skip=2 after 128 consecutive misses on incompressible data).
+            usize take = 1;
+            if (miss >= 192) {
+                take = 2;
+            }
+            const usize tok_room = WS_TOK_CAP - tok_count;
+            if (tok_room >= 1 && take > tok_room) {
+                take = tok_room;
+            }
+            if (take > src.len - pos) {
+                take = src.len - pos;
+            }
+            const usize next_pos = pos + take;
+            assert next_pos <= src.len;
+            assert next_pos > pos;
+            assert block_start <= next_pos;
+            if (miss < 4096) {
+                miss += 1;
+            }
+            for (usize k = 0; k < take; k++)
+            invariant k <= take
+            invariant tok_count <= WS_TOK_CAP
+            decreases take - k {
+                if (tok_count < WS_TOK_CAP) {
+                    const u8 lb = src[pos + k];
+                    ws[WS_TOK_OFF + tok_count] = u32(lb);
+                    if (lfreqs[usize(lb)] < 200_000u32) {
+                        lfreqs[usize(lb)] += 1u32;
+                    }
+                    tok_count += 1;
+                }
+            }
+            pos = next_pos;
+        }
+
+        if (tok_count >= WS_TOK_CAP - 32 && pos < src.len) {
+            if (!flush_block_v2(
+                src[block_start..pos],
+                ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
+                tok_count, lfreqs, dfreqs, false, lit_cost, len_cost, dist_cost, dst, bw
+            )) {
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            block_start = pos;
+            tok_count = 0;
+            reset_freqs(lfreqs, dfreqs);
+        }
+    }
+
+    if (!flush_block_v2(
+        src[block_start..src.len],
+        ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
+        tok_count, lfreqs, dfreqs, true, lit_cost, len_cost, dist_cost, dst, bw
+    )) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (!bw_windup(dst, bw)) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    out_written = bw.pos;
+    return ERR_OK;
+}
+
+/// Raw RFC 1951 Deflate v2 compressor (`0`: stored, `1..3`: fast, `4..7`: lazy hash-chain, `8..9`: 4 KiB optimal DP).
+pub u32 deflate_compress_v2_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    u8 level,
+    noalias u32[] ws,
+    out usize out_written
+)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+ensures out_written <= dst.len
+modifies dst, ws, out_written
+{
+    out_written = 0;
+    if (level == 0u8) {
+        BitWriter bw = { .pos = 0, .buf = 0u64, .bits = 0u32 };
+        if (!emit_stored_blocks(src, true, dst, bw) || !bw_windup(dst, bw)) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        out_written = bw.pos;
+        return ERR_OK;
+    }
+    if (level <= 3u8) {
+        return deflate_v2_fast_core(src, dst, ws, out_written);
+    }
+    if (level <= 7u8) {
+        return deflate_v2_lazy_core(src, dst, ws, level, out_written);
+    }
+    return deflate_v2_dp_core(src, dst, ws, level, out_written);
+}
+
+/// Complete RFC 1950 Zlib v2 compressor with reusable workspace and SIMD Adler-32 trailer.
+pub u32 zlib_compress_v2_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    u8 level,
+    noalias u32[] ws,
+    out usize out_written
+)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+ensures out_written <= dst.len
+modifies dst, ws, out_written
+{
+    out_written = 0;
+    if (dst.len < 6) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    dst[0] = 0x78u8;
+    if (level < 2u8) {
+        dst[1] = 0x01u8;
+    } else if (level < 6u8) {
+        dst[1] = 0x5eu8;
+    } else if (level == 6u8) {
+        dst[1] = 0x9cu8;
+    } else {
+        dst[1] = 0xdau8;
+    }
+    const usize body_end = dst.len - 4;
+    usize body_len = 0;
+    const u32 rc = deflate_compress_v2_ws(src, dst[2..body_end], level, ws, body_len);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const usize adler_pos = 2 + body_len;
+    const u32 adler = checksum.adler32(src);
+    store_le32(dst, adler_pos, bswap32(adler));
+    out_written = adler_pos + 4;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Drop-in C ABI Exports
+// ============================================================================
+
+export c usize rhn_zlib_v2_deflate_workspace_u32_len(u32 flags) {
+    return flags == 0u32 ? 196_608usize : 196_608usize;
+}
+
+export c usize rhn_zlib_v2_compress_bound(usize src_len) {
+    if (src_len > MAX_STREAM_SIZE) {
+        return 0;
+    }
+    return compress_bound(src_len);
+}
+
+export c i64 rhn_deflate_v2_compress_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    u8 level,
+    noalias u32[] ws
+)
+modifies dst, ws
+{
+    if (src.len > MAX_STREAM_SIZE) {
+        return -i64(ERR_INPUT_TOO_LARGE);
+    }
+    if (ws.len < WORKSPACE_U32_LEN) {
+        return -i64(ERR_WORKSPACE_TOO_SMALL);
+    }
+    usize written = 0;
+    const u32 rc = deflate_compress_v2_ws(src, dst, level, ws, written);
+    if (rc != ERR_OK) {
+        return -i64(rc);
+    }
+    if (written > usize(i64.max)) {
+        return -i64(ERR_OUTPUT_TOO_SMALL);
+    }
+    return i64(written);
+}
+
+export c i64 rhn_zlib_v2_compress_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    u8 level,
+    noalias u32[] ws
+)
+modifies dst, ws
+{
+    if (src.len > MAX_STREAM_SIZE) {
+        return -i64(ERR_INPUT_TOO_LARGE);
+    }
+    if (ws.len < WORKSPACE_U32_LEN) {
+        return -i64(ERR_WORKSPACE_TOO_SMALL);
+    }
+    usize written = 0;
+    const u32 rc = zlib_compress_v2_ws(src, dst, level, ws, written);
+    if (rc != ERR_OK) {
+        return -i64(rc);
+    }
+    if (written > usize(i64.max)) {
+        return -i64(ERR_OUTPUT_TOO_SMALL);
+    }
+    return i64(written);
+}

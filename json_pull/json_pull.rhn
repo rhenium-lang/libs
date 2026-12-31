@@ -1,0 +1,1218 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room verified SIMD streaming RFC 8259 JSON pull parser (`json.pull`)
+//! with integrated `decimal.f64` IEEE-754 floating-point decoding.
+//!
+//! Features:
+//!   - Caller-owned 32-byte `JsonCursor` (under x86-64 C ABI; bit-packed 64-level
+//!     container stack, sticky error state, zero heap allocation).
+//!   - 16-byte SIMD whitespace skipper (`skip_ws_simd`) and 16-byte SIMD zero-copy
+//!     ASCII string scanner (`scan_string_simd`) with strict RFC 3629 UTF-8 & RFC 8259
+//!     escape + strict paired UTF-16 surrogate validation (unmatched escaped surrogates
+//!     are rejected per RFC 8259 §8.2; nesting depth capped at 64 levels).
+//!   - Direct `decimal.f64` IEEE-754 `float64` decoding on numbers (valid RFC 8259
+//!     numbers overflowing binary64 such as `1e400` decode to `±inf` per RFC 8259 §6).
+//!   - Both step-by-step C ABI (`rhn_json_pull_next`) and whole-document/NDJSON/GeoJSON
+//!     streaming pull consumers (`rhn_json_pull_scan_doc`, `rhn_json_pull_canada_bbox`,
+//!     `rhn_json_pull_scan_ndjson`).
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (0 prover-trusted domain steps) and `--verify-translation`.
+module json.pull;
+
+import decimal.f64 as dec;
+
+pub const u32 ERR_OK = 0;
+pub const u32 ERR_EOF = 1;
+pub const u32 ERR_UNEXPECTED_EOF = 2;
+pub const u32 ERR_UNEXPECTED_TOKEN = 3;
+pub const u32 ERR_TRAILING_DATA = 4;
+pub const u32 ERR_DEPTH_LIMIT = 5;
+pub const u32 ERR_INVALID_ESCAPE = 6;
+pub const u32 ERR_INVALID_SURROGATE = 7;
+pub const u32 ERR_UNESCAPED_CONTROL = 8;
+pub const u32 ERR_INVALID_UTF8 = 9;
+pub const u32 ERR_INVALID_NUMBER = 10;
+
+pub const u32 EV_EOF = 0;
+pub const u32 EV_NULL = 1;
+pub const u32 EV_BOOL = 2;
+pub const u32 EV_NUMBER = 3;
+pub const u32 EV_STRING = 4;
+pub const u32 EV_KEY = 5;
+pub const u32 EV_ARRAY_BEGIN = 6;
+pub const u32 EV_ARRAY_END = 7;
+pub const u32 EV_OBJECT_BEGIN = 8;
+pub const u32 EV_OBJECT_END = 9;
+
+pub const u32 FLAG_HAS_ESCAPE = 1;
+pub const u32 FLAG_BOOL_TRUE = 2;
+
+pub const u32 MAX_DEPTH = 64;
+
+const u8 ST_VALUE = 0;
+const u8 ST_ARRAY_FIRST = 1;
+const u8 ST_ARRAY_AFTER = 2;
+const u8 ST_OBJ_FIRST = 3;
+const u8 ST_OBJ_KEY = 4;
+const u8 ST_OBJ_COLON = 5;
+const u8 ST_OBJ_AFTER = 6;
+const u8 ST_DONE = 7;
+
+pub struct JsonCursor {
+    usize pos;
+    u64 container_bits;
+    u32 depth;
+    u32 err;
+    u8 state;
+    u8 pad0;
+    u16 pad1;
+}
+
+pub struct JsonEvent {
+    u32 kind;
+    u32 flags;
+    usize span_start;
+    usize span_len;
+    float64 f64_val;
+}
+
+pub struct JsonScanStats {
+    u64 objects;
+    u64 arrays;
+    u64 keys;
+    u64 strings;
+    u64 numbers;
+    u64 bools;
+    u64 nulls;
+    u64 string_bytes;
+    u64 f64_bits_xor;
+    float64 f64_sum;
+    usize error_offset;
+}
+
+pub struct JsonBboxResult {
+    float64 min_lon;
+    float64 max_lon;
+    float64 min_lat;
+    float64 max_lat;
+    float64 coord_sum;
+    u64 coord_count;
+    u64 f64_bits_xor;
+    usize error_offset;
+}
+
+inline u64 f64_to_bits(float64 x) {
+    const f64x2 v = f64x2{ x, 0.0 };
+    return vbitcast(u64x2, v)[0];
+}
+
+inline bool is_ws(u8 c) {
+    return c == 0x20u8 || c == 0x0au8 || c == 0x0du8 || c == 0x09u8;
+}
+
+// 16-byte SIMD whitespace skipper with instant 1-byte non-whitespace fast exit.
+inline usize skip_ws_simd(const u8[] src, usize pos)
+requires pos <= src.len
+ensures result >= pos && result <= src.len
+{
+    if (pos >= src.len || src[pos] > 0x20u8) {
+        return pos;
+    }
+    usize p = pos;
+    if (is_ws(src[p])) {
+        p += 1;
+        if (p >= src.len || src[p] > 0x20u8) {
+            return p;
+        }
+    } else {
+        return p;
+    }
+    while (src.len - p >= 16)
+    invariant p >= pos && p <= src.len
+    decreases src.len - p {
+        const u8x16 v = vload(u8x16, src, p);
+        const mask16 ws = (v == u8x16(0x20u8)) | (v == u8x16(0x0au8))
+            | (v == u8x16(0x0du8)) | (v == u8x16(0x09u8));
+        const u32 ws_bits = u32(vmovemask(ws));
+        if (ws_bits != 0xffffu32) {
+            const u32 non_ws = (~ws_bits) & 0xffffu32;
+            const u32 run = ctz32(non_ws | 0x10000u32);
+            if (run <= 16u32) {
+                return p + usize(run);
+            }
+            return p;
+        }
+        p += 16;
+    }
+    while (p < src.len && is_ws(src[p]))
+    invariant p >= pos && p <= src.len
+    decreases src.len - p {
+        p += 1;
+    }
+    return p;
+}
+
+inline bool is_hex(u8 c) {
+    return (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F');
+}
+
+inline u32 hex_val(u8 c)
+ensures result <= 15
+{
+    if (c >= b'0' && c <= b'9') {
+        return u32(c - b'0');
+    }
+    if (c >= b'a' && c <= b'f') {
+        return u32(c - b'a') + 10u32;
+    }
+    if (c >= b'A' && c <= b'F') {
+        return u32(c - b'A') + 10u32;
+    }
+    return 0u32;
+}
+
+inline bool parse_hex4(const u8[] src, usize pos, out u32 out_val)
+requires pos <= src.len
+ensures out_val <= 0xffffu32
+modifies out_val
+{
+    out_val = 0;
+    if (src.len - pos < 4) {
+        return false;
+    }
+    const u8 c0 = src[pos];
+    const u8 c1 = src[pos + 1];
+    const u8 c2 = src[pos + 2];
+    const u8 c3 = src[pos + 3];
+    if (!is_hex(c0) || !is_hex(c1) || !is_hex(c2) || !is_hex(c3)) {
+        return false;
+    }
+    out_val = hex_val(c0) * 4096u32 + hex_val(c1) * 256u32 + hex_val(c2) * 16u32 + hex_val(c3);
+    return true;
+}
+
+// Strict RFC 3629 UTF-8 multibyte validator at `src[pos]` where `src[pos] >= 0x80`.
+inline bool validate_utf8_mb(const u8[] src, usize pos, out usize next_pos)
+requires pos < src.len
+ensures next_pos >= pos && next_pos <= src.len
+modifies next_pos
+{
+    next_pos = pos;
+    const u8 b0 = src[pos];
+    const usize rem = src.len - pos;
+    if (b0 >= 0xc2u8 && b0 <= 0xdfu8) {
+        if (rem < 2) {
+            return false;
+        }
+        const u8 b1 = src[pos + 1];
+        if (b1 < 0x80u8 || b1 > 0xbfu8) {
+            return false;
+        }
+        next_pos = pos + 2;
+        return true;
+    }
+    if (b0 >= 0xe0u8 && b0 <= 0xefu8) {
+        if (rem < 3) {
+            return false;
+        }
+        const u8 b1 = src[pos + 1];
+        const u8 b2 = src[pos + 2];
+        if (b2 < 0x80u8 || b2 > 0xbfu8) {
+            return false;
+        }
+        if (b0 == 0xe0u8) {
+            if (b1 < 0xa0u8 || b1 > 0xbfu8) {
+                return false;
+            }
+        } else if (b0 == 0xedu8) {
+            if (b1 < 0x80u8 || b1 > 0x9fu8) {
+                return false;
+            }
+        } else {
+            if (b1 < 0x80u8 || b1 > 0xbfu8) {
+                return false;
+            }
+        }
+        next_pos = pos + 3;
+        return true;
+    }
+    if (b0 >= 0xf0u8 && b0 <= 0xf4u8) {
+        if (rem < 4) {
+            return false;
+        }
+        const u8 b1 = src[pos + 1];
+        const u8 b2 = src[pos + 2];
+        const u8 b3 = src[pos + 3];
+        if (b2 < 0x80u8 || b2 > 0xbfu8 || b3 < 0x80u8 || b3 > 0xbfu8) {
+            return false;
+        }
+        if (b0 == 0xf0u8) {
+            if (b1 < 0x90u8 || b1 > 0xbfu8) {
+                return false;
+            }
+        } else if (b0 == 0xf4u8) {
+            if (b1 < 0x80u8 || b1 > 0x8fu8) {
+                return false;
+            }
+        } else {
+            if (b1 < 0x80u8 || b1 > 0xbfu8) {
+                return false;
+            }
+        }
+        next_pos = pos + 4;
+        return true;
+    }
+    return false;
+}
+
+// Cold path for strings containing escapes or non-ASCII UTF-8 bytes.
+u32 scan_string_slow(
+    const u8[] src,
+    usize p_start,
+    out usize out_end,
+    out bool out_has_escape,
+    out usize out_err_off
+)
+requires p_start <= src.len
+ensures out_end >= p_start && out_end <= src.len
+modifies out_end, out_has_escape, out_err_off
+{
+    out_end = p_start;
+    out_has_escape = false;
+    out_err_off = p_start;
+    usize p = p_start;
+
+    while (p < src.len)
+    invariant p >= p_start && p <= src.len
+    decreases src.len - p {
+        // Re-accelerate over ASCII runs between escapes/multibyte chars (flat single loop)!
+        if (src.len - p >= 16) {
+            const u8x16 v = vload(u8x16, src, p);
+            const mask16 special = (v == u8x16(b'"')) | (v == u8x16(b'\\'))
+                | (v < u8x16(0x20u8)) | (v >= u8x16(0x80u8));
+            const u32 m = u32(vmovemask(special));
+            if (m == 0u32) {
+                p += 16;
+                continue;
+            }
+            const u32 off = ctz32(m);
+            if (off > 0u32 && off < 16u32) {
+                const usize next_p = p + usize(off);
+                assert next_p > p;
+                assert next_p <= src.len;
+                p = next_p;
+                continue;
+            }
+        }
+        const u8 c = src[p];
+        if (c == b'"') {
+            out_end = p + 1;
+            out_err_off = 0;
+            return ERR_OK;
+        }
+        if (c == b'\\') {
+            out_has_escape = true;
+            if (src.len - p < 2) {
+                out_err_off = src.len;
+                return ERR_UNEXPECTED_EOF;
+            }
+            const u8 esc = src[p + 1];
+            if (esc == b'"' || esc == b'\\' || esc == b'/'
+                || esc == b'b' || esc == b'f' || esc == b'n' || esc == b'r' || esc == b't') {
+                p += 2;
+                continue;
+            }
+            if (esc == b'u') {
+                if (src.len - p < 6) {
+                    out_err_off = p;
+                    return ERR_UNEXPECTED_EOF;
+                }
+                u32 u1 = 0;
+                if (!parse_hex4(src, p + 2, u1)) {
+                    out_err_off = p;
+                    return ERR_INVALID_ESCAPE;
+                }
+                if (u1 >= 0xdc00u32 && u1 <= 0xdfffu32) {
+                    out_err_off = p;
+                    return ERR_INVALID_SURROGATE;
+                }
+                if (u1 >= 0xd800u32 && u1 <= 0xdbffu32) {
+                    const usize p2 = p + 6;
+                    if (src.len - p2 < 6 || src[p2] != b'\\' || src[p2 + 1] != b'u') {
+                        out_err_off = p;
+                        return ERR_INVALID_SURROGATE;
+                    }
+                    u32 u2 = 0;
+                    if (!parse_hex4(src, p2 + 2, u2)) {
+                        out_err_off = p2;
+                        return ERR_INVALID_ESCAPE;
+                    }
+                    if (u2 < 0xdc00u32 || u2 > 0xdfffu32) {
+                        out_err_off = p;
+                        return ERR_INVALID_SURROGATE;
+                    }
+                    p += 12;
+                    continue;
+                }
+                p += 6;
+                continue;
+            }
+            out_err_off = p;
+            return ERR_INVALID_ESCAPE;
+        }
+        if (c < 0x20u8) {
+            out_err_off = p;
+            return ERR_UNESCAPED_CONTROL;
+        }
+        if (c < 0x80u8) {
+            p += 1;
+            continue;
+        }
+        usize next_p = p;
+        if (!validate_utf8_mb(src, p, next_p) || next_p <= p) {
+            out_err_off = p;
+            return ERR_INVALID_UTF8;
+        }
+        p = next_p;
+    }
+
+    out_err_off = src.len;
+    return ERR_UNEXPECTED_EOF;
+}
+
+// 16-byte SIMD zero-copy string scanner (starts at opening `"`).
+inline u32 scan_string_simd(
+    const u8[] src,
+    usize quote_pos,
+    out usize out_end,
+    out bool out_has_escape,
+    out usize out_err_off
+)
+requires quote_pos < src.len
+ensures out_end > quote_pos && out_end <= src.len
+modifies out_end, out_has_escape, out_err_off
+{
+    out_end = quote_pos + 1;
+    out_has_escape = false;
+    out_err_off = quote_pos;
+
+    usize p = quote_pos + 1;
+    while (src.len - p >= 16)
+    invariant p >= quote_pos + 1 && p <= src.len
+    decreases src.len - p {
+        const u8x16 v = vload(u8x16, src, p);
+        const mask16 special = (v == u8x16(b'"')) | (v == u8x16(b'\\'))
+            | (v < u8x16(0x20u8)) | (v >= u8x16(0x80u8));
+        const u32 m = u32(vmovemask(special));
+        if (m == 0u32) {
+            p += 16;
+            continue;
+        }
+        const u32 off = ctz32(m);
+        if (off < 16u32) {
+            const usize hit = p + usize(off);
+            if (src[hit] == b'"') {
+                out_end = hit + 1;
+                out_has_escape = false;
+                out_err_off = 0;
+                return ERR_OK;
+            }
+            usize slow_end = hit;
+            const u32 rc = scan_string_slow(src, hit, slow_end, out_has_escape, out_err_off);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+            if (slow_end <= quote_pos) {
+                return ERR_UNEXPECTED_EOF;
+            }
+            out_end = slow_end;
+            return ERR_OK;
+        }
+        break;
+    }
+
+    // Short tail (<16 bytes left)
+    while (p < src.len)
+    invariant p >= quote_pos + 1 && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == b'"') {
+            out_end = p + 1;
+            out_has_escape = false;
+            out_err_off = 0;
+            return ERR_OK;
+        }
+        if (c == b'\\' || c < 0x20u8 || c >= 0x80u8) {
+            usize slow_end = p;
+            const u32 rc = scan_string_slow(src, p, slow_end, out_has_escape, out_err_off);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+            if (slow_end <= quote_pos) {
+                return ERR_UNEXPECTED_EOF;
+            }
+            out_end = slow_end;
+            return ERR_OK;
+        }
+        p += 1;
+    }
+    out_err_off = src.len;
+    return ERR_UNEXPECTED_EOF;
+}
+
+inline u8 after_value_state(u64 container_bits, u32 depth) {
+    if (depth == 0u32) {
+        return ST_DONE;
+    }
+    const u32 shift = (depth - 1u32) & 63u32;
+    const bool is_obj = ((container_bits >> u64(shift)) & 1u64) != 0u64;
+    return is_obj ? ST_OBJ_AFTER : ST_ARRAY_AFTER;
+}
+
+/// Initializes a caller-owned `JsonCursor` at byte offset 0.
+pub void cursor_init(out JsonCursor cur)
+ensures cur.pos == 0 && cur.depth == 0
+modifies cur
+{
+    cur = {
+        .pos = 0,
+        .container_bits = 0u64,
+        .depth = 0u32,
+        .err = ERR_OK,
+        .state = ST_VALUE,
+        .pad0 = 0u8,
+        .pad1 = 0u16,
+    };
+}
+
+/// Advances the streaming pull cursor by one JSON event (`EV_*`), decoding numbers
+/// directly via `decimal.f64.parse_f64_json`. Returns `ERR_OK` for each event,
+/// `ERR_EOF` (`ev.kind == EV_EOF`) after a complete valid document, or an `ERR_*` code.
+pub u32 pull_next(const u8[] src, out JsonCursor cur, out JsonEvent ev)
+requires cur.pos <= src.len
+requires cur.depth <= MAX_DEPTH
+ensures cur.pos <= src.len
+ensures cur.depth <= MAX_DEPTH
+modifies cur, ev
+{
+    ev = { .kind = EV_EOF, .flags = 0u32, .span_start = cur.pos, .span_len = 0, .f64_val = 0.0 };
+
+    // Sticky error state: once an error is recorded, subsequent calls report it immediately.
+    if (cur.err != ERR_OK) {
+        return cur.err;
+    }
+
+    usize p = skip_ws_simd(src, cur.pos);
+    cur.pos = p;
+
+    if (cur.state == ST_DONE) {
+        if (p < src.len) {
+            cur.err = ERR_TRAILING_DATA;
+            return ERR_TRAILING_DATA;
+        }
+        return ERR_EOF;
+    }
+
+    if (p >= src.len) {
+        cur.err = ERR_UNEXPECTED_EOF;
+        return ERR_UNEXPECTED_EOF;
+    }
+
+    // Handle separator states directly so callers receive clean semantic events!
+    if (cur.state == ST_ARRAY_AFTER) {
+        const u8 ch = src[p];
+        if (ch == b']') {
+            if (cur.depth == 0u32) {
+                cur.err = ERR_UNEXPECTED_TOKEN;
+                return ERR_UNEXPECTED_TOKEN;
+            }
+            cur.depth -= 1u32;
+            cur.pos = p + 1;
+            cur.state = after_value_state(cur.container_bits, cur.depth);
+            ev.kind = EV_ARRAY_END;
+            ev.span_start = p;
+            ev.span_len = 1;
+            return ERR_OK;
+        }
+        if (ch != b',') {
+            cur.err = ERR_UNEXPECTED_TOKEN;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+        p = skip_ws_simd(src, p + 1);
+        cur.pos = p;
+        cur.state = ST_VALUE;
+        if (p >= src.len) {
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+    } else if (cur.state == ST_OBJ_AFTER) {
+        const u8 ch = src[p];
+        if (ch == b'}') {
+            if (cur.depth == 0u32) {
+                cur.err = ERR_UNEXPECTED_TOKEN;
+                return ERR_UNEXPECTED_TOKEN;
+            }
+            cur.depth -= 1u32;
+            cur.pos = p + 1;
+            cur.state = after_value_state(cur.container_bits, cur.depth);
+            ev.kind = EV_OBJECT_END;
+            ev.span_start = p;
+            ev.span_len = 1;
+            return ERR_OK;
+        }
+        if (ch != b',') {
+            cur.err = ERR_UNEXPECTED_TOKEN;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+        p = skip_ws_simd(src, p + 1);
+        cur.pos = p;
+        cur.state = ST_OBJ_KEY;
+        if (p >= src.len) {
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+    } else if (cur.state == ST_OBJ_COLON) {
+        if (src[p] != b':') {
+            cur.err = ERR_UNEXPECTED_TOKEN;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+        p = skip_ws_simd(src, p + 1);
+        cur.pos = p;
+        cur.state = ST_VALUE;
+        if (p >= src.len) {
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+    }
+
+    const u8 ch = src[p];
+
+    if (cur.state == ST_OBJ_FIRST || cur.state == ST_OBJ_KEY) {
+        if (cur.state == ST_OBJ_FIRST && ch == b'}') {
+            if (cur.depth == 0u32) {
+                cur.err = ERR_UNEXPECTED_TOKEN;
+                return ERR_UNEXPECTED_TOKEN;
+            }
+            cur.depth -= 1u32;
+            cur.pos = p + 1;
+            cur.state = after_value_state(cur.container_bits, cur.depth);
+            ev.kind = EV_OBJECT_END;
+            ev.span_start = p;
+            ev.span_len = 1;
+            return ERR_OK;
+        }
+        if (ch != b'"') {
+            cur.err = ERR_UNEXPECTED_TOKEN;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+        usize str_end = p + 1;
+        bool has_esc = false;
+        usize err_off = p;
+        const u32 rc = scan_string_simd(src, p, str_end, has_esc, err_off);
+        if (rc != ERR_OK) {
+            cur.pos = err_off <= src.len ? err_off : src.len;
+            cur.err = rc;
+            return rc;
+        }
+        // Consume ':' immediately when adjacent/present so next pull_next yields the value directly!
+        const usize after_k = skip_ws_simd(src, str_end);
+        if (after_k < src.len && src[after_k] == b':') {
+            cur.pos = after_k + 1;
+            cur.state = ST_VALUE;
+        } else {
+            cur.pos = str_end;
+            cur.state = ST_OBJ_COLON;
+        }
+        ev.kind = EV_KEY;
+        ev.flags = has_esc ? FLAG_HAS_ESCAPE : 0u32;
+        ev.span_start = p + 1;
+        ev.span_len = (str_end - p) >= 2 ? (str_end - p - 2) : 0;
+        return ERR_OK;
+    }
+
+    if (cur.state == ST_ARRAY_FIRST && ch == b']') {
+        if (cur.depth == 0u32) {
+            cur.err = ERR_UNEXPECTED_TOKEN;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+        cur.depth -= 1u32;
+        cur.pos = p + 1;
+        cur.state = after_value_state(cur.container_bits, cur.depth);
+        ev.kind = EV_ARRAY_END;
+        ev.span_start = p;
+        ev.span_len = 1;
+        return ERR_OK;
+    }
+
+    // Parse a JSON value at `src[p]`!
+    if (ch == b'"') {
+        usize str_end = p + 1;
+        bool has_esc = false;
+        usize err_off = p;
+        const u32 rc = scan_string_simd(src, p, str_end, has_esc, err_off);
+        if (rc != ERR_OK) {
+            cur.pos = err_off <= src.len ? err_off : src.len;
+            cur.err = rc;
+            return rc;
+        }
+        cur.pos = str_end;
+        cur.state = after_value_state(cur.container_bits, cur.depth);
+        ev.kind = EV_STRING;
+        ev.flags = has_esc ? FLAG_HAS_ESCAPE : 0u32;
+        ev.span_start = p + 1;
+        ev.span_len = (str_end - p) >= 2 ? (str_end - p - 2) : 0;
+        return ERR_OK;
+    }
+
+    if (ch == b'-' || (ch >= b'0' && ch <= b'9')) {
+        float64 fval = 0.0;
+        usize num_end = p;
+        const u32 rc = dec.parse_f64_json(src, p, fval, num_end);
+        if (rc != dec.ERR_OK || num_end <= p) {
+            cur.pos = p;
+            cur.err = ERR_INVALID_NUMBER;
+            return ERR_INVALID_NUMBER;
+        }
+        cur.pos = num_end;
+        cur.state = after_value_state(cur.container_bits, cur.depth);
+        ev.kind = EV_NUMBER;
+        ev.span_start = p;
+        ev.span_len = num_end - p;
+        ev.f64_val = fval;
+        return ERR_OK;
+    }
+
+    if (ch == b'{') {
+        if (cur.depth >= MAX_DEPTH) {
+            cur.err = ERR_DEPTH_LIMIT;
+            return ERR_DEPTH_LIMIT;
+        }
+        const u32 sh = cur.depth;
+        cur.container_bits = cur.container_bits | (u64(1) << u64(sh));
+        cur.depth += 1u32;
+        cur.pos = p + 1;
+        cur.state = ST_OBJ_FIRST;
+        ev.kind = EV_OBJECT_BEGIN;
+        ev.span_start = p;
+        ev.span_len = 1;
+        return ERR_OK;
+    }
+
+    if (ch == b'[') {
+        if (cur.depth >= MAX_DEPTH) {
+            cur.err = ERR_DEPTH_LIMIT;
+            return ERR_DEPTH_LIMIT;
+        }
+        const u32 sh = cur.depth;
+        const u64 bit = u64(1) << u64(sh);
+        u64 inv_bit = 0;
+        wrapping {
+            inv_bit = ~bit;
+        }
+        cur.container_bits = cur.container_bits & inv_bit;
+        cur.depth += 1u32;
+        cur.pos = p + 1;
+        cur.state = ST_ARRAY_FIRST;
+        ev.kind = EV_ARRAY_BEGIN;
+        ev.span_start = p;
+        ev.span_len = 1;
+        return ERR_OK;
+    }
+
+    if (ch == b't') {
+        if (src.len - p < 4 || load_le32(src, p) != 0x6575_7274u32) {
+            cur.err = ERR_UNEXPECTED_TOKEN;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+        cur.pos = p + 4;
+        cur.state = after_value_state(cur.container_bits, cur.depth);
+        ev.kind = EV_BOOL;
+        ev.flags = FLAG_BOOL_TRUE;
+        ev.span_start = p;
+        ev.span_len = 4;
+        return ERR_OK;
+    }
+
+    if (ch == b'f') {
+        if (src.len - p < 5 || load_le32(src, p) != 0x736c_6166u32 || src[p + 4] != b'e') {
+            cur.err = ERR_UNEXPECTED_TOKEN;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+        cur.pos = p + 5;
+        cur.state = after_value_state(cur.container_bits, cur.depth);
+        ev.kind = EV_BOOL;
+        ev.flags = 0u32;
+        ev.span_start = p;
+        ev.span_len = 5;
+        return ERR_OK;
+    }
+
+    if (ch == b'n') {
+        if (src.len - p < 4 || load_le32(src, p) != 0x6c6c_756eu32) {
+            cur.err = ERR_UNEXPECTED_TOKEN;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+        cur.pos = p + 4;
+        cur.state = after_value_state(cur.container_bits, cur.depth);
+        ev.kind = EV_NULL;
+        ev.span_start = p;
+        ev.span_len = 4;
+        return ERR_OK;
+    }
+
+    cur.err = ERR_UNEXPECTED_TOKEN;
+    return ERR_UNEXPECTED_TOKEN;
+}
+
+// ============================================================================
+// High-Throughput Streaming Document / GeoJSON / NDJSON Consumers
+// ============================================================================
+
+/// Full-document RFC 8259 streaming pull traversal decoding every number via `decimal.f64`.
+pub u32 scan_document(const u8[] src, out JsonScanStats stats)
+ensures stats.error_offset <= src.len
+modifies stats
+{
+    stats = {
+        .objects = 0,
+        .arrays = 0,
+        .keys = 0,
+        .strings = 0,
+        .numbers = 0,
+        .bools = 0,
+        .nulls = 0,
+        .string_bytes = 0,
+        .f64_bits_xor = 0,
+        .f64_sum = 0.0,
+        .error_offset = 0,
+    };
+
+    if (src.len > usize.max - 2) {
+        return ERR_UNEXPECTED_EOF;
+    }
+
+    JsonCursor cur;
+    cursor_init(cur);
+    JsonEvent ev;
+
+    const usize max_steps = src.len + 2;
+    usize step = 0;
+    while (step < max_steps)
+    invariant step <= max_steps
+    invariant cur.pos <= src.len
+    invariant cur.depth <= MAX_DEPTH
+    decreases max_steps - step {
+        step += 1;
+        const u32 rc = pull_next(src, cur, ev);
+        if (rc == ERR_EOF) {
+            return ERR_OK;
+        }
+        if (rc != ERR_OK) {
+            stats.error_offset = cur.pos;
+            return rc;
+        }
+        if (ev.kind == EV_NUMBER) {
+            const u64 fb = f64_to_bits(ev.f64_val);
+            wrapping {
+                stats.numbers += 1u64;
+                stats.f64_bits_xor ^= fb;
+            }
+            stats.f64_sum += ev.f64_val;
+        } else if (ev.kind == EV_STRING) {
+            wrapping {
+                stats.strings += 1u64;
+                stats.string_bytes += u64(ev.span_len);
+            }
+        } else if (ev.kind == EV_KEY) {
+            wrapping {
+                stats.keys += 1u64;
+                stats.string_bytes += u64(ev.span_len);
+            }
+        } else if (ev.kind == EV_OBJECT_BEGIN) {
+            wrapping {
+                stats.objects += 1u64;
+            }
+        } else if (ev.kind == EV_ARRAY_BEGIN) {
+            wrapping {
+                stats.arrays += 1u64;
+            }
+        } else if (ev.kind == EV_BOOL) {
+            wrapping {
+                stats.bools += 1u64;
+            }
+        } else if (ev.kind == EV_NULL) {
+            wrapping {
+                stats.nulls += 1u64;
+            }
+        }
+    }
+    stats.error_offset = cur.pos;
+    return ERR_UNEXPECTED_EOF;
+}
+
+const u8 GEO_KEY_FOREIGN = 0u8;
+const u8 GEO_KEY_COORDINATES = 1u8;
+const u8 GEO_KEY_CONTAINER = 2u8;
+
+inline u8 classify_ascii_geo_key(const u8[] buf, usize start, usize len)
+requires start <= buf.len && len <= buf.len - start
+{
+    if (len == 11) {
+        if (buf[start] == b'c' && buf[start + 1] == b'o' && buf[start + 2] == b'o'
+            && buf[start + 3] == b'r' && buf[start + 4] == b'd' && buf[start + 5] == b'i'
+            && buf[start + 6] == b'n' && buf[start + 7] == b'a' && buf[start + 8] == b't'
+            && buf[start + 9] == b'e' && buf[start + 10] == b's') {
+            return GEO_KEY_COORDINATES;
+        }
+        return GEO_KEY_FOREIGN;
+    }
+    if (len == 8) {
+        if (buf[start] == b'f' && buf[start + 1] == b'e' && buf[start + 2] == b'a'
+            && buf[start + 3] == b't' && buf[start + 4] == b'u' && buf[start + 5] == b'r'
+            && buf[start + 6] == b'e' && buf[start + 7] == b's') {
+            return GEO_KEY_CONTAINER;
+        }
+        if (buf[start] == b'g' && buf[start + 1] == b'e' && buf[start + 2] == b'o'
+            && buf[start + 3] == b'm' && buf[start + 4] == b'e' && buf[start + 5] == b't'
+            && buf[start + 6] == b'r' && buf[start + 7] == b'y') {
+            return GEO_KEY_CONTAINER;
+        }
+        return GEO_KEY_FOREIGN;
+    }
+    if (len == 10) {
+        if (buf[start] == b'g' && buf[start + 1] == b'e' && buf[start + 2] == b'o'
+            && buf[start + 3] == b'm' && buf[start + 4] == b'e' && buf[start + 5] == b't'
+            && buf[start + 6] == b'r' && buf[start + 7] == b'i' && buf[start + 8] == b'e'
+            && buf[start + 9] == b's') {
+            return GEO_KEY_CONTAINER;
+        }
+    }
+    return GEO_KEY_FOREIGN;
+}
+
+inline u8 hex_nibble_val(u8 c) {
+    if (c >= b'0' && c <= b'9') {
+        return c - b'0';
+    }
+    if (c >= b'a' && c <= b'f') {
+        return (c - b'a') + 10u8;
+    }
+    if (c >= b'A' && c <= b'F') {
+        return (c - b'A') + 10u8;
+    }
+    return 0xffu8;
+}
+
+// Decodes escaped JSON keys (RFC 8259 §8.3) into a 16-byte stack buffer before matching
+// RFC 7946 GeoJSON path keys (`coordinates`, `features`, `geometry`, `geometries`).
+u8 classify_geo_key(const u8[] src, usize start, usize len, u32 flags)
+requires start <= src.len && len <= src.len - start
+{
+    if ((flags & FLAG_HAS_ESCAPE) == 0u32) {
+        return classify_ascii_geo_key(src, start, len);
+    }
+    u8[16] dec;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        dec[i] = 0u8;
+    }
+    usize out_len = 0;
+    usize i = 0;
+    while (i < len)
+    invariant i <= len
+    invariant out_len <= 12
+    decreases len - i {
+        if (out_len >= 12) {
+            return GEO_KEY_FOREIGN;
+        }
+        const u8 ch = src[start + i];
+        if (ch != b'\\') {
+            dec[out_len] = ch;
+            out_len += 1;
+            i += 1;
+            continue;
+        }
+        if (len - i < 2) {
+            return GEO_KEY_FOREIGN;
+        }
+        const u8 esc = src[start + i + 1];
+        if (esc == b'u') {
+            if (len - i < 6) {
+                return GEO_KEY_FOREIGN;
+            }
+            const u8 h0 = hex_nibble_val(src[start + i + 2]);
+            const u8 h1 = hex_nibble_val(src[start + i + 3]);
+            const u8 h2 = hex_nibble_val(src[start + i + 4]);
+            const u8 h3 = hex_nibble_val(src[start + i + 5]);
+            if (h0 != 0u8 || h1 != 0u8 || h2 > 7u8 || h3 > 15u8) {
+                // Non-ASCII code point cannot match any ASCII GeoJSON key.
+                return GEO_KEY_FOREIGN;
+            }
+            dec[out_len] = (h2 << 4u8) | h3;
+            out_len += 1;
+            i += 6;
+        } else if (esc == b'"' || esc == b'\\' || esc == b'/') {
+            dec[out_len] = esc;
+            out_len += 1;
+            i += 2;
+        } else {
+            // Control escape (\b,\f,\n,\r,\t) cannot match any GeoJSON path key.
+            return GEO_KEY_FOREIGN;
+        }
+    }
+    return classify_ascii_geo_key(dec, 0, out_len);
+}
+
+/// Geometry-aware RFC 7946 GeoJSON coordinate bounding-box extractor.
+/// Whitelists GeoJSON structural path members (`features`, `geometry`, `geometries`,
+/// `coordinates`, supporting RFC 8259 §8.3 escaped key spellings) and ignores all foreign
+/// member subtrees (`properties`, `metadata`, etc., per RFC 7946 §6.1) as well as 3rd+
+/// altitude/m-value ordinates in `[lon, lat, ...]` positions. For empty geometries
+/// (`coord_count == 0`), returns zeroed min/max fields cleanly.
+pub u32 scan_canada_bbox(const u8[] src, out JsonBboxResult res)
+ensures res.error_offset <= src.len
+modifies res
+{
+    res = {
+        .min_lon = 0.0,
+        .max_lon = 0.0,
+        .min_lat = 0.0,
+        .max_lat = 0.0,
+        .coord_sum = 0.0,
+        .coord_count = 0,
+        .f64_bits_xor = 0,
+        .error_offset = 0,
+    };
+
+    if (src.len > usize.max - 2) {
+        return ERR_UNEXPECTED_EOF;
+    }
+
+    JsonCursor cur;
+    cursor_init(cur);
+    JsonEvent ev;
+    bool has_lon = false;
+    bool has_lat = false;
+    bool pending_coords = false;
+    bool in_coords = false;
+    u32 coords_depth = 0u32;
+    u32 coord_idx = 0u32;
+    bool pending_foreign = false;
+    bool in_foreign = false;
+    u32 foreign_depth = 0u32;
+
+    const usize max_steps = src.len + 2;
+    usize step = 0;
+    while (step < max_steps)
+    invariant step <= max_steps
+    invariant cur.pos <= src.len
+    invariant cur.depth <= MAX_DEPTH
+    decreases max_steps - step {
+        step += 1;
+        const u32 rc = pull_next(src, cur, ev);
+        if (rc == ERR_EOF) {
+            return ERR_OK;
+        }
+        if (rc != ERR_OK) {
+            res.error_offset = cur.pos;
+            return rc;
+        }
+        if (ev.kind == EV_NUMBER) {
+            pending_coords = false;
+            pending_foreign = false;
+            if (in_coords && !in_foreign && coord_idx < 2u32) {
+                const float64 v = ev.f64_val;
+                const u64 fb = f64_to_bits(v);
+                res.coord_sum += v;
+                wrapping {
+                    res.coord_count += 1u64;
+                    res.f64_bits_xor ^= fb;
+                }
+                if (coord_idx == 0u32) {
+                    if (!has_lon) {
+                        res.min_lon = v;
+                        res.max_lon = v;
+                        has_lon = true;
+                    } else {
+                        if (v < res.min_lon) {
+                            res.min_lon = v;
+                        }
+                        if (v > res.max_lon) {
+                            res.max_lon = v;
+                        }
+                    }
+                    coord_idx = 1u32;
+                } else {
+                    if (!has_lat) {
+                        res.min_lat = v;
+                        res.max_lat = v;
+                        has_lat = true;
+                    } else {
+                        if (v < res.min_lat) {
+                            res.min_lat = v;
+                        }
+                        if (v > res.max_lat) {
+                            res.max_lat = v;
+                        }
+                    }
+                    coord_idx = 2u32;
+                }
+            } else if (in_coords && !in_foreign && coord_idx < 1000u32) {
+                coord_idx += 1u32;
+            }
+        } else if (ev.kind == EV_ARRAY_BEGIN) {
+            if (pending_foreign) {
+                in_foreign = true;
+                foreign_depth = cur.depth;
+                pending_foreign = false;
+            }
+            if (pending_coords && !in_foreign) {
+                in_coords = true;
+                coords_depth = cur.depth;
+                pending_coords = false;
+            }
+            if (in_coords && !in_foreign) {
+                coord_idx = 0u32;
+            }
+        } else if (ev.kind == EV_ARRAY_END) {
+            pending_coords = false;
+            pending_foreign = false;
+            if (in_coords && cur.depth < coords_depth) {
+                in_coords = false;
+            }
+            if (in_foreign && cur.depth < foreign_depth) {
+                in_foreign = false;
+            }
+        } else if (ev.kind == EV_OBJECT_BEGIN) {
+            pending_coords = false;
+            if (pending_foreign) {
+                in_foreign = true;
+                foreign_depth = cur.depth;
+                pending_foreign = false;
+            }
+        } else if (ev.kind == EV_OBJECT_END) {
+            pending_coords = false;
+            pending_foreign = false;
+            if (in_foreign && cur.depth < foreign_depth) {
+                in_foreign = false;
+            }
+        } else if (ev.kind == EV_KEY) {
+            pending_coords = false;
+            pending_foreign = false;
+            if (!in_foreign && !in_coords && ev.span_start <= src.len && ev.span_len <= src.len - ev.span_start) {
+                const u8 kk = classify_geo_key(src, ev.span_start, ev.span_len, ev.flags);
+                if (kk == GEO_KEY_COORDINATES) {
+                    pending_coords = true;
+                } else if (kk == GEO_KEY_FOREIGN) {
+                    pending_foreign = true;
+                }
+            }
+        } else {
+            pending_coords = false;
+            pending_foreign = false;
+        }
+    }
+    res.error_offset = cur.pos;
+    return ERR_UNEXPECTED_EOF;
+}
+
+/// Streaming NDJSON (newline-delimited JSON documents) scanner.
+pub u32 scan_ndjson(const u8[] src, out JsonScanStats stats)
+modifies stats
+{
+    stats = {
+        .objects = 0,
+        .arrays = 0,
+        .keys = 0,
+        .strings = 0,
+        .numbers = 0,
+        .bools = 0,
+        .nulls = 0,
+        .string_bytes = 0,
+        .f64_bits_xor = 0,
+        .f64_sum = 0.0,
+        .error_offset = 0,
+    };
+
+    usize line_start = 0;
+    while (line_start < src.len)
+    invariant line_start <= src.len
+    decreases src.len - line_start {
+        usize line_end = line_start;
+        while (line_end < src.len && src[line_end] != b'\n')
+        invariant line_end >= line_start && line_end <= src.len
+        decreases src.len - line_end {
+            line_end += 1;
+        }
+        const usize trimmed = skip_ws_simd(src[line_start..line_end], 0);
+        if (trimmed < line_end - line_start) {
+            JsonScanStats sub;
+            const u32 rc = scan_document(src[line_start..line_end], sub);
+            if (rc != ERR_OK) {
+                stats.error_offset = line_start + sub.error_offset;
+                return rc;
+            }
+            wrapping {
+                stats.objects += sub.objects;
+                stats.arrays += sub.arrays;
+                stats.keys += sub.keys;
+                stats.strings += sub.strings;
+                stats.numbers += sub.numbers;
+                stats.bools += sub.bools;
+                stats.nulls += sub.nulls;
+                stats.string_bytes += sub.string_bytes;
+                stats.f64_bits_xor ^= sub.f64_bits_xor;
+            }
+            stats.f64_sum += sub.f64_sum;
+        }
+        if (line_end < src.len) {
+            line_start = line_end + 1;
+        } else {
+            break;
+        }
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Drop-in C ABI Exports
+// ============================================================================
+
+export c void rhn_json_pull_init(out JsonCursor cur)
+modifies cur
+{
+    cursor_init(cur);
+}
+
+export c u32 rhn_json_pull_next(
+    noalias const u8[] src,
+    out JsonCursor cur,
+    out JsonEvent ev
+)
+modifies cur, ev
+{
+    if (cur.pos > src.len || cur.depth > MAX_DEPTH) {
+        ev = { .kind = EV_EOF, .flags = 0u32, .span_start = 0, .span_len = 0, .f64_val = 0.0 };
+        return ERR_UNEXPECTED_TOKEN;
+    }
+    return pull_next(src, cur, ev);
+}
+
+export c u32 rhn_json_pull_scan_doc(noalias const u8[] src, out JsonScanStats stats)
+modifies stats
+{
+    return scan_document(src, stats);
+}
+
+export c u32 rhn_json_pull_canada_bbox(noalias const u8[] src, out JsonBboxResult res)
+modifies res
+{
+    return scan_canada_bbox(src, res);
+}
+
+export c u32 rhn_json_pull_scan_ndjson(noalias const u8[] src, out JsonScanStats stats)
+modifies stats
+{
+    return scan_ndjson(src, stats);
+}

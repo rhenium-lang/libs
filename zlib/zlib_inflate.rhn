@@ -12,7 +12,7 @@ import zlib.checksum;
 //  - Zero `@abort` allocations (`--no-abort-alloc`)
 //  - Verified Adler-32 trailer on Zlib streams
 // ============================================================================
-pub type InflateSize = usize where 0 ..= 67_108_864;
+pub type InflateSize = usize where 0 ..= 536_870_912;
 pub enum ZlibError: u8 {
     invalid_header = 1, unsupported_dict = 2, truncated_input = 3, invalid_block_type = 4, bad_stored_length = 5, invalid_huffman_tree = 6, invalid_symbol = 7, invalid_distance = 8, output_too_small = 9, checksum_mismatch = 10, out_of_memory = 11,
 }
@@ -63,7 +63,7 @@ requires len >= 1 && len <= 15
 }
 
 inline void br_refill(const u8[] src, out BitReader br)
-requires src.len <= 67_108_864
+requires src.len <= 536_870_912
 requires br.pos <= src.len
 ensures br.pos <= src.len
 ensures br.bits <= 64
@@ -101,7 +101,7 @@ ensures br.bits <= 64
 }
 
 inline bool br_read_bits(const u8[] src, out BitReader br, u32 n, out u32 out_val)
-requires src.len <= 67_108_864
+requires src.len <= 536_870_912
 requires br.pos <= src.len
 requires n <= 16
 ensures br.pos <= src.len
@@ -263,7 +263,7 @@ requires lengths.len <= 288
 }
 
 bool huff_decode_slow(const u8[] src, out BitReader br, const HuffTable tbl, out u16 out_sym)
-requires src.len <= 67_108_864
+requires src.len <= 536_870_912
 requires br.pos <= src.len
 ensures br.pos <= src.len
 ensures br.bits <= 64
@@ -305,7 +305,7 @@ ensures br.bits <= 64
 }
 
 inline bool huff_decode(const u8[] src, out BitReader br, const HuffTable tbl, out u16 out_sym)
-requires src.len <= 67_108_864
+requires src.len <= 536_870_912
 requires br.pos <= src.len
 ensures br.pos <= src.len
 ensures br.bits <= 64
@@ -360,7 +360,7 @@ bool build_fixed_tables(out HuffTable lit_tbl, out HuffTable dist_tbl) {
 }
 
 bool read_dynamic_tables(const u8[] src, out BitReader br, out HuffTable lit_tbl, out HuffTable dist_tbl)
-requires src.len <= 67_108_864
+requires src.len <= 536_870_912
 requires br.pos <= src.len
 ensures br.pos <= src.len
 ensures br.bits <= 64
@@ -490,7 +490,7 @@ ensures br.bits <= 64
 }
 
 inline void copy_match_bytes(u8[] dst, usize cur_out, usize match_start, usize match_len, usize dist)
-requires dst.len <= 67_108_864
+requires dst.len <= 536_870_912
 requires cur_out <= dst.len
 requires match_start < cur_out
 requires match_len >= 1 && match_len <= dst.len - cur_out
@@ -562,7 +562,7 @@ requires dist >= 1 && dist <= 32768
 // Fast 8-byte overrun copy for `dist >= 8` when `cur_out + match_len + 8 <= dst.len`.
 // Copies any 3..8 byte match in ONE load_le64 + ONE store_le64 with zero tail loop!
 inline void copy_match_overrun8(u8[] dst, usize cur_out, usize match_start, usize match_len)
-requires dst.len <= 67_108_864
+requires dst.len <= 536_870_912
 requires cur_out <= dst.len
 requires match_start < cur_out
 requires match_len >= 1 && match_len <= 289
@@ -596,8 +596,8 @@ u8 inflate_huffman_fast(
     u8[] dst,
     out usize out_pos
 )
-requires src.len <= 67_108_864
-requires dst.len <= 67_108_864
+requires src.len <= 536_870_912
+requires dst.len <= 536_870_912
 requires br.pos <= src.len
 requires out_pos <= dst.len
 ensures br.pos <= src.len
@@ -832,8 +832,8 @@ u8 inflate_huffman_block(
     u8[] dst,
     out usize out_pos
 )
-requires src.len <= 67_108_864
-requires dst.len <= 67_108_864
+requires src.len <= 536_870_912
+requires dst.len <= 536_870_912
 requires br.pos <= src.len
 requires out_pos <= dst.len
 ensures br.pos <= src.len
@@ -1035,8 +1035,8 @@ ensures out_pos <= dst.len
 
 // Raw RFC 1951 Deflate decoder also returning exact byte position after final block.
 pub InflateResult deflate_decompress_ex(const u8[] src, u8[] dst, out usize src_consumed)
-requires src.len <= 67_108_864
-requires dst.len <= 67_108_864
+requires src.len <= 536_870_912
+requires dst.len <= 536_870_912
 ensures src_consumed <= src.len
 {
     src_consumed = 0;
@@ -1153,8 +1153,8 @@ ensures src_consumed <= src.len
 }
 
 pub InflateResult deflate_decompress(const u8[] src, u8[] dst)
-requires src.len <= 67_108_864
-requires dst.len <= 67_108_864
+requires src.len <= 536_870_912
+requires dst.len <= 536_870_912
 {
     usize consumed = 0;
     return deflate_decompress_ex(src, dst, consumed);
@@ -1168,8 +1168,8 @@ pub InflateResult zlib_decompress_deferred_adler_ex(
     bool allow_trailing,
     out u32 out_expected_adler
 )
-requires src.len <= 67_108_864
-requires dst.len <= 67_108_864
+requires src.len <= 536_870_912
+requires dst.len <= 536_870_912
 {
     out_expected_adler = 0;
     if (src.len < 6) {
@@ -1210,16 +1210,16 @@ requires dst.len <= 67_108_864
 }
 
 pub InflateResult zlib_decompress_deferred_adler(const u8[] src, u8[] dst, out u32 out_expected_adler)
-requires src.len <= 67_108_864
-requires dst.len <= 67_108_864
+requires src.len <= 536_870_912
+requires dst.len <= 536_870_912
 {
     return zlib_decompress_deferred_adler_ex(src, dst, false, out_expected_adler);
 }
 
 // Complete RFC 1950 Zlib stream decoder with header FCHECK and Adler-32 verification.
 pub InflateResult zlib_decompress_allow_trailing(const u8[] src, u8[] dst)
-requires src.len <= 67_108_864
-requires dst.len <= 67_108_864
+requires src.len <= 536_870_912
+requires dst.len <= 536_870_912
 {
     u32 expected_adler = 0;
     match (zlib_decompress_deferred_adler_ex(src, dst, true, expected_adler)) {
@@ -1240,8 +1240,8 @@ requires dst.len <= 67_108_864
 }
 
 pub InflateResult zlib_decompress(const u8[] src, u8[] dst)
-requires src.len <= 67_108_864
-requires dst.len <= 67_108_864
+requires src.len <= 536_870_912
+requires dst.len <= 536_870_912
 {
     u32 expected_adler = 0;
     match (zlib_decompress_deferred_adler_ex(src, dst, false, expected_adler)) {
@@ -1262,7 +1262,7 @@ requires dst.len <= 67_108_864
 }
 
 export c i64 rhn_zlib_decompress(noalias const u8[] src, noalias u8[] dst) {
-    if (src.len > 67_108_864 || dst.len > 67_108_864) {
+    if (src.len > 536_870_912 || dst.len > 536_870_912) {
         return -i64(u8(ZlibError.output_too_small));
     }
     match (zlib_decompress(src, dst)) {

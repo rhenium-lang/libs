@@ -25,12 +25,18 @@ endif
 all: lib
 
 lib:
-	$(MAKE) -C zlib lib $(MAKE_VARS)
-	$(MAKE) -C png  lib $(MAKE_VARS)
+	$(MAKE) -C decimal   lib $(MAKE_VARS)
+	$(MAKE) -C lz4       lib $(MAKE_VARS)
+	$(MAKE) -C zlib      lib $(MAKE_VARS)
+	$(MAKE) -C png       lib $(MAKE_VARS)
+	$(MAKE) -C json_pull lib $(MAKE_VARS)
 
 test:
-	$(MAKE) -C zlib test $(MAKE_VARS)
-	$(MAKE) -C png  test $(MAKE_VARS)
+	$(MAKE) -C decimal   test $(MAKE_VARS)
+	$(MAKE) -C lz4       test $(MAKE_VARS)
+	$(MAKE) -C zlib      test $(MAKE_VARS)
+	$(MAKE) -C png       test $(MAKE_VARS)
+	$(MAKE) -C json_pull test $(MAKE_VARS)
 
 check: test
 
@@ -38,13 +44,16 @@ bench:
 	$(MAKE) -C png bench $(MAKE_VARS)
 
 clean:
-	$(MAKE) -C png  clean
-	$(MAKE) -C zlib clean
+	$(MAKE) -C json_pull clean
+	$(MAKE) -C png       clean
+	$(MAKE) -C zlib      clean
+	$(MAKE) -C lz4       clean
+	$(MAKE) -C decimal   clean
 
 help:
 	@echo "rhenium-lang/libs targets:"
-	@echo "  make lib    - Build & certify verified zlib and png static libraries + .rhi interfaces"
-	@echo "  make check  - Build, verify .rhcert v5 proofs, and run zlib & png cross-verification suites"
+	@echo "  make lib    - Build & certify verified decimal, lz4, zlib (v1+v2), png, and json_pull libraries"
+	@echo "  make check  - Build, verify .rhcert v5 proofs (--minimal-tcb), and run cross-verification suites"
 	@echo "  make test   - Alias for make check"
 	@echo "  make bench  - Run SIMD-accelerated Rhenium vs. system C libpng/zlib benchmark"
 	@echo "  make clean  - Remove all build artifacts"

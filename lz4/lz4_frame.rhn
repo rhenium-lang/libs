@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room verified LZ4 Frame Format (v1.6.4) encoder/decoder and xxHash32.
+//!
+//! Features:
+//!   - Pure-Rhenium verified xxHash32 (`rotl32` + 16-byte 4-stripe SIMD-friendly loop).
+//!   - Full LZ4 Frame v1.6.4 decoder supporting independent AND linked blocks, content
+//!     size, block checksums, content checksums, and skippable frames (`0x184D2A50..5F`).
+//!   - Full LZ4 Frame v1.6.4 encoder (4 MiB independent blocks, content size + xxHash32
+//!     content checksum) with reusable caller workspace and zero heap allocation.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (0 prover-trusted domain steps) and `--verify-translation`.
+module lz4.frame;
+
+import lz4.block as blk;
+
+pub const u32 ERR_OK = 0;
+pub const u32 ERR_OUTPUT_TOO_SMALL = 1;
+pub const u32 ERR_TRUNCATED = 2;
+pub const u32 ERR_INVALID_MAGIC = 3;
+pub const u32 ERR_INVALID_HEADER = 4;
+pub const u32 ERR_HEADER_CHECKSUM = 5;
+pub const u32 ERR_BLOCK_CHECKSUM = 6;
+pub const u32 ERR_CONTENT_CHECKSUM = 7;
+pub const u32 ERR_CONTENT_SIZE_MISMATCH = 8;
+pub const u32 ERR_BLOCK_CORRUPT = 9;
+pub const u32 ERR_UNSUPPORTED = 10;
+pub const u32 ERR_INPUT_TOO_LARGE = 11;
+pub const u32 ERR_WORKSPACE_TOO_SMALL = 12;
+
+pub const usize MAX_FRAME_SIZE = 268_435_456; // 256 MiB
+const usize FRAME_BLOCK_SIZE = 4_194_304; // 4 MiB (BD = 0x70)
+
+const u32 LZ4F_MAGIC = 0x184d2204u32;
+const u32 LZ4F_SKIPPABLE_MIN = 0x184d2a50u32;
+const u32 LZ4F_SKIPPABLE_MAX = 0x184d2a5fu32;
+
+const u32 XXH_PRIME1 = 2654435761u32;
+const u32 XXH_PRIME2 = 2246822519u32;
+const u32 XXH_PRIME3 = 3266489917u32;
+const u32 XXH_PRIME4 = 668265263u32;
+const u32 XXH_PRIME5 = 374761393u32;
+
+inline u32 xxh32_round(u32 acc, u32 lane) {
+    u32 x = 0;
+    wrapping {
+        x = acc + lane * XXH_PRIME2;
+    }
+    const u32 r = rotl32(x, 13u32);
+    u32 res = 0;
+    wrapping {
+        res = r * XXH_PRIME1;
+    }
+    return res;
+}
+
+/// Clean-room verified xxHash32 (seed-parameterized, RFC/LZ4-Frame standard).
+pub u32 xxh32(const u8[] data, u32 seed) {
+    const usize n = data.len;
+    usize p = 0;
+    u32 h32 = 0;
+
+    if (n >= 16) {
+        u32 v1 = 0;
+        u32 v2 = 0;
+        u32 v3 = seed;
+        u32 v4 = 0;
+        wrapping {
+            v1 = seed + XXH_PRIME1 + XXH_PRIME2;
+            v2 = seed + XXH_PRIME2;
+            v4 = seed - XXH_PRIME1;
+        }
+        while (n - p >= 16)
+        invariant p <= n
+        decreases n - p {
+            const u32 w0 = load_le32(data, p);
+            const u32 w1 = load_le32(data, p + 4);
+            const u32 w2 = load_le32(data, p + 8);
+            const u32 w3 = load_le32(data, p + 12);
+            v1 = xxh32_round(v1, w0);
+            v2 = xxh32_round(v2, w1);
+            v3 = xxh32_round(v3, w2);
+            v4 = xxh32_round(v4, w3);
+            p += 16;
+        }
+        const u32 r1 = rotl32(v1, 1u32);
+        const u32 r2 = rotl32(v2, 7u32);
+        const u32 r3 = rotl32(v3, 12u32);
+        const u32 r4 = rotl32(v4, 18u32);
+        wrapping {
+            h32 = r1 + r2 + r3 + r4;
+        }
+    } else {
+        wrapping {
+            h32 = seed + XXH_PRIME5;
+        }
+    }
+
+    wrapping {
+        h32 += u32(n);
+    }
+
+    while (n - p >= 4)
+    invariant p <= n
+    decreases n - p {
+        const u32 w = load_le32(data, p);
+        u32 t = 0;
+        wrapping {
+            t = h32 + w * XXH_PRIME3;
+        }
+        const u32 r = rotl32(t, 17u32);
+        wrapping {
+            h32 = r * XXH_PRIME4;
+        }
+        p += 4;
+    }
+
+    while (p < n)
+    invariant p <= n
+    decreases n - p {
+        const u32 b = u32(data[p]);
+        u32 t = 0;
+        wrapping {
+            t = h32 + b * XXH_PRIME5;
+        }
+        const u32 r = rotl32(t, 11u32);
+        wrapping {
+            h32 = r * XXH_PRIME1;
+        }
+        p += 1;
+    }
+
+    wrapping {
+        h32 ^= h32 >> 15u32;
+        h32 *= XXH_PRIME2;
+        h32 ^= h32 >> 13u32;
+        h32 *= XXH_PRIME3;
+        h32 ^= h32 >> 16u32;
+    }
+    return h32;
+}
+
+inline void copy_bytes_fast(const u8[] src, u8[] dst, usize dst_off)
+requires dst_off <= dst.len && src.len <= dst.len - dst_off
+modifies dst
+{
+    const usize n = src.len;
+    usize k = 0;
+    while (n - k >= 16)
+    invariant k <= n
+    decreases n - k {
+        const usize w = dst_off + k;
+        assert k + 16 <= src.len;
+        assert w + 16 <= dst.len;
+        vstore(dst, w, vload(u8x16, src, k));
+        k += 16;
+    }
+    while (k < n)
+    invariant k <= n
+    decreases n - k {
+        dst[dst_off + k] = src[k];
+        k += 1;
+    }
+}
+
+/// Conservative upper bound for LZ4 Frame compressed size (4 MiB blocks + header + trailer).
+/// Returns 0 if `src_len > MAX_FRAME_SIZE`.
+pub usize frame_compress_bound(usize src_len)
+{
+    if (src_len > 268_435_456) {
+        return 0;
+    }
+    const usize blocks = (src_len >> 22) + 1;
+    const usize overhead = blocks * 16 + 32;
+    return src_len + overhead;
+}
+
+inline u32 compress_one_frame_block(
+    noalias const u8[] block,
+    noalias u8[] dst,
+    noalias u32[] ws,
+    out usize op
+)
+requires block.len <= FRAME_BLOCK_SIZE
+requires ws.len >= blk.HASH_SIZE
+requires op <= dst.len
+ensures op <= dst.len
+modifies dst, ws, op
+{
+    if (dst.len - op < 4) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    const usize hdr_pos = op;
+    const usize body_pos = op + 4;
+    usize c_len = 0;
+    const u32 crc = blk.compress_block_ws(block, dst[body_pos..dst.len], ws, c_len);
+    if (crc == blk.ERR_OK && c_len < block.len && c_len <= dst.len - body_pos) {
+        store_le32(dst, hdr_pos, u32(c_len));
+        op = body_pos + c_len;
+        return ERR_OK;
+    }
+    if (block.len > dst.len - body_pos) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    copy_bytes_fast(block, dst, body_pos);
+    store_le32(dst, hdr_pos, u32(block.len) | 0x8000_0000u32);
+    op = body_pos + block.len;
+    return ERR_OK;
+}
+
+/// Compresses `src` into a standard LZ4 Frame v1.6.4 (4 MiB independent blocks,
+/// 8-byte content size, xxHash32 content checksum) using caller workspace `ws`.
+pub u32 frame_compress_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] ws,
+    out usize out_written
+)
+requires src.len <= MAX_FRAME_SIZE
+requires ws.len >= blk.HASH_SIZE
+ensures out_written <= dst.len
+modifies dst, ws, out_written
+{
+    out_written = 0;
+    // Header: 4B magic + FLG + BD + 8B content_size + 1B HC = 15 bytes; + 4B EndMark + 4B C.Checksum = 23B min.
+    if (dst.len < 23) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    // Magic: 0x184D2204 LE
+    store_le32(dst, 0, LZ4F_MAGIC);
+    // FLG: version=01 (0x40), B.Indep=1 (0x20), B.Checksum=0, C.Size=1 (0x08), C.Checksum=1 (0x04) => 0x6C
+    dst[4] = 0x6cu8;
+    // BD: Block MaxSize = 4 MiB (7 << 4 = 0x70)
+    dst[5] = 0x70u8;
+    store_le64(dst, 6, u64(src.len));
+    const u32 hdr_hash = xxh32(dst[4..14], 0u32);
+    dst[14] = u8((hdr_hash >> 8u32) & 0xffu32);
+
+    usize op = 15;
+    usize ip = 0;
+
+    while (ip < src.len)
+    invariant ip <= src.len
+    invariant op <= dst.len
+    decreases src.len - ip {
+        const usize rem = src.len - ip;
+        usize chunk = rem;
+        if (chunk > FRAME_BLOCK_SIZE) {
+            chunk = FRAME_BLOCK_SIZE;
+        }
+        const usize next_ip = ip + chunk;
+        assert next_ip <= src.len;
+        assert next_ip > ip;
+
+        const u32 brc = compress_one_frame_block(src[ip..next_ip], dst, ws, op);
+        if (brc != ERR_OK) {
+            return brc;
+        }
+        ip = next_ip;
+    }
+
+    // EndMark (4 zero bytes) + 4-byte xxHash32 content checksum.
+    if (dst.len - op < 8) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    store_le32(dst, op, 0u32);
+    op += 4;
+    const u32 content_hash = xxh32(src, 0u32);
+    store_le32(dst, op, content_hash);
+    op += 4;
+
+    out_written = op;
+    return ERR_OK;
+}
+
+/// Zero-heap LZ4 Frame compressor (stack 16 KiB hash table).
+pub u32 frame_compress(noalias const u8[] src, noalias u8[] dst, out usize out_written)
+requires src.len <= MAX_FRAME_SIZE
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    u32[4096] ws;
+    return frame_compress_ws(src, dst, ws, out_written);
+}
+
+inline u32 decompress_one_frame_block(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    bool block_indep,
+    bool has_block_cksum,
+    usize block_max_size,
+    usize pos_in,
+    usize op_in,
+    out usize pos_out,
+    out usize op_out,
+    out bool saw_endmark
+)
+requires pos_in < src.len
+requires op_in <= dst.len
+ensures pos_out <= src.len
+ensures op_out <= dst.len
+modifies dst, pos_out, op_out, saw_endmark
+{
+    pos_out = pos_in;
+    op_out = op_in;
+    saw_endmark = false;
+
+    if (src.len - pos_in < 4) {
+        return ERR_TRUNCATED;
+    }
+    const u32 bhdr = load_le32(src, pos_in);
+    const usize bstart = pos_in + 4;
+    if (bhdr == 0u32) {
+        pos_out = bstart;
+        saw_endmark = true;
+        return ERR_OK;
+    }
+    const bool is_uncompressed = (bhdr & 0x8000_0000u32) != 0u32;
+    const usize bsize = usize(bhdr & 0x7fff_ffffu32);
+    if (bsize > block_max_size) {
+        return ERR_BLOCK_CORRUPT;
+    }
+    if (bsize > src.len - bstart) {
+        return ERR_TRUNCATED;
+    }
+    const usize bend = bstart + bsize;
+    const usize cksum_len = has_block_cksum ? 4 : 0;
+    if (has_block_cksum) {
+        if (src.len - bend < 4) {
+            return ERR_TRUNCATED;
+        }
+        const u32 expected_bc = load_le32(src, bend);
+        if (xxh32(src[bstart..bend], 0u32) != expected_bc) {
+            return ERR_BLOCK_CHECKSUM;
+        }
+    }
+    if (cksum_len > src.len - bend) {
+        return ERR_TRUNCATED;
+    }
+    pos_out = bend + cksum_len;
+
+    if (is_uncompressed) {
+        const u8[] bslice = src[bstart..bend];
+        if (bslice.len > dst.len - op_in) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        if (bslice.len > 0) {
+            copy_bytes_fast(bslice, dst, op_in);
+        }
+        op_out = op_in + bslice.len;
+        return ERR_OK;
+    }
+
+    usize dec_len = 0;
+    u32 drc = blk.ERR_OK;
+    if (block_indep) {
+        drc = blk.decompress_block(src[bstart..bend], dst[op_in..dst.len], dec_len);
+    } else {
+        drc = blk.decompress_block_at(src[bstart..bend], dst, op_in, dec_len);
+    }
+    if (drc != blk.ERR_OK) {
+        if (drc == blk.ERR_OUTPUT_TOO_SMALL) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        return ERR_BLOCK_CORRUPT;
+    }
+    if (dec_len > block_max_size) {
+        return ERR_BLOCK_CORRUPT;
+    }
+    if (dec_len > dst.len - op_in) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    op_out = op_in + dec_len;
+    return ERR_OK;
+}
+
+/// Decodes a single standard LZ4 Frame v1.6.4 stream (supporting independent & linked
+/// blocks, optional block/content checksums, content size validation, and leading
+/// skippable frames). Preset dictionaries (`dictID`), trailing skippable frames, and
+/// concatenated multi-frame streams are explicitly rejected.
+pub u32 frame_decompress(noalias const u8[] src, noalias u8[] dst, out usize out_written)
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    usize pos = 0;
+
+    // Skip any leading skippable frames (0x184D2A50..0x184D2A5F).
+    while (src.len - pos >= 4)
+    invariant pos <= src.len
+    decreases src.len - pos {
+        const u32 magic = load_le32(src, pos);
+        if (magic >= LZ4F_SKIPPABLE_MIN && magic <= LZ4F_SKIPPABLE_MAX) {
+            if (src.len - pos < 8) {
+                return ERR_TRUNCATED;
+            }
+            const usize skip_len = usize(load_le32(src, pos + 4));
+            pos += 8;
+            if (skip_len > src.len - pos) {
+                return ERR_TRUNCATED;
+            }
+            pos += skip_len;
+            continue;
+        }
+        break;
+    }
+
+    if (src.len - pos < 7) {
+        return ERR_TRUNCATED;
+    }
+    const u32 magic = load_le32(src, pos);
+    if (magic != LZ4F_MAGIC) {
+        return ERR_INVALID_MAGIC;
+    }
+    pos += 4;
+    const usize desc_start = pos;
+
+    const u8 flg = src[pos];
+    const u8 bd = src[pos + 1];
+    pos += 2;
+
+    // FLG bits: version (7..6) MUST be 01; reserved bit 1 MUST be 0.
+    if ((flg >> 6u8) != 1u8 || (flg & 0x02u8) != 0u8) {
+        return ERR_INVALID_HEADER;
+    }
+    const bool block_indep = (flg & 0x20u8) != 0u8;
+    const bool has_block_cksum = (flg & 0x10u8) != 0u8;
+    const bool has_content_size = (flg & 0x08u8) != 0u8;
+    const bool has_content_cksum = (flg & 0x04u8) != 0u8;
+    const bool has_dict_id = (flg & 0x01u8) != 0u8;
+
+    if (has_dict_id) {
+        return ERR_UNSUPPORTED;
+    }
+
+    // BD bits: bit 7 and bits 3..0 MUST be 0; bits 6..4 in 4..7.
+    if ((bd & 0x8fu8) != 0u8) {
+        return ERR_INVALID_HEADER;
+    }
+    const u8 bd_code = (bd >> 4u8) & 0x07u8;
+    usize block_max_size = 0;
+    if (bd_code == 4u8) {
+        block_max_size = 65_536;
+    } else if (bd_code == 5u8) {
+        block_max_size = 262_144;
+    } else if (bd_code == 6u8) {
+        block_max_size = 1_048_576;
+    } else if (bd_code == 7u8) {
+        block_max_size = 4_194_304;
+    } else {
+        return ERR_INVALID_HEADER;
+    }
+
+    u64 expected_content_size = 0;
+    if (has_content_size) {
+        if (src.len - pos < 8) {
+            return ERR_TRUNCATED;
+        }
+        expected_content_size = load_le64(src, pos);
+        pos += 8;
+    }
+
+    if (pos >= src.len) {
+        return ERR_TRUNCATED;
+    }
+    const usize desc_end = pos;
+    const u8 expected_hc = u8((xxh32(src[desc_start..desc_end], 0u32) >> 8u32) & 0xffu32);
+    const u8 actual_hc = src[pos];
+    pos += 1;
+    if (actual_hc != expected_hc) {
+        return ERR_HEADER_CHECKSUM;
+    }
+
+    usize op = 0;
+    bool saw_endmark = false;
+
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant op <= dst.len
+    decreases src.len - pos {
+        usize next_pos = pos;
+        usize next_op = op;
+        bool end_block = false;
+        const u32 brc = decompress_one_frame_block(
+            src, dst, block_indep, has_block_cksum, block_max_size,
+            pos, op, next_pos, next_op, end_block
+        );
+        if (brc != ERR_OK) {
+            return brc;
+        }
+        if (next_pos <= pos) {
+            return ERR_BLOCK_CORRUPT;
+        }
+        pos = next_pos;
+        op = next_op;
+        if (end_block) {
+            saw_endmark = true;
+            break;
+        }
+    }
+
+    if (!saw_endmark) {
+        return ERR_TRUNCATED;
+    }
+
+    if (has_content_cksum) {
+        if (src.len - pos < 4) {
+            return ERR_TRUNCATED;
+        }
+        const u32 expected_cc = load_le32(src, pos);
+        pos += 4;
+        if (xxh32(dst[0..op], 0u32) != expected_cc) {
+            return ERR_CONTENT_CHECKSUM;
+        }
+    }
+
+    if (has_content_size && u64(op) != expected_content_size) {
+        return ERR_CONTENT_SIZE_MISMATCH;
+    }
+
+    if (pos != src.len) {
+        return ERR_INVALID_HEADER;
+    }
+
+    out_written = op;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Drop-in C ABI Exports
+// ============================================================================
+
+export c u32 rhn_xxh32(const u8[] data, u32 seed) {
+    return xxh32(data, seed);
+}
+
+export c usize rhn_lz4_frame_compress_bound(usize src_len) {
+    if (src_len > MAX_FRAME_SIZE) {
+        return 0;
+    }
+    return frame_compress_bound(src_len);
+}
+
+export c i64 rhn_lz4_frame_compress_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] ws
+)
+modifies dst, ws
+{
+    if (src.len > MAX_FRAME_SIZE) {
+        return -i64(ERR_INPUT_TOO_LARGE);
+    }
+    if (ws.len < blk.HASH_SIZE) {
+        return -i64(ERR_WORKSPACE_TOO_SMALL);
+    }
+    usize written = 0;
+    const u32 rc = frame_compress_ws(src, dst, ws, written);
+    if (rc != ERR_OK) {
+        return -i64(rc);
+    }
+    if (written > usize(i64.max)) {
+        return -i64(ERR_OUTPUT_TOO_SMALL);
+    }
+    return i64(written);
+}
+
+export c i64 rhn_lz4_frame_compress(noalias const u8[] src, noalias u8[] dst)
+modifies dst
+{
+    if (src.len > MAX_FRAME_SIZE) {
+        return -i64(ERR_INPUT_TOO_LARGE);
+    }
+    usize written = 0;
+    const u32 rc = frame_compress(src, dst, written);
+    if (rc != ERR_OK) {
+        return -i64(rc);
+    }
+    if (written > usize(i64.max)) {
+        return -i64(ERR_OUTPUT_TOO_SMALL);
+    }
+    return i64(written);
+}
+
+export c i64 rhn_lz4_frame_decompress(noalias const u8[] src, noalias u8[] dst)
+modifies dst
+{
+    usize written = 0;
+    const u32 rc = frame_decompress(src, dst, written);
+    if (rc != ERR_OK) {
+        return -i64(rc);
+    }
+    if (written > usize(i64.max)) {
+        return -i64(ERR_OUTPUT_TOO_SMALL);
+    }
+    return i64(written);
+}

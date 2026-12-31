@@ -51,7 +51,7 @@ import zlib.checksum;
 // Zero `unsafe`, zero `@abort` (`--no-abort-alloc`), 100% proved memory/UB safety.
 // ============================================================================
 const bool kCompileFastEncode = cfg("fast_encode");
-pub type DeflateSize = usize where 0 ..= 67_108_864;
+pub type DeflateSize = usize where 0 ..= 536_870_912;
 pub enum DeflateError: u8 {
     output_too_small = 1, out_of_memory = 2, internal_error = 3,
 }
@@ -164,10 +164,11 @@ struct BitWriter {
 }
 
 pub usize zlib_compress_bound(usize src_len)
-requires src_len <= 33_554_432
+requires src_len <= 268_435_456
 ensures result >= src_len + 16
 {
-    return src_len + (src_len / 16384) * 5 + 64;
+    const usize extra = (src_len / 16384) * 5;
+    return src_len + 64 + extra;
 }
 
 inline u32 reverse_bits(u32 code, u32 len)
@@ -187,7 +188,7 @@ ensures result < 30
 }
 
 inline bool bw_flush(u8[] dst, out BitWriter bw)
-requires dst.len <= 67_108_864
+requires dst.len <= 536_870_912
 requires bw.pos <= dst.len
 ensures bw.pos <= dst.len
 ensures bw.bits <= 64
@@ -208,7 +209,7 @@ ensures bw.bits <= 64
 }
 
 inline bool bw_put_bits(u8[] dst, out BitWriter bw, u32 val, u32 count)
-requires dst.len <= 67_108_864
+requires dst.len <= 536_870_912
 requires bw.pos <= dst.len
 requires count <= 16
 ensures bw.pos <= dst.len
@@ -237,7 +238,7 @@ ensures bw.bits <= 64
 }
 
 bool bw_windup(u8[] dst, out BitWriter bw)
-requires dst.len <= 67_108_864
+requires dst.len <= 536_870_912
 requires bw.pos <= dst.len
 ensures bw.pos <= dst.len
 ensures bw.bits <= 64
@@ -704,7 +705,7 @@ requires lens.len >= 2 && lens.len <= 286
 requires max_code < lens.len
 requires bl_lens.len == 19
 requires bl_codes.len == 19
-requires dst.len <= 67_108_864
+requires dst.len <= 536_870_912
 requires bw.pos <= dst.len
 ensures bw.pos <= dst.len
 ensures bw.bits <= 64
@@ -823,7 +824,7 @@ requires llens.len >= 286
 requires lcodes.len >= 286
 requires dlens.len == 30
 requires dcodes.len == 30
-requires dst.len <= 67_108_864
+requires dst.len <= 536_870_912
 requires bw.pos <= dst.len
 ensures bw.pos <= dst.len
 ensures bw.bits <= 64
@@ -941,7 +942,7 @@ ensures bw.bits <= 64
 
 bool emit_single_stored_block(const u8[] raw, bool is_final, u8[] dst, out BitWriter bw)
 requires raw.len <= 65535
-requires dst.len <= 67_108_864
+requires dst.len <= 536_870_912
 requires bw.pos <= dst.len
 ensures bw.pos <= dst.len
 ensures bw.bits <= 64
@@ -989,13 +990,13 @@ bool flush_zlib_block(
     u8[] dst,
     out BitWriter bw
 )
-requires raw_block.len <= 33_554_432
+requires raw_block.len <= 268_435_456
 requires tok_count <= l_buf.len
 requires tok_count <= d_buf.len
 requires tok_count <= 32768
 requires lfreqs.len == 286
 requires dfreqs.len == 30
-requires dst.len <= 67_108_864
+requires dst.len <= 536_870_912
 requires bw.pos <= dst.len
 ensures bw.pos <= dst.len
 ensures bw.bits <= 64
@@ -1157,7 +1158,7 @@ target_feature("avx2") usize extend_match_avx2(
     usize max_len,
     usize start_m
 )
-requires src.len <= 33_554_432
+requires src.len <= 268_435_456
 requires strstart <= src.len
 requires max_len <= 258
 requires cur_match < strstart
@@ -1195,44 +1196,20 @@ ensures result >= start_m && result <= max_len
     return m;
 }
 
-inline usize extend_match_exact(const u8[] src, usize cur_match, usize strstart, usize max_len)
-requires src.len <= 33_554_432
+inline usize extend_match_tail(const u8[] src, usize cur_match, usize strstart, usize max_len, usize m_init)
+requires src.len <= 268_435_456
 requires strstart <= src.len
 requires max_len >= 2 && max_len <= 258
 requires max_len <= src.len - strstart
 requires cur_match < strstart
+requires m_init >= 2 && m_init <= max_len
 ensures result >= 2 && result <= max_len
 {
     const usize c_end = cur_match + max_len;
     const usize s_end = strstart + max_len;
     assert c_end < s_end;
     assert s_end <= src.len;
-    usize m = 2;
-    // Fast 8-byte word compare for short matches (`2..9` bytes).
-    if (max_len >= 10) {
-        const usize cp = cur_match + 2;
-        const usize sp = strstart + 2;
-        assert cp + 8 <= c_end;
-        assert sp + 8 <= s_end;
-        const u64 diff = load_le64(src, cp) ^ load_le64(src, sp);
-        if (diff != 0) {
-            const u32 tz = ctz64(diff);
-            assert tz <= 63;
-            const usize off = usize(tz >> 3);
-            assert off <= 7;
-            const usize ans = 2 + off;
-            assert ans <= max_len;
-            return ans;
-        }
-        m = 10;
-    }
-    // 32-byte AVX2 SIMD compare for long matches when available!
-    if (m + 32 <= max_len && cpu_has("avx2")) {
-        m = extend_match_avx2(src, cur_match, strstart, max_len, m);
-        if (m + 32 <= max_len) {
-            return m;
-        }
-    }
+    usize m = m_init;
     // Portable 16-byte SIMD compare for longer matches!
     while (m + 16 <= max_len)
     invariant m >= 2 && m <= max_len
@@ -1289,6 +1266,47 @@ ensures result >= 2 && result <= max_len
     return m;
 }
 
+inline usize extend_match_exact(const u8[] src, usize cur_match, usize strstart, usize max_len)
+requires src.len <= 268_435_456
+requires strstart <= src.len
+requires max_len >= 2 && max_len <= 258
+requires max_len <= src.len - strstart
+requires cur_match < strstart
+ensures result >= 2 && result <= max_len
+{
+    const usize c_end = cur_match + max_len;
+    const usize s_end = strstart + max_len;
+    assert c_end < s_end;
+    assert s_end <= src.len;
+    if (max_len < 10) {
+        return extend_match_tail(src, cur_match, strstart, max_len, 2);
+    }
+    // Fast 8-byte word compare for short matches (`2..9` bytes).
+    const usize cp = cur_match + 2;
+    const usize sp = strstart + 2;
+    assert cp + 8 <= c_end;
+    assert sp + 8 <= s_end;
+    const u64 diff = load_le64(src, cp) ^ load_le64(src, sp);
+    if (diff != 0) {
+        const u32 tz = ctz64(diff);
+        assert tz <= 63;
+        const usize off = usize(tz >> 3);
+        assert off <= 7;
+        const usize ans = 2 + off;
+        assert ans <= max_len;
+        return ans;
+    }
+    // 32-byte AVX2 SIMD compare for long matches when available!
+    if (max_len >= 42 && cpu_has("avx2")) {
+        const usize m2 = extend_match_avx2(src, cur_match, strstart, max_len, 10);
+        if (m2 + 32 <= max_len) {
+            return m2;
+        }
+        return extend_match_tail(src, cur_match, strstart, max_len, m2);
+    }
+    return extend_match_tail(src, cur_match, strstart, max_len, 10);
+}
+
 // Exact port of zlib 1.2.11 `longest_match` (with portable SIMD match extension).
 inline usize longest_match_zlib(
     const u8[] src,
@@ -1302,7 +1320,7 @@ inline usize longest_match_zlib(
     usize slide_base,
     out usize out_match_start
 )
-requires src.len <= 33_554_432
+requires src.len <= 268_435_456
 requires prev.len == 32768
 requires strstart < src.len
 requires src.len - strstart >= 3
@@ -1392,22 +1410,21 @@ inline usize insert_hash_zlib(
     usize slide_base,
     out u32 ins_h
 )
-requires src.len <= 33_554_432
+requires src.len <= 268_435_456
 requires head.len == 32768
 requires prev.len == 32768
 requires pos < src.len
 requires pos + 2 < src.len
 ensures result <= pos
 {
+    const u32 b2 = u32(src[pos + 2]);
     u32 h = 0;
     wrapping {
-        h = ((ins_h << 5) ^ u32(src[pos + 2])) & 32767;
+        h = ((ins_h << 5) ^ b2) & 32767;
     }
     ins_h = h;
-    usize prev_head = usize(head[usize(h)]);
-    if (prev_head <= slide_base || prev_head >= pos) {
-        prev_head = 0;
-    }
+    const usize raw_prev = usize(head[usize(h)]);
+    const usize prev_head = (raw_prev <= slide_base || raw_prev >= pos) ? 0 : raw_prev;
     prev[pos & 32767] = u32(prev_head);
     head[usize(h)] = u32(pos);
     return prev_head;
@@ -1431,8 +1448,8 @@ requires dfreqs.len == 30
 
 // Level 0 (Stored) exact zlib 1.2.11 emitter.
 DeflateResult deflate_stored_exact(const u8[] src, u8[] dst, out BitWriter bw)
-requires src.len <= 33_554_432
-requires dst.len <= 67_108_864
+requires src.len <= 268_435_456
+requires dst.len <= 536_870_912
 requires bw.pos <= dst.len
 ensures bw.pos <= dst.len
 ensures bw.bits <= 64
@@ -1480,8 +1497,8 @@ DeflateResult deflate_fast_core(
     u16[] d_buf,
     out BitWriter bw
 )
-requires src.len <= 33_554_432
-requires dst.len <= 67_108_864
+requires src.len <= 268_435_456
+requires dst.len <= 536_870_912
 requires max_chain >= 1 && max_chain <= 4096
 requires lit_max >= 16383 && lit_max <= 32768
 requires head.len == 32768
@@ -1500,8 +1517,10 @@ ensures bw.bits <= 64
     usize window_end = src.len < 65536 ? src.len : 65536;
     u32 ins_h = 0;
     if (src.len >= 2) {
+        const u32 h0 = u32(src[0]);
+        const u32 h1 = u32(src[1]);
         wrapping {
-            ins_h = ((u32(src[0]) << 5) ^ u32(src[1])) & 32767;
+            ins_h = ((h0 << 5) ^ h1) & 32767;
         }
     }
     usize strstart = 0;
@@ -1519,13 +1538,17 @@ ensures bw.bits <= 64
     decreases src.len - strstart {
         if (window_end < src.len && window_end >= strstart && window_end - strstart < 262) {
             if (strstart >= slide_base + 32768 + kMaxDist) {
-                slide_base += 32768;
-                window_end = slide_base + 65536;
-                if (window_end > src.len) {
-                    window_end = src.len;
+                const usize next_slide = slide_base + 32768;
+                if (next_slide <= strstart) {
+                    slide_base = next_slide;
+                    window_end = slide_base + 65536;
+                    if (window_end > src.len) {
+                        window_end = src.len;
+                    }
                 }
             }
         }
+        assert slide_base <= strstart;
         const usize lookahead = src.len - strstart;
         usize hash_head = 0;
         if (lookahead >= 3) {
@@ -1547,7 +1570,7 @@ ensures bw.bits <= 64
         }
         bool bflush = false;
         if (
-            match_length >= 3 && match_length <= 258 && match_length <= lookahead && match_start < strstart && strstart - match_start <= 32768
+            match_length >= 3 && match_length <= 258 && match_length <= src.len - strstart && match_start < strstart && strstart - match_start <= 32768
         ) {
             const usize dist = strstart - match_start;
             if (tok_count < lit_max) {
@@ -1564,7 +1587,7 @@ ensures bw.bits <= 64
                 tok_count++;
                 bflush = (tok_count == lit_max);
             }
-            const usize rem_after = lookahead - match_length;
+            const usize rem_after = (src.len - strstart) - match_length;
             const usize next_pos = strstart + match_length;
             assert next_pos <= src.len;
             assert next_pos > strstart;
@@ -1572,10 +1595,10 @@ ensures bw.bits <= 64
             assert slide_base <= next_pos;
             if (match_length <= max_insert_len && rem_after >= 3) {
                 const usize ins_cnt = match_length - 1;
-                for (usize s = 1; s <= ins_cnt; s++)
-                invariant s >= 1 && s <= ins_cnt + 1
-                decreases ins_cnt + 1 - s {
-                    const usize sp = strstart + s;
+                for (usize s = 0; s < ins_cnt; s++)
+                invariant s <= ins_cnt
+                decreases ins_cnt - s {
+                    const usize sp = strstart + s + 1;
                     if (sp < src.len && sp + 2 < src.len) {
                         insert_hash_zlib(src, head, prev, sp, slide_base, ins_h);
                     }
@@ -1586,8 +1609,10 @@ ensures bw.bits <= 64
                 strstart = next_pos;
                 match_length = 0;
                 if (strstart + 1 < src.len) {
+                    const u32 b0 = u32(src[strstart]);
+                    const u32 b1 = u32(src[strstart + 1]);
                     wrapping {
-                        ins_h = ((u32(src[strstart]) << 5) ^ u32(src[strstart + 1])) & 32767;
+                        ins_h = ((b0 << 5) ^ b1) & 32767;
                     }
                 }
             }
@@ -1663,8 +1688,8 @@ DeflateResult deflate_slow_core(
     u16[] d_buf,
     out BitWriter bw
 )
-requires src.len <= 33_554_432
-requires dst.len <= 67_108_864
+requires src.len <= 268_435_456
+requires dst.len <= 536_870_912
 requires max_chain >= 1 && max_chain <= 4096
 requires lit_max >= 16383 && lit_max <= 32768
 requires head.len == 32768
@@ -1683,8 +1708,10 @@ ensures bw.bits <= 64
     usize window_end = src.len < 65536 ? src.len : 65536;
     u32 ins_h = 0;
     if (src.len >= 2) {
+        const u32 h0 = u32(src[0]);
+        const u32 h1 = u32(src[1]);
         wrapping {
-            ins_h = ((u32(src[0]) << 5) ^ u32(src[1])) & 32767;
+            ins_h = ((h0 << 5) ^ h1) & 32767;
         }
     }
     usize strstart = 0;
@@ -1706,13 +1733,17 @@ ensures bw.bits <= 64
     decreases src.len - strstart {
         if (window_end < src.len && window_end >= strstart && window_end - strstart < 262) {
             if (strstart >= slide_base + 32768 + kMaxDist) {
-                slide_base += 32768;
-                window_end = slide_base + 65536;
-                if (window_end > src.len) {
-                    window_end = src.len;
+                const usize next_slide = slide_base + 32768;
+                if (next_slide <= strstart) {
+                    slide_base = next_slide;
+                    window_end = slide_base + 65536;
+                    if (window_end > src.len) {
+                        window_end = src.len;
+                    }
                 }
             }
         }
+        assert slide_base <= strstart;
         const usize lookahead = src.len - strstart;
         usize hash_head = 0;
         if (lookahead >= 3) {
@@ -1749,10 +1780,11 @@ ensures bw.bits <= 64
                 match_length = 2;
             }
         }
+        const usize adv_cand = prev_length >= 3 ? (prev_length - 1) : 0;
         if (
-            prev_length >= 3 && match_length <= prev_length && strstart >= 1 && prev_match < strstart - 1 && (
+            prev_length >= 3 && adv_cand >= 2 && match_length <= prev_length && strstart >= 1 && prev_match < strstart - 1 && (
                 strstart - 1
-            ) - prev_match <= 32768 && prev_length <= 258 && prev_length - 1 <= lookahead
+            ) - prev_match <= 32768 && prev_length <= 258 && adv_cand <= src.len - strstart
         ) {
             const usize dist = (strstart - 1) - prev_match;
             bool bflush = false;
@@ -1770,17 +1802,16 @@ ensures bw.bits <= 64
                 tok_count++;
                 bflush = (tok_count == lit_max);
             }
-            const usize adv = prev_length - 1;
-            const usize next_pos = strstart + adv;
+            const usize next_pos = strstart + adv_cand;
             assert next_pos <= src.len;
             assert next_pos > strstart;
             assert block_start <= next_pos;
             assert slide_base <= next_pos;
             const usize ins_cnt = prev_length - 2;
-            for (usize s = 1; s <= ins_cnt; s++)
-            invariant s >= 1 && s <= ins_cnt + 1
-            decreases ins_cnt + 1 - s {
-                const usize sp = strstart + s;
+            for (usize s = 0; s < ins_cnt; s++)
+            invariant s <= ins_cnt
+            decreases ins_cnt - s {
+                const usize sp = strstart + s + 1;
                 if (sp < src.len && sp + 2 < src.len) {
                     insert_hash_zlib(src, head, prev, sp, slide_base, ins_h);
                 }
@@ -1883,8 +1914,8 @@ ensures bw.bits <= 64
 
 // Unified inline core: LLVM constant-folds `fast_mode` with zero runtime branch overhead.
 inline DeflateResult deflate_compress_impl(const u8[] src, u8[] dst, u8 level, u8 strategy, bool fast_mode)
-requires src.len <= 33_554_432
-requires dst.len <= 67_108_864
+requires src.len <= 268_435_456
+requires dst.len <= 536_870_912
 {
     BitWriter bw = { .pos = 0, .buf = 0, .bits = 0 };
     usize lvl = usize(level);
@@ -1986,8 +2017,8 @@ requires dst.len <= 67_108_864
 
 // Raw RFC 1951 Deflate encoder (compile-time controlled by `--cfg fast_encode`).
 pub DeflateResult deflate_compress(const u8[] src, u8[] dst, u8 level)
-requires src.len <= 33_554_432
-requires dst.len <= 67_108_864
+requires src.len <= 268_435_456
+requires dst.len <= 536_870_912
 {
     if (kCompileFastEncode) {
         return deflate_compress_impl(src, dst, level, 0, true);
@@ -2007,8 +2038,8 @@ pub DeflateResult zlib_compress_ex(
     u32 precomputed_adler,
     bool fast_mode
 )
-requires src.len <= 33_554_432
-requires dst.len <= 67_108_864
+requires src.len <= 268_435_456
+requires dst.len <= 536_870_912
 {
     if (dst.len < 6) {
         return .err(.output_too_small);
@@ -2042,8 +2073,8 @@ requires dst.len <= 67_108_864
 }
 
 pub DeflateResult zlib_compress(const u8[] src, u8[] dst, u8 level)
-requires src.len <= 33_554_432
-requires dst.len <= 67_108_864
+requires src.len <= 268_435_456
+requires dst.len <= 536_870_912
 {
     if (kCompileFastEncode) {
         return zlib_compress_ex(src, dst, level, 0, false, 0, true);
@@ -2060,21 +2091,21 @@ pub DeflateResult zlib_compress_fast(
     bool has_adler,
     u32 adler
 )
-requires src.len <= 33_554_432
-requires dst.len <= 67_108_864
+requires src.len <= 268_435_456
+requires dst.len <= 536_870_912
 {
     return zlib_compress_ex(src, dst, level, strategy, has_adler, adler, true);
 }
 
 export c usize rhn_zlib_compress_bound(usize src_len) {
-    if (src_len > 33_554_432) {
+    if (src_len > 268_435_456) {
         return 0;
     }
     return zlib_compress_bound(src_len);
 }
 
 export c i64 rhn_zlib_compress(noalias const u8[] src, noalias u8[] dst, u8 level) {
-    if (src.len > 33_554_432 || dst.len > 67_108_864) {
+    if (src.len > 268_435_456 || dst.len > 536_870_912) {
         return -i64(u8(DeflateError.output_too_small));
     }
     match (zlib_compress(src, dst, level)) {
@@ -2088,7 +2119,7 @@ export c i64 rhn_zlib_compress(noalias const u8[] src, noalias u8[] dst, u8 leve
 }
 
 export c i64 rhn_zlib_compress_strategy(noalias const u8[] src, noalias u8[] dst, u8 level, u8 strategy) {
-    if (src.len > 33_554_432 || dst.len > 67_108_864) {
+    if (src.len > 268_435_456 || dst.len > 536_870_912) {
         return -i64(u8(DeflateError.output_too_small));
     }
     match (zlib_compress_ex(src, dst, level, strategy, false, 0, kCompileFastEncode)) {
@@ -2102,7 +2133,7 @@ export c i64 rhn_zlib_compress_strategy(noalias const u8[] src, noalias u8[] dst
 }
 
 export c i64 rhn_zlib_compress_fast(noalias const u8[] src, noalias u8[] dst, u8 level, u8 strategy) {
-    if (src.len > 33_554_432 || dst.len > 67_108_864) {
+    if (src.len > 268_435_456 || dst.len > 536_870_912) {
         return -i64(u8(DeflateError.output_too_small));
     }
     match (zlib_compress_ex(src, dst, level, strategy, false, 0, true)) {

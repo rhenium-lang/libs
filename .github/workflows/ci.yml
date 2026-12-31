@@ -77,9 +77,10 @@ jobs:
             ENABLE_C_IMPORT=0 \
             build/bin/rheniumc build/bin/rhenium-verify-cert
 
-      - name: Verify zlib and png libraries (certificates + differential test suites)
+      - name: Verify decimal, lz4, zlib (v1+v2), png, and json_pull libraries (11 --minimal-tcb certificates + differential test suites)
         run: |
-          make check \
+          mkdir -p "$PWD/.proof_cache"
+          RHENIUM_PROOF_CACHE="$PWD/.proof_cache" make check \
             RHENIUM_ROOT="$PWD/_rhenium" \
             CC=clang-20 \
             AR=llvm-ar-20

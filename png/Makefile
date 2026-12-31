@@ -16,7 +16,7 @@ ZLIB_HEADERS   := $(ZLIB_BUILD_DIR)/zlib_checksum.h $(ZLIB_BUILD_DIR)/zlib_infla
 BUILD_DIR ?= build
 IFACE_DIR ?= ifaces
 
-RHN_FLAGS ?= -O2 -g --mcpu=generic --no-abort-alloc --verify-translation
+RHN_FLAGS ?= -O2 -g --mcpu=generic --no-abort-alloc --minimal-tcb --verify-translation
 CFLAGS    ?= -O2 -Wall -Wextra
 
 RUN_DIR := $(if $(filter /%,$(BUILD_DIR)),$(BUILD_DIR),./$(BUILD_DIR))
@@ -35,7 +35,7 @@ all: lib
 zlib-deps:
 	$(MAKE) -C "$(ZLIB_DIR)" lib \
 		RHENIUMC="$(RHENIUMC)" RHENIUM_VERIFY_CERT="$(RHENIUM_VERIFY_CERT)" \
-		CC="$(CC)" AR="$(AR)" RHN_FLAGS="$(RHN_FLAGS)" CFLAGS="$(CFLAGS)" \
+		CC="$(CC)" AR="$(AR)" CFLAGS="$(CFLAGS)" \
 		BUILD_DIR="$(abspath $(ZLIB_BUILD_DIR))" IFACE_DIR="$(abspath $(ZLIB_IFACE_DIR))"
 
 ifeq ($(filter clean,$(MAKECMDGOALS)),)
@@ -83,7 +83,7 @@ verify: zlib-deps
 _verify-local: $(CERTS)
 	@for c in $(CERTS); do \
 		echo "Verifying $$c..."; \
-		"$(RHENIUM_VERIFY_CERT)" "$$c" || exit 1; \
+		"$(RHENIUM_VERIFY_CERT)" --minimal-tcb "$$c" || exit 1; \
 	done
 
 lib: zlib-deps

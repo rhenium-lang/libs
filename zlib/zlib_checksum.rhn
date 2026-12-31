@@ -271,7 +271,7 @@ const u64x2 kCrcFold128 = u64x2{ 0x00000001751997d0, 0x00000000ccaa009e };
 const u64x2 kCrcFold64 = u64x2{ 0x00000000ccaa009e, 0x0000000163cd6124 };
 const u64x2 kCrcBarrett = u64x2{ 0x00000001f7011641, 0x00000001db710641 };
 inline u32 crc32_tail_scalar(u32 c_in, const u8[] data, usize start)
-requires data.len <= 67_108_864
+requires data.len <= 536_870_912
 requires start <= data.len
 {
     u32 c = c_in;
@@ -290,7 +290,7 @@ requires start <= data.len
 }
 
 target_feature("pclmul") u32 crc32_pclmul(u32 init_crc, const u8[] data)
-requires data.len >= 64 && data.len <= 67_108_864
+requires data.len >= 64 && data.len <= 536_870_912
 {
     u32 c0 = 0;
     wrapping {
@@ -349,7 +349,7 @@ requires data.len >= 64 && data.len <= 67_108_864
 }
 
 target_feature("pmull") u32 crc32_pmull(u32 init_crc, const u8[] data)
-requires data.len >= 64 && data.len <= 67_108_864
+requires data.len >= 64 && data.len <= 536_870_912
 {
     u32 c0 = 0;
     wrapping {
@@ -410,7 +410,7 @@ requires data.len >= 64 && data.len <= 67_108_864
 /// Dispatches at runtime via `cpu_has("pclmul")` (x86-64) or `cpu_has("pmull")` (AArch64)
 /// for buffers of at least 64 bytes, falling back to a proved slice-by-8 loop otherwise.
 pub u32 crc32_update(u32 init_crc, const u8[] data)
-requires data.len <= 67_108_864
+requires data.len <= 536_870_912
 {
     const usize n = data.len;
     if (n >= 64) {
@@ -446,7 +446,7 @@ requires data.len <= 67_108_864
 
 /// Compute the IEEE CRC-32 checksum of `data` starting from initial state `0`.
 pub u32 crc32(const u8[] data)
-requires data.len <= 67_108_864
+requires data.len <= 536_870_912
 {
     return crc32_update(0, data);
 }
@@ -579,7 +579,7 @@ ensures s2 < 65521
 }
 
 target_feature("avx2") u32 adler32_avx2(u32 init_adler, const u8[] data)
-requires data.len <= 67_108_864
+requires data.len <= 536_870_912
 {
     u64 s1 = u64(init_adler & 65535) % 65521;
     u64 s2 = u64((init_adler >> 16) & 65535) % 65521;
@@ -604,7 +604,7 @@ requires data.len <= 67_108_864
 /// Uses `target_feature("avx2")` 32-byte/iteration SIMD when `cpu_has("avx2")` holds
 /// and `data.len >= 64`, otherwise executes a portable 16-lane multiply-free block kernel.
 pub u32 adler32_update(u32 init_adler, const u8[] data)
-requires data.len <= 67_108_864
+requires data.len <= 536_870_912
 {
     if (data.len >= 64 && cpu_has("avx2")) {
         return adler32_avx2(init_adler, data);
@@ -629,12 +629,12 @@ requires data.len <= 67_108_864
 
 /// Compute the RFC 1950 Adler-32 checksum of `data` starting from initial state `1`.
 pub u32 adler32(const u8[] data)
-requires data.len <= 67_108_864
+requires data.len <= 536_870_912
 {
     return adler32_update(1, data);
 }
 
-/// C ABI wrapper computing IEEE CRC-32 over arbitrarily large byte buffers in 64 MiB chunks.
+/// C ABI wrapper computing IEEE CRC-32 over arbitrarily large byte buffers in 512 MiB chunks.
 export c u32 rhn_crc32(noalias const u8[] data) {
     u32 crc = 0;
     usize pos = 0;
@@ -643,8 +643,8 @@ export c u32 rhn_crc32(noalias const u8[] data) {
     decreases data.len - pos {
         const usize rem = data.len - pos;
         usize chunk = rem;
-        if (chunk > 67_108_864) {
-            chunk = 67_108_864;
+        if (chunk > 536_870_912) {
+            chunk = 536_870_912;
         }
         const usize next_pos = pos + chunk;
         assert next_pos <= data.len;
@@ -655,7 +655,7 @@ export c u32 rhn_crc32(noalias const u8[] data) {
     return crc;
 }
 
-/// C ABI wrapper computing RFC 1950 Adler-32 over arbitrarily large byte buffers in 64 MiB chunks.
+/// C ABI wrapper computing RFC 1950 Adler-32 over arbitrarily large byte buffers in 512 MiB chunks.
 export c u32 rhn_adler32(noalias const u8[] data) {
     u32 adler = 1;
     usize pos = 0;
@@ -664,8 +664,8 @@ export c u32 rhn_adler32(noalias const u8[] data) {
     decreases data.len - pos {
         const usize rem = data.len - pos;
         usize chunk = rem;
-        if (chunk > 67_108_864) {
-            chunk = 67_108_864;
+        if (chunk > 536_870_912) {
+            chunk = 536_870_912;
         }
         const usize next_pos = pos + chunk;
         assert next_pos <= data.len;

@@ -1,0 +1,1613 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room high-speed RFC 1951 Deflate + RFC 1950 Zlib Decoder (Inflate v2).
+//!
+//! Architecture:
+//!   - Predecoded 32-bit fused Huffman tables (11-bit primary + subtables for litlen,
+//!     9-bit primary + subtables for distance) with base lengths, base distances, and
+//!     extra-bit counts pre-baked directly into table entries (zero secondary LUT lookups
+//!     and zero bit-by-bit slow paths).
+//!   - Unconditional branchless 64-bit bit-buffer refill (`load_le64`) + 3-literal unroll
+//!     and fused literal-into-match dispatch in the fast inner loop.
+//!   - 16-byte SIMD `vload(u8x16)`/`vstore(u8x16)` overrun match copy + fast RLE/pattern
+//!     expansion for small distances (`dist == 1, 2, 4, 8`).
+//!   - Lifted 512 MiB stream slice limit (`536_870_912` bytes — covers all 12 Silesia files
+//!     and every valid compressed output from a 256 MiB encoder invocation) and reusable
+//!     caller-provided workspace (`u32[6144]` = 24 KiB, zero heap allocation).
+//!   - Cached fixed Huffman tables across consecutive `BTYPE=1` blocks to prevent
+//!     repeated-table-rebuild CPU amplification.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (0 prover-trusted domain steps) and `--verify-translation`.
+module zlib.inflate_v2;
+
+import zlib.checksum;
+
+pub const u32 ERR_OK = 0;
+pub const u32 ERR_INVALID_HEADER = 1;
+pub const u32 ERR_UNSUPPORTED_DICT = 2;
+pub const u32 ERR_TRUNCATED_INPUT = 3;
+pub const u32 ERR_INVALID_BLOCK_TYPE = 4;
+pub const u32 ERR_BAD_STORED_LENGTH = 5;
+pub const u32 ERR_INVALID_HUFFMAN_TREE = 6;
+pub const u32 ERR_INVALID_SYMBOL = 7;
+pub const u32 ERR_INVALID_DISTANCE = 8;
+pub const u32 ERR_OUTPUT_TOO_SMALL = 9;
+pub const u32 ERR_CHECKSUM_MISMATCH = 10;
+pub const u32 ERR_WORKSPACE_TOO_SMALL = 11;
+pub const u32 ERR_INPUT_TOO_LARGE = 12;
+
+pub const usize MAX_STREAM_SIZE = 536_870_912; // 512 MiB (decodes all <=256 MiB encoded streams)
+pub const usize LIT_TBL_SIZE = 4096;           // 2048 primary (11-bit) + 2048 subtable pool
+pub const usize DIST_TBL_SIZE = 2048;          // 512 primary (9-bit) + 1536 subtable pool
+pub const usize WORKSPACE_U32_LEN = 6144;      // 24 KiB reusable scratch (4096 + 2048)
+
+const u32 LIT_ROOT_BITS = 11u32;
+const usize LIT_ROOT_SIZE = 2048;
+const u64 LIT_ROOT_MASK = 2047u64;
+
+const u32 DIST_ROOT_BITS = 9u32;
+const usize DIST_ROOT_SIZE = 512;
+const u64 DIST_ROOT_MASK = 511u64;
+
+// Predecoded 32-bit Huffman table entry flags:
+//   Literal:  ENTRY_LIT | (byte << 8) | code_len
+//   Subtable: ENTRY_SUB | (sub_offset << 8) | sub_bits
+//   EOB:      ENTRY_EOB | code_len
+//   Length:   (len_base << 8) | (extra_bits << 4) | code_len
+//   Distance: (dist_base << 8) | (extra_bits << 4) | code_len
+const u32 ENTRY_LIT = 0x8000_0000u32;
+const u32 ENTRY_SUB = 0x4000_0000u32;
+const u32 ENTRY_EOB = 0x2000_0000u32;
+
+const u16[29] kLenBase = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+};
+const u8[29] kLenExtra = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+};
+const u16[30] kDistBase = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+};
+const u8[30] kDistExtra = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+};
+const u8[19] kCodeLenOrder = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+};
+
+struct BitReader {
+    usize pos;
+    u64 buf;
+    u32 bits;
+    invariant bits <= 64;
+}
+
+inline u32 reverse_bits(u32 code, u32 len)
+requires len >= 1 && len <= 15
+{
+    return bitreverse32(code) >> (32u32 - len);
+}
+
+inline void br_refill(const u8[] src, out BitReader br)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+ensures br.pos <= src.len
+ensures br.bits <= 64
+modifies br
+{
+    if (br.bits <= 56u32 && src.len - br.pos >= 8) {
+        const u64 w = load_le64(src, br.pos);
+        const u32 sh = br.bits;
+        wrapping {
+            br.buf |= w << u64(sh);
+        }
+        const usize step = usize((63u32 - sh) >> 3u32);
+        assert step <= 7;
+        const usize next_pos = br.pos + step;
+        assert next_pos <= src.len;
+        br.pos = next_pos;
+        br.bits = sh | 56u32;
+        return;
+    }
+    while (br.bits <= 56u32 && br.pos < src.len)
+    invariant br.pos <= src.len
+    invariant br.bits <= 64
+    decreases src.len - br.pos {
+        const u64 b = u64(src[br.pos]);
+        const u32 sh = br.bits;
+        wrapping {
+            br.buf |= b << u64(sh);
+        }
+        br.pos += 1;
+        br.bits = sh + 8u32;
+    }
+}
+
+inline bool br_read_bits(const u8[] src, out BitReader br, u32 n, out u32 out_val)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires n <= 16
+ensures br.pos <= src.len
+ensures br.bits <= 64
+modifies br, out_val
+{
+    out_val = 0;
+    if (n == 0u32) {
+        return true;
+    }
+    if (br.bits < n) {
+        br_refill(src, br);
+        if (br.bits < n) {
+            return false;
+        }
+    }
+    u64 mask = 0;
+    wrapping {
+        mask = (u64(1) << u64(n)) - 1u64;
+    }
+    out_val = u32(br.buf & mask);
+    br.buf >>= u64(n);
+    br.bits -= n;
+    return true;
+}
+
+inline void br_align_byte(out BitReader br)
+ensures br.bits <= 64
+modifies br
+{
+    const u32 drop = br.bits & 7u32;
+    if (drop > 0u32 && drop <= br.bits) {
+        br.buf >>= u64(drop);
+        br.bits -= drop;
+    }
+}
+
+inline u32 make_litlen_entry(usize sym, u32 len_bits)
+requires sym < 288
+requires len_bits >= 1 && len_bits <= 15
+{
+    if (sym < 256) {
+        return ENTRY_LIT | (u32(sym) << 8u32) | len_bits;
+    }
+    if (sym == 256) {
+        return ENTRY_EOB | len_bits;
+    }
+    if (sym <= 285) {
+        const usize idx = sym - 257;
+        const u32 base = u32(kLenBase[idx]);
+        const u32 ex = u32(kLenExtra[idx]);
+        return (base << 8u32) | (ex << 4u32) | len_bits;
+    }
+    return 0u32;
+}
+
+inline u32 make_dist_entry(usize sym, u32 len_bits)
+requires sym < 32
+requires len_bits >= 1 && len_bits <= 15
+{
+    if (sym < 30) {
+        const u32 base = u32(kDistBase[sym]);
+        const u32 ex = u32(kDistExtra[sym]);
+        return (base << 8u32) | (ex << 4u32) | len_bits;
+    }
+    return 0u32;
+}
+
+// Builds a predecoded 32-bit primary + subtable Huffman table.
+// `is_dist == false`: litlen table (11-bit root, 2048 primary + subtables in `tbl[0..4096]`).
+// `is_dist == true`:  distance table (9-bit root, 512 primary + subtables in `tbl[0..1024]`).
+bool build_huff_table(const u8[] lengths, bool is_dist, bool allow_incomplete, u32[] tbl)
+requires lengths.len <= 288
+requires tbl.len >= DIST_TBL_SIZE && tbl.len <= LIT_TBL_SIZE
+modifies tbl
+{
+    const u32 root_bits = is_dist ? DIST_ROOT_BITS : LIT_ROOT_BITS;
+    const usize root_size = is_dist ? DIST_ROOT_SIZE : LIT_ROOT_SIZE;
+    const usize tbl_cap = tbl.len;
+    assert root_size <= tbl_cap;
+
+    for (usize i = 0; i < root_size; i++)
+    invariant i <= root_size
+    decreases root_size - i {
+        tbl[i] = 0u32;
+    }
+
+    u32[16] count;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        count[i] = 0u32;
+    }
+
+    usize num_nonzero = 0;
+    u32 max_len = 0u32;
+    for (usize i = 0; i < lengths.len; i++)
+    invariant i <= lengths.len
+    invariant num_nonzero <= 288
+    invariant max_len <= 15u32
+    decreases lengths.len - i {
+        const u8 l = lengths[i];
+        if (l > 15u8) {
+            return false;
+        }
+        if (l > 0u8) {
+            if (count[usize(l)] >= 288u32) {
+                return false;
+            }
+            count[usize(l)] += 1u32;
+            if (u32(l) > max_len) {
+                max_len = u32(l);
+            }
+            if (num_nonzero < 288) {
+                num_nonzero += 1;
+            }
+        }
+    }
+
+    // Empty alphabet is only allowed for distance tables (literal-only blocks).
+    if (num_nonzero == 0) {
+        return allow_incomplete;
+    }
+
+    // Validate Kraft inequality and compute canonical starting codes per length.
+    u32 left = 1u32;
+    u32 code = 0u32;
+    u32[16] next_code;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        next_code[i] = 0u32;
+    }
+
+    for (u32 len = 1u32; len <= 15u32; len++)
+    invariant len >= 1u32 && len <= 16u32
+    invariant left <= 65536u32
+    invariant code <= 65536u32
+    decreases 16u32 - len {
+        const u32 c = count[usize(len)];
+        if (c > 288u32 || left > 32768u32) {
+            return false;
+        }
+        const u32 shifted_left = left << 1u32;
+        if (c > shifted_left) {
+            return false;
+        }
+        left = shifted_left - c;
+        next_code[usize(len)] = code;
+        if (code > 32768u32 || c > 32768u32 || code + c > 32768u32) {
+            return false;
+        }
+        code = (code + c) << 1u32;
+    }
+
+    // Match zlib inftrees.c & libdeflate: incomplete litlen/dist trees are ONLY permitted
+    // for a single length-1 symbol (codeword `0`, leaving codeword `1` invalid in root LUT).
+    if (left != 0u32) {
+        if (num_nonzero != 1 || max_len != 1u32) {
+            return false;
+        }
+    }
+
+    // Assign canonical codes to each symbol and record subtable widths for codes > root_bits.
+    u16[288] sym_code;
+    for (usize i = 0; i < 288; i++)
+    invariant i <= 288
+    decreases 288 - i {
+        sym_code[i] = 0u16;
+    }
+    u8[2048] sub_bits_req;
+    for (usize i = 0; i < root_size; i++)
+    invariant i <= root_size
+    decreases root_size - i {
+        sub_bits_req[i] = 0u8;
+    }
+
+    bool any_long = false;
+    for (usize sym = 0; sym < lengths.len; sym++)
+    invariant sym <= lengths.len
+    decreases lengths.len - sym {
+        const u32 l = u32(lengths[sym]);
+        if (l > 0u32 && l <= 15u32) {
+            const u32 c = next_code[usize(l)];
+            if (c >= 65536u32) {
+                return false;
+            }
+            sym_code[sym] = u16(c);
+            next_code[usize(l)] = c + 1u32;
+
+            if (l <= root_bits) {
+                const u32 rev_raw = reverse_bits(c, l);
+                const u32 rev = is_dist ? (rev_raw & 511u32) : (rev_raw & 2047u32);
+                const u32 step = u32(1) << l;
+                u32 entry = 0u32;
+                if (is_dist) {
+                    if (sym < 32) {
+                        entry = make_dist_entry(sym, l);
+                    }
+                } else {
+                    entry = make_litlen_entry(sym, l);
+                }
+                u32 slot = rev;
+                while (slot < u32(root_size))
+                invariant slot <= u32(root_size) + 2048u32
+                decreases u32(root_size) + 2048u32 - slot {
+                    tbl[usize(slot)] = entry;
+                    slot += step;
+                }
+            } else {
+                any_long = true;
+                const u32 extra = l - root_bits; // 1..6
+                const u32 prefix = c >> extra;
+                const u32 r_raw = reverse_bits(prefix, root_bits);
+                const usize r_idx = is_dist ? usize(r_raw & 511u32) : usize(r_raw & 2047u32);
+                if (u8(extra) > sub_bits_req[r_idx]) {
+                    sub_bits_req[r_idx] = u8(extra);
+                }
+            }
+        }
+    }
+
+    if (!any_long) {
+        return true;
+    }
+
+    // Allocate subtables contiguously in `tbl[root_size..tbl_cap]`.
+    usize next_sub = root_size;
+    for (usize r = 0; r < root_size; r++)
+    invariant r <= root_size
+    invariant next_sub >= root_size && next_sub <= tbl_cap
+    decreases root_size - r {
+        const u32 sb = u32(sub_bits_req[r]);
+        if (sb > 0u32 && sb <= 6u32) {
+            const usize sub_sz = usize(u32(1) << sb);
+            if (sub_sz > tbl_cap - next_sub) {
+                return false;
+            }
+            for (usize j = 0; j < sub_sz; j++)
+            invariant j <= sub_sz
+            decreases sub_sz - j {
+                tbl[next_sub + j] = 0u32;
+            }
+            tbl[r] = ENTRY_SUB | (u32(next_sub) << 8u32) | sb;
+            next_sub += sub_sz;
+        }
+    }
+
+    // Populate subtable entries for every symbol with `len > root_bits`.
+    for (usize sym = 0; sym < lengths.len; sym++)
+    invariant sym <= lengths.len
+    decreases lengths.len - sym {
+        const u32 l = u32(lengths[sym]);
+        if (l > root_bits && l <= 15u32) {
+            const u32 c = u32(sym_code[sym]);
+            const u32 sub_len = l - root_bits; // 1..6
+            const u32 prefix = c >> sub_len;
+            const u32 r_raw = reverse_bits(prefix, root_bits);
+            const usize r_idx = is_dist ? usize(r_raw & 511u32) : usize(r_raw & 2047u32);
+            const u32 ptr = tbl[r_idx];
+            if ((ptr & ENTRY_SUB) == 0u32) {
+                return false;
+            }
+            const usize sub_off = usize((ptr >> 8u32) & 0xffffu32);
+            const u32 sb = ptr & 15u32;
+            if (sb == 0u32 || sb > 6u32 || sub_len > sb) {
+                return false;
+            }
+            const usize sub_sz = usize(u32(1) << sb);
+            assert sub_sz <= 64;
+            if (sub_off > tbl_cap || sub_sz > tbl_cap - sub_off) {
+                return false;
+            }
+            const u32 suf_mask = (u32(1) << sub_len) - 1u32;
+            const u32 suffix = c & suf_mask;
+            const u32 sub_rev = reverse_bits(suffix, sub_len) & 63u32;
+            const u32 step = u32(1) << sub_len;
+
+            u32 entry = 0u32;
+            if (is_dist) {
+                if (sym < 32) {
+                    entry = make_dist_entry(sym, sub_len);
+                }
+            } else {
+                entry = make_litlen_entry(sym, sub_len);
+            }
+            u32 slot = sub_rev;
+            while (slot < u32(sub_sz))
+            invariant slot <= 128u32
+            decreases 128u32 - slot {
+                tbl[sub_off + usize(slot)] = entry;
+                slot += step;
+            }
+        }
+    }
+
+    return true;
+}
+
+bool build_fixed_tables_v2(u32[] lit_tbl, u32[] dist_tbl)
+requires lit_tbl.len == LIT_TBL_SIZE
+requires dist_tbl.len == DIST_TBL_SIZE
+modifies lit_tbl, dist_tbl
+{
+    u8[288] lit_lens;
+    for (usize i = 0; i < 144; i++)
+    invariant i <= 144
+    decreases 144 - i {
+        lit_lens[i] = 8u8;
+    }
+    for (usize i = 144; i < 256; i++)
+    invariant i >= 144 && i <= 256
+    decreases 256 - i {
+        lit_lens[i] = 9u8;
+    }
+    for (usize i = 256; i < 280; i++)
+    invariant i >= 256 && i <= 280
+    decreases 280 - i {
+        lit_lens[i] = 7u8;
+    }
+    for (usize i = 280; i < 288; i++)
+    invariant i >= 280 && i <= 288
+    decreases 288 - i {
+        lit_lens[i] = 8u8;
+    }
+    if (!build_huff_table(lit_lens, false, false, lit_tbl)) {
+        return false;
+    }
+    u8[32] dist_lens;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        dist_lens[i] = 5u8;
+    }
+    return build_huff_table(dist_lens, true, false, dist_tbl);
+}
+
+// Small 7-bit lookup table for RFC 1951 code-length alphabet (19 symbols, max len 7).
+bool build_cl_table(const u8[] cl_lens, u16[] cl_lut)
+requires cl_lens.len == 19
+requires cl_lut.len == 128
+modifies cl_lut
+{
+    for (usize i = 0; i < 128; i++)
+    invariant i <= 128
+    decreases 128 - i {
+        cl_lut[i] = 0u16;
+    }
+    u32[8] count;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        count[i] = 0u32;
+    }
+    for (usize i = 0; i < 19; i++)
+    invariant i <= 19
+    decreases 19 - i {
+        const u8 l = cl_lens[i];
+        if (l > 7u8) {
+            return false;
+        }
+        if (l > 0u8) {
+            if (count[usize(l)] < 19u32) {
+                count[usize(l)] += 1u32;
+            }
+        }
+    }
+    u32 left = 1u32;
+    u32 code = 0u32;
+    u32[8] next_code;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        next_code[i] = 0u32;
+    }
+    for (u32 len = 1u32; len <= 7u32; len++)
+    invariant len >= 1u32 && len <= 8u32
+    invariant left <= 256u32
+    invariant code <= 256u32
+    decreases 8u32 - len {
+        const u32 c = count[usize(len)];
+        if (c > 19u32 || left > 128u32) {
+            return false;
+        }
+        const u32 sl = left << 1u32;
+        if (c > sl) {
+            return false;
+        }
+        left = sl - c;
+        next_code[usize(len)] = code;
+        if (code > 128u32 || code + c > 128u32) {
+            return false;
+        }
+        code = (code + c) << 1u32;
+    }
+    if (left != 0u32) {
+        return false;
+    }
+    for (usize sym = 0; sym < 19; sym++)
+    invariant sym <= 19
+    decreases 19 - sym {
+        const u32 l = u32(cl_lens[sym]);
+        if (l > 0u32 && l <= 7u32) {
+            const u32 c = next_code[usize(l)];
+            if (c >= 128u32) {
+                return false;
+            }
+            next_code[usize(l)] = c + 1u32;
+            const u32 rev = reverse_bits(c, l) & 127u32;
+            const u32 step = u32(1) << l;
+            const u16 packed = (u16(sym) << 4u16) | u16(l);
+            u32 slot = rev;
+            while (slot < 128u32)
+            invariant slot <= 256u32
+            decreases 256u32 - slot {
+                cl_lut[usize(slot)] = packed;
+                slot += step;
+            }
+        }
+    }
+    return true;
+}
+
+bool read_dynamic_tables_v2(const u8[] src, out BitReader br, u32[] lit_tbl, u32[] dist_tbl)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires lit_tbl.len == LIT_TBL_SIZE
+requires dist_tbl.len == DIST_TBL_SIZE
+ensures br.pos <= src.len
+ensures br.bits <= 64
+modifies br, lit_tbl, dist_tbl
+{
+    u32 hlit_raw = 0;
+    u32 hdist_raw = 0;
+    u32 hclen_raw = 0;
+    if (!br_read_bits(src, br, 5u32, hlit_raw)) {
+        return false;
+    }
+    if (!br_read_bits(src, br, 5u32, hdist_raw)) {
+        return false;
+    }
+    if (!br_read_bits(src, br, 4u32, hclen_raw)) {
+        return false;
+    }
+    const usize hlit = usize(hlit_raw) + 257;
+    const usize hdist = usize(hdist_raw) + 1;
+    const usize hclen = usize(hclen_raw) + 4;
+    if (hlit > 286 || hdist > 30 || hclen > 19) {
+        return false;
+    }
+
+    u8[19] cl_lens;
+    for (usize i = 0; i < 19; i++)
+    invariant i <= 19
+    decreases 19 - i {
+        cl_lens[i] = 0u8;
+    }
+    for (usize i = 0; i < hclen; i++)
+    invariant i <= hclen
+    invariant br.pos <= src.len
+    invariant br.bits <= 64
+    decreases hclen - i {
+        u32 v = 0;
+        if (!br_read_bits(src, br, 3u32, v)) {
+            return false;
+        }
+        cl_lens[usize(kCodeLenOrder[i])] = u8(v & 7u32);
+    }
+
+    u16[128] cl_lut;
+    if (!build_cl_table(cl_lens, cl_lut)) {
+        return false;
+    }
+
+    const usize total = hlit + hdist;
+    assert total <= 316;
+    u8[316] all_lens;
+    for (usize i = 0; i < 316; i++)
+    invariant i <= 316
+    decreases 316 - i {
+        all_lens[i] = 0u8;
+    }
+
+    usize idx = 0;
+    while (idx < total)
+    invariant idx <= total
+    invariant br.pos <= src.len
+    invariant br.bits <= 64
+    decreases total - idx {
+        if (br.bits < 7u32) {
+            br_refill(src, br);
+        }
+        const u16 e = cl_lut[usize(br.buf & 127u64)];
+        const u32 cl = u32(e & 15u16);
+        if (cl == 0u32 || cl > br.bits) {
+            return false;
+        }
+        const u16 sym = e >> 4u16;
+        br.buf >>= u64(cl);
+        br.bits -= cl;
+
+        if (sym < 16u16) {
+            all_lens[idx] = u8(sym);
+            idx += 1;
+        } else if (sym == 16u16) {
+            if (idx == 0) {
+                return false;
+            }
+            u32 extra = 0;
+            if (!br_read_bits(src, br, 2u32, extra)) {
+                return false;
+            }
+            const usize rep = usize(extra & 3u32) + 3;
+            if (rep > total - idx) {
+                return false;
+            }
+            const usize next_idx = idx + rep;
+            assert next_idx <= total;
+            assert next_idx > idx;
+            const u8 prev_len = all_lens[idx - 1];
+            for (usize k = 0; k < rep; k++)
+            invariant k <= rep
+            decreases rep - k {
+                all_lens[idx + k] = prev_len;
+            }
+            idx = next_idx;
+        } else if (sym == 17u16) {
+            u32 extra = 0;
+            if (!br_read_bits(src, br, 3u32, extra)) {
+                return false;
+            }
+            const usize rep = usize(extra & 7u32) + 3;
+            if (rep > total - idx) {
+                return false;
+            }
+            const usize next_idx = idx + rep;
+            assert next_idx <= total;
+            assert next_idx > idx;
+            for (usize k = 0; k < rep; k++)
+            invariant k <= rep
+            decreases rep - k {
+                all_lens[idx + k] = 0u8;
+            }
+            idx = next_idx;
+        } else if (sym == 18u16) {
+            u32 extra = 0;
+            if (!br_read_bits(src, br, 7u32, extra)) {
+                return false;
+            }
+            const usize rep = usize(extra & 127u32) + 11;
+            if (rep > total - idx) {
+                return false;
+            }
+            const usize next_idx = idx + rep;
+            assert next_idx <= total;
+            assert next_idx > idx;
+            for (usize k = 0; k < rep; k++)
+            invariant k <= rep
+            decreases rep - k {
+                all_lens[idx + k] = 0u8;
+            }
+            idx = next_idx;
+        } else {
+            return false;
+        }
+    }
+
+    if (all_lens[256] == 0u8) {
+        return false;
+    }
+    if (!build_huff_table(all_lens[0..hlit], false, false, lit_tbl)) {
+        return false;
+    }
+    return build_huff_table(all_lens[hlit..total], true, true, dist_tbl);
+}
+
+// Fast 16-byte SIMD overrun match copy when >= 16 bytes of output headroom exist.
+inline void copy_match_fast_simd(u8[] dst, usize cur_out, usize match_start, usize match_len, usize dist)
+requires dst.len <= MAX_STREAM_SIZE
+requires cur_out <= dst.len
+requires match_start < cur_out
+requires match_len >= 3 && match_len <= 258
+requires cur_out + match_len + 32 <= dst.len
+requires dist >= 1 && dist <= 32768
+modifies dst
+{
+    if (dist >= 16) {
+        // Single 16-byte vector copy covers ALL 3..16 byte matches in 2 instructions!
+        assert match_start + 16 <= dst.len;
+        assert cur_out + 16 <= dst.len;
+        vstore(dst, cur_out, vload(u8x16, dst, match_start));
+        if (match_len > 16) {
+            if (dist >= 32) {
+                usize k = 16;
+                while (k < match_len)
+                invariant k <= match_len + 32
+                decreases match_len + 32 - k {
+                    const usize w = cur_out + k;
+                    const usize r = match_start + k;
+                    assert w + 32 <= dst.len;
+                    assert r + 32 <= dst.len;
+                    vstore(dst, w, vload(u8x32, dst, r));
+                    k += 32;
+                }
+            } else {
+                usize k = 16;
+                while (k < match_len)
+                invariant k <= match_len + 16
+                decreases match_len + 16 - k {
+                    const usize w = cur_out + k;
+                    const usize r = match_start + k;
+                    assert w + 16 <= dst.len;
+                    assert r + 16 <= dst.len;
+                    vstore(dst, w, vload(u8x16, dst, r));
+                    k += 16;
+                }
+            }
+        }
+        return;
+    }
+    if (dist >= 8) {
+        usize k = 0;
+        while (k < match_len)
+        invariant k <= match_len + 8
+        decreases match_len + 8 - k {
+            const usize w = cur_out + k;
+            const usize r = match_start + k;
+            assert w + 8 <= dst.len;
+            assert r + 8 <= dst.len;
+            store_le64(dst, w, load_le64(dst, r));
+            k += 8;
+        }
+        return;
+    }
+    if (dist == 1) {
+        const u8x16 vec = u8x16(dst[match_start]);
+        usize k = 0;
+        while (k < match_len)
+        invariant k <= match_len + 16
+        decreases match_len + 16 - k {
+            const usize w = cur_out + k;
+            assert w + 16 <= dst.len;
+            vstore(dst, w, vec);
+            k += 16;
+        }
+        return;
+    }
+    if (dist == 2 && match_start + 2 <= dst.len) {
+        const u8 b0 = dst[match_start];
+        const u8 b1 = dst[match_start + 1];
+        const u8x16 pat = u8x16{ b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1 };
+        usize k = 0;
+        while (k < match_len)
+        invariant k <= match_len + 16
+        decreases match_len + 16 - k {
+            const usize w = cur_out + k;
+            assert w + 16 <= dst.len;
+            vstore(dst, w, pat);
+            k += 16;
+        }
+        return;
+    }
+    if (dist == 4 && match_start + 4 <= dst.len) {
+        const u8 b0 = dst[match_start];
+        const u8 b1 = dst[match_start + 1];
+        const u8 b2 = dst[match_start + 2];
+        const u8 b3 = dst[match_start + 3];
+        const u8x16 pat = u8x16{ b0, b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3 };
+        usize k = 0;
+        while (k < match_len)
+        invariant k <= match_len + 16
+        decreases match_len + 16 - k {
+            const usize w = cur_out + k;
+            assert w + 16 <= dst.len;
+            vstore(dst, w, pat);
+            k += 16;
+        }
+        return;
+    }
+    for (usize k = 0; k < match_len; k++)
+    invariant k <= match_len
+    decreases match_len - k {
+        dst[cur_out + k] = dst[match_start + k];
+    }
+}
+
+inline void copy_match_exact(u8[] dst, usize cur_out, usize match_start, usize match_len)
+requires dst.len <= MAX_STREAM_SIZE
+requires cur_out <= dst.len
+requires match_start < cur_out
+requires match_len >= 1 && match_len <= dst.len - cur_out
+modifies dst
+{
+    for (usize k = 0; k < match_len; k++)
+    invariant k <= match_len
+    decreases match_len - k {
+        dst[cur_out + k] = dst[match_start + k];
+    }
+}
+
+inline void copy_stored_bytes(noalias const u8[] src, usize s_off, noalias u8[] dst, usize d_off, usize n)
+requires s_off <= src.len && n <= src.len - s_off
+requires d_off <= dst.len && n <= dst.len - d_off
+modifies dst
+{
+    usize k = 0;
+    while (n - k >= 16)
+    invariant k <= n
+    decreases n - k {
+        vstore(dst, d_off + k, vload(u8x16, src, s_off + k));
+        k += 16;
+    }
+    while (k < n)
+    invariant k <= n
+    decreases n - k {
+        dst[d_off + k] = src[s_off + k];
+        k += 1;
+    }
+}
+
+// Fused non-literal handler (subtable / EOB / match+distance+SIMD copy).
+// Called directly after 0, 1, or 2 literals without restarting the main loop!
+// Returns: ERR_OK (0) on EOB, 254 on match/subtable-lit decoded (continue), or ERR_*.
+inline u32 decode_nonlit_v2(
+    noalias const u8[] src,
+    const u32[] lit_tbl,
+    const u32[] dist_tbl,
+    noalias u8[] dst,
+    u32 e_in,
+    usize out_in,
+    usize in_in,
+    u64 buf_in,
+    u32 cnt_in,
+    out usize out_out,
+    out usize in_out,
+    out u64 buf_out,
+    out u32 cnt_out
+)
+requires src.len <= MAX_STREAM_SIZE
+requires dst.len <= MAX_STREAM_SIZE
+requires lit_tbl.len >= LIT_TBL_SIZE
+requires dist_tbl.len >= DIST_TBL_SIZE
+requires in_in <= src.len && src.len - in_in >= 8
+requires out_in <= dst.len && dst.len - out_in >= 296
+requires cnt_in >= 34u32 && cnt_in <= 63u32
+ensures in_out <= src.len
+ensures out_out <= dst.len
+ensures cnt_out <= 63u32
+modifies dst, out_out, in_out, buf_out, cnt_out
+{
+    u32 e = e_in;
+    usize in_pos = in_in;
+    u64 bitbuf = buf_in;
+    u32 bitcnt = cnt_in;
+    out_out = out_in;
+    in_out = in_in;
+    buf_out = buf_in;
+    cnt_out = cnt_in;
+
+    // Resolve rare 12..15-bit subtable in ONE lookup (bitcnt >= 34 >= 15).
+    if ((e & ENTRY_SUB) != 0u32) {
+        const usize sub_off = usize((e >> 8u32) & 0xffffu32);
+        const u32 sb = e & 15u32;
+        if (sb == 0u32 || sb > 4u32) {
+            return ERR_INVALID_SYMBOL;
+        }
+        bitbuf >>= u64(LIT_ROOT_BITS);
+        bitcnt -= LIT_ROOT_BITS; // >= 23
+        const u64 smask = (u64(1) << u64(sb)) - 1u64;
+        const usize s_idx = sub_off + usize(bitbuf & smask);
+        if (s_idx >= LIT_TBL_SIZE) {
+            in_out = in_pos;
+            buf_out = bitbuf;
+            cnt_out = bitcnt;
+            return ERR_INVALID_SYMBOL;
+        }
+        e = lit_tbl[s_idx];
+        if ((e & ENTRY_LIT) != 0u32) {
+            const u32 scl = e & 15u32;
+            if (scl == 0u32) {
+                in_out = in_pos;
+                buf_out = bitbuf;
+                cnt_out = bitcnt;
+                return ERR_INVALID_SYMBOL;
+            }
+            dst[out_in] = u8((e >> 8u32) & 255u32);
+            bitbuf >>= u64(scl);
+            bitcnt -= scl; // >= 8
+            out_out = out_in + 1;
+            in_out = in_pos;
+            buf_out = bitbuf;
+            cnt_out = bitcnt;
+            return 254u32;
+        }
+    }
+
+    if (e == 0u32) {
+        in_out = in_pos;
+        buf_out = bitbuf;
+        cnt_out = bitcnt;
+        return ERR_INVALID_SYMBOL;
+    }
+
+    if ((e & ENTRY_EOB) != 0u32) {
+        const u32 ecl = e & 15u32;
+        bitbuf >>= u64(ecl);
+        bitcnt -= ecl;
+        in_out = in_pos;
+        buf_out = bitbuf;
+        cnt_out = bitcnt;
+        return ERR_OK;
+    }
+
+    // Predecoded length entry: bits 0..3 = code_len (<=15), 4..6 = extra_bits (<=5), 8..16 = base_len.
+    // Note: bitcnt >= 23 >= 15 + 5 = 20 ALWAYS!
+    const u32 lcl = e & 15u32;
+    const u32 lex = (e >> 4u32) & 7u32;
+    const usize lbase = usize((e >> 8u32) & 511u32);
+    if (lex > 5u32 || lbase < 3 || lbase > 258) {
+        in_out = in_pos;
+        buf_out = bitbuf;
+        cnt_out = bitcnt;
+        return ERR_INVALID_SYMBOL;
+    }
+    bitbuf >>= u64(lcl);
+    u64 lmask = 0;
+    wrapping {
+        lmask = (u64(1) << u64(lex)) - 1u64;
+    }
+    const usize lex_val = usize(bitbuf & lmask);
+    bitbuf >>= u64(lex);
+    bitcnt -= (lcl + lex); // >= 3
+    const usize match_len = lbase + lex_val;
+    if (match_len > 258) {
+        in_out = in_pos;
+        buf_out = bitbuf;
+        cnt_out = bitcnt;
+        return ERR_INVALID_SYMBOL;
+    }
+
+    // Unconditional branchless 64-bit refill -> guarantees 56..63 bits (>= 15 + 13 = 28)!
+    {
+        const u64 wd = load_le64(src, in_pos);
+        wrapping {
+            bitbuf |= wd << u64(bitcnt);
+        }
+        const usize stepd = usize((63u32 - bitcnt) >> 3u32);
+        assert stepd <= 7;
+        const usize next_ind = in_pos + stepd;
+        assert next_ind <= src.len;
+        in_pos = next_ind;
+        bitcnt = 56u32 + (bitcnt & 7u32);
+    }
+
+    // Fast 9-bit distance lookup (+ 1-step subtable if 10..15-bit code).
+    u32 de = dist_tbl[usize(bitbuf & DIST_ROOT_MASK)];
+    if ((de & ENTRY_SUB) != 0u32) {
+        const usize dsub_off = usize((de >> 8u32) & 0xffffu32);
+        const u32 dsb = de & 15u32;
+        if (dsb == 0u32 || dsb > 6u32) {
+            in_out = in_pos;
+            buf_out = bitbuf;
+            cnt_out = bitcnt;
+            return ERR_INVALID_DISTANCE;
+        }
+        bitbuf >>= u64(DIST_ROOT_BITS);
+        bitcnt -= DIST_ROOT_BITS; // >= 47
+        const u64 dsmask = (u64(1) << u64(dsb)) - 1u64;
+        const usize ds_idx = dsub_off + usize(bitbuf & dsmask);
+        if (ds_idx >= DIST_TBL_SIZE) {
+            in_out = in_pos;
+            buf_out = bitbuf;
+            cnt_out = bitcnt;
+            return ERR_INVALID_DISTANCE;
+        }
+        de = dist_tbl[ds_idx];
+    }
+
+    if (de == 0u32 || (de & (ENTRY_LIT | ENTRY_SUB | ENTRY_EOB)) != 0u32) {
+        in_out = in_pos;
+        buf_out = bitbuf;
+        cnt_out = bitcnt;
+        return ERR_INVALID_DISTANCE;
+    }
+
+    const u32 dcl = de & 15u32;
+    const u32 dex = (de >> 4u32) & 15u32;
+    const usize dbase = usize((de >> 8u32) & 65535u32);
+    if (dex > 13u32 || dbase == 0 || dbase > 32768) {
+        in_out = in_pos;
+        buf_out = bitbuf;
+        cnt_out = bitcnt;
+        return ERR_INVALID_DISTANCE;
+    }
+    bitbuf >>= u64(dcl);
+    u64 dmask = 0;
+    wrapping {
+        dmask = (u64(1) << u64(dex)) - 1u64;
+    }
+    const usize dex_val = usize(bitbuf & dmask);
+    bitbuf >>= u64(dex);
+    bitcnt -= (dcl + dex); // >= 47 - 28 = 19
+
+    const usize dist = dbase + dex_val;
+    if (dist > 32768 || dist > out_in) {
+        in_out = in_pos;
+        buf_out = bitbuf;
+        cnt_out = bitcnt;
+        return ERR_INVALID_DISTANCE;
+    }
+    const usize match_start = out_in - dist;
+    copy_match_fast_simd(dst, out_in, match_start, match_len, dist);
+    out_out = out_in + match_len;
+    in_out = in_pos;
+    buf_out = bitbuf;
+    cnt_out = bitcnt;
+    return 254u32;
+}
+
+// ============================================================================
+// High-Speed Predecoded Fused Huffman Loop (11-bit litlen + 9-bit dist + subtables)
+// Returns: 0 = EOB, 255 = exited fast region (finish in tail), or ERR_* on bad stream.
+// ============================================================================
+
+u32 inflate_block_fast_v2(
+    noalias const u8[] src,
+    out BitReader br,
+    const u32[] lit_tbl,
+    const u32[] dist_tbl,
+    noalias u8[] dst,
+    out usize out_pos
+)
+requires src.len <= MAX_STREAM_SIZE
+requires dst.len <= MAX_STREAM_SIZE
+requires lit_tbl.len >= LIT_TBL_SIZE
+requires dist_tbl.len >= DIST_TBL_SIZE
+requires br.pos <= src.len
+requires out_pos <= dst.len
+ensures br.pos <= src.len
+ensures br.bits <= 64
+ensures out_pos <= dst.len
+modifies br, dst, out_pos
+{
+    usize in_pos = br.pos;
+    u64 bitbuf = br.buf;
+    u32 bitcnt = br.bits;
+    usize cur_out = out_pos;
+
+    if (bitcnt >= 64u32 || src.len < 16 || in_pos > src.len - 16 || dst.len < 300 || cur_out > dst.len - 300) {
+        return 255u32;
+    }
+    const usize safe_in_end = src.len - 16;
+    const usize safe_out_end = dst.len - 300;
+    const usize max_iters = (src.len - in_pos) * 8 + usize(bitcnt) + 1;
+    usize iter = 0;
+
+    while (iter < max_iters && in_pos <= safe_in_end && cur_out <= safe_out_end)
+    invariant iter <= max_iters
+    invariant in_pos <= src.len
+    invariant bitcnt <= 63u32
+    invariant cur_out <= dst.len
+    decreases max_iters - iter {
+        iter += 1;
+
+        // 100% BRANCHLESS 64-bit refill -> guarantees bitcnt in 56..63!
+        {
+            const u64 w = load_le64(src, in_pos);
+            wrapping {
+                bitbuf |= w << u64(bitcnt);
+            }
+            const usize step = usize((63u32 - bitcnt) >> 3u32);
+            assert step <= 7;
+            const usize next_in = in_pos + step;
+            assert next_in <= safe_in_end + 7;
+            assert src.len - next_in >= 8;
+            in_pos = next_in;
+            bitcnt = 56u32 + (bitcnt & 7u32);
+        }
+
+        const usize lit_base = cur_out;
+        assert dst.len - lit_base >= 300;
+        const u32 e1 = lit_tbl[usize(bitbuf & LIT_ROOT_MASK)];
+        if ((e1 & ENTRY_LIT) == 0u32) {
+            usize next_out = lit_base;
+            usize next_in = in_pos;
+            u64 next_buf = bitbuf;
+            u32 next_cnt = bitcnt;
+            const u32 rc = decode_nonlit_v2(
+                src, lit_tbl, dist_tbl, dst, e1, lit_base, in_pos, bitbuf, bitcnt,
+                next_out, next_in, next_buf, next_cnt
+            );
+            cur_out = next_out;
+            in_pos = next_in;
+            bitbuf = next_buf;
+            bitcnt = next_cnt;
+            if (rc == 254u32) {
+                continue;
+            }
+            br.pos = in_pos;
+            br.buf = bitbuf;
+            br.bits = bitcnt;
+            out_pos = cur_out;
+            return rc;
+        }
+
+        // Emit literal 1 (cl1 <= 11 -> bitcnt >= 45).
+        const u32 cl1 = e1 & 15u32;
+        dst[lit_base] = u8((e1 >> 8u32) & 255u32);
+        bitbuf >>= u64(cl1);
+        bitcnt = cl1 <= bitcnt ? (bitcnt - cl1) : 0u32;
+
+        const u32 e2 = lit_tbl[usize(bitbuf & LIT_ROOT_MASK)];
+        if ((e2 & ENTRY_LIT) == 0u32) {
+            // Fused 1-literal-then-match! Zero extra lookup, zero loop restart!
+            if (bitcnt >= 34u32) {
+                usize next_out = lit_base + 1;
+                usize next_in = in_pos;
+                u64 next_buf = bitbuf;
+                u32 next_cnt = bitcnt;
+                const u32 rc = decode_nonlit_v2(
+                    src, lit_tbl, dist_tbl, dst, e2, lit_base + 1, in_pos, bitbuf, bitcnt,
+                    next_out, next_in, next_buf, next_cnt
+                );
+                cur_out = next_out;
+                in_pos = next_in;
+                bitbuf = next_buf;
+                bitcnt = next_cnt;
+                if (rc == 254u32) {
+                    continue;
+                }
+                br.pos = in_pos;
+                br.buf = bitbuf;
+                br.bits = bitcnt;
+                out_pos = cur_out;
+                return rc;
+            }
+            cur_out = lit_base + 1;
+            continue;
+        }
+
+        // Emit literal 2 (cl2 <= 11 -> bitcnt >= 34).
+        const u32 cl2 = e2 & 15u32;
+        dst[lit_base + 1] = u8((e2 >> 8u32) & 255u32);
+        bitbuf >>= u64(cl2);
+        bitcnt = cl2 <= bitcnt ? (bitcnt - cl2) : 0u32;
+
+        const u32 e3 = lit_tbl[usize(bitbuf & LIT_ROOT_MASK)];
+        if ((e3 & ENTRY_LIT) == 0u32) {
+            // Fused 2-literals-then-match!
+            if (bitcnt >= 34u32) {
+                usize next_out = lit_base + 2;
+                usize next_in = in_pos;
+                u64 next_buf = bitbuf;
+                u32 next_cnt = bitcnt;
+                const u32 rc = decode_nonlit_v2(
+                    src, lit_tbl, dist_tbl, dst, e3, lit_base + 2, in_pos, bitbuf, bitcnt,
+                    next_out, next_in, next_buf, next_cnt
+                );
+                cur_out = next_out;
+                in_pos = next_in;
+                bitbuf = next_buf;
+                bitcnt = next_cnt;
+                if (rc == 254u32) {
+                    continue;
+                }
+                br.pos = in_pos;
+                br.buf = bitbuf;
+                br.bits = bitcnt;
+                out_pos = cur_out;
+                return rc;
+            }
+            cur_out = lit_base + 2;
+            continue;
+        }
+
+        // Emit literal 3 + optional literal 4!
+        const u32 cl3 = e3 & 15u32;
+        dst[lit_base + 2] = u8((e3 >> 8u32) & 255u32);
+        bitbuf >>= u64(cl3);
+        bitcnt = cl3 <= bitcnt ? (bitcnt - cl3) : 0u32;
+
+        const u32 e4 = lit_tbl[usize(bitbuf & LIT_ROOT_MASK)];
+        if ((e4 & ENTRY_LIT) != 0u32) {
+            const u32 cl4 = e4 & 15u32;
+            dst[lit_base + 3] = u8((e4 >> 8u32) & 255u32);
+            bitbuf >>= u64(cl4);
+            bitcnt = cl4 <= bitcnt ? (bitcnt - cl4) : 0u32;
+            cur_out = lit_base + 4;
+            continue;
+        }
+        cur_out = lit_base + 3;
+    }
+
+    br.pos = in_pos;
+    br.buf = bitbuf;
+    br.bits = bitcnt;
+    out_pos = cur_out;
+    return 255u32;
+}
+
+// Safe exact tail loop for the final <= 16 input bytes or <= 300 output bytes.
+u32 inflate_block_v2(
+    noalias const u8[] src,
+    out BitReader br,
+    const u32[] lit_tbl,
+    const u32[] dist_tbl,
+    noalias u8[] dst,
+    out usize out_pos
+)
+requires src.len <= MAX_STREAM_SIZE
+requires dst.len <= MAX_STREAM_SIZE
+requires lit_tbl.len >= LIT_TBL_SIZE
+requires dist_tbl.len >= DIST_TBL_SIZE
+requires br.pos <= src.len
+requires out_pos <= dst.len
+ensures br.pos <= src.len
+ensures br.bits <= 64
+ensures out_pos <= dst.len
+modifies br, dst, out_pos
+{
+    const u32 fast_rc = inflate_block_fast_v2(src, br, lit_tbl, dist_tbl, dst, out_pos);
+    if (fast_rc != 255u32) {
+        return fast_rc;
+    }
+
+    const usize max_iters = (src.len - br.pos) * 8 + usize(br.bits) + 1;
+    usize iter = 0;
+
+    while (iter < max_iters)
+    invariant iter <= max_iters
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    invariant out_pos <= dst.len
+    decreases max_iters - iter {
+        iter += 1;
+        if (br.bits < 15u32) {
+            br_refill(src, br);
+        }
+
+        u32 e = lit_tbl[usize(br.buf & LIT_ROOT_MASK)];
+        if ((e & ENTRY_SUB) != 0u32) {
+            const usize sub_off = usize((e >> 8u32) & 0xffffu32);
+            const u32 sb = e & 15u32;
+            if (br.bits < LIT_ROOT_BITS || sb == 0u32 || sb > 4u32) {
+                return ERR_TRUNCATED_INPUT;
+            }
+            br.buf >>= u64(LIT_ROOT_BITS);
+            br.bits -= LIT_ROOT_BITS;
+            const u64 smask = (u64(1) << u64(sb)) - 1u64;
+            const usize s_idx = sub_off + usize(br.buf & smask);
+            if (s_idx >= LIT_TBL_SIZE) {
+                return ERR_INVALID_SYMBOL;
+            }
+            e = lit_tbl[s_idx];
+        }
+
+        if (e == 0u32) {
+            return ERR_INVALID_SYMBOL;
+        }
+        const u32 cl = e & 15u32;
+        if (cl == 0u32 || cl > br.bits) {
+            return ERR_TRUNCATED_INPUT;
+        }
+        br.buf >>= u64(cl);
+        br.bits -= cl;
+
+        if ((e & ENTRY_LIT) != 0u32) {
+            if (out_pos >= dst.len) {
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            dst[out_pos] = u8((e >> 8u32) & 255u32);
+            out_pos += 1;
+            continue;
+        }
+        if ((e & ENTRY_EOB) != 0u32) {
+            return ERR_OK;
+        }
+
+        const u32 lex = (e >> 4u32) & 7u32;
+        const usize lbase = usize((e >> 8u32) & 511u32);
+        if (lex > 5u32 || lbase < 3 || lbase > 258) {
+            return ERR_INVALID_SYMBOL;
+        }
+        u32 lex_val = 0;
+        if (lex > 0u32) {
+            if (!br_read_bits(src, br, lex, lex_val)) {
+                return ERR_TRUNCATED_INPUT;
+            }
+        }
+        const usize match_len = lbase + usize(lex_val & 31u32);
+        if (match_len > dst.len - out_pos) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+
+        if (br.bits < 15u32) {
+            br_refill(src, br);
+        }
+        u32 de = dist_tbl[usize(br.buf & DIST_ROOT_MASK)];
+        if ((de & ENTRY_SUB) != 0u32) {
+            const usize dsub_off = usize((de >> 8u32) & 0xffffu32);
+            const u32 dsb = de & 15u32;
+            if (br.bits < DIST_ROOT_BITS || dsb == 0u32 || dsb > 6u32) {
+                return ERR_TRUNCATED_INPUT;
+            }
+            br.buf >>= u64(DIST_ROOT_BITS);
+            br.bits -= DIST_ROOT_BITS;
+            const u64 dsmask = (u64(1) << u64(dsb)) - 1u64;
+            const usize ds_idx = dsub_off + usize(br.buf & dsmask);
+            if (ds_idx >= DIST_TBL_SIZE) {
+                return ERR_INVALID_DISTANCE;
+            }
+            de = dist_tbl[ds_idx];
+        }
+        if (de == 0u32 || (de & (ENTRY_LIT | ENTRY_SUB | ENTRY_EOB)) != 0u32) {
+            return ERR_INVALID_DISTANCE;
+        }
+        const u32 dcl = de & 15u32;
+        const u32 dex = (de >> 4u32) & 15u32;
+        const usize dbase = usize((de >> 8u32) & 65535u32);
+        if (dcl == 0u32 || dcl > br.bits) {
+            return ERR_TRUNCATED_INPUT;
+        }
+        if (dex > 13u32 || dbase == 0 || dbase > 32768) {
+            return ERR_INVALID_DISTANCE;
+        }
+        br.buf >>= u64(dcl);
+        br.bits -= dcl;
+
+        u32 dex_val = 0;
+        if (dex > 0u32) {
+            if (!br_read_bits(src, br, dex, dex_val)) {
+                return ERR_TRUNCATED_INPUT;
+            }
+        }
+        const usize dist = dbase + usize(dex_val & 8191u32);
+        if (dist > 32768 || dist > out_pos) {
+            return ERR_INVALID_DISTANCE;
+        }
+        const usize next_out = out_pos + match_len;
+        assert next_out <= dst.len;
+        copy_match_exact(dst, out_pos, out_pos - dist, match_len);
+        out_pos = next_out;
+    }
+
+    return ERR_TRUNCATED_INPUT;
+}
+
+/// Raw RFC 1951 Deflate v2 decompressor with reusable caller workspace (`ws.len >= 6144`).
+pub u32 deflate_decompress_v2_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] ws,
+    out usize out_written,
+    out usize out_consumed
+)
+requires src.len <= MAX_STREAM_SIZE
+requires dst.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+ensures out_written <= dst.len
+ensures out_consumed <= src.len
+modifies dst, ws, out_written, out_consumed
+{
+    out_written = 0;
+    out_consumed = 0;
+
+    BitReader br = { .pos = 0, .buf = 0u64, .bits = 0u32 };
+    usize out_pos = 0;
+
+    const usize max_blocks = src.len * 3 + 1;
+    usize block_count = 0;
+    bool is_final = false;
+    bool fixed_loaded = false;
+
+    while (!is_final && block_count < max_blocks)
+    invariant block_count <= max_blocks
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    invariant out_pos <= dst.len
+    decreases max_blocks - block_count {
+        block_count += 1;
+        u32 bfinal = 0;
+        u32 btype = 0;
+        if (!br_read_bits(src, br, 1u32, bfinal)) {
+            return ERR_TRUNCATED_INPUT;
+        }
+        if (!br_read_bits(src, br, 2u32, btype)) {
+            return ERR_TRUNCATED_INPUT;
+        }
+        is_final = (bfinal != 0u32);
+
+        if (btype == 0u32) {
+            br_align_byte(br);
+            const usize unread_bytes = usize(br.bits / 8u32);
+            if (unread_bytes > br.pos) {
+                return ERR_TRUNCATED_INPUT;
+            }
+            br.pos -= unread_bytes;
+            br.buf = 0u64;
+            br.bits = 0u32;
+            if (src.len - br.pos < 4) {
+                return ERR_TRUNCATED_INPUT;
+            }
+            const u16 len = load_le16(src, br.pos);
+            const u16 nlen = load_le16(src, br.pos + 2);
+            br.pos += 4;
+            u16 expected_nlen = 0;
+            wrapping {
+                expected_nlen = ~len;
+            }
+            if (nlen != expected_nlen) {
+                return ERR_BAD_STORED_LENGTH;
+            }
+            const usize block_len = usize(len);
+            if (block_len > src.len - br.pos) {
+                return ERR_TRUNCATED_INPUT;
+            }
+            if (block_len > dst.len - out_pos) {
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            const usize next_in = br.pos + block_len;
+            const usize next_out = out_pos + block_len;
+            assert next_in <= src.len;
+            assert next_out <= dst.len;
+            copy_stored_bytes(src, br.pos, dst, out_pos, block_len);
+            br.pos = next_in;
+            out_pos = next_out;
+        } else if (btype == 1u32) {
+            if (!fixed_loaded) {
+                if (!build_fixed_tables_v2(ws[0..LIT_TBL_SIZE], ws[LIT_TBL_SIZE..WORKSPACE_U32_LEN])) {
+                    return ERR_INVALID_HUFFMAN_TREE;
+                }
+                fixed_loaded = true;
+            }
+            const u32 rc = inflate_block_v2(
+                src, br, ws[0..LIT_TBL_SIZE], ws[LIT_TBL_SIZE..WORKSPACE_U32_LEN], dst, out_pos
+            );
+            if (rc != ERR_OK) {
+                return rc;
+            }
+        } else if (btype == 2u32) {
+            fixed_loaded = false;
+            if (!read_dynamic_tables_v2(src, br, ws[0..LIT_TBL_SIZE], ws[LIT_TBL_SIZE..WORKSPACE_U32_LEN])) {
+                return ERR_INVALID_HUFFMAN_TREE;
+            }
+            const u32 rc = inflate_block_v2(
+                src, br, ws[0..LIT_TBL_SIZE], ws[LIT_TBL_SIZE..WORKSPACE_U32_LEN], dst, out_pos
+            );
+            if (rc != ERR_OK) {
+                return rc;
+            }
+        } else {
+            return ERR_INVALID_BLOCK_TYPE;
+        }
+    }
+
+    if (!is_final) {
+        return ERR_TRUNCATED_INPUT;
+    }
+    br_align_byte(br);
+    const usize trailing_bytes = usize(br.bits / 8u32);
+    if (trailing_bytes <= br.pos) {
+        out_consumed = br.pos - trailing_bytes;
+    } else {
+        out_consumed = br.pos;
+    }
+    out_written = out_pos;
+    return ERR_OK;
+}
+
+/// Complete RFC 1950 Zlib v2 decompressor with header FCHECK and SIMD Adler-32 check.
+pub u32 zlib_decompress_v2_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] ws,
+    out usize out_written
+)
+requires src.len <= MAX_STREAM_SIZE
+requires dst.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+ensures out_written <= dst.len
+modifies dst, ws, out_written
+{
+    out_written = 0;
+    if (src.len < 6) {
+        return ERR_INVALID_HEADER;
+    }
+    const u8 cmf = src[0];
+    const u8 flg = src[1];
+    if ((cmf & 15u8) != 8u8 || (cmf >> 4u8) > 7u8) {
+        return ERR_INVALID_HEADER;
+    }
+    if (((u32(cmf) << 8u32) | u32(flg)) % 31u32 != 0u32) {
+        return ERR_INVALID_HEADER;
+    }
+    if ((flg & 32u8) != 0u8) {
+        return ERR_UNSUPPORTED_DICT;
+    }
+    const usize payload_end = src.len - 4;
+    usize written = 0;
+    usize consumed = 0;
+    const u32 rc = deflate_decompress_v2_ws(src[2..payload_end], dst, ws, written, consumed);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const usize trailer_pos = 2 + consumed;
+    if (trailer_pos + 4 != src.len) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 expected_adler = bswap32(load_le32(src, trailer_pos));
+    const u32 actual_adler = checksum.adler32(dst[0..written]);
+    if (actual_adler != expected_adler) {
+        return ERR_CHECKSUM_MISMATCH;
+    }
+    out_written = written;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Drop-in C ABI Exports (negative return encodes -ERR_*)
+// ============================================================================
+
+export c usize rhn_zlib_v2_inflate_workspace_u32_len(u32 flags) {
+    if (flags == 0u32) {
+        return 6144;
+    }
+    return 6144;
+}
+
+export c i64 rhn_deflate_v2_decompress_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] ws
+)
+modifies dst, ws
+{
+    if (src.len > MAX_STREAM_SIZE || dst.len > MAX_STREAM_SIZE) {
+        return -i64(ERR_INPUT_TOO_LARGE);
+    }
+    if (ws.len < WORKSPACE_U32_LEN) {
+        return -i64(ERR_WORKSPACE_TOO_SMALL);
+    }
+    usize written = 0;
+    usize consumed = 0;
+    const u32 rc = deflate_decompress_v2_ws(src, dst, ws, written, consumed);
+    if (rc != ERR_OK) {
+        return -i64(rc);
+    }
+    return i64(written);
+}
+
+export c i64 rhn_zlib_v2_decompress_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] ws
+)
+modifies dst, ws
+{
+    if (src.len > MAX_STREAM_SIZE || dst.len > MAX_STREAM_SIZE) {
+        return -i64(ERR_INPUT_TOO_LARGE);
+    }
+    if (ws.len < WORKSPACE_U32_LEN) {
+        return -i64(ERR_WORKSPACE_TOO_SMALL);
+    }
+    usize written = 0;
+    const u32 rc = zlib_decompress_v2_ws(src, dst, ws, written);
+    if (rc != ERR_OK) {
+        return -i64(rc);
+    }
+    return i64(written);
+}
+
+export c i64 rhn_zlib_v2_decompress(noalias const u8[] src, noalias u8[] dst)
+modifies dst
+{
+    if (src.len > MAX_STREAM_SIZE || dst.len > MAX_STREAM_SIZE) {
+        return -i64(ERR_INPUT_TOO_LARGE);
+    }
+    u32[6144] ws;
+    usize written = 0;
+    const u32 rc = zlib_decompress_v2_ws(src, dst, ws, written);
+    if (rc != ERR_OK) {
+        return -i64(rc);
+    }
+    return i64(written);
+}
