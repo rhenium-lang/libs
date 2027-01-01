@@ -30,6 +30,7 @@ Statically verified, zero-`unsafe`, `--no-abort-alloc` codec and parsing librari
 | [`elf/`](elf/README.md) | `elf.parser` | Hardened zero-allocation ELF32 & ELF64 (LE/BE) binary inspector with System V gABI extended numbering (`SHN_XINDEX`/`PN_XNUM`/`SHT_SYMTAB_SHNDX`), bounds-proved program/section/symbol/dynamic/relocation iterators, and safe `SHT_STRTAB` lookup with `--checked-exports` | 604 |
 | [`time/`](time/README.md) | `time.rfc3339` | Overflow-free proleptic Gregorian calendar (`-999,999..+999,999`), strict RFC 3339 / ISO-8601 nanosecond timestamp parser & formatter, and strict RFC 9110 §5.6.7 IMF-fixdate HTTP-date parser & formatter with `--checked-exports` | 1,026 |
 | [`net/`](net/README.md) | `net.packet` | Zero-allocation Ethernet/802.1Q/802.1ad QinQ, ARP, IPv4, IPv6 (+ bounded extension-header walker), TCP, UDP, ICMPv4/v6 packet parser & builder and RFC 1071/1624 Internet checksum library with `--checked-exports` | 1,366 |
+| [`toml/`](toml/README.md) | `toml.pull` | Zero-allocation TOML v1.0.0 streaming pull parser, validator, value skipper, and string unescaper with integrated `decimal.f64` IEEE-754 float decoding, strict RFC 3629 UTF-8, and `--checked-exports` | 1,787 |
 
 Looking for DOM-style JSON? The verified RFC 8259 DOM JSON library (`json.string`, `json.number`, `json.codec`, plus `Rhenium::JsonValue`) ships in [`rhenium-lang/rhenium/libs/json`](https://github.com/rhenium-lang/rhenium/tree/main/libs/json).
 
@@ -81,6 +82,7 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 - **ELF (`elf/`):** Supports arbitrarily sized ELF32 and ELF64 buffers (LE & BE) with zero heap allocation and zero undefined object symbols (`nm -u` empty). Enforces overflow-free `mul_wide_u64` table bounds, strict `p_offset + p_filesz <= file.len` on active segments (ignoring undefined fields on `PT_NULL`), `SHT_NOBITS` file-read rejection, System V gABI `SHT_STRTAB` validation, $O(\text{shnum} \cdot (\text{name.len}+1))$ section lookup, MIPS64/SPARC64 ELF64 relocation layouts, and `--checked-exports` boundary wrappers.
 - **Time (`time/`):** Proleptic Gregorian civil math covers `-999,999..+999,999` (`[-365,961,662, +364,522,971]` Unix days) with zero overflow. RFC 3339 enforces 4-digit years (`0000..=9999`), `1..=9` fractional digits when `.` is present, strict leap-year Feb 29 validation, `-23:59..=+23:59` offsets (preserving `-00:00` metadata), and POSIX `00..=59` seconds by default with opt-in `parse_rfc3339_allow_leap_second` (strictly `23:59` UTC on the last day of a UTC calendar month). RFC 9110 §5.6.7 IMF-fixdate enforces exact 29-byte case-sensitive `GMT` syntax (`00:00:00..=23:59:59`, rejecting obsolete RFC 850/`asctime`) and calendar weekday consistency; all formatters check buffer capacity atomically before writing and ship with `--checked-exports` boundary wrappers.
 - **Net (`net/`):** Packet buffers are capped at **16 MiB** (`16,777,216` B) and standalone RFC 1071 checksum buffers at **256 MiB** (`268,435,456` B). Enforces max 2 stacked VLAN tags, max 16 IPv6 extension headers (Hop-by-Hop at index 0 only, nested Fragment / Ping-of-Death overflow rejection), strict IPv4 `IHL >= 5` and `total_len >= IHL*4`, TCP `data_offset >= 5` with TLV option framing validation (`len >= 2`), mandatory IPv6 UDP non-zero checksums, zeroed outputs on error, atomic capacity checks in builders, and `--checked-exports` boundary wrappers.
+- **TOML (`toml/`):** Caller-owned 32-byte `TomlCursor` (on x86-64 C ABI) with a bit-packed 64-level container stack (`MAX_DEPTH = 64`), single-buffer cap of **256 MiB** (`268,435,456` B), strict RFC 3629 UTF-8 and LF/CRLF enforcement (bare CR rejected), `decimal.f64` float decoding, sticky error states, and `--checked-exports` boundary wrappers.
 
 ---
 
@@ -89,10 +91,10 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 Prerequisites: `rheniumc`, `rhenium-verify-cert`, GNU Make, a C compiler (`cc`/`clang`/`gcc`), `ar`, and system `zlib-devel` + `libpng-devel` + OpenSSL (`libssl-dev`/`openssl`) for differential C test suites.
 
 ```bash
-# Build static archives, .rhi interfaces, C headers, and verify all 44 --minimal-tcb .rhcert v5 certificates
+# Build static archives, .rhi interfaces, C headers, and verify all 45 --minimal-tcb .rhcert v5 certificates
 make lib
 
-# Run full differential, round-trip, and adversarial test suites across all 24 libraries
+# Run full differential, round-trip, and adversarial test suites across all 25 libraries
 make check
 ```
 
@@ -113,4 +115,4 @@ Original Rhenium code in this repository is dual-licensed under:
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `image`, `snappy`, `msgpack`, `elf`, `time`, `net`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.
+at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `image`, `snappy`, `msgpack`, `elf`, `time`, `net`, `toml`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.

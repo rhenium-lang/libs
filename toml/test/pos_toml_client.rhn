@@ -1,0 +1,82 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium `.rhi` client composition and runtime test for `toml.pull`:
+//! verifies streaming pull parsing, validation, skipping, and string unescaping
+//! compose cleanly under `--minimal-tcb` and execute end-to-end.
+module toml.pos_client;
+
+import toml.pull as toml;
+
+pub u32 inspect_doc(const u8[] src)
+requires src.len <= toml.MAX_INPUT_SIZE
+{
+    toml.TomlScanStats stats;
+    const u32 vrc = toml.validate(src, stats);
+    if (vrc != toml.ERR_OK || stats.tables != 1u64 || stats.array_tables != 1u64) {
+        return vrc != toml.ERR_OK ? vrc : toml.ERR_INVALID_ARG;
+    }
+
+    toml.TomlCursor cur;
+    toml.cursor_init(cur);
+    toml.TomlEvent ev;
+    u8[64] unesc;
+    bool saw_str = false;
+    bool saw_dt = false;
+    bool did_skip = false;
+
+    usize rem = src.len + 1;
+    while (true)
+    invariant cur.pos <= src.len
+    invariant cur.depth <= toml.MAX_DEPTH
+    decreases rem {
+        const u32 rc = toml.pull_next(src, cur, ev);
+        if (rc == toml.ERR_EOF) {
+            return (saw_str && saw_dt && did_skip) ? toml.ERR_OK : toml.ERR_INVALID_ARG;
+        }
+        if (rc != toml.ERR_OK) {
+            return rc;
+        }
+        const usize next_rem = src.len - cur.pos;
+        if (next_rem >= rem) {
+            return toml.ERR_INVALID_ARG;
+        }
+        rem = next_rem;
+
+        if (ev.kind == toml.EV_KEY && (ev.flags & toml.EV_FLAG_KEY_LAST) != 0u32
+            && ev.span_len == 4 && src[ev.span_start] == b's'
+            && src[ev.span_start + 1] == b'k' && src[ev.span_start + 2] == b'i'
+            && src[ev.span_start + 3] == b'p') {
+            const u32 src_rc = toml.skip_value(src, cur);
+            if (src_rc != toml.ERR_OK) {
+                return src_rc;
+            }
+            did_skip = true;
+        } else if (ev.kind == toml.EV_STRING && ev.span_len <= 64) {
+            usize ulen = 0;
+            const u32 urc = toml.unescape_string(
+                src[ev.span_start..ev.span_start + ev.span_len],
+                ev.flags,
+                toml.UNESCAPE_NONE,
+                unesc,
+                ulen
+            );
+            if (urc != toml.ERR_OK || ulen != 4
+                || unesc[0] != b'h' || unesc[1] != b'i'
+                || unesc[2] != 0x0Au8 || unesc[3] != b'A') {
+                return urc != toml.ERR_OK ? urc : toml.ERR_INVALID_ESCAPE;
+            }
+            saw_str = true;
+        } else if (ev.kind == toml.EV_OFFSET_DATETIME) {
+            if (ev.dt.year != 2026u16 || ev.dt.month != 12u8 || ev.dt.day != 31u8) {
+                return toml.ERR_INVALID_DATETIME;
+            }
+            saw_dt = true;
+        }
+    }
+    return toml.ERR_OK;
+}
+
+export c i32 main() {
+    const u8[] doc = b"[server.tls]\nname = \"hi\\n\\u0041\"\nskip = [1, { a = [2, 3] }]\ncreated = 2026-12-31T23:59:59.5Z\n[[items]]\ncount = 0x1_0\nratio = 1_0.5\n";
+    return inspect_doc(doc) == toml.ERR_OK ? 0 : 1;
+}

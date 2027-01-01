@@ -1,0 +1,3133 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room, zero-`unsafe`, zero-allocation TOML v1.0.0 streaming pull parser,
+//! validator, value skipper, and string unescaper (`toml.pull`), integrating
+//! `decimal.f64` for bit-exact IEEE-754 binary64 float decoding.
+//!
+//! Features:
+//!   - TOML v1.0.0 lexical & structural grammar: comments, bare/quoted/dotted
+//!     keys, standard tables `[a.b]`, array-of-tables `[[a.b]]`, single-line
+//!     inline tables `{ a = 1, b = 2 }` (no trailing commas, no newlines between
+//!     entries), multiline arrays `[1, 2, ]` (trailing commas & comments allowed),
+//!     basic strings (`"..."`), multiline basic strings (`"""..."""` with opening
+//!     newline trim, up to 2 trailing quotes, and line-ending backslash trimming),
+//!     literal strings (`'...'`), multiline literal strings (`'''...'''`),
+//!     signed 64-bit integers (decimal, `0x` hex, `0o` octal, `0b` binary, strict
+//!     underscore & leading-zero rules, overflow rejection), floats (including
+//!     `inf`/`+inf`/`-inf`/`nan`/`+nan`/`-nan` and arbitrary underscore-laden
+//!     literals via `decimal.f64`), booleans, and RFC 3339 Offset Date-Time,
+//!     Local Date-Time, Local Date, and Local Time with Gregorian leap-year checks
+//!     (seconds `00..59`, rejecting leap-second `:60` to match `toml-test` v1.0.0).
+//!   - Zero-allocation streaming scope: validates lexical and syntactic grammar
+//!     without building a symbol table; cross-document duplicate-key or table
+//!     redefinition checks belong in the consuming application or DOM builder.
+//!   - Caller-owned 32-byte `TomlCursor` (bit-packed 64-level container stack,
+//!     1-based line tracking, sticky error state, zero heap allocation).
+//!   - Strict RFC 3629 UTF-8 validation across all comments and strings, strict
+//!     forbidden control-character rejection (`0x00..0x08`, `0x0B`, `0x0C`,
+//!     `0x0E..0x1F`, `0x7F`), and strict LF/CRLF validation (bare CR forbidden).
+//!   - Streaming string unescaper (`unescape_string` / `rhn_toml_unescape_string`)
+//!     handling `\b\t\n\f\r\"\\\uXXXX\UXXXXXXXX` (rejecting UTF-16 surrogates and
+//!     `> U+10FFFF`) and multiline line-ending backslash trimming into caller buffer.
+//!
+//! Certified under `--minimal-tcb` (`domain_step=0`), `--no-abort-alloc`,
+//! `--verify-translation`, and `--checked-exports`.
+module toml.pull;
+
+import decimal.f64 as dec;
+
+// ============================================================================
+// Public Constants: Error Codes, Event Kinds, Flags, and Limits
+// ============================================================================
+
+pub const u32 ERR_OK               = 0u32;
+pub const u32 ERR_EOF              = 1u32;
+pub const u32 ERR_UNEXPECTED_EOF   = 2u32;
+pub const u32 ERR_UNEXPECTED_TOKEN = 3u32;
+pub const u32 ERR_DEPTH_LIMIT      = 4u32;
+pub const u32 ERR_INVALID_UTF8     = 5u32;
+pub const u32 ERR_INVALID_CONTROL  = 6u32;
+pub const u32 ERR_INVALID_ESCAPE   = 7u32;
+pub const u32 ERR_INVALID_KEY      = 8u32;
+pub const u32 ERR_INVALID_NUMBER   = 9u32;
+pub const u32 ERR_INT_OVERFLOW     = 10u32;
+pub const u32 ERR_INVALID_DATETIME = 11u32;
+pub const u32 ERR_BUFFER_TOO_SMALL = 12u32;
+pub const u32 ERR_INVALID_ARG      = 13u32;
+
+pub const u32 EV_EOF                = 0u32;
+pub const u32 EV_TABLE_BEGIN        = 1u32;
+pub const u32 EV_TABLE_END          = 2u32;
+pub const u32 EV_ARRAY_TABLE_BEGIN  = 3u32;
+pub const u32 EV_ARRAY_TABLE_END    = 4u32;
+pub const u32 EV_KEY                = 5u32;
+pub const u32 EV_STRING             = 6u32;
+pub const u32 EV_INT                = 7u32;
+pub const u32 EV_FLOAT              = 8u32;
+pub const u32 EV_BOOL               = 9u32;
+pub const u32 EV_OFFSET_DATETIME    = 10u32;
+pub const u32 EV_LOCAL_DATETIME     = 11u32;
+pub const u32 EV_LOCAL_DATE         = 12u32;
+pub const u32 EV_LOCAL_TIME         = 13u32;
+pub const u32 EV_ARRAY_BEGIN        = 14u32;
+pub const u32 EV_ARRAY_END          = 15u32;
+pub const u32 EV_INLINE_TABLE_BEGIN = 16u32;
+pub const u32 EV_INLINE_TABLE_END   = 17u32;
+
+pub const u32 EV_FLAG_BOOL_TRUE      = 1u32;
+pub const u32 EV_FLAG_STR_BARE       = 2u32;
+pub const u32 EV_FLAG_STR_BASIC      = 4u32;
+pub const u32 EV_FLAG_STR_ML_BASIC   = 8u32;
+pub const u32 EV_FLAG_STR_LITERAL    = 16u32;
+pub const u32 EV_FLAG_STR_ML_LITERAL = 32u32;
+pub const u32 EV_FLAG_HAS_ESCAPE     = 64u32;
+pub const u32 EV_FLAG_HAS_CRLF       = 128u32;
+pub const u32 EV_FLAG_KEY_CONT       = 256u32;
+pub const u32 EV_FLAG_KEY_LAST       = 512u32;
+pub const u32 EV_FLAG_DT_UTC_Z       = 1024u32;
+pub const u32 EV_FLAG_DT_OFFSET_NEG0 = 2048u32;
+
+pub const u32 UNESCAPE_NONE          = 0u32;
+pub const u32 UNESCAPE_PRESERVE_CRLF = 1u32;
+
+pub const u32 MAX_DEPTH       = 64u32;
+pub const usize MAX_INPUT_SIZE = 268_435_456; // 256 MiB
+
+// Internal cursor states
+const u8 ST_LINE_START       = 0u8;
+const u8 ST_TOP_EOL          = 1u8;
+const u8 ST_TABLE_KEY_FIRST  = 2u8;
+const u8 ST_TABLE_KEY_NEXT   = 3u8;
+const u8 ST_TABLE_CLOSE      = 4u8;
+const u8 ST_ATAB_KEY_FIRST   = 5u8;
+const u8 ST_ATAB_KEY_NEXT    = 6u8;
+const u8 ST_ATAB_CLOSE       = 7u8;
+const u8 ST_KV_KEY_NEXT      = 8u8;
+const u8 ST_VALUE            = 9u8;
+const u8 ST_ARRAY_FIRST      = 10u8;
+const u8 ST_ARRAY_AFTER      = 11u8;
+const u8 ST_ITAB_FIRST       = 12u8;
+const u8 ST_ITAB_AFTER       = 13u8;
+const u8 ST_MAX_STATE        = 13u8;
+
+const u64 F64_POS_INF_BITS = 0x7FF0_0000_0000_0000u64;
+const u64 F64_NEG_INF_BITS = 0xFFF0_0000_0000_0000u64;
+const u64 F64_POS_NAN_BITS = 0x7FF8_0000_0000_0000u64;
+const u64 F64_NEG_NAN_BITS = 0xFFF8_0000_0000_0000u64;
+
+// ============================================================================
+// Public C ABI Structs (plain integer/float fields; zero heap allocation)
+// ============================================================================
+
+/// Caller-owned 32-byte (on x86-64) streaming TOML v1.0.0 pull cursor.
+pub struct TomlCursor {
+    usize pos;
+    u64 container_bits;
+    u32 depth;
+    u32 err;
+    u32 line;
+    u8 state;
+    u8 pad0;
+    u16 pad1;
+}
+
+/// Decoded RFC 3339 date/time components.
+pub struct TomlDateTime {
+    u16 year;
+    u8 month;
+    u8 day;
+    u8 hour;
+    u8 minute;
+    u8 second;
+    u8 has_offset;
+    u32 nsec;
+    i32 offset_minutes;
+}
+
+/// Decoded streaming TOML pull event.
+pub struct TomlEvent {
+    u32 kind;
+    u32 flags;
+    usize span_start;
+    usize span_len;
+    i64 i64_val;
+    u64 u64_val;
+    float64 f64_val;
+    TomlDateTime dt;
+}
+
+/// Whole-document validation summary statistics.
+pub struct TomlScanStats {
+    u64 tables;
+    u64 array_tables;
+    u64 keys;
+    u64 strings;
+    u64 ints;
+    u64 floats;
+    u64 bools;
+    u64 datetimes;
+    u64 arrays;
+    u64 inline_tables;
+    u32 max_depth_seen;
+    u32 error_line;
+    usize error_offset;
+}
+
+// ============================================================================
+// Low-Level Bitcast, Character Classification, and UTF-8 Helpers
+// ============================================================================
+
+inline float64 f64_from_bits(u64 bits) {
+    const u64x2 v = u64x2{ bits, 0u64 };
+    return vbitcast(f64x2, v)[0];
+}
+
+inline u64 f64_to_bits(float64 x) {
+    const f64x2 v = f64x2{ x, 0.0 };
+    return vbitcast(u64x2, v)[0];
+}
+
+inline bool is_ws(u8 c) {
+    return c == 0x20u8 || c == 0x09u8;
+}
+
+inline bool is_digit(u8 c) {
+    return c >= b'0' && c <= b'9';
+}
+
+inline bool is_oct(u8 c) {
+    return c >= b'0' && c <= b'7';
+}
+
+inline bool is_bin(u8 c) {
+    return c == b'0' || c == b'1';
+}
+
+inline bool is_hex(u8 c) {
+    return (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F');
+}
+
+inline u32 dec_val(u8 c)
+ensures result <= 9u32
+{
+    if (c >= b'0' && c <= b'9') {
+        return u32(c - b'0');
+    }
+    return 0u32;
+}
+
+inline u32 hex_val(u8 c)
+ensures result <= 15u32
+{
+    if (c >= b'0' && c <= b'9') {
+        return u32(c - b'0');
+    }
+    if (c >= b'a' && c <= b'f') {
+        return u32(c - b'a') + 10u32;
+    }
+    if (c >= b'A' && c <= b'F') {
+        return u32(c - b'A') + 10u32;
+    }
+    return 0u32;
+}
+
+inline bool is_bare_key_char(u8 c) {
+    return (c >= b'A' && c <= b'Z')
+        || (c >= b'a' && c <= b'z')
+        || (c >= b'0' && c <= b'9')
+        || c == b'_'
+        || c == b'-';
+}
+
+inline bool is_value_delim(u8 c) {
+    return c == 0x20u8 || c == 0x09u8 || c == 0x0Au8 || c == 0x0Du8
+        || c == b'#' || c == b',' || c == b']' || c == b'}';
+}
+
+inline bool is_forbidden_ctrl_inline(u8 c) {
+    // Forbidden inside single-line strings & comments: 0x00..0x08, 0x0A..0x1F, 0x7F.
+    // (0x09 TAB is permitted.)
+    return (c < 0x20u8 && c != 0x09u8) || c == 0x7Fu8;
+}
+
+inline bool is_forbidden_ctrl_ml(u8 c) {
+    // Forbidden inside multiline strings (other than handled LF / CRLF):
+    // 0x00..0x08, 0x0B, 0x0C, 0x0E..0x1F, 0x7F.
+    return (c < 0x20u8 && c != 0x09u8 && c != 0x0Au8 && c != 0x0Du8) || c == 0x7Fu8;
+}
+
+inline void bump_line(out u32 line)
+modifies line
+{
+    if (line < u32.max) {
+        line += 1u32;
+    }
+}
+
+inline void reset_event(out TomlEvent ev)
+ensures ev.span_start == 0
+ensures ev.span_len == 0
+modifies ev
+{
+    ev.kind = EV_EOF;
+    ev.flags = 0u32;
+    ev.span_start = 0;
+    ev.span_len = 0;
+    ev.i64_val = 0i64;
+    ev.u64_val = 0u64;
+    ev.f64_val = 0.0;
+    ev.dt.year = 0u16;
+    ev.dt.month = 0u8;
+    ev.dt.day = 0u8;
+    ev.dt.hour = 0u8;
+    ev.dt.minute = 0u8;
+    ev.dt.second = 0u8;
+    ev.dt.has_offset = 0u8;
+    ev.dt.nsec = 0u32;
+    ev.dt.offset_minutes = 0i32;
+}
+
+inline bool frame_is_itab(u64 bits, u32 idx)
+requires idx < MAX_DEPTH
+{
+    return ((bits >> u64(idx)) & 1u64) != 0u64;
+}
+
+inline u64 set_frame_kind(u64 bits, u32 idx, bool is_itab)
+requires idx < MAX_DEPTH
+{
+    const u64 mask = 1u64 << u64(idx);
+    if (is_itab) {
+        return bits | mask;
+    }
+    return bits & ~mask;
+}
+
+// Validate one RFC 3629 UTF-8 multibyte sequence starting at `src[pos]` (`src[pos] >= 0x80`).
+// On success returns true with `next_pos > pos && next_pos <= src.len`.
+inline bool validate_utf8_mb(const u8[] src, usize pos, out usize next_pos)
+requires pos < src.len
+ensures next_pos >= pos && next_pos <= src.len
+modifies next_pos
+{
+    next_pos = pos;
+    const u8 b0 = src[pos];
+    const usize rem = src.len - pos;
+    if (b0 >= 0xC2u8 && b0 <= 0xDFu8) {
+        if (rem < 2) {
+            return false;
+        }
+        const u8 b1 = src[pos + 1];
+        if (b1 < 0x80u8 || b1 > 0xBFu8) {
+            return false;
+        }
+        next_pos = pos + 2;
+        return true;
+    }
+    if (b0 >= 0xE0u8 && b0 <= 0xEFu8) {
+        if (rem < 3) {
+            return false;
+        }
+        const u8 b1 = src[pos + 1];
+        const u8 b2 = src[pos + 2];
+        if (b2 < 0x80u8 || b2 > 0xBFu8) {
+            return false;
+        }
+        if (b0 == 0xE0u8) {
+            if (b1 < 0xA0u8 || b1 > 0xBFu8) {
+                return false;
+            }
+        } else if (b0 == 0xEDu8) {
+            if (b1 < 0x80u8 || b1 > 0x9Fu8) {
+                return false;
+            }
+        } else {
+            if (b1 < 0x80u8 || b1 > 0xBFu8) {
+                return false;
+            }
+        }
+        next_pos = pos + 3;
+        return true;
+    }
+    if (b0 >= 0xF0u8 && b0 <= 0xF4u8) {
+        if (rem < 4) {
+            return false;
+        }
+        const u8 b1 = src[pos + 1];
+        const u8 b2 = src[pos + 2];
+        const u8 b3 = src[pos + 3];
+        if (b2 < 0x80u8 || b2 > 0xBFu8 || b3 < 0x80u8 || b3 > 0xBFu8) {
+            return false;
+        }
+        if (b0 == 0xF0u8) {
+            if (b1 < 0x90u8 || b1 > 0xBFu8) {
+                return false;
+            }
+        } else if (b0 == 0xF4u8) {
+            if (b1 < 0x80u8 || b1 > 0x8Fu8) {
+                return false;
+            }
+        } else {
+            if (b1 < 0x80u8 || b1 > 0xBFu8) {
+                return false;
+            }
+        }
+        next_pos = pos + 4;
+        return true;
+    }
+    return false;
+}
+
+inline usize skip_ws(const u8[] src, usize pos)
+requires pos <= src.len
+ensures result >= pos && result <= src.len
+{
+    usize p = pos;
+    while (p < src.len && is_ws(src[p]))
+    invariant p >= pos && p <= src.len
+    decreases src.len - p {
+        p += 1;
+    }
+    return p;
+}
+
+// Validate and skip a `# ...` comment starting at `src[pos] == '#'`, stopping right
+// before LF, CRLF, or EOF. Rejects bare CR, forbidden control chars, and invalid UTF-8.
+u32 skip_comment(const u8[] src, usize pos, out usize out_pos)
+requires pos < src.len
+ensures out_pos >= pos && out_pos <= src.len
+modifies out_pos
+{
+    usize p = pos + 1;
+    while (p < src.len)
+    invariant p >= pos && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == 0x0Au8) {
+            out_pos = p;
+            return ERR_OK;
+        }
+        if (c == 0x0Du8) {
+            if (p + 1 < src.len && src[p + 1] == 0x0Au8) {
+                out_pos = p;
+                return ERR_OK;
+            }
+            out_pos = p;
+            return ERR_INVALID_CONTROL;
+        }
+        if (c < 0x80u8) {
+            if (is_forbidden_ctrl_inline(c)) {
+                out_pos = p;
+                return ERR_INVALID_CONTROL;
+            }
+            p += 1;
+            continue;
+        }
+        usize np = p;
+        if (!validate_utf8_mb(src, p, np) || np <= p) {
+            out_pos = p;
+            return ERR_INVALID_UTF8;
+        }
+        p = np;
+    }
+    out_pos = p;
+    return ERR_OK;
+}
+
+// Validate `*ws [ '#' comment ] ( LF | CRLF | EOF )` and consume through the newline.
+u32 consume_eol_or_eof(const u8[] src, usize pos, out usize out_pos, out u32 line)
+requires pos <= src.len
+ensures out_pos <= src.len
+modifies out_pos, line
+{
+    usize p = skip_ws(src, pos);
+    if (p >= src.len) {
+        out_pos = p;
+        return ERR_OK;
+    }
+    if (src[p] == b'#') {
+        usize after_c = p;
+        const u32 crc = skip_comment(src, p, after_c);
+        if (crc != ERR_OK) {
+            out_pos = after_c;
+            return crc;
+        }
+        p = after_c;
+    }
+    if (p >= src.len) {
+        out_pos = p;
+        return ERR_OK;
+    }
+    if (src[p] == 0x0Au8) {
+        bump_line(line);
+        out_pos = p + 1;
+        return ERR_OK;
+    }
+    if (src[p] == 0x0Du8) {
+        if (p + 1 < src.len && src[p + 1] == 0x0Au8) {
+            bump_line(line);
+            out_pos = p + 2;
+            return ERR_OK;
+        }
+        out_pos = p;
+        return ERR_INVALID_CONTROL;
+    }
+    if (is_forbidden_ctrl_inline(src[p])) {
+        out_pos = p;
+        return ERR_INVALID_CONTROL;
+    }
+    out_pos = p;
+    return ERR_UNEXPECTED_TOKEN;
+}
+
+// Skip zero or more `ws`, `LF`, `CRLF`, and `# comment` lines (for top-level & arrays).
+u32 skip_ws_nl_comments(const u8[] src, usize pos, out usize out_pos, out u32 line)
+requires pos <= src.len
+ensures out_pos >= pos && out_pos <= src.len
+modifies out_pos, line
+{
+    usize p = pos;
+    while (p < src.len)
+    invariant p >= pos && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (is_ws(c)) {
+            p += 1;
+            continue;
+        }
+        if (c == 0x0Au8) {
+            bump_line(line);
+            p += 1;
+            continue;
+        }
+        if (c == 0x0Du8) {
+            if (p + 1 < src.len && src[p + 1] == 0x0Au8) {
+                bump_line(line);
+                p += 2;
+                continue;
+            }
+            out_pos = p;
+            return ERR_INVALID_CONTROL;
+        }
+        if (c == b'#') {
+            usize after_c = p;
+            const u32 crc = skip_comment(src, p, after_c);
+            if (crc != ERR_OK) {
+                out_pos = after_c;
+                return crc;
+            }
+            if (after_c <= p) {
+                out_pos = p;
+                return ERR_INVALID_ARG;
+            }
+            p = after_c;
+            continue;
+        }
+        break;
+    }
+    out_pos = p;
+    return ERR_OK;
+}
+
+// ============================================================================
+// String Scanners (Basic, Multiline Basic, Literal, Multiline Literal)
+// ============================================================================
+
+inline bool parse_hex_n(const u8[] src, usize pos, usize count, out u32 out_cp)
+requires pos <= src.len
+requires count == 4 || count == 8
+modifies out_cp
+{
+    out_cp = 0u32;
+    if (src.len - pos < count) {
+        return false;
+    }
+    u32 acc = 0u32;
+    for (usize i = 0; i < count; i++)
+    invariant i <= count
+    decreases count - i {
+        const u8 c = src[pos + i];
+        if (!is_hex(c)) {
+            return false;
+        }
+        const u32 hv = hex_val(c);
+        wrapping {
+            acc = (acc << 4u32) | hv;
+        }
+    }
+    // Reject UTF-16 surrogates (U+D800..U+DFFF) and values > U+10FFFF per TOML v1.0.0.
+    if (acc > 0x10_FFFFu32 || (acc >= 0xD800u32 && acc <= 0xDFFFu32)) {
+        return false;
+    }
+    out_cp = acc;
+    return true;
+}
+
+// Scan single-line basic string starting at opening `"` (`src[pos] == '"'`).
+u32 scan_basic_string(
+    const u8[] src,
+    usize pos,
+    out usize out_span_start,
+    out usize out_span_len,
+    out u32 out_flags,
+    out usize out_end
+)
+requires pos < src.len
+ensures out_end >= pos && out_end <= src.len
+ensures out_span_start <= src.len && out_span_len <= src.len - out_span_start
+modifies out_span_start, out_span_len, out_flags, out_end
+{
+    out_span_start = pos;
+    out_span_len = 0;
+    out_flags = EV_FLAG_STR_BASIC;
+    out_end = pos;
+
+    const usize content_start = pos + 1;
+    usize p = content_start;
+    u32 flags = EV_FLAG_STR_BASIC;
+
+    while (p < src.len)
+    invariant p >= content_start && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == b'"') {
+            out_span_start = content_start;
+            out_span_len = p - content_start;
+            out_flags = flags;
+            out_end = p + 1;
+            return ERR_OK;
+        }
+        if (c == b'\\') {
+            flags |= EV_FLAG_HAS_ESCAPE;
+            if (src.len - p < 2) {
+                out_end = p;
+                return ERR_UNEXPECTED_EOF;
+            }
+            const u8 esc = src[p + 1];
+            if (esc == b'b' || esc == b't' || esc == b'n' || esc == b'f'
+                || esc == b'r' || esc == b'"' || esc == b'\\') {
+                p += 2;
+                continue;
+            }
+            if (esc == b'u') {
+                u32 cp = 0u32;
+                if (src.len - p < 6 || !parse_hex_n(src, p + 2, 4, cp)) {
+                    out_end = p;
+                    return ERR_INVALID_ESCAPE;
+                }
+                p += 6;
+                continue;
+            }
+            if (esc == b'U') {
+                u32 cp = 0u32;
+                if (src.len - p < 10 || !parse_hex_n(src, p + 2, 8, cp)) {
+                    out_end = p;
+                    return ERR_INVALID_ESCAPE;
+                }
+                p += 10;
+                continue;
+            }
+            out_end = p;
+            return ERR_INVALID_ESCAPE;
+        }
+        if (c < 0x80u8) {
+            if (is_forbidden_ctrl_inline(c)) {
+                out_end = p;
+                return ERR_INVALID_CONTROL;
+            }
+            p += 1;
+            continue;
+        }
+        usize np = p;
+        if (!validate_utf8_mb(src, p, np) || np <= p) {
+            out_end = p;
+            return ERR_INVALID_UTF8;
+        }
+        p = np;
+    }
+    out_end = p;
+    return ERR_UNEXPECTED_EOF;
+}
+
+// Scan multiline basic string starting at opening `"""` (`src.len - pos >= 3`).
+u32 scan_ml_basic_string(
+    const u8[] src,
+    usize pos,
+    out usize out_span_start,
+    out usize out_span_len,
+    out u32 out_flags,
+    out usize out_end,
+    out u32 line
+)
+requires pos <= src.len && src.len - pos >= 3
+ensures out_end >= pos && out_end <= src.len
+ensures out_span_start <= src.len && out_span_len <= src.len - out_span_start
+modifies out_span_start, out_span_len, out_flags, out_end, line
+{
+    out_span_start = pos;
+    out_span_len = 0;
+    out_flags = EV_FLAG_STR_ML_BASIC;
+    out_end = pos;
+
+    usize p = pos + 3;
+    // Trim a single newline immediately following opening `"""`.
+    if (p < src.len && src[p] == 0x0Au8) {
+        bump_line(line);
+        p += 1;
+    } else if (src.len - p >= 2 && src[p] == 0x0Du8 && src[p + 1] == 0x0Au8) {
+        bump_line(line);
+        p += 2;
+    }
+    const usize content_start = p;
+    u32 flags = EV_FLAG_STR_ML_BASIC;
+
+    while (p < src.len)
+    invariant p >= content_start && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == b'"') {
+            usize q = p + 1;
+            while (q < src.len && src[q] == b'"')
+            invariant q > p && q <= src.len
+            decreases src.len - q {
+                q += 1;
+            }
+            const usize qrun = q - p;
+            if (qrun <= 2) {
+                p = q;
+                continue;
+            }
+            if (qrun <= 5) {
+                // qrun in {3, 4, 5}: 0, 1, or 2 literal trailing quotes + closing `"""`.
+                const usize trailing_quotes = qrun - 3;
+                const usize content_end = p + trailing_quotes;
+                assert content_end >= content_start && content_end <= src.len;
+                out_span_start = content_start;
+                out_span_len = content_end - content_start;
+                out_flags = flags;
+                out_end = q;
+                return ERR_OK;
+            }
+            // 6+ consecutive unescaped quotes is invalid in TOML v1.0.0.
+            out_end = p;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+        if (c == b'\\') {
+            flags |= EV_FLAG_HAS_ESCAPE;
+            if (src.len - p < 2) {
+                out_end = p;
+                return ERR_UNEXPECTED_EOF;
+            }
+            const u8 esc = src[p + 1];
+            if (esc == b'b' || esc == b't' || esc == b'n' || esc == b'f'
+                || esc == b'r' || esc == b'"' || esc == b'\\') {
+                p += 2;
+                continue;
+            }
+            if (esc == b'u') {
+                u32 cp = 0u32;
+                if (src.len - p < 6 || !parse_hex_n(src, p + 2, 4, cp)) {
+                    out_end = p;
+                    return ERR_INVALID_ESCAPE;
+                }
+                p += 6;
+                continue;
+            }
+            if (esc == b'U') {
+                u32 cp = 0u32;
+                if (src.len - p < 10 || !parse_hex_n(src, p + 2, 8, cp)) {
+                    out_end = p;
+                    return ERR_INVALID_ESCAPE;
+                }
+                p += 10;
+                continue;
+            }
+            // Line-ending backslash: `\` *wschar (LF | CRLF) *(wschar | LF | CRLF)
+            usize k = skip_ws(src, p + 1);
+            if (k < src.len && src[k] == 0x0Au8) {
+                bump_line(line);
+                k += 1;
+            } else if (src.len - k >= 2 && src[k] == 0x0Du8 && src[k + 1] == 0x0Au8) {
+                bump_line(line);
+                k += 2;
+            } else {
+                out_end = p;
+                return ERR_INVALID_ESCAPE;
+            }
+            while (k < src.len)
+            invariant k > p && k <= src.len
+            decreases src.len - k {
+                const u8 wc = src[k];
+                if (is_ws(wc)) {
+                    k += 1;
+                } else if (wc == 0x0Au8) {
+                    bump_line(line);
+                    k += 1;
+                } else if (src.len - k >= 2 && wc == 0x0Du8 && src[k + 1] == 0x0Au8) {
+                    bump_line(line);
+                    k += 2;
+                } else {
+                    break;
+                }
+            }
+            p = k;
+            continue;
+        }
+        if (c == 0x0Au8) {
+            bump_line(line);
+            p += 1;
+            continue;
+        }
+        if (c == 0x0Du8) {
+            if (p + 1 < src.len && src[p + 1] == 0x0Au8) {
+                flags |= EV_FLAG_HAS_CRLF;
+                bump_line(line);
+                p += 2;
+                continue;
+            }
+            out_end = p;
+            return ERR_INVALID_CONTROL;
+        }
+        if (c < 0x80u8) {
+            if (is_forbidden_ctrl_ml(c)) {
+                out_end = p;
+                return ERR_INVALID_CONTROL;
+            }
+            p += 1;
+            continue;
+        }
+        usize np = p;
+        if (!validate_utf8_mb(src, p, np) || np <= p) {
+            out_end = p;
+            return ERR_INVALID_UTF8;
+        }
+        p = np;
+    }
+    out_end = p;
+    return ERR_UNEXPECTED_EOF;
+}
+
+// Scan single-line literal string starting at opening `'` (`src[pos] == '\''`).
+u32 scan_literal_string(
+    const u8[] src,
+    usize pos,
+    out usize out_span_start,
+    out usize out_span_len,
+    out u32 out_flags,
+    out usize out_end
+)
+requires pos < src.len
+ensures out_end >= pos && out_end <= src.len
+ensures out_span_start <= src.len && out_span_len <= src.len - out_span_start
+modifies out_span_start, out_span_len, out_flags, out_end
+{
+    out_span_start = pos;
+    out_span_len = 0;
+    out_flags = EV_FLAG_STR_LITERAL;
+    out_end = pos;
+
+    const usize content_start = pos + 1;
+    usize p = content_start;
+
+    while (p < src.len)
+    invariant p >= content_start && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == b'\'') {
+            out_span_start = content_start;
+            out_span_len = p - content_start;
+            out_flags = EV_FLAG_STR_LITERAL;
+            out_end = p + 1;
+            return ERR_OK;
+        }
+        if (c < 0x80u8) {
+            if (is_forbidden_ctrl_inline(c)) {
+                out_end = p;
+                return ERR_INVALID_CONTROL;
+            }
+            p += 1;
+            continue;
+        }
+        usize np = p;
+        if (!validate_utf8_mb(src, p, np) || np <= p) {
+            out_end = p;
+            return ERR_INVALID_UTF8;
+        }
+        p = np;
+    }
+    out_end = p;
+    return ERR_UNEXPECTED_EOF;
+}
+
+// Scan multiline literal string starting at opening `'''` (`src.len - pos >= 3`).
+u32 scan_ml_literal_string(
+    const u8[] src,
+    usize pos,
+    out usize out_span_start,
+    out usize out_span_len,
+    out u32 out_flags,
+    out usize out_end,
+    out u32 line
+)
+requires pos <= src.len && src.len - pos >= 3
+ensures out_end >= pos && out_end <= src.len
+ensures out_span_start <= src.len && out_span_len <= src.len - out_span_start
+modifies out_span_start, out_span_len, out_flags, out_end, line
+{
+    out_span_start = pos;
+    out_span_len = 0;
+    out_flags = EV_FLAG_STR_ML_LITERAL;
+    out_end = pos;
+
+    usize p = pos + 3;
+    // Trim a single newline immediately following opening `'''`.
+    if (p < src.len && src[p] == 0x0Au8) {
+        bump_line(line);
+        p += 1;
+    } else if (src.len - p >= 2 && src[p] == 0x0Du8 && src[p + 1] == 0x0Au8) {
+        bump_line(line);
+        p += 2;
+    }
+    const usize content_start = p;
+    u32 flags = EV_FLAG_STR_ML_LITERAL;
+
+    while (p < src.len)
+    invariant p >= content_start && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == b'\'') {
+            usize q = p + 1;
+            while (q < src.len && src[q] == b'\'')
+            invariant q > p && q <= src.len
+            decreases src.len - q {
+                q += 1;
+            }
+            const usize qrun = q - p;
+            if (qrun <= 2) {
+                p = q;
+                continue;
+            }
+            if (qrun <= 5) {
+                const usize trailing_quotes = qrun - 3;
+                const usize content_end = p + trailing_quotes;
+                assert content_end >= content_start && content_end <= src.len;
+                out_span_start = content_start;
+                out_span_len = content_end - content_start;
+                out_flags = flags;
+                out_end = q;
+                return ERR_OK;
+            }
+            out_end = p;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+        if (c == 0x0Au8) {
+            bump_line(line);
+            p += 1;
+            continue;
+        }
+        if (c == 0x0Du8) {
+            if (p + 1 < src.len && src[p + 1] == 0x0Au8) {
+                flags |= EV_FLAG_HAS_CRLF;
+                bump_line(line);
+                p += 2;
+                continue;
+            }
+            out_end = p;
+            return ERR_INVALID_CONTROL;
+        }
+        if (c < 0x80u8) {
+            if (is_forbidden_ctrl_ml(c)) {
+                out_end = p;
+                return ERR_INVALID_CONTROL;
+            }
+            p += 1;
+            continue;
+        }
+        usize np = p;
+        if (!validate_utf8_mb(src, p, np) || np <= p) {
+            out_end = p;
+            return ERR_INVALID_UTF8;
+        }
+        p = np;
+    }
+    out_end = p;
+    return ERR_UNEXPECTED_EOF;
+}
+
+// ============================================================================
+// Integer & Float Parsing (TOML v1.0.0 + decimal.f64 exact binary64)
+// ============================================================================
+
+u32 parse_radix_int(const u8[] tok, u32 base, out i64 out_val)
+requires tok.len >= 2
+modifies out_val
+{
+    out_val = 0i64;
+    if (tok.len < 3) {
+        return ERR_INVALID_NUMBER;
+    }
+    // First char after 0x/0o/0b must be a valid digit (no leading underscore).
+    // Validate syntax across the entire token before reporting overflow so
+    // malformed tokens such as `0xFFFF_FFFF_FFFF_FFFF_Z` return ERR_INVALID_NUMBER.
+    bool prev_underscore = false;
+    bool overflowed = false;
+    u64 acc = 0u64;
+    for (usize i = 2; i < tok.len; i++)
+    invariant i >= 2 && i <= tok.len
+    decreases tok.len - i {
+        const u8 c = tok[i];
+        if (c == b'_') {
+            if (i == 2 || prev_underscore || i + 1 == tok.len) {
+                return ERR_INVALID_NUMBER;
+            }
+            prev_underscore = true;
+            continue;
+        }
+        prev_underscore = false;
+        u32 d = 0u32;
+        if (base == 16u32) {
+            if (!is_hex(c)) {
+                return ERR_INVALID_NUMBER;
+            }
+            d = hex_val(c);
+            if (overflowed || acc > 0x07FF_FFFF_FFFF_FFFFu64) {
+                overflowed = true;
+            } else {
+                acc = (acc << 4u64) | u64(d);
+            }
+        } else if (base == 8u32) {
+            if (!is_oct(c)) {
+                return ERR_INVALID_NUMBER;
+            }
+            d = dec_val(c);
+            if (overflowed || acc > 0x0FFF_FFFF_FFFF_FFFFu64) {
+                overflowed = true;
+            } else {
+                acc = (acc << 3u64) | u64(d);
+            }
+        } else {
+            if (!is_bin(c)) {
+                return ERR_INVALID_NUMBER;
+            }
+            d = dec_val(c);
+            if (overflowed || acc > 0x3FFF_FFFF_FFFF_FFFFu64) {
+                overflowed = true;
+            } else {
+                acc = (acc << 1u64) | u64(d);
+            }
+        }
+    }
+    if (overflowed || acc > 0x7FFF_FFFF_FFFF_FFFFu64) {
+        return ERR_INT_OVERFLOW;
+    }
+    out_val = i64(acc);
+    return ERR_OK;
+}
+
+u32 parse_dec_int(const u8[] tok, out i64 out_val)
+requires tok.len >= 1
+modifies out_val
+{
+    out_val = 0i64;
+    usize i = 0;
+    bool neg = false;
+    if (tok[0] == b'+') {
+        i = 1;
+    } else if (tok[0] == b'-') {
+        neg = true;
+        i = 1;
+    }
+    if (i >= tok.len) {
+        return ERR_INVALID_NUMBER;
+    }
+    const u8 first = tok[i];
+    if (!is_digit(first)) {
+        return ERR_INVALID_NUMBER;
+    }
+    // Leading zero rule: standalone `0`, `+0`, `-0` only; `00`, `01`, `0_0` forbidden.
+    if (first == b'0') {
+        if (i + 1 < tok.len) {
+            return ERR_INVALID_NUMBER;
+        }
+        out_val = 0i64;
+        return ERR_OK;
+    }
+
+    const u64 max_div10 = 922_337_203_685_477_580u64;
+    const u64 max_rem = neg ? 8u64 : 7u64;
+    u64 acc = u64(dec_val(first));
+    bool prev_underscore = false;
+    bool overflowed = false;
+    i += 1;
+
+    // Validate syntax across the entire token before reporting overflow.
+    while (i < tok.len)
+    invariant i <= tok.len
+    decreases tok.len - i {
+        const u8 c = tok[i];
+        if (c == b'_') {
+            if (prev_underscore || i + 1 == tok.len) {
+                return ERR_INVALID_NUMBER;
+            }
+            prev_underscore = true;
+            i += 1;
+            continue;
+        }
+        if (!is_digit(c)) {
+            return ERR_INVALID_NUMBER;
+        }
+        prev_underscore = false;
+        const u64 d = u64(dec_val(c));
+        if (overflowed || acc > max_div10 || (acc == max_div10 && d > max_rem)) {
+            overflowed = true;
+        } else {
+            acc = acc * 10u64 + d;
+        }
+        i += 1;
+    }
+
+    if (overflowed) {
+        return ERR_INT_OVERFLOW;
+    }
+    if (!neg) {
+        if (acc > 0x7FFF_FFFF_FFFF_FFFFu64) {
+            return ERR_INT_OVERFLOW;
+        }
+        out_val = i64(acc);
+        return ERR_OK;
+    }
+    if (acc == 0x8000_0000_0000_0000u64) {
+        out_val = i64.min;
+        return ERR_OK;
+    }
+    if (acc > 0x7FFF_FFFF_FFFF_FFFFu64) {
+        return ERR_INT_OVERFLOW;
+    }
+    out_val = -i64(acc);
+    return ERR_OK;
+}
+
+// Validate TOML v1.0.0 float ABNF: `float-int-part ( exp / frac [ exp ] )`.
+bool validate_toml_float_syntax(const u8[] tok, out bool out_has_underscore)
+requires tok.len >= 1
+modifies out_has_underscore
+{
+    out_has_underscore = false;
+    usize i = 0;
+    if (tok[0] == b'+' || tok[0] == b'-') {
+        i = 1;
+    }
+    if (i >= tok.len || !is_digit(tok[i])) {
+        return false;
+    }
+    // Integer part: dec-int (no leading zeros except single `0`).
+    if (tok[i] == b'0') {
+        i += 1;
+        if (i < tok.len && (is_digit(tok[i]) || tok[i] == b'_')) {
+            return false;
+        }
+    } else {
+        i += 1;
+        bool prev_u = false;
+        while (i < tok.len)
+        invariant i <= tok.len
+        decreases tok.len - i {
+            const u8 c = tok[i];
+            if (is_digit(c)) {
+                prev_u = false;
+                i += 1;
+            } else if (c == b'_') {
+                if (prev_u) {
+                    return false;
+                }
+                prev_u = true;
+                out_has_underscore = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if (prev_u) {
+            return false;
+        }
+    }
+
+    bool has_frac_or_exp = false;
+    // Optional fraction: `.` zero-prefixable-int
+    if (i < tok.len && tok[i] == b'.') {
+        has_frac_or_exp = true;
+        i += 1;
+        if (i >= tok.len || !is_digit(tok[i])) {
+            return false;
+        }
+        i += 1;
+        bool prev_u = false;
+        while (i < tok.len)
+        invariant i <= tok.len
+        decreases tok.len - i {
+            const u8 c = tok[i];
+            if (is_digit(c)) {
+                prev_u = false;
+                i += 1;
+            } else if (c == b'_') {
+                if (prev_u) {
+                    return false;
+                }
+                prev_u = true;
+                out_has_underscore = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if (prev_u) {
+            return false;
+        }
+    }
+
+    // Optional exponent: (`e` | `E`) [ `+` | `-` ] zero-prefixable-int
+    if (i < tok.len && (tok[i] == b'e' || tok[i] == b'E')) {
+        has_frac_or_exp = true;
+        i += 1;
+        if (i < tok.len && (tok[i] == b'+' || tok[i] == b'-')) {
+            i += 1;
+        }
+        if (i >= tok.len || !is_digit(tok[i])) {
+            return false;
+        }
+        i += 1;
+        bool prev_u = false;
+        while (i < tok.len)
+        invariant i <= tok.len
+        decreases tok.len - i {
+            const u8 c = tok[i];
+            if (is_digit(c)) {
+                prev_u = false;
+                i += 1;
+            } else if (c == b'_') {
+                if (prev_u) {
+                    return false;
+                }
+                prev_u = true;
+                out_has_underscore = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if (prev_u) {
+            return false;
+        }
+    }
+
+    return has_frac_or_exp && i == tok.len;
+}
+
+// Normalize a syntactically valid underscore-containing TOML float into a stack buffer
+// preserving up to 768 significant digits + sticky digit + exact exponent cancellation,
+// then decode via `decimal.f64.parse_f64_decimal`.
+u32 parse_underscored_float(const u8[] tok, out float64 out_val, out u64 out_bits)
+requires tok.len >= 1
+modifies out_val, out_bits
+{
+    out_val = 0.0;
+    out_bits = 0u64;
+
+    u8[1024] norm;
+    usize w = 0;
+    usize i = 0;
+    bool neg = false;
+    if (tok[0] == b'-') {
+        neg = true;
+        norm[0] = b'-';
+        w = 1;
+        i = 1;
+    } else if (tok[0] == b'+') {
+        i = 1;
+    }
+
+    bool seen_dot = false;
+    bool seen_nonzero = false;
+    bool sticky_nonzero = false;
+    usize sig_digits = 0;
+    i64 exp_adj = 0i64;
+    const i64 EXP_CAP = 1_000_000_000_000i64;
+
+    while (i < tok.len)
+    invariant i <= tok.len
+    invariant sig_digits <= 768
+    invariant w <= 769
+    invariant exp_adj >= -EXP_CAP && exp_adj <= EXP_CAP
+    decreases tok.len - i {
+        const u8 c = tok[i];
+        if (c == b'e' || c == b'E') {
+            break;
+        }
+        if (c == b'_') {
+            i += 1;
+            continue;
+        }
+        if (c == b'.') {
+            seen_dot = true;
+            i += 1;
+            continue;
+        }
+        if (is_digit(c)) {
+            if (!seen_nonzero) {
+                if (c == b'0') {
+                    if (seen_dot && exp_adj > -EXP_CAP) {
+                        exp_adj -= 1i64;
+                    }
+                } else {
+                    seen_nonzero = true;
+                    if (w < 769) {
+                        norm[w] = c;
+                        w += 1;
+                    }
+                    sig_digits = 1;
+                    if (seen_dot && exp_adj > -EXP_CAP) {
+                        exp_adj -= 1i64;
+                    }
+                }
+            } else {
+                if (sig_digits < 768 && w < 769) {
+                    norm[w] = c;
+                    w += 1;
+                    sig_digits += 1;
+                    if (seen_dot && exp_adj > -EXP_CAP) {
+                        exp_adj -= 1i64;
+                    }
+                } else {
+                    if (c != b'0') {
+                        sticky_nonzero = true;
+                    }
+                    if (!seen_dot && exp_adj < EXP_CAP) {
+                        exp_adj += 1i64;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if (!seen_nonzero) {
+        const u64 zbits = neg ? 0x8000_0000_0000_0000u64 : 0u64;
+        out_bits = zbits;
+        out_val = f64_from_bits(zbits);
+        return ERR_OK;
+    }
+
+    if (sticky_nonzero) {
+        norm[w] = b'1';
+        w += 1;
+        if (exp_adj > -EXP_CAP) {
+            exp_adj -= 1i64;
+        }
+    }
+
+    // Parse explicit exponent if present.
+    i64 exp_val = 0i64;
+    if (i < tok.len && (tok[i] == b'e' || tok[i] == b'E')) {
+        i += 1;
+        bool exp_neg = false;
+        if (i < tok.len && tok[i] == b'-') {
+            exp_neg = true;
+            i += 1;
+        } else if (i < tok.len && tok[i] == b'+') {
+            i += 1;
+        }
+        i64 mag = 0i64;
+        while (i < tok.len)
+        invariant i <= tok.len
+        invariant mag >= 0i64 && mag <= EXP_CAP
+        decreases tok.len - i {
+            const u8 c = tok[i];
+            if (is_digit(c)) {
+                if (mag < 100_000_000_000i64) {
+                    mag = mag * 10i64 + i64(dec_val(c));
+                } else {
+                    mag = EXP_CAP;
+                }
+            }
+            i += 1;
+        }
+        exp_val = exp_neg ? -mag : mag;
+    }
+
+    i64 total_exp = exp_val + exp_adj;
+    if (total_exp > 99999i64) {
+        total_exp = 99999i64;
+    } else if (total_exp < -99999i64) {
+        total_exp = -99999i64;
+    }
+
+    // Emit normalized exponent `e+DDDDD` or `e-DDDDD` (w <= 770 here, buffer is 1024).
+    assert w <= 770;
+    norm[w] = b'e';
+    w += 1;
+    u32 abs_e = 0u32;
+    if (total_exp < 0i64) {
+        norm[w] = b'-';
+        w += 1;
+        abs_e = u32(-total_exp);
+    } else {
+        norm[w] = b'+';
+        w += 1;
+        abs_e = u32(total_exp);
+    }
+    const u32 d4 = abs_e / 10000u32;
+    const u32 r4 = abs_e % 10000u32;
+    const u32 d3 = r4 / 1000u32;
+    const u32 r3 = r4 % 1000u32;
+    const u32 d2 = r3 / 100u32;
+    const u32 r2 = r3 % 100u32;
+    const u32 d1 = r2 / 10u32;
+    const u32 d0 = r2 % 10u32;
+    norm[w]     = b'0' + u8(d4);
+    norm[w + 1] = b'0' + u8(d3);
+    norm[w + 2] = b'0' + u8(d2);
+    norm[w + 3] = b'0' + u8(d1);
+    norm[w + 4] = b'0' + u8(d0);
+    w += 5;
+
+    float64 fv = 0.0;
+    usize consumed = 0;
+    const u32 drc = dec.parse_f64_decimal(norm[0..w], 0, fv, consumed);
+    if (drc != dec.ERR_OK || consumed != w) {
+        return ERR_INVALID_NUMBER;
+    }
+    out_val = fv;
+    out_bits = f64_to_bits(fv);
+    return ERR_OK;
+}
+
+u32 parse_toml_float(const u8[] tok, out float64 out_val, out u64 out_bits)
+requires tok.len >= 1
+modifies out_val, out_bits
+{
+    out_val = 0.0;
+    out_bits = 0u64;
+
+    bool has_u = false;
+    if (!validate_toml_float_syntax(tok, has_u)) {
+        return ERR_INVALID_NUMBER;
+    }
+    if (!has_u) {
+        float64 fv = 0.0;
+        usize consumed = 0;
+        const u32 drc = dec.parse_f64_decimal(tok, 0, fv, consumed);
+        if (drc != dec.ERR_OK || consumed != tok.len) {
+            return ERR_INVALID_NUMBER;
+        }
+        out_val = fv;
+        out_bits = f64_to_bits(fv);
+        return ERR_OK;
+    }
+    return parse_underscored_float(tok, out_val, out_bits);
+}
+
+// ============================================================================
+// RFC 3339 Date-Time / Local Date-Time / Local Date / Local Time Parsing
+// ============================================================================
+
+inline bool parse_2digits(const u8[] src, usize pos, out u8 out_val)
+requires pos <= src.len
+ensures out_val <= 99u8
+modifies out_val
+{
+    out_val = 0u8;
+    if (src.len - pos < 2) {
+        return false;
+    }
+    const u8 c0 = src[pos];
+    const u8 c1 = src[pos + 1];
+    if (!is_digit(c0) || !is_digit(c1)) {
+        return false;
+    }
+    out_val = u8(dec_val(c0) * 10u32 + dec_val(c1));
+    return true;
+}
+
+inline bool parse_4digits(const u8[] src, usize pos, out u16 out_val)
+requires pos <= src.len
+ensures out_val <= 9999u16
+modifies out_val
+{
+    out_val = 0u16;
+    if (src.len - pos < 4) {
+        return false;
+    }
+    const u8 c0 = src[pos];
+    const u8 c1 = src[pos + 1];
+    const u8 c2 = src[pos + 2];
+    const u8 c3 = src[pos + 3];
+    if (!is_digit(c0) || !is_digit(c1) || !is_digit(c2) || !is_digit(c3)) {
+        return false;
+    }
+    out_val = u16(dec_val(c0) * 1000u32 + dec_val(c1) * 100u32
+        + dec_val(c2) * 10u32 + dec_val(c3));
+    return true;
+}
+
+inline u8 days_in_month(u16 year, u8 month) {
+    if (month == 2u8) {
+        const bool leap = (year % 4u16 == 0u16 && year % 100u16 != 0u16) || (year % 400u16 == 0u16);
+        return leap ? 29u8 : 28u8;
+    }
+    if (month == 4u8 || month == 6u8 || month == 9u8 || month == 11u8) {
+        return 30u8;
+    }
+    return 31u8;
+}
+
+// Parse `HH:MM:SS[.frac]` starting at `src[pos]`.
+u32 parse_time_part(
+    const u8[] src,
+    usize pos,
+    out u8 out_hour,
+    out u8 out_min,
+    out u8 out_sec,
+    out u32 out_nsec,
+    out usize out_end
+)
+requires pos <= src.len
+ensures out_end >= pos
+ensures out_end <= src.len
+modifies out_hour, out_min, out_sec, out_nsec, out_end
+{
+    out_hour = 0u8;
+    out_min = 0u8;
+    out_sec = 0u8;
+    out_nsec = 0u32;
+    out_end = pos;
+
+    if (src.len - pos < 8) {
+        return ERR_INVALID_DATETIME;
+    }
+    if (src[pos + 2] != b':' || src[pos + 5] != b':') {
+        return ERR_INVALID_DATETIME;
+    }
+    u8 hh = 0u8;
+    u8 mm = 0u8;
+    u8 ss = 0u8;
+    if (!parse_2digits(src, pos, hh) || !parse_2digits(src, pos + 3, mm)
+        || !parse_2digits(src, pos + 6, ss)) {
+        return ERR_INVALID_DATETIME;
+    }
+    if (hh > 23u8 || mm > 59u8 || ss > 59u8) {
+        return ERR_INVALID_DATETIME;
+    }
+    usize p = pos + 8;
+    u32 nsec = 0u32;
+    if (p < src.len && src[p] == b'.') {
+        p += 1;
+        if (p >= src.len || !is_digit(src[p])) {
+            return ERR_INVALID_DATETIME;
+        }
+        u32 scale = 100_000_000u32;
+        while (p < src.len && is_digit(src[p]))
+        invariant p >= pos && p <= src.len
+        invariant scale <= 100_000_000u32
+        invariant nsec <= 999_999_999u32
+        decreases src.len - p {
+            const u32 d = dec_val(src[p]);
+            if (scale > 0u32) {
+                const u32 add = d * scale;
+                const u32 next_nsec = nsec + add;
+                if (next_nsec <= 999_999_999u32) {
+                    nsec = next_nsec;
+                }
+                scale /= 10u32;
+            }
+            p += 1;
+        }
+        out_hour = hh;
+        out_min = mm;
+        out_sec = ss;
+        out_nsec = nsec;
+        out_end = p;
+        return ERR_OK;
+    }
+    out_hour = hh;
+    out_min = mm;
+    out_sec = ss;
+    out_nsec = 0u32;
+    out_end = pos + 8;
+    return ERR_OK;
+}
+
+// Parse Local Time (`HH:MM:SS[.frac]`) followed by a valid value delimiter or EOF.
+u32 parse_local_time_value(const u8[] src, usize pos, out TomlEvent ev, out usize out_end)
+requires pos < src.len
+ensures out_end >= pos && out_end <= src.len
+ensures ev.span_start <= src.len && ev.span_len <= src.len - ev.span_start
+modifies ev, out_end
+{
+    reset_event(ev);
+    out_end = pos;
+
+    u8 hh = 0u8;
+    u8 mm = 0u8;
+    u8 ss = 0u8;
+    u32 nsec = 0u32;
+    usize end_p = pos;
+    const u32 trc = parse_time_part(src, pos, hh, mm, ss, nsec, end_p);
+    if (trc != ERR_OK) {
+        return trc;
+    }
+    if (end_p < src.len && !is_value_delim(src[end_p])) {
+        return ERR_INVALID_DATETIME;
+    }
+    ev.kind = EV_LOCAL_TIME;
+    ev.span_start = pos;
+    ev.span_len = end_p - pos;
+    ev.dt.hour = hh;
+    ev.dt.minute = mm;
+    ev.dt.second = ss;
+    ev.dt.nsec = nsec;
+    out_end = end_p;
+    return ERR_OK;
+}
+
+// Parse Local Date, Local Date-Time, or Offset Date-Time starting at `YYYY-...`.
+u32 parse_date_or_datetime_value(const u8[] src, usize pos, out TomlEvent ev, out usize out_end)
+requires pos < src.len
+ensures out_end >= pos && out_end <= src.len
+ensures ev.span_start <= src.len && ev.span_len <= src.len - ev.span_start
+modifies ev, out_end
+{
+    reset_event(ev);
+    out_end = pos;
+
+    if (src.len - pos < 10) {
+        return ERR_INVALID_DATETIME;
+    }
+    if (src[pos + 4] != b'-' || src[pos + 7] != b'-') {
+        return ERR_INVALID_DATETIME;
+    }
+    u16 year = 0u16;
+    u8 month = 0u8;
+    u8 day = 0u8;
+    if (!parse_4digits(src, pos, year) || !parse_2digits(src, pos + 5, month)
+        || !parse_2digits(src, pos + 8, day)) {
+        return ERR_INVALID_DATETIME;
+    }
+    if (month < 1u8 || month > 12u8) {
+        return ERR_INVALID_DATETIME;
+    }
+    const u8 max_day = days_in_month(year, month);
+    if (day < 1u8 || day > max_day) {
+        return ERR_INVALID_DATETIME;
+    }
+
+    usize p = pos + 10;
+    bool has_time = false;
+    if (p < src.len) {
+        const u8 sep = src[p];
+        if (sep == b'T' || sep == b't') {
+            has_time = true;
+            p += 1;
+        } else if (sep == 0x20u8 && p + 1 < src.len && is_digit(src[p + 1])) {
+            // Single space separator between date and time per TOML v1.0.0.
+            has_time = true;
+            p += 1;
+        } else if (!is_value_delim(sep)) {
+            return ERR_INVALID_DATETIME;
+        }
+    }
+
+    if (!has_time) {
+        ev.kind = EV_LOCAL_DATE;
+        ev.span_start = pos;
+        ev.span_len = p - pos;
+        ev.dt.year = year;
+        ev.dt.month = month;
+        ev.dt.day = day;
+        out_end = p;
+        return ERR_OK;
+    }
+
+    u8 hh = 0u8;
+    u8 mm = 0u8;
+    u8 ss = 0u8;
+    u32 nsec = 0u32;
+    usize after_time = p;
+    const u32 trc = parse_time_part(src, p, hh, mm, ss, nsec, after_time);
+    if (trc != ERR_OK) {
+        return trc;
+    }
+    p = after_time;
+
+    // Optional RFC 3339 timezone offset (`Z` / `z` / `+HH:MM` / `-HH:MM`).
+    if (p < src.len && (src[p] == b'Z' || src[p] == b'z')) {
+        p += 1;
+        if (p < src.len && !is_value_delim(src[p])) {
+            return ERR_INVALID_DATETIME;
+        }
+        ev.kind = EV_OFFSET_DATETIME;
+        ev.flags = EV_FLAG_DT_UTC_Z;
+        ev.span_start = pos;
+        ev.span_len = p - pos;
+        ev.dt.year = year;
+        ev.dt.month = month;
+        ev.dt.day = day;
+        ev.dt.hour = hh;
+        ev.dt.minute = mm;
+        ev.dt.second = ss;
+        ev.dt.nsec = nsec;
+        ev.dt.has_offset = 1u8;
+        ev.dt.offset_minutes = 0i32;
+        out_end = p;
+        return ERR_OK;
+    }
+    if (p < src.len && (src[p] == b'+' || src[p] == b'-')) {
+        const bool off_neg = src[p] == b'-';
+        if (src.len - p < 6 || src[p + 3] != b':') {
+            return ERR_INVALID_DATETIME;
+        }
+        u8 oh = 0u8;
+        u8 om = 0u8;
+        if (!parse_2digits(src, p + 1, oh) || !parse_2digits(src, p + 4, om)) {
+            return ERR_INVALID_DATETIME;
+        }
+        if (oh > 23u8 || om > 59u8) {
+            return ERR_INVALID_DATETIME;
+        }
+        p += 6;
+        if (p < src.len && !is_value_delim(src[p])) {
+            return ERR_INVALID_DATETIME;
+        }
+        const i32 total_min = i32(oh) * 60i32 + i32(om);
+        ev.kind = EV_OFFSET_DATETIME;
+        if (off_neg && total_min == 0i32) {
+            ev.flags = EV_FLAG_DT_OFFSET_NEG0;
+        }
+        ev.span_start = pos;
+        ev.span_len = p - pos;
+        ev.dt.year = year;
+        ev.dt.month = month;
+        ev.dt.day = day;
+        ev.dt.hour = hh;
+        ev.dt.minute = mm;
+        ev.dt.second = ss;
+        ev.dt.nsec = nsec;
+        ev.dt.has_offset = 1u8;
+        ev.dt.offset_minutes = off_neg ? -total_min : total_min;
+        out_end = p;
+        return ERR_OK;
+    }
+
+    if (p < src.len && !is_value_delim(src[p])) {
+        return ERR_INVALID_DATETIME;
+    }
+    ev.kind = EV_LOCAL_DATETIME;
+    ev.span_start = pos;
+    ev.span_len = p - pos;
+    ev.dt.year = year;
+    ev.dt.month = month;
+    ev.dt.day = day;
+    ev.dt.hour = hh;
+    ev.dt.minute = mm;
+    ev.dt.second = ss;
+    ev.dt.nsec = nsec;
+    out_end = p;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Key Segment & Scalar Value Parsers
+// ============================================================================
+
+// Parse one TOML simple key (bare `[A-Za-z0-9_-]+`, basic `"..."`, or literal `'...'`).
+// Explicitly rejects multiline `"""` and `'''` as keys per TOML v1.0.0.
+u32 parse_simple_key(
+    const u8[] src,
+    usize pos,
+    out usize out_span_start,
+    out usize out_span_len,
+    out u32 out_flags,
+    out usize out_end
+)
+requires pos < src.len
+ensures out_end >= pos && out_end <= src.len
+ensures out_span_start <= src.len && out_span_len <= src.len - out_span_start
+modifies out_span_start, out_span_len, out_flags, out_end
+{
+    out_span_start = pos;
+    out_span_len = 0;
+    out_flags = 0u32;
+    out_end = pos;
+
+    const u8 c = src[pos];
+    if (c == b'"') {
+        if (src.len - pos >= 3 && src[pos + 1] == b'"' && src[pos + 2] == b'"') {
+            return ERR_INVALID_KEY;
+        }
+        return scan_basic_string(src, pos, out_span_start, out_span_len, out_flags, out_end);
+    }
+    if (c == b'\'') {
+        if (src.len - pos >= 3 && src[pos + 1] == b'\'' && src[pos + 2] == b'\'') {
+            return ERR_INVALID_KEY;
+        }
+        return scan_literal_string(src, pos, out_span_start, out_span_len, out_flags, out_end);
+    }
+    if (is_bare_key_char(c)) {
+        usize p = pos + 1;
+        while (p < src.len && is_bare_key_char(src[p]))
+        invariant p > pos && p <= src.len
+        decreases src.len - p {
+            p += 1;
+        }
+        out_span_start = pos;
+        out_span_len = p - pos;
+        out_flags = EV_FLAG_STR_BARE;
+        out_end = p;
+        return ERR_OK;
+    }
+    if (is_forbidden_ctrl_ml(c) || (c == 0x0Du8 && (pos + 1 >= src.len || src[pos + 1] != 0x0Au8))) {
+        return ERR_INVALID_CONTROL;
+    }
+    return ERR_INVALID_KEY;
+}
+
+inline bool match_lit3(const u8[] src, usize pos, u8 a, u8 b, u8 c)
+requires pos <= src.len
+{
+    if (src.len - pos < 3) {
+        return false;
+    }
+    if (src[pos] != a || src[pos + 1] != b || src[pos + 2] != c) {
+        return false;
+    }
+    return pos + 3 == src.len || is_value_delim(src[pos + 3]);
+}
+
+inline bool match_lit4(const u8[] src, usize pos, u8 a, u8 b, u8 c, u8 d)
+requires pos <= src.len
+{
+    if (src.len - pos < 4) {
+        return false;
+    }
+    if (src[pos] != a || src[pos + 1] != b || src[pos + 2] != c || src[pos + 3] != d) {
+        return false;
+    }
+    return pos + 4 == src.len || is_value_delim(src[pos + 4]);
+}
+
+inline bool match_lit5(const u8[] src, usize pos, u8 a, u8 b, u8 c, u8 d, u8 e)
+requires pos <= src.len
+{
+    if (src.len - pos < 5) {
+        return false;
+    }
+    if (src[pos] != a || src[pos + 1] != b || src[pos + 2] != c
+        || src[pos + 3] != d || src[pos + 4] != e) {
+        return false;
+    }
+    return pos + 5 == src.len || is_value_delim(src[pos + 5]);
+}
+
+// Parse any TOML scalar value starting at `src[pos]`.
+u32 parse_scalar_value(
+    const u8[] src,
+    usize pos,
+    out TomlEvent ev,
+    out usize out_end,
+    out u32 line
+)
+requires pos < src.len
+ensures out_end >= pos && out_end <= src.len
+ensures ev.span_start <= src.len && ev.span_len <= src.len - ev.span_start
+modifies ev, out_end, line
+{
+    reset_event(ev);
+    out_end = pos;
+
+    const u8 c = src[pos];
+    // Strings
+    if (c == b'"') {
+        usize ss = pos;
+        usize sl = 0;
+        u32 sf = 0u32;
+        usize end_p = pos;
+        u32 rc = ERR_OK;
+        if (src.len - pos >= 3 && src[pos + 1] == b'"' && src[pos + 2] == b'"') {
+            rc = scan_ml_basic_string(src, pos, ss, sl, sf, end_p, line);
+        } else {
+            rc = scan_basic_string(src, pos, ss, sl, sf, end_p);
+        }
+        if (rc != ERR_OK) {
+            out_end = end_p;
+            return rc;
+        }
+        ev.kind = EV_STRING;
+        ev.flags = sf;
+        ev.span_start = ss;
+        ev.span_len = sl;
+        out_end = end_p;
+        return ERR_OK;
+    }
+    if (c == b'\'') {
+        usize ss = pos;
+        usize sl = 0;
+        u32 sf = 0u32;
+        usize end_p = pos;
+        u32 rc = ERR_OK;
+        if (src.len - pos >= 3 && src[pos + 1] == b'\'' && src[pos + 2] == b'\'') {
+            rc = scan_ml_literal_string(src, pos, ss, sl, sf, end_p, line);
+        } else {
+            rc = scan_literal_string(src, pos, ss, sl, sf, end_p);
+        }
+        if (rc != ERR_OK) {
+            out_end = end_p;
+            return rc;
+        }
+        ev.kind = EV_STRING;
+        ev.flags = sf;
+        ev.span_start = ss;
+        ev.span_len = sl;
+        out_end = end_p;
+        return ERR_OK;
+    }
+
+    // Booleans
+    if (c == b't') {
+        if (src.len - pos >= 4 && match_lit4(src, pos, b't', b'r', b'u', b'e')) {
+            ev.kind = EV_BOOL;
+            ev.flags = EV_FLAG_BOOL_TRUE;
+            ev.span_start = pos;
+            ev.span_len = 4;
+            out_end = pos + 4;
+            return ERR_OK;
+        }
+        return ERR_UNEXPECTED_TOKEN;
+    }
+    if (c == b'f') {
+        if (src.len - pos >= 5 && match_lit5(src, pos, b'f', b'a', b'l', b's', b'e')) {
+            ev.kind = EV_BOOL;
+            ev.span_start = pos;
+            ev.span_len = 5;
+            out_end = pos + 5;
+            return ERR_OK;
+        }
+        return ERR_UNEXPECTED_TOKEN;
+    }
+
+    // Special unsigned floats: `inf`, `nan`
+    if (c == b'i') {
+        if (src.len - pos >= 3 && match_lit3(src, pos, b'i', b'n', b'f')) {
+            ev.kind = EV_FLOAT;
+            ev.span_start = pos;
+            ev.span_len = 3;
+            ev.u64_val = F64_POS_INF_BITS;
+            ev.f64_val = f64_from_bits(F64_POS_INF_BITS);
+            out_end = pos + 3;
+            return ERR_OK;
+        }
+        return ERR_UNEXPECTED_TOKEN;
+    }
+    if (c == b'n') {
+        if (src.len - pos >= 3 && match_lit3(src, pos, b'n', b'a', b'n')) {
+            ev.kind = EV_FLOAT;
+            ev.span_start = pos;
+            ev.span_len = 3;
+            ev.u64_val = F64_POS_NAN_BITS;
+            ev.f64_val = f64_from_bits(F64_POS_NAN_BITS);
+            out_end = pos + 3;
+            return ERR_OK;
+        }
+        return ERR_UNEXPECTED_TOKEN;
+    }
+
+    // Signed special floats: `+inf`, `-inf`, `+nan`, `-nan`
+    if (c == b'+' || c == b'-') {
+        if (src.len - pos >= 4 && src[pos + 1] == b'i'
+            && match_lit3(src, pos + 1, b'i', b'n', b'f')) {
+            const u64 bits = (c == b'-') ? F64_NEG_INF_BITS : F64_POS_INF_BITS;
+            ev.kind = EV_FLOAT;
+            ev.span_start = pos;
+            ev.span_len = 4;
+            ev.u64_val = bits;
+            ev.f64_val = f64_from_bits(bits);
+            out_end = pos + 4;
+            return ERR_OK;
+        }
+        if (src.len - pos >= 4 && src[pos + 1] == b'n'
+            && match_lit3(src, pos + 1, b'n', b'a', b'n')) {
+            const u64 bits = (c == b'-') ? F64_NEG_NAN_BITS : F64_POS_NAN_BITS;
+            ev.kind = EV_FLOAT;
+            ev.span_start = pos;
+            ev.span_len = 4;
+            ev.u64_val = bits;
+            ev.f64_val = f64_from_bits(bits);
+            out_end = pos + 4;
+            return ERR_OK;
+        }
+    }
+
+    // Date / Time disambiguation (starts with digits only; never signed)
+    if (is_digit(c)) {
+        // Local time: `DD:...`
+        if (src.len - pos >= 3 && is_digit(src[pos + 1]) && src[pos + 2] == b':') {
+            return parse_local_time_value(src, pos, ev, out_end);
+        }
+        // Date or Date-Time: `DDDD-...`
+        if (src.len - pos >= 5 && is_digit(src[pos + 1]) && is_digit(src[pos + 2])
+            && is_digit(src[pos + 3]) && src[pos + 4] == b'-') {
+            return parse_date_or_datetime_value(src, pos, ev, out_end);
+        }
+    }
+
+    if (c == b'+' || c == b'-' || is_digit(c)) {
+        // Scan numeric token up to value delimiter or EOF.
+        usize end_p = pos;
+        bool has_float_char = false;
+        while (end_p < src.len && !is_value_delim(src[end_p]))
+        invariant end_p >= pos && end_p <= src.len
+        decreases src.len - end_p {
+            const u8 ch = src[end_p];
+            if (ch == b'.' || ch == b'e' || ch == b'E') {
+                has_float_char = true;
+            }
+            end_p += 1;
+        }
+        if (end_p <= pos) {
+            return ERR_INVALID_NUMBER;
+        }
+        const u8[] tok = src[pos..end_p];
+
+        // Check hex / octal / binary integer prefixes (never signed; lowercase only).
+        if (tok.len >= 2 && tok[0] == b'0' && (tok[1] == b'x' || tok[1] == b'o' || tok[1] == b'b')) {
+            u32 base = 16u32;
+            if (tok[1] == b'o') {
+                base = 8u32;
+            } else if (tok[1] == b'b') {
+                base = 2u32;
+            }
+            i64 iv = 0i64;
+            const u32 irc = parse_radix_int(tok, base, iv);
+            if (irc != ERR_OK) {
+                return irc;
+            }
+            ev.kind = EV_INT;
+            ev.span_start = pos;
+            ev.span_len = end_p - pos;
+            ev.i64_val = iv;
+            out_end = end_p;
+            return ERR_OK;
+        }
+
+        if (has_float_char) {
+            float64 fv = 0.0;
+            u64 fb = 0u64;
+            const u32 frc = parse_toml_float(tok, fv, fb);
+            if (frc != ERR_OK) {
+                return frc;
+            }
+            ev.kind = EV_FLOAT;
+            ev.span_start = pos;
+            ev.span_len = end_p - pos;
+            ev.f64_val = fv;
+            ev.u64_val = fb;
+            out_end = end_p;
+            return ERR_OK;
+        }
+
+        i64 iv = 0i64;
+        const u32 irc = parse_dec_int(tok, iv);
+        if (irc != ERR_OK) {
+            return irc;
+        }
+        ev.kind = EV_INT;
+        ev.span_start = pos;
+        ev.span_len = end_p - pos;
+        ev.i64_val = iv;
+        out_end = end_p;
+        return ERR_OK;
+    }
+
+    if (is_forbidden_ctrl_ml(c) || (c == 0x0Du8 && (pos + 1 >= src.len || src[pos + 1] != 0x0Au8))) {
+        return ERR_INVALID_CONTROL;
+    }
+    return ERR_UNEXPECTED_TOKEN;
+}
+
+// ============================================================================
+// Streaming Pull Parser Core (`TomlCursor`)
+// ============================================================================
+
+/// Initialize a `TomlCursor` at offset 0, line 1.
+pub void cursor_init(out TomlCursor cur)
+ensures cur.pos == 0
+ensures cur.depth == 0u32
+ensures cur.err == ERR_OK
+ensures cur.line == 1u32
+modifies cur
+{
+    cur.pos = 0;
+    cur.container_bits = 0u64;
+    cur.depth = 0u32;
+    cur.err = ERR_OK;
+    cur.line = 1u32;
+    cur.state = ST_LINE_START;
+    cur.pad0 = 0u8;
+    cur.pad1 = 0u16;
+}
+
+inline u8 after_value_state(u32 depth, u64 container_bits)
+requires depth <= MAX_DEPTH
+{
+    if (depth == 0u32) {
+        return ST_TOP_EOL;
+    }
+    return frame_is_itab(container_bits, depth - 1u32) ? ST_ITAB_AFTER : ST_ARRAY_AFTER;
+}
+
+// Shared helper to parse a value (array, inline table, or scalar) at `src[p]`.
+u32 pull_value_at(const u8[] src, usize p, out TomlCursor cur, out TomlEvent ev)
+requires p < src.len
+requires cur.depth <= MAX_DEPTH
+ensures cur.pos <= src.len
+ensures cur.depth <= MAX_DEPTH
+ensures ev.span_start <= src.len && ev.span_len <= src.len - ev.span_start
+modifies cur, ev
+{
+    reset_event(ev);
+    const u8 c = src[p];
+    if (c == b'[') {
+        if (cur.depth >= MAX_DEPTH) {
+            cur.pos = p;
+            cur.err = ERR_DEPTH_LIMIT;
+            return ERR_DEPTH_LIMIT;
+        }
+        const u32 slot = cur.depth;
+        cur.container_bits = set_frame_kind(cur.container_bits, slot, false);
+        cur.depth = slot + 1u32;
+        cur.pos = p + 1;
+        cur.state = ST_ARRAY_FIRST;
+        ev.kind = EV_ARRAY_BEGIN;
+        ev.span_start = p;
+        ev.span_len = 1;
+        return ERR_OK;
+    }
+    if (c == b'{') {
+        if (cur.depth >= MAX_DEPTH) {
+            cur.pos = p;
+            cur.err = ERR_DEPTH_LIMIT;
+            return ERR_DEPTH_LIMIT;
+        }
+        const u32 slot = cur.depth;
+        cur.container_bits = set_frame_kind(cur.container_bits, slot, true);
+        cur.depth = slot + 1u32;
+        cur.pos = p + 1;
+        cur.state = ST_ITAB_FIRST;
+        ev.kind = EV_INLINE_TABLE_BEGIN;
+        ev.span_start = p;
+        ev.span_len = 1;
+        return ERR_OK;
+    }
+    usize end_p = p;
+    u32 ln = cur.line;
+    const u32 rc = parse_scalar_value(src, p, ev, end_p, ln);
+    cur.line = ln;
+    if (rc != ERR_OK) {
+        reset_event(ev);
+        cur.pos = end_p;
+        cur.err = rc;
+        return rc;
+    }
+    cur.pos = end_p;
+    cur.state = after_value_state(cur.depth, cur.container_bits);
+    return ERR_OK;
+}
+
+// Shared helper to parse one key segment of a `key = value` pair (top-level or inline table).
+u32 pull_kv_key_at(const u8[] src, usize p, out TomlCursor cur, out TomlEvent ev)
+requires p < src.len
+requires cur.depth <= MAX_DEPTH
+ensures cur.pos <= src.len
+ensures cur.depth <= MAX_DEPTH
+ensures ev.span_start <= src.len && ev.span_len <= src.len - ev.span_start
+modifies cur, ev
+{
+    reset_event(ev);
+    usize ss = p;
+    usize sl = 0;
+    u32 sf = 0u32;
+    usize end_p = p;
+    const u32 krc = parse_simple_key(src, p, ss, sl, sf, end_p);
+    if (krc != ERR_OK) {
+        cur.pos = end_p;
+        cur.err = krc;
+        return krc;
+    }
+    const usize after_ws = skip_ws(src, end_p);
+    if (after_ws >= src.len) {
+        cur.pos = after_ws;
+        cur.err = ERR_UNEXPECTED_EOF;
+        return ERR_UNEXPECTED_EOF;
+    }
+    const u8 sep = src[after_ws];
+    if (sep == b'.') {
+        cur.pos = after_ws + 1;
+        cur.state = ST_KV_KEY_NEXT;
+        ev.kind = EV_KEY;
+        ev.flags = sf | EV_FLAG_KEY_CONT;
+        ev.span_start = ss;
+        ev.span_len = sl;
+        return ERR_OK;
+    }
+    if (sep == b'=') {
+        cur.pos = after_ws + 1;
+        cur.state = ST_VALUE;
+        ev.kind = EV_KEY;
+        ev.flags = sf | EV_FLAG_KEY_LAST;
+        ev.span_start = ss;
+        ev.span_len = sl;
+        return ERR_OK;
+    }
+    cur.pos = after_ws;
+    cur.err = (is_forbidden_ctrl_ml(sep) || (sep == 0x0Du8 && (after_ws + 1 >= src.len || src[after_ws + 1] != 0x0Au8)))
+        ? ERR_INVALID_CONTROL : ERR_UNEXPECTED_TOKEN;
+    return cur.err;
+}
+
+/// Pull the next TOML v1.0.0 streaming event from `src`.
+///
+/// Returns `ERR_OK` with populated `ev`, `ERR_EOF` (`ev.kind == EV_EOF`) at clean
+/// end of document, or a sticky `ERR_*` code leaving `cur.pos` and `cur.line` at
+/// the offending token/byte.
+pub u32 pull_next(const u8[] src, out TomlCursor cur, out TomlEvent ev)
+requires src.len <= MAX_INPUT_SIZE
+requires cur.pos <= src.len
+requires cur.depth <= MAX_DEPTH
+ensures cur.pos <= src.len
+ensures cur.depth <= MAX_DEPTH
+ensures ev.span_start <= src.len && ev.span_len <= src.len - ev.span_start
+modifies cur, ev
+{
+    reset_event(ev);
+
+    if (cur.err != ERR_OK) {
+        if (cur.err == ERR_EOF || cur.err > ERR_INVALID_ARG) {
+            cur.err = ERR_INVALID_ARG;
+        }
+        return cur.err;
+    }
+    if (cur.state > ST_MAX_STATE) {
+        cur.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    // Validate depth vs state consistency (guards against corrupted C structs).
+    if (cur.depth == 0u32) {
+        if (cur.state == ST_ARRAY_FIRST || cur.state == ST_ARRAY_AFTER
+            || cur.state == ST_ITAB_FIRST || cur.state == ST_ITAB_AFTER) {
+            cur.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+    } else {
+        if (cur.state == ST_LINE_START || cur.state == ST_TOP_EOL
+            || cur.state == ST_TABLE_KEY_FIRST || cur.state == ST_TABLE_KEY_NEXT
+            || cur.state == ST_TABLE_CLOSE || cur.state == ST_ATAB_KEY_FIRST
+            || cur.state == ST_ATAB_KEY_NEXT || cur.state == ST_ATAB_CLOSE) {
+            cur.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        const bool top_itab = frame_is_itab(cur.container_bits, cur.depth - 1u32);
+        if ((cur.state == ST_ARRAY_FIRST || cur.state == ST_ARRAY_AFTER) && top_itab) {
+            cur.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        if ((cur.state == ST_ITAB_FIRST || cur.state == ST_ITAB_AFTER
+            || cur.state == ST_KV_KEY_NEXT || cur.state == ST_VALUE) && !top_itab) {
+            cur.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+    }
+
+    usize p = cur.pos;
+    u32 ln = cur.line;
+
+    // 1. Top-level end-of-line enforcement -> falls into ST_LINE_START.
+    if (cur.state == ST_TOP_EOL) {
+        usize next_p = p;
+        const u32 erc = consume_eol_or_eof(src, p, next_p, ln);
+        cur.line = ln;
+        if (erc != ERR_OK) {
+            cur.pos = next_p;
+            cur.err = erc;
+            return erc;
+        }
+        p = next_p;
+        cur.pos = p;
+        cur.state = ST_LINE_START;
+    }
+
+    // 2. Top-level statement start: blank lines, `[table]`, `[[array-table]]`, or `key = value`.
+    if (cur.state == ST_LINE_START) {
+        usize next_p = p;
+        const u32 wrc = skip_ws_nl_comments(src, p, next_p, ln);
+        cur.line = ln;
+        if (wrc != ERR_OK) {
+            cur.pos = next_p;
+            cur.err = wrc;
+            return wrc;
+        }
+        p = next_p;
+        cur.pos = p;
+        if (p >= src.len) {
+            ev.kind = EV_EOF;
+            return ERR_EOF;
+        }
+        if (src[p] == b'[') {
+            if (p + 1 < src.len && src[p + 1] == b'[') {
+                cur.pos = p + 2;
+                cur.state = ST_ATAB_KEY_FIRST;
+                ev.kind = EV_ARRAY_TABLE_BEGIN;
+                ev.span_start = p;
+                ev.span_len = 2;
+                return ERR_OK;
+            }
+            cur.pos = p + 1;
+            cur.state = ST_TABLE_KEY_FIRST;
+            ev.kind = EV_TABLE_BEGIN;
+            ev.span_start = p;
+            ev.span_len = 1;
+            return ERR_OK;
+        }
+        return pull_kv_key_at(src, p, cur, ev);
+    }
+
+    // 3. Standard table header `[a.b.c]` key segments & close
+    if (cur.state == ST_TABLE_KEY_FIRST || cur.state == ST_TABLE_KEY_NEXT) {
+        p = skip_ws(src, p);
+        if (p >= src.len) {
+            cur.pos = p;
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+        usize ss = p;
+        usize sl = 0;
+        u32 sf = 0u32;
+        usize end_p = p;
+        const u32 krc = parse_simple_key(src, p, ss, sl, sf, end_p);
+        if (krc != ERR_OK) {
+            cur.pos = end_p;
+            cur.err = krc;
+            return krc;
+        }
+        const usize after_ws = skip_ws(src, end_p);
+        if (after_ws >= src.len) {
+            cur.pos = after_ws;
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (src[after_ws] == b'.') {
+            cur.pos = after_ws + 1;
+            cur.state = ST_TABLE_KEY_NEXT;
+            ev.kind = EV_KEY;
+            ev.flags = sf | EV_FLAG_KEY_CONT;
+            ev.span_start = ss;
+            ev.span_len = sl;
+            return ERR_OK;
+        }
+        if (src[after_ws] == b']') {
+            cur.pos = after_ws;
+            cur.state = ST_TABLE_CLOSE;
+            ev.kind = EV_KEY;
+            ev.flags = sf | EV_FLAG_KEY_LAST;
+            ev.span_start = ss;
+            ev.span_len = sl;
+            return ERR_OK;
+        }
+        cur.pos = after_ws;
+        const u8 bc = src[after_ws];
+        cur.err = (is_forbidden_ctrl_ml(bc) || (bc == 0x0Du8 && (after_ws + 1 >= src.len || src[after_ws + 1] != 0x0Au8)))
+            ? ERR_INVALID_CONTROL : ERR_UNEXPECTED_TOKEN;
+        return cur.err;
+    }
+
+    if (cur.state == ST_TABLE_CLOSE) {
+        if (p >= src.len || src[p] != b']') {
+            cur.pos = p;
+            cur.err = p >= src.len ? ERR_UNEXPECTED_EOF : ERR_UNEXPECTED_TOKEN;
+            return cur.err;
+        }
+        cur.pos = p + 1;
+        cur.state = ST_TOP_EOL;
+        ev.kind = EV_TABLE_END;
+        ev.span_start = p;
+        ev.span_len = 1;
+        return ERR_OK;
+    }
+
+    // 4. Array-of-tables header `[[a.b.c]]` key segments & close
+    if (cur.state == ST_ATAB_KEY_FIRST || cur.state == ST_ATAB_KEY_NEXT) {
+        p = skip_ws(src, p);
+        if (p >= src.len) {
+            cur.pos = p;
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+        usize ss = p;
+        usize sl = 0;
+        u32 sf = 0u32;
+        usize end_p = p;
+        const u32 krc = parse_simple_key(src, p, ss, sl, sf, end_p);
+        if (krc != ERR_OK) {
+            cur.pos = end_p;
+            cur.err = krc;
+            return krc;
+        }
+        const usize after_ws = skip_ws(src, end_p);
+        if (after_ws >= src.len) {
+            cur.pos = after_ws;
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (src[after_ws] == b'.') {
+            cur.pos = after_ws + 1;
+            cur.state = ST_ATAB_KEY_NEXT;
+            ev.kind = EV_KEY;
+            ev.flags = sf | EV_FLAG_KEY_CONT;
+            ev.span_start = ss;
+            ev.span_len = sl;
+            return ERR_OK;
+        }
+        if (src.len - after_ws >= 2 && src[after_ws] == b']' && src[after_ws + 1] == b']') {
+            cur.pos = after_ws;
+            cur.state = ST_ATAB_CLOSE;
+            ev.kind = EV_KEY;
+            ev.flags = sf | EV_FLAG_KEY_LAST;
+            ev.span_start = ss;
+            ev.span_len = sl;
+            return ERR_OK;
+        }
+        cur.pos = after_ws;
+        const u8 bc = src[after_ws];
+        cur.err = (bc == b']' && after_ws + 1 == src.len)
+            ? ERR_UNEXPECTED_EOF
+            : ((is_forbidden_ctrl_ml(bc) || (bc == 0x0Du8 && (after_ws + 1 >= src.len || src[after_ws + 1] != 0x0Au8)))
+                ? ERR_INVALID_CONTROL : ERR_UNEXPECTED_TOKEN);
+        return cur.err;
+    }
+
+    if (cur.state == ST_ATAB_CLOSE) {
+        if (src.len - p < 2 || src[p] != b']' || src[p + 1] != b']') {
+            cur.pos = p;
+            cur.err = (src.len - p < 2) ? ERR_UNEXPECTED_EOF : ERR_UNEXPECTED_TOKEN;
+            return cur.err;
+        }
+        cur.pos = p + 2;
+        cur.state = ST_TOP_EOL;
+        ev.kind = EV_ARRAY_TABLE_END;
+        ev.span_start = p;
+        ev.span_len = 2;
+        return ERR_OK;
+    }
+
+    // 5. Continuation of dotted key `a.b = ...`
+    if (cur.state == ST_KV_KEY_NEXT) {
+        p = skip_ws(src, p);
+        if (p >= src.len) {
+            cur.pos = p;
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+        return pull_kv_key_at(src, p, cur, ev);
+    }
+
+    // 6. Expecting value after `=`
+    if (cur.state == ST_VALUE) {
+        p = skip_ws(src, p);
+        if (p >= src.len) {
+            cur.pos = p;
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+        return pull_value_at(src, p, cur, ev);
+    }
+
+    // 7. Array element states (multiline + comments + trailing comma allowed)
+    if (cur.state == ST_ARRAY_FIRST) {
+        if (cur.depth == 0u32) {
+            cur.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        usize next_p = p;
+        const u32 wrc = skip_ws_nl_comments(src, p, next_p, ln);
+        cur.line = ln;
+        if (wrc != ERR_OK) {
+            cur.pos = next_p;
+            cur.err = wrc;
+            return wrc;
+        }
+        p = next_p;
+        if (p >= src.len) {
+            cur.pos = p;
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (src[p] == b']') {
+            cur.depth -= 1u32;
+            cur.pos = p + 1;
+            cur.state = after_value_state(cur.depth, cur.container_bits);
+            ev.kind = EV_ARRAY_END;
+            ev.span_start = p;
+            ev.span_len = 1;
+            return ERR_OK;
+        }
+        return pull_value_at(src, p, cur, ev);
+    }
+
+    if (cur.state == ST_ARRAY_AFTER) {
+        if (cur.depth == 0u32) {
+            cur.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        usize next_p = p;
+        const u32 wrc = skip_ws_nl_comments(src, p, next_p, ln);
+        cur.line = ln;
+        if (wrc != ERR_OK) {
+            cur.pos = next_p;
+            cur.err = wrc;
+            return wrc;
+        }
+        p = next_p;
+        if (p >= src.len) {
+            cur.pos = p;
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (src[p] == b']') {
+            cur.depth -= 1u32;
+            cur.pos = p + 1;
+            cur.state = after_value_state(cur.depth, cur.container_bits);
+            ev.kind = EV_ARRAY_END;
+            ev.span_start = p;
+            ev.span_len = 1;
+            return ERR_OK;
+        }
+        if (src[p] == b',') {
+            usize after_comma = p + 1;
+            const u32 wrc2 = skip_ws_nl_comments(src, p + 1, after_comma, ln);
+            cur.line = ln;
+            if (wrc2 != ERR_OK) {
+                cur.pos = after_comma;
+                cur.err = wrc2;
+                return wrc2;
+            }
+            if (after_comma >= src.len) {
+                cur.pos = after_comma;
+                cur.err = ERR_UNEXPECTED_EOF;
+                return ERR_UNEXPECTED_EOF;
+            }
+            if (src[after_comma] == b']') {
+                // Valid trailing comma in TOML array.
+                cur.depth -= 1u32;
+                cur.pos = after_comma + 1;
+                cur.state = after_value_state(cur.depth, cur.container_bits);
+                ev.kind = EV_ARRAY_END;
+                ev.span_start = after_comma;
+                ev.span_len = 1;
+                return ERR_OK;
+            }
+            return pull_value_at(src, after_comma, cur, ev);
+        }
+        cur.pos = p;
+        const u8 bc = src[p];
+        cur.err = (is_forbidden_ctrl_ml(bc) || (bc == 0x0Du8 && (p + 1 >= src.len || src[p + 1] != 0x0Au8)))
+            ? ERR_INVALID_CONTROL : ERR_UNEXPECTED_TOKEN;
+        return cur.err;
+    }
+
+    // 8. Inline table states (single-line, NO newlines/comments between entries, NO trailing comma)
+    if (cur.state == ST_ITAB_FIRST) {
+        if (cur.depth == 0u32) {
+            cur.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        p = skip_ws(src, p);
+        if (p >= src.len) {
+            cur.pos = p;
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (src[p] == b'}') {
+            cur.depth -= 1u32;
+            cur.pos = p + 1;
+            cur.state = after_value_state(cur.depth, cur.container_bits);
+            ev.kind = EV_INLINE_TABLE_END;
+            ev.span_start = p;
+            ev.span_len = 1;
+            return ERR_OK;
+        }
+        if (src[p] == 0x0Au8 || src[p] == 0x0Du8) {
+            cur.pos = p;
+            cur.err = (src[p] == 0x0Du8 && (p + 1 >= src.len || src[p + 1] != 0x0Au8))
+                ? ERR_INVALID_CONTROL : ERR_UNEXPECTED_TOKEN;
+            return cur.err;
+        }
+        return pull_kv_key_at(src, p, cur, ev);
+    }
+
+    // ST_ITAB_AFTER
+    if (cur.depth == 0u32) {
+        cur.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    p = skip_ws(src, p);
+    if (p >= src.len) {
+        cur.pos = p;
+        cur.err = ERR_UNEXPECTED_EOF;
+        return ERR_UNEXPECTED_EOF;
+    }
+    if (src[p] == b'}') {
+        cur.depth -= 1u32;
+        cur.pos = p + 1;
+        cur.state = after_value_state(cur.depth, cur.container_bits);
+        ev.kind = EV_INLINE_TABLE_END;
+        ev.span_start = p;
+        ev.span_len = 1;
+        return ERR_OK;
+    }
+    if (src[p] == b',') {
+        const usize next_p = skip_ws(src, p + 1);
+        if (next_p >= src.len) {
+            cur.pos = next_p;
+            cur.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+        // Trailing comma `{ a = 1, }` and newlines `{ a = 1,\n b = 2 }` are forbidden in TOML v1.0.0.
+        if (src[next_p] == b'}' || src[next_p] == 0x0Au8 || src[next_p] == 0x0Du8) {
+            cur.pos = next_p;
+            cur.err = (src[next_p] == 0x0Du8 && (next_p + 1 >= src.len || src[next_p + 1] != 0x0Au8))
+                ? ERR_INVALID_CONTROL : ERR_UNEXPECTED_TOKEN;
+            return cur.err;
+        }
+        return pull_kv_key_at(src, next_p, cur, ev);
+    }
+    cur.pos = p;
+    cur.err = (src[p] == 0x0Du8 && (p + 1 >= src.len || src[p + 1] != 0x0Au8))
+        ? ERR_INVALID_CONTROL
+        : (is_forbidden_ctrl_inline(src[p]) && src[p] != 0x0Au8 ? ERR_INVALID_CONTROL : ERR_UNEXPECTED_TOKEN);
+    return cur.err;
+}
+
+// ============================================================================
+// Streaming Value Skipper & Whole-Document Validator
+// ============================================================================
+
+/// Skip the next complete TOML value when `cur` is positioned immediately after
+/// a key-value `EV_KEY` with `EV_FLAG_KEY_LAST` (`state == ST_VALUE`), whether
+/// scalar, nested array, or inline table.
+///
+/// Calling `skip_value` in any other state (including inside an array or before
+/// `=`) sets sticky `cur.err = ERR_INVALID_ARG` and returns `ERR_INVALID_ARG`.
+pub u32 skip_value(const u8[] src, out TomlCursor cur)
+requires src.len <= MAX_INPUT_SIZE
+requires cur.pos <= src.len
+requires cur.depth <= MAX_DEPTH
+ensures cur.pos <= src.len
+ensures cur.depth <= MAX_DEPTH
+modifies cur
+{
+    if (cur.err != ERR_OK) {
+        if (cur.err == ERR_EOF || cur.err > ERR_INVALID_ARG) {
+            cur.err = ERR_INVALID_ARG;
+        }
+        return cur.err;
+    }
+    if (cur.state != ST_VALUE) {
+        cur.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const u32 target_depth = cur.depth;
+    TomlEvent ev;
+    const u32 first_rc = pull_next(src, cur, ev);
+    if (first_rc != ERR_OK) {
+        return first_rc;
+    }
+    if (cur.depth <= target_depth) {
+        return ERR_OK;
+    }
+    usize rem = src.len - cur.pos;
+    while (cur.depth > target_depth)
+    invariant cur.pos <= src.len
+    invariant cur.depth <= MAX_DEPTH
+    decreases rem {
+        const u32 rc = pull_next(src, cur, ev);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        const usize next_rem = src.len - cur.pos;
+        if (next_rem >= rem) {
+            cur.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        rem = next_rem;
+    }
+    return ERR_OK;
+}
+
+/// Validate an entire TOML v1.0.0 document's lexical and syntactic grammar and
+/// collect structural statistics.
+///
+/// As a zero-allocation streaming validator, this does not track cross-document
+/// duplicate keys or table redefinition.
+pub u32 validate(const u8[] src, out TomlScanStats out_stats)
+requires src.len <= MAX_INPUT_SIZE
+ensures out_stats.error_offset <= src.len
+modifies out_stats
+{
+    out_stats.tables = 0u64;
+    out_stats.array_tables = 0u64;
+    out_stats.keys = 0u64;
+    out_stats.strings = 0u64;
+    out_stats.ints = 0u64;
+    out_stats.floats = 0u64;
+    out_stats.bools = 0u64;
+    out_stats.datetimes = 0u64;
+    out_stats.arrays = 0u64;
+    out_stats.inline_tables = 0u64;
+    out_stats.max_depth_seen = 0u32;
+    out_stats.error_line = 0u32;
+    out_stats.error_offset = 0;
+
+    TomlCursor cur;
+    cursor_init(cur);
+    TomlEvent ev;
+
+    usize rem = src.len + 1;
+    while (true)
+    invariant cur.pos <= src.len
+    invariant cur.depth <= MAX_DEPTH
+    decreases rem {
+        const u32 rc = pull_next(src, cur, ev);
+        if (rc == ERR_EOF) {
+            return ERR_OK;
+        }
+        if (rc != ERR_OK) {
+            out_stats.error_offset = cur.pos;
+            out_stats.error_line = cur.line;
+            return rc;
+        }
+        const usize next_rem = src.len - cur.pos;
+        if (next_rem >= rem) {
+            out_stats.error_offset = cur.pos;
+            out_stats.error_line = cur.line;
+            return ERR_INVALID_ARG;
+        }
+        rem = next_rem;
+        if (cur.depth > out_stats.max_depth_seen) {
+            out_stats.max_depth_seen = cur.depth;
+        }
+        wrapping {
+            if (ev.kind == EV_TABLE_BEGIN) {
+                out_stats.tables += 1u64;
+            } else if (ev.kind == EV_ARRAY_TABLE_BEGIN) {
+                out_stats.array_tables += 1u64;
+            } else if (ev.kind == EV_KEY) {
+                out_stats.keys += 1u64;
+            } else if (ev.kind == EV_STRING) {
+                out_stats.strings += 1u64;
+            } else if (ev.kind == EV_INT) {
+                out_stats.ints += 1u64;
+            } else if (ev.kind == EV_FLOAT) {
+                out_stats.floats += 1u64;
+            } else if (ev.kind == EV_BOOL) {
+                out_stats.bools += 1u64;
+            } else if (ev.kind == EV_OFFSET_DATETIME || ev.kind == EV_LOCAL_DATETIME
+                || ev.kind == EV_LOCAL_DATE || ev.kind == EV_LOCAL_TIME) {
+                out_stats.datetimes += 1u64;
+            } else if (ev.kind == EV_ARRAY_BEGIN) {
+                out_stats.arrays += 1u64;
+            } else if (ev.kind == EV_INLINE_TABLE_BEGIN) {
+                out_stats.inline_tables += 1u64;
+            }
+        }
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// String Unescaper into Caller-Owned Buffer
+// ============================================================================
+
+inline u32 encode_utf8_scalar(u32 cp, u8[] dst, usize pos, out usize out_written)
+requires cp <= 0x10_FFFFu32
+requires pos <= dst.len
+ensures out_written <= 4
+ensures out_written <= dst.len - pos
+modifies dst, out_written
+{
+    out_written = 0;
+    const usize rem = dst.len - pos;
+    if (cp <= 0x7Fu32) {
+        if (rem < 1) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[pos] = u8(cp);
+        out_written = 1;
+        return ERR_OK;
+    }
+    if (cp <= 0x7FFu32) {
+        if (rem < 2) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[pos] = 0xC0u8 | u8(cp >> 6u32);
+        dst[pos + 1] = 0x80u8 | u8(cp & 0x3Fu32);
+        out_written = 2;
+        return ERR_OK;
+    }
+    if (cp <= 0xFFFFu32) {
+        if (rem < 3) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[pos] = 0xE0u8 | u8(cp >> 12u32);
+        dst[pos + 1] = 0x80u8 | u8((cp >> 6u32) & 0x3Fu32);
+        dst[pos + 2] = 0x80u8 | u8(cp & 0x3Fu32);
+        out_written = 3;
+        return ERR_OK;
+    }
+    if (rem < 4) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[pos] = 0xF0u8 | u8(cp >> 18u32);
+    dst[pos + 1] = 0x80u8 | u8((cp >> 12u32) & 0x3Fu32);
+    dst[pos + 2] = 0x80u8 | u8((cp >> 6u32) & 0x3Fu32);
+    dst[pos + 3] = 0x80u8 | u8(cp & 0x3Fu32);
+    out_written = 4;
+    return ERR_OK;
+}
+
+/// Unescape a TOML string or key span (`src[ev.span_start .. ev.span_start + ev.span_len]`)
+/// into caller-provided `dst`.
+///
+/// Pass `ev.flags` directly as `str_flags`: the string-kind bits
+/// (`EV_FLAG_STR_BARE | EV_FLAG_STR_BASIC | EV_FLAG_STR_ML_BASIC | EV_FLAG_STR_LITERAL | EV_FLAG_STR_ML_LITERAL`)
+/// are masked out and must have exactly one bit set; other event flag bits
+/// (`EV_FLAG_HAS_ESCAPE`, `EV_FLAG_HAS_CRLF`, `EV_FLAG_KEY_*`, etc.) are ignored.
+/// By default (`unescape_opts == UNESCAPE_NONE`), raw CRLF line breaks in multiline
+/// strings are normalized to LF (`0x0A`); pass `UNESCAPE_PRESERVE_CRLF` to retain
+/// raw CRLF bytes verbatim. Explicit `\r\n` escapes always decode to `0x0D 0x0A`.
+///
+/// Standalone note: when called directly on multiline kinds (`EV_FLAG_STR_ML_*`),
+/// `raw` is expected to be an inner body span already delimited by `pull_next`
+/// (this helper does not re-check 3+ unescaped quote runs). On any error return,
+/// `out_len` is set to `0`, though `dst` may contain partially written prefix bytes.
+///
+/// Contract: `out_len <= raw.len` and `out_len <= dst.len`.
+pub u32 unescape_string(
+    noalias const u8[] raw,
+    u32 str_flags,
+    u32 unescape_opts,
+    noalias u8[] dst,
+    out usize out_len
+)
+ensures out_len <= dst.len
+ensures out_len <= raw.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (unescape_opts > UNESCAPE_PRESERVE_CRLF) {
+        return ERR_INVALID_ARG;
+    }
+    const u32 kind_mask = EV_FLAG_STR_BARE | EV_FLAG_STR_BASIC | EV_FLAG_STR_ML_BASIC
+        | EV_FLAG_STR_LITERAL | EV_FLAG_STR_ML_LITERAL;
+    const u32 sk = str_flags & kind_mask;
+    if (sk != EV_FLAG_STR_BARE && sk != EV_FLAG_STR_BASIC && sk != EV_FLAG_STR_ML_BASIC
+        && sk != EV_FLAG_STR_LITERAL && sk != EV_FLAG_STR_ML_LITERAL) {
+        return ERR_INVALID_ARG;
+    }
+
+    const bool is_ml = (sk == EV_FLAG_STR_ML_BASIC || sk == EV_FLAG_STR_ML_LITERAL);
+    const bool is_basic = (sk == EV_FLAG_STR_BASIC || sk == EV_FLAG_STR_ML_BASIC);
+    const bool preserve_crlf = (unescape_opts & UNESCAPE_PRESERVE_CRLF) != 0u32;
+
+    if (sk == EV_FLAG_STR_BARE) {
+        if (raw.len == 0) {
+            return ERR_INVALID_KEY;
+        }
+        if (dst.len < raw.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        for (usize i = 0; i < raw.len; i++)
+        invariant i <= raw.len
+        decreases raw.len - i {
+            if (!is_bare_key_char(raw[i])) {
+                return ERR_INVALID_KEY;
+            }
+            dst[i] = raw[i];
+        }
+        out_len = raw.len;
+        return ERR_OK;
+    }
+
+    usize p = 0;
+    usize w = 0;
+
+    while (p < raw.len)
+    invariant p <= raw.len
+    invariant w <= dst.len
+    invariant w <= p
+    decreases raw.len - p {
+        const u8 c = raw[p];
+        if (is_basic && c == b'\\') {
+            if (raw.len - p < 2) {
+                return ERR_INVALID_ESCAPE;
+            }
+            const u8 esc = raw[p + 1];
+            if (esc == b'b' || esc == b't' || esc == b'n' || esc == b'f'
+                || esc == b'r' || esc == b'"' || esc == b'\\') {
+                if (w >= dst.len) {
+                    return ERR_BUFFER_TOO_SMALL;
+                }
+                u8 out_b = esc;
+                if (esc == b'b') {
+                    out_b = 0x08u8;
+                } else if (esc == b't') {
+                    out_b = 0x09u8;
+                } else if (esc == b'n') {
+                    out_b = 0x0Au8;
+                } else if (esc == b'f') {
+                    out_b = 0x0Cu8;
+                } else if (esc == b'r') {
+                    out_b = 0x0Du8;
+                }
+                dst[w] = out_b;
+                w += 1;
+                p += 2;
+                continue;
+            }
+            if (esc == b'u') {
+                u32 cp = 0u32;
+                if (raw.len - p < 6 || !parse_hex_n(raw, p + 2, 4, cp) || cp > 0x10_FFFFu32) {
+                    return ERR_INVALID_ESCAPE;
+                }
+                usize written = 0;
+                const u32 erc = encode_utf8_scalar(cp, dst, w, written);
+                if (erc != ERR_OK) {
+                    return erc;
+                }
+                w += written;
+                p += 6;
+                continue;
+            }
+            if (esc == b'U') {
+                u32 cp = 0u32;
+                if (raw.len - p < 10 || !parse_hex_n(raw, p + 2, 8, cp) || cp > 0x10_FFFFu32) {
+                    return ERR_INVALID_ESCAPE;
+                }
+                usize written = 0;
+                const u32 erc = encode_utf8_scalar(cp, dst, w, written);
+                if (erc != ERR_OK) {
+                    return erc;
+                }
+                w += written;
+                p += 10;
+                continue;
+            }
+            if (is_ml) {
+                // Line-ending backslash trimming: `\` *wschar (LF | CRLF) *(wschar | LF | CRLF)
+                usize k = skip_ws(raw, p + 1);
+                if (k < raw.len && raw[k] == 0x0Au8) {
+                    k += 1;
+                } else if (raw.len - k >= 2 && raw[k] == 0x0Du8 && raw[k + 1] == 0x0Au8) {
+                    k += 2;
+                } else {
+                    return ERR_INVALID_ESCAPE;
+                }
+                while (k < raw.len)
+                invariant k > p && k <= raw.len
+                decreases raw.len - k {
+                    const u8 wc = raw[k];
+                    if (is_ws(wc) || wc == 0x0Au8) {
+                        k += 1;
+                    } else if (raw.len - k >= 2 && wc == 0x0Du8 && raw[k + 1] == 0x0Au8) {
+                        k += 2;
+                    } else {
+                        break;
+                    }
+                }
+                p = k;
+                continue;
+            }
+            return ERR_INVALID_ESCAPE;
+        }
+        if (is_ml && c == 0x0Du8) {
+            if (p + 1 >= raw.len || raw[p + 1] != 0x0Au8) {
+                return ERR_INVALID_CONTROL;
+            }
+            if (preserve_crlf) {
+                if (dst.len - w < 2) {
+                    return ERR_BUFFER_TOO_SMALL;
+                }
+                dst[w] = 0x0Du8;
+                dst[w + 1] = 0x0Au8;
+                w += 2;
+                p += 2;
+                continue;
+            }
+            if (w >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[w] = 0x0Au8;
+            w += 1;
+            p += 2;
+            continue;
+        }
+        if (c < 0x80u8) {
+            if (!is_ml && is_basic && c == b'"') {
+                return ERR_UNEXPECTED_TOKEN;
+            }
+            if (!is_ml && !is_basic && c == b'\'') {
+                return ERR_UNEXPECTED_TOKEN;
+            }
+            if (is_ml ? is_forbidden_ctrl_ml(c) : is_forbidden_ctrl_inline(c)) {
+                return ERR_INVALID_CONTROL;
+            }
+            if (w >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[w] = c;
+            w += 1;
+            p += 1;
+            continue;
+        }
+        usize np = p;
+        if (!validate_utf8_mb(raw, p, np) || np <= p) {
+            return ERR_INVALID_UTF8;
+        }
+        const usize clen = np - p;
+        if (clen < 2 || clen > 4) {
+            return ERR_INVALID_UTF8;
+        }
+        if (dst.len - w < clen) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        if (clen == 2) {
+            dst[w] = raw[p];
+            dst[w + 1] = raw[p + 1];
+            w += 2;
+            p += 2;
+            continue;
+        }
+        if (clen == 3) {
+            dst[w] = raw[p];
+            dst[w + 1] = raw[p + 1];
+            dst[w + 2] = raw[p + 2];
+            w += 3;
+            p += 3;
+            continue;
+        }
+        dst[w] = raw[p];
+        dst[w + 1] = raw[p + 1];
+        dst[w + 2] = raw[p + 2];
+        dst[w + 3] = raw[p + 3];
+        w += 4;
+        p += 4;
+    }
+
+    out_len = w;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Drop-in C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+/// C ABI: Initialize a streaming `TomlCursor`.
+export c void rhn_toml_cursor_init(out TomlCursor cur)
+modifies cur
+{
+    cursor_init(cur);
+}
+
+/// C ABI: Pull the next TOML v1.0.0 event from `src`.
+export c u32 rhn_toml_pull_next(
+    noalias const u8[] src,
+    out TomlCursor cur,
+    out TomlEvent ev
+)
+modifies cur, ev
+{
+    if (cur.err != ERR_OK) {
+        reset_event(ev);
+        if (cur.err == ERR_EOF || cur.err > ERR_INVALID_ARG) {
+            cur.err = ERR_INVALID_ARG;
+        }
+        return cur.err;
+    }
+    if (src.len > MAX_INPUT_SIZE || cur.pos > src.len || cur.depth > MAX_DEPTH) {
+        reset_event(ev);
+        cur.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    return pull_next(src, cur, ev);
+}
+
+/// C ABI: Skip the next complete TOML value when `cur` is positioned immediately
+/// after a key-value `EV_KEY` with `EV_FLAG_KEY_LAST`.
+export c u32 rhn_toml_skip_value(
+    noalias const u8[] src,
+    out TomlCursor cur
+)
+modifies cur
+{
+    if (cur.err != ERR_OK) {
+        if (cur.err == ERR_EOF || cur.err > ERR_INVALID_ARG) {
+            cur.err = ERR_INVALID_ARG;
+        }
+        return cur.err;
+    }
+    if (src.len > MAX_INPUT_SIZE || cur.pos > src.len || cur.depth > MAX_DEPTH) {
+        cur.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    return skip_value(src, cur);
+}
+
+/// C ABI: Validate an entire TOML v1.0.0 document's lexical and syntactic
+/// grammar and collect structural stats (streaming; does not track duplicate keys).
+export c u32 rhn_toml_validate(
+    noalias const u8[] src,
+    out TomlScanStats out_stats
+)
+modifies out_stats
+{
+    if (src.len > MAX_INPUT_SIZE) {
+        out_stats.tables = 0u64;
+        out_stats.array_tables = 0u64;
+        out_stats.keys = 0u64;
+        out_stats.strings = 0u64;
+        out_stats.ints = 0u64;
+        out_stats.floats = 0u64;
+        out_stats.bools = 0u64;
+        out_stats.datetimes = 0u64;
+        out_stats.arrays = 0u64;
+        out_stats.inline_tables = 0u64;
+        out_stats.max_depth_seen = 0u32;
+        out_stats.error_line = 0u32;
+        out_stats.error_offset = 0;
+        return ERR_INVALID_ARG;
+    }
+    return validate(src, out_stats);
+}
+
+/// C ABI: Unescape a TOML string or key span into caller-provided `dst`.
+export c u32 rhn_toml_unescape_string(
+    noalias const u8[] raw,
+    u32 str_flags,
+    u32 unescape_opts,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    if (raw.len > MAX_INPUT_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return unescape_string(raw, str_flags, unescape_opts, dst, out_len);
+}
