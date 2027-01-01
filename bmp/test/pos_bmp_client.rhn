@@ -1,0 +1,19 @@
+//! Native Rhenium client composition test for `bmp.decoder`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module bmp.pos_bmp_client;
+
+import bmp.decoder as bmp;
+
+pub i32 test_bmp_decode(
+    noalias const u8[] file,
+    noalias u8[] rgba,
+    out bmp.BmpInfo info,
+    out usize out_n
+)
+requires file.len <= bmp.MAX_FILE_SIZE
+requires rgba.len <= bmp.MAX_RGBA_BYTES
+modifies rgba, info, out_n
+{
+    return bmp.bmp_decode_rgba(file, rgba, info, out_n);
+}

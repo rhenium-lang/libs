@@ -1,0 +1,29 @@
+//! Native Rhenium client composition test for `qoi.codec`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module qoi.pos_qoi_client;
+
+import qoi.codec as qoi;
+
+pub i32 test_qoi_roundtrip(
+    noalias const u8[] pixels,
+    u32 w,
+    u32 h,
+    noalias u8[] enc,
+    noalias u8[] dec,
+    out usize out_n
+)
+requires pixels.len <= qoi.MAX_PIXEL_BYTES
+requires enc.len <= qoi.MAX_ENCODED_BYTES
+requires dec.len <= qoi.MAX_PIXEL_BYTES
+modifies enc, dec, out_n
+{
+    out_n = 0;
+    usize enc_n = 0;
+    const i32 rc1 = qoi.qoi_encode(pixels, w, h, 4u8, 0u8, enc, enc_n);
+    if (rc1 != qoi.ERR_OK) {
+        return rc1;
+    }
+    qoi.QoiInfo info;
+    return qoi.qoi_decode(enc[0..enc_n], 4u8, dec, info, out_n);
+}

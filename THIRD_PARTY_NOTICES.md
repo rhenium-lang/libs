@@ -77,6 +77,12 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+### minimp3 (`mp3/mp3_decoder.rhn`)
+
+- **Upstream project:** [https://github.com/lieff/minimp3](https://github.com/lieff/minimp3)
+- **Usage:** Compact ISO/IEC 11172-3 / 13818-3 Layer III Huffman lookup tables, scalefactor band width tables, factored Lee IMDCT36/12 transforms, and 32-band polyphase QMF synthesis filterbank coefficients in `mp3/mp3_decoder.rhn` are adapted from `minimp3` and rewritten in statically verified zero-`unsafe` Rhenium (with ISO 13818-3 fixes for MPEG-2/2.5 mixed-block region boundaries and intensity-stereo right-channel `preflag`).
+- **License:** CC0-1.0 Universal (Public Domain Dedication, <https://creativecommons.org/publicdomain/zero/1.0/>).
+
 ---
 
 ## Test Vector Data Attributions
@@ -100,4 +106,4 @@ The library modules themselves have **zero external third-party C/C++ codec depe
 | **OpenSSL (`libcrypto`)** (`-lcrypto`, `<openssl/evp.h>`, `<openssl/hmac.h>`, `<openssl/x509.h>`) | Apache-2.0 | Optional differential cross-verification and benchmarking in `crypto/test/test_crypto*.c`, `crypto/bench/bench_crypto.c`, and `asn1/test/test_asn1.c` |
 | **libjpeg / libjpeg-turbo** (`-ljpeg` / `libjpeg.so.62`) | IJG / BSD-3-Clause / zlib | Differential cross-verification and encoder interop testing in `jpeg/test/test_jpeg.c` |
 | **libwebp** (`libwebp.so.7` via `dlopen`) | BSD-3-Clause | Optional differential cross-verification in `webp/test/test_webp.c` |
-| **FFmpeg** (`ffmpeg` CLI) | LGPL-2.1+ / GPL-2.0+ | Optional reference bitstream generation and differential audio/image testing in `ogg/test/test_ogg.c`, `vorbis/test/test_vorbis.c`, `webp/test/test_webp.c`, and `jpeg/test/test_jpeg.c` |
+| **FFmpeg** (`ffmpeg` CLI) | LGPL-2.1+ / GPL-2.0+ | Optional reference bitstream generation and differential audio/image testing in `ogg/test/test_ogg.c`, `vorbis/test/test_vorbis.c`, `flac/test/test_flac.c`, `mp3/test/test_mp3.c`, `webp/test/test_webp.c`, and `jpeg/test/test_jpeg.c` |

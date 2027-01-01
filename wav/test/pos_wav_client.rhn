@@ -1,10 +1,9 @@
-//! Native Rhenium client composition test across `audio.wav` and `audio.flac_meta`.
+//! Native Rhenium client composition test for `wav.codec`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-module audio.pos_audio_clients;
+module wav.pos_wav_client;
 
-import audio.wav as wav;
-import audio.flac_meta as flac;
+import wav.codec as wav;
 
 pub i32 compose_wav_roundtrip(
     noalias const float32[] samples,
@@ -58,38 +57,5 @@ modifies pcm_scratch, wav_buf, decoded, out_frames
         return drc;
     }
     out_frames = info.frame_count;
-    return 0;
-}
-
-pub i32 compose_flac_inspect(
-    const u8[] src,
-    out u32 out_sample_rate,
-    out u32 out_first_block_size
-)
-modifies out_sample_rate, out_first_block_size
-{
-    out_sample_rate = 0u32;
-    out_first_block_size = 0u32;
-
-    flac.FlacStreamInfo si;
-    usize first_frame_off = 0;
-    u32 nblocks = 0u32;
-    const i32 vrc = flac.flac_validate_container(src, si, first_frame_off, nblocks);
-    if (vrc != flac.ERR_OK) {
-        return vrc;
-    }
-    out_sample_rate = si.sample_rate;
-    if (first_frame_off < src.len) {
-        flac.FlacFrameHeader hdr;
-        const i32 hrc = flac.flac_parse_frame_header_with_streaminfo(
-            src[first_frame_off..src.len],
-            si,
-            hdr
-        );
-        if (hrc != flac.ERR_OK) {
-            return hrc;
-        }
-        out_first_block_size = hdr.block_size;
-    }
     return 0;
 }

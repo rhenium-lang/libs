@@ -6,6 +6,7 @@
 RHENIUMC            ?= rheniumc
 RHENIUM_VERIFY_CERT ?= rhenium-verify-cert
 AR                  ?= ar
+LD                  ?= ld
 NM                  ?= nm
 OBJDUMP             ?= objdump
 CXX                 ?= c++
@@ -27,18 +28,19 @@ RUN_DIR := $(if $(filter /%,$(BUILD_DIR)),$(BUILD_DIR),./$(BUILD_DIR))
 
 RHENIUMC_ID  := $(shell "$(RHENIUMC)" --version 2>/dev/null | head -n1; cksum "$$(command -v "$(RHENIUMC)" 2>/dev/null || printf '%s' "$(RHENIUMC)")" 2>/dev/null)
 CONFIG_STAMP := $(BUILD_DIR)/.build-config
+IFACE_STAMP  := $(IFACE_DIR)/.iface-config
 CONFIG_SIG   := RHENIUMC=$(RHENIUMC)|RHENIUMC_ID=$(RHENIUMC_ID)|RHN_FLAGS=$(RHN_FLAGS)|CC=$(CC)|CFLAGS=$(CFLAGS)
 
-OBJS    := $(BUILD_DIR)/wav.o $(BUILD_DIR)/flac_meta.o
-CERTS   := $(BUILD_DIR)/wav.rhcert $(BUILD_DIR)/flac_meta.rhcert
-IFACES  := $(IFACE_DIR)/audio.wav.rhi $(IFACE_DIR)/audio.flac_meta.rhi
-HEADERS := $(BUILD_DIR)/wav.h $(BUILD_DIR)/flac_meta.h
-LIB     := $(BUILD_DIR)/librhenium_audio.a
+OBJS    := $(BUILD_DIR)/mp3_decoder.o
+CERTS   := $(BUILD_DIR)/mp3_decoder.rhcert
+IFACES  := $(IFACE_DIR)/mp3.decoder.rhi
+HEADERS := $(BUILD_DIR)/mp3_decoder.h
+LIB     := $(BUILD_DIR)/librhenium_mp3.a
 
 all: lib
 
 ifeq ($(filter clean,$(MAKECMDGOALS)),)
-_CONFIG_SYNC := $(shell mkdir -p "$(BUILD_DIR)" && (printf '%s\n' '$(CONFIG_SIG)' | cmp -s - "$(CONFIG_STAMP)" 2>/dev/null || printf '%s\n' '$(CONFIG_SIG)' > "$(CONFIG_STAMP)"))
+_CONFIG_SYNC := $(shell mkdir -p "$(BUILD_DIR)" "$(IFACE_DIR)" && (printf '%s\n' '$(CONFIG_SIG)' | cmp -s - "$(CONFIG_STAMP)" 2>/dev/null || printf '%s\n' '$(CONFIG_SIG)' > "$(CONFIG_STAMP)") && (printf '%s\n' '$(CONFIG_SIG)' | cmp -s - "$(IFACE_STAMP)" 2>/dev/null || printf '%s\n' '$(CONFIG_SIG)' > "$(IFACE_STAMP)"))
 ifneq ($(.SHELLSTATUS),0)
 $(error Failed to synchronize build configuration stamp $(CONFIG_STAMP))
 endif
@@ -47,22 +49,15 @@ endif
 $(CONFIG_STAMP):
 	@mkdir -p "$(BUILD_DIR)" "$(IFACE_DIR)"
 	@printf '%s\n' '$(CONFIG_SIG)' > "$@"
+	@printf '%s\n' '$(CONFIG_SIG)' > "$(IFACE_STAMP)"
 
-$(BUILD_DIR)/wav.o $(BUILD_DIR)/wav.h $(BUILD_DIR)/wav.rhcert $(IFACE_DIR)/audio.wav.rhi &: wav.rhn $(CONFIG_STAMP)
+$(BUILD_DIR)/mp3_decoder.o $(BUILD_DIR)/mp3_decoder.h $(BUILD_DIR)/mp3_decoder.rhcert $(IFACE_DIR)/mp3.decoder.rhi &: mp3_decoder.rhn $(CONFIG_STAMP)
 	@mkdir -p "$(BUILD_DIR)" "$(IFACE_DIR)"
 	"$(RHENIUMC)" $< $(RHN_FLAGS) $(_CACHE_FLAG) -I "$(IFACE_DIR)" \
-		--emit-interface="$(IFACE_DIR)/audio.wav.rhi" \
-		--emit-certificate="$(BUILD_DIR)/wav.rhcert" \
-		--emit-header="$(BUILD_DIR)/wav.h" \
-		--emit-obj="$(BUILD_DIR)/wav.o"
-
-$(BUILD_DIR)/flac_meta.o $(BUILD_DIR)/flac_meta.h $(BUILD_DIR)/flac_meta.rhcert $(IFACE_DIR)/audio.flac_meta.rhi &: flac_meta.rhn $(CONFIG_STAMP)
-	@mkdir -p "$(BUILD_DIR)" "$(IFACE_DIR)"
-	"$(RHENIUMC)" $< $(RHN_FLAGS) $(_CACHE_FLAG) -I "$(IFACE_DIR)" \
-		--emit-interface="$(IFACE_DIR)/audio.flac_meta.rhi" \
-		--emit-certificate="$(BUILD_DIR)/flac_meta.rhcert" \
-		--emit-header="$(BUILD_DIR)/flac_meta.h" \
-		--emit-obj="$(BUILD_DIR)/flac_meta.o"
+		--emit-interface="$(IFACE_DIR)/mp3.decoder.rhi" \
+		--emit-certificate="$(BUILD_DIR)/mp3_decoder.rhcert" \
+		--emit-header="$(BUILD_DIR)/mp3_decoder.h" \
+		--emit-obj="$(BUILD_DIR)/mp3_decoder.o"
 
 $(LIB): $(OBJS)
 	rm -f "$@"
@@ -75,15 +70,16 @@ verify: $(CERTS)
 	done
 
 check-symbols: $(OBJS)
-	@for o in $(OBJS); do \
-		undef="$$("$(NM)" -u "$$o")" || exit 1; \
-		if [ -n "$$undef" ]; then \
-			echo "FAIL: unexpected undefined external symbols in $$o:"; \
-			printf '%s\n' "$$undef"; \
-			exit 1; \
-		fi; \
-	done
-	@echo "PASS: all 2 audio object files have zero undefined external symbols (nm -u empty)"
+	@rm -f "$(BUILD_DIR)/_check_syms.o"
+	@"$(LD)" -r $(OBJS) -o "$(BUILD_DIR)/_check_syms.o" || exit 1
+	@undef="$$("$(NM)" -u "$(BUILD_DIR)/_check_syms.o")" || (rm -f "$(BUILD_DIR)/_check_syms.o"; exit 1); \
+	rm -f "$(BUILD_DIR)/_check_syms.o"; \
+	if [ -n "$$undef" ]; then \
+		echo "FAIL: unexpected undefined external symbols in librhenium_mp3.a:"; \
+		printf '%s\n' "$$undef"; \
+		exit 1; \
+	fi
+	@echo "PASS: librhenium_mp3.a has zero undefined external symbols (nm -u empty after relocatable link)"
 
 check-traps: $(OBJS)
 	@for o in $(OBJS); do \
@@ -95,30 +91,28 @@ check-traps: $(OBJS)
 			exit 1; \
 		fi; \
 	done
-	@echo "PASS: all 2 audio object files have zero trap instructions (ud2/int3/brk/udf)"
+	@echo "PASS: mp3_decoder.o has zero trap instructions (ud2/int3/brk/udf)"
 
 check-stack: $(IFACES)
-	@for m in wav flac_meta; do \
-		"$(RHENIUMC)" "$${m}.rhn" --check --minimal-tcb --max-stack-bytes=4096 $(_CACHE_FLAG) -I "$(IFACE_DIR)" || exit 1; \
-	done
-	@echo "PASS: all 2 audio modules fit within <= 4096 B call-graph stack budget"
+	"$(RHENIUMC)" mp3_decoder.rhn --check --minimal-tcb --max-stack-bytes=4096 $(_CACHE_FLAG) -I "$(IFACE_DIR)"
+	@echo "PASS: mp3.decoder fits within <= 4096 B call-graph stack budget"
 
 check-cxx-headers: $(HEADERS)
-	@printf '#include "wav.h"\n#include "flac_meta.h"\nint main() { return 0; }\n' | \
+	@printf '#include "mp3_decoder.h"\nint main() { return 0; }\n' | \
 		"$(CXX)" -std=c++20 -x c++ -fsyntax-only -Wall -Wextra -Werror -I"$(BUILD_DIR)" - || exit 1
-	@echo "PASS: generated C headers compile cleanly under C++20 (-Wall -Wextra -Werror)"
+	@echo "PASS: generated C header compiles cleanly under C++20 (-Wall -Wextra -Werror)"
 
 lib: $(LIB) $(IFACES) $(HEADERS) verify
 
-$(BUILD_DIR)/test_audio: test/test_audio.c $(LIB) $(HEADERS) $(CONFIG_STAMP)
+$(BUILD_DIR)/test_mp3: test/test_mp3.c $(LIB) $(HEADERS) $(CONFIG_STAMP)
 	"$(CC)" $(CFLAGS) -I"$(BUILD_DIR)" "$<" "$(LIB)" -lm -o "$@"
 
 test-rhenium-clients: $(IFACES)
-	"$(RHENIUMC)" test/pos_audio_clients.rhn --check --minimal-tcb $(_CACHE_FLAG) -I "$(IFACE_DIR)"
-	@echo "PASS: native Rhenium audio client contracts compose cleanly under --minimal-tcb"
+	"$(RHENIUMC)" test/pos_mp3_client.rhn --check --minimal-tcb $(_CACHE_FLAG) -I "$(IFACE_DIR)"
+	@echo "PASS: native Rhenium mp3 client contracts compose cleanly under --minimal-tcb"
 
-test: lib check-symbols check-traps check-stack check-cxx-headers test-rhenium-clients $(BUILD_DIR)/test_audio
-	"$(RUN_DIR)/test_audio"
+test: lib check-symbols check-traps check-stack check-cxx-headers test-rhenium-clients $(BUILD_DIR)/test_mp3
+	"$(RUN_DIR)/test_mp3"
 
 check: test
 
@@ -130,6 +124,10 @@ clean:
 	done
 	@if [ -d "$(BUILD_DIR)" ] && [ ! -f "$(CONFIG_STAMP)" ]; then \
 		echo "FAIL: refusing to clean $(BUILD_DIR) without build marker $(CONFIG_STAMP)" >&2; \
+		exit 1; \
+	fi
+	@if [ -d "$(IFACE_DIR)" ] && [ ! -f "$(IFACE_STAMP)" ]; then \
+		echo "FAIL: refusing to clean $(IFACE_DIR) without iface marker $(IFACE_STAMP)" >&2; \
 		exit 1; \
 	fi
 	rm -rf "$(BUILD_DIR)" "$(IFACE_DIR)"

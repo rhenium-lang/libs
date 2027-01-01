@@ -1,0 +1,74 @@
+//! Native Rhenium client composition test for `mp3.decoder`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module mp3.pos_mp3_client;
+import mp3.decoder as mp3;
+pub i32 compose_mp3_frame_stream(
+    out mp3.Mp3Decoder dec,
+    noalias const u8[] src,
+    noalias float32[] out_pcm,
+    out u32 out_sample_rate,
+    out u8 out_channels,
+    out usize out_samples
+)
+modifies dec, out_pcm, out_sample_rate, out_channels, out_samples
+{
+    out_sample_rate = 0u32;
+    out_channels = 0u8;
+    out_samples = 0;
+    usize pos = 0;
+    const i32 id3_rc = mp3.mp3_skip_id3v2(src, pos);
+    if (id3_rc != mp3.ERR_OK) {
+        return id3_rc;
+    }
+    u8 has_v1 = 0u8;
+    const i32 v1_rc = mp3.mp3_detect_id3v1(src, has_v1);
+    if (v1_rc != mp3.ERR_OK) {
+        return v1_rc;
+    }
+    usize end_off = src.len;
+    if (has_v1 == 1u8 && end_off >= 128 && end_off - 128 >= pos) {
+        end_off -= 128;
+    }
+    mp3.mp3_decoder_init(dec);
+    usize total = 0;
+    for (u32 step = 0u32; step < 512u32; step++)
+    invariant step <= 512u32
+    invariant pos <= end_off
+    invariant end_off <= src.len
+    invariant total <= out_pcm.len
+    decreases 512u32 - step {
+        if (end_off - pos < 4) {
+            break;
+        }
+        mp3.Mp3FrameInfo fi;
+        const i32 rc = mp3.mp3_decode_frame_f32(dec, src[pos..end_off], out_pcm[total..out_pcm.len], fi);
+        if (rc != mp3.ERR_OK) {
+            return rc;
+        }
+        if (fi.frame_bytes == 0 || fi.frame_bytes > end_off - pos) {
+            return mp3.ERR_INVALID_STATE;
+        }
+        pos += fi.frame_bytes;
+        const usize n_pcm = usize(fi.samples_per_channel) * usize(fi.channels);
+        if (n_pcm > out_pcm.len - total) {
+            return mp3.ERR_OUTPUT_TOO_SMALL;
+        }
+        total += n_pcm;
+        out_sample_rate = fi.sample_rate;
+        out_channels = fi.channels;
+    }
+    out_samples = total;
+    return mp3.ERR_OK;
+}
+
+pub i32 compose_mp3_oneshot_pcm16(
+    out mp3.Mp3Decoder dec,
+    noalias const u8[] src,
+    noalias i16[] out_pcm,
+    out mp3.Mp3StreamInfo out_info
+)
+modifies dec, out_pcm, out_info
+{
+    return mp3.mp3_decode_stream_pcm16(dec, src, out_pcm, out_info);
+}

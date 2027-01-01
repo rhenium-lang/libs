@@ -1,4 +1,4 @@
-//! Clean-room hardened zero-allocation RIFF/WAVE reader, writer & sample codec (`audio.wav`).
+//! Clean-room hardened zero-allocation RIFF/WAVE reader, writer & sample codec (`wav.codec`).
 //!
 //! Features:
 //!   - Supports PCM (`0x0001`: 8/16/24/32-bit), IEEE float (`0x0003`: 32/64-bit), and
@@ -20,7 +20,7 @@
 //!     `--verify-translation`, `--checked-exports`, and empty `nm -u`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-module audio.wav;
+module wav.codec;
 
 pub const i32 ERR_OK = 0;
 pub const i32 ERR_INVALID_ARG = -1;

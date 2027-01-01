@@ -18,7 +18,7 @@
 //! statically proved under `--minimal-tcb` (`domain_step=0`) and `--verify-translation`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-module image.gif;
+module gif.decoder;
 
 pub const i32 ERR_EOF = 1;
 pub const i32 ERR_OK = 0;

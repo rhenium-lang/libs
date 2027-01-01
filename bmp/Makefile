@@ -6,6 +6,7 @@
 RHENIUMC            ?= rheniumc
 RHENIUM_VERIFY_CERT ?= rhenium-verify-cert
 AR                  ?= ar
+NM                  ?= nm
 
 BUILD_DIR ?= build
 IFACE_DIR ?= ifaces
@@ -18,11 +19,11 @@ RUN_DIR := $(if $(filter /%,$(BUILD_DIR)),$(BUILD_DIR),./$(BUILD_DIR))
 CONFIG_STAMP := $(BUILD_DIR)/.build-config
 CONFIG_SIG   := RHENIUMC=$(RHENIUMC)|RHN_FLAGS=$(RHN_FLAGS)|CC=$(CC)|CFLAGS=$(CFLAGS)
 
-OBJS    := $(BUILD_DIR)/qoi.o $(BUILD_DIR)/gif.o $(BUILD_DIR)/bmp.o
-CERTS   := $(BUILD_DIR)/qoi.rhcert $(BUILD_DIR)/gif.rhcert $(BUILD_DIR)/bmp.rhcert
-IFACES  := $(IFACE_DIR)/image.qoi.rhi $(IFACE_DIR)/image.gif.rhi $(IFACE_DIR)/image.bmp.rhi
-HEADERS := $(BUILD_DIR)/qoi.h $(BUILD_DIR)/gif.h $(BUILD_DIR)/bmp.h
-LIB     := $(BUILD_DIR)/librhenium_image.a
+OBJS    := $(BUILD_DIR)/bmp.o
+CERTS   := $(BUILD_DIR)/bmp.rhcert
+IFACES  := $(IFACE_DIR)/bmp.decoder.rhi
+HEADERS := $(BUILD_DIR)/bmp.h
+LIB     := $(BUILD_DIR)/librhenium_bmp.a
 
 all: lib
 
@@ -37,26 +38,10 @@ $(CONFIG_STAMP):
 	@mkdir -p "$(BUILD_DIR)" "$(IFACE_DIR)"
 	@printf '%s\n' '$(CONFIG_SIG)' > "$@"
 
-$(BUILD_DIR)/qoi.o $(BUILD_DIR)/qoi.h $(BUILD_DIR)/qoi.rhcert $(IFACE_DIR)/image.qoi.rhi &: qoi.rhn $(CONFIG_STAMP)
+$(BUILD_DIR)/bmp.o $(BUILD_DIR)/bmp.h $(BUILD_DIR)/bmp.rhcert $(IFACE_DIR)/bmp.decoder.rhi &: bmp.rhn $(CONFIG_STAMP)
 	@mkdir -p "$(BUILD_DIR)" "$(IFACE_DIR)"
 	"$(RHENIUMC)" $< $(RHN_FLAGS) -I "$(IFACE_DIR)" \
-		--emit-interface="$(IFACE_DIR)/image.qoi.rhi" \
-		--emit-certificate="$(BUILD_DIR)/qoi.rhcert" \
-		--emit-header="$(BUILD_DIR)/qoi.h" \
-		--emit-obj="$(BUILD_DIR)/qoi.o"
-
-$(BUILD_DIR)/gif.o $(BUILD_DIR)/gif.h $(BUILD_DIR)/gif.rhcert $(IFACE_DIR)/image.gif.rhi &: gif.rhn $(CONFIG_STAMP)
-	@mkdir -p "$(BUILD_DIR)" "$(IFACE_DIR)"
-	"$(RHENIUMC)" $< $(RHN_FLAGS) -I "$(IFACE_DIR)" \
-		--emit-interface="$(IFACE_DIR)/image.gif.rhi" \
-		--emit-certificate="$(BUILD_DIR)/gif.rhcert" \
-		--emit-header="$(BUILD_DIR)/gif.h" \
-		--emit-obj="$(BUILD_DIR)/gif.o"
-
-$(BUILD_DIR)/bmp.o $(BUILD_DIR)/bmp.h $(BUILD_DIR)/bmp.rhcert $(IFACE_DIR)/image.bmp.rhi &: bmp.rhn $(CONFIG_STAMP)
-	@mkdir -p "$(BUILD_DIR)" "$(IFACE_DIR)"
-	"$(RHENIUMC)" $< $(RHN_FLAGS) -I "$(IFACE_DIR)" \
-		--emit-interface="$(IFACE_DIR)/image.bmp.rhi" \
+		--emit-interface="$(IFACE_DIR)/bmp.decoder.rhi" \
 		--emit-certificate="$(BUILD_DIR)/bmp.rhcert" \
 		--emit-header="$(BUILD_DIR)/bmp.h" \
 		--emit-obj="$(BUILD_DIR)/bmp.o"
@@ -72,15 +57,15 @@ verify: $(CERTS)
 
 lib: $(LIB) $(IFACES) $(HEADERS) verify
 
-$(BUILD_DIR)/test_image: test/test_image.c $(LIB) $(HEADERS) $(CONFIG_STAMP)
+$(BUILD_DIR)/test_bmp: test/test_bmp.c $(LIB) $(HEADERS) $(CONFIG_STAMP)
 	"$(CC)" $(CFLAGS) -I"$(BUILD_DIR)" "$<" "$(LIB)" -o "$@"
 
 test-rhenium-clients: $(IFACES)
-	"$(RHENIUMC)" test/pos_image_clients.rhn --check --minimal-tcb -I "$(IFACE_DIR)"
-	@echo "PASS: native Rhenium image client contracts compose cleanly under --minimal-tcb"
+	"$(RHENIUMC)" test/pos_bmp_client.rhn --check --minimal-tcb -I "$(IFACE_DIR)"
+	@echo "PASS: native Rhenium bmp.decoder client contracts compose cleanly under --minimal-tcb"
 
-test: lib test-rhenium-clients $(BUILD_DIR)/test_image
-	"$(RUN_DIR)/test_image"
+test: lib test-rhenium-clients $(BUILD_DIR)/test_bmp
+	"$(RUN_DIR)/test_bmp"
 
 check: test
 

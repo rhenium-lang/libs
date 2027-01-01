@@ -1,5 +1,5 @@
 //! Clean-room hardened zero-allocation RFC 9639 FLAC metadata & frame-header inspector
-//! with verified FLAC CRC-8 and CRC-16 checksums (`audio.flac_meta`).
+//! with verified FLAC CRC-8 and CRC-16 checksums (`flac.meta`).
 //!
 //! Features:
 //!   - Streaming Metadata Block iterator (`FlacMetaCursor`) enforcing `fLaC` magic,
@@ -23,8 +23,7 @@
 //!     `--verify-translation`, `--checked-exports`, and empty `nm -u`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-module audio.flac_meta;
-
+module flac.meta;
 pub const i32 ERR_OK = 0;
 pub const i32 ERR_END_OF_METADATA = 1; // Positive status: is_last block already yielded
 pub const i32 ERR_INVALID_ARG = -1;
@@ -46,32 +45,27 @@ pub const i32 ERR_CRC8_MISMATCH = -16;
 pub const i32 ERR_CRC16_MISMATCH = -17;
 pub const i32 ERR_NO_IS_LAST = -18;
 pub const i32 ERR_DUPLICATE_BLOCK = -19;
-
 // RFC 9639 §8.1 Metadata Block Types.
-pub const u8 FLAC_BLOCK_STREAMINFO     = 0u8;
-pub const u8 FLAC_BLOCK_PADDING        = 1u8;
-pub const u8 FLAC_BLOCK_APPLICATION    = 2u8;
-pub const u8 FLAC_BLOCK_SEEKTABLE      = 3u8;
+pub const u8 FLAC_BLOCK_STREAMINFO = 0u8;
+pub const u8 FLAC_BLOCK_PADDING = 1u8;
+pub const u8 FLAC_BLOCK_APPLICATION = 2u8;
+pub const u8 FLAC_BLOCK_SEEKTABLE = 3u8;
 pub const u8 FLAC_BLOCK_VORBIS_COMMENT = 4u8;
-pub const u8 FLAC_BLOCK_CUESHEET       = 5u8;
-pub const u8 FLAC_BLOCK_PICTURE        = 6u8;
-pub const u8 FLAC_BLOCK_INVALID        = 127u8;
-
+pub const u8 FLAC_BLOCK_CUESHEET = 5u8;
+pub const u8 FLAC_BLOCK_PICTURE = 6u8;
+pub const u8 FLAC_BLOCK_INVALID = 127u8;
 // RFC 9639 §9.1.3 Channel Assignments.
 pub const u8 FLAC_CH_INDEPENDENT_1 = 0u8;
 pub const u8 FLAC_CH_INDEPENDENT_2 = 1u8;
-pub const u8 FLAC_CH_LEFT_SIDE     = 8u8;
-pub const u8 FLAC_CH_RIGHT_SIDE    = 9u8;
-pub const u8 FLAC_CH_MID_SIDE      = 10u8;
-
+pub const u8 FLAC_CH_LEFT_SIDE = 8u8;
+pub const u8 FLAC_CH_RIGHT_SIDE = 9u8;
+pub const u8 FLAC_CH_MID_SIDE = 10u8;
 pub const usize MAX_FLAC_SIZE = 268_435_456; // 256 MiB
 pub const u32 MAX_META_BLOCKS = 4096u32;
 pub const u32 MAX_FLAC_SAMPLE_RATE = 1_048_575u32; // RFC 9639 §1 & §8.2 20-bit STREAMINFO max
 pub const u64 SEEKPOINT_PLACEHOLDER = 0xffff_ffff_ffff_ffffu64;
-
 const u32 FLAC_MAGIC_BE = 0x664c6143u32; // "fLaC"
 const u32 FLAC_CUR_MAGIC = 0x464c434du32; // "FLCM"
-
 /// Streaming cursor over RFC 9639 FLAC metadata blocks.
 pub struct FlacMetaCursor {
     usize pos;
@@ -150,22 +144,21 @@ pub struct FlacCuesheetHeader {
 
 /// Parsed and CRC-8-verified RFC 9639 FLAC frame header.
 pub struct FlacFrameHeader {
-    u8 blocking_strategy;  // 0 = fixed blocksize, 1 = variable blocksize
-    u8 channels;           // 1 .. 8
+    u8 blocking_strategy; // 0 = fixed blocksize, 1 = variable blocksize
+    u8 channels; // 1 .. 8
     u8 channel_assignment; // 0 .. 10
-    u8 bits_per_sample;    // 0 (from STREAMINFO) or 8/12/16/20/24/32
-    u32 block_size;        // 1 .. 65535 samples
-    u32 sample_rate;       // 0 (from STREAMINFO) or 1 .. 655350 Hz
-    u64 number;            // Frame number (fixed) or starting sample number (variable)
-    u8 crc8;               // Verified header CRC-8 byte
-    u8 header_len;         // Total frame header byte length (6 .. 16)
+    u8 bits_per_sample; // 0 (from STREAMINFO) or 8/12/16/20/24/32
+    u32 block_size; // 1 .. 65535 samples
+    u32 sample_rate; // 0 (from STREAMINFO) or 1 .. 655350 Hz
+    u64 number; // Frame number (fixed) or starting sample number (variable)
+    u8 crc8; // Verified header CRC-8 byte
+    u8 header_len; // Total frame header byte length (6 .. 16)
     u16 reserved;
 }
 
 // ============================================================================
 // Verified FLAC CRC-8 (poly 0x07) & CRC-16 (poly 0x8005)
 // ============================================================================
-
 /// Computes FLAC header CRC-8 (MSB-first, polynomial `x^8 + x^2 + x + 1` = `0x07`, init `0`).
 /// Total over any slice length (never silently fails open on oversized inputs).
 pub u8 flac_crc8(const u8[] data) {
@@ -236,7 +229,6 @@ pub i32 flac_verify_frame_crc16(const u8[] frame) {
 // ============================================================================
 // Streaming Metadata Block Iterator
 // ============================================================================
-
 inline void zero_meta_block(out FlacMetaBlock b)
 modifies b
 {
@@ -290,7 +282,6 @@ modifies cur
     cur.seen_streaminfo = 0u8;
     cur.finished = 0u8;
     cur.reserved = 0u16;
-
     if (src.len > MAX_FLAC_SIZE) {
         return ERR_INPUT_TOO_LARGE;
     }
@@ -300,7 +291,6 @@ modifies cur
     if (load_be32(src, 0) != FLAC_MAGIC_BE) {
         return ERR_INVALID_MAGIC;
     }
-
     cur.pos = 4;
     cur.data_len = src.len;
     cur.block_count = 0u32;
@@ -318,14 +308,16 @@ pub i32 flac_meta_next(out FlacMetaCursor cur, const u8[] src, out FlacMetaBlock
 modifies cur, out_block
 {
     zero_meta_block(out_block);
-
-    if (cur.magic != FLAC_CUR_MAGIC || cur.data_len != src.len || cur.data_len > MAX_FLAC_SIZE
-        || cur.pos < 4 || cur.pos > src.len || cur.block_count > MAX_META_BLOCKS
-        || cur.finished > 1u8 || cur.sticky_err > 0i32) {
+    if (
+        cur.magic != FLAC_CUR_MAGIC || cur.data_len != src.len || cur.data_len > MAX_FLAC_SIZE || cur.pos < 4 || cur.pos > src.len || cur.block_count > MAX_META_BLOCKS || cur.finished > 1u8 || cur.sticky_err > 0i32
+    ) {
         return ERR_INVALID_STATE;
     }
-    if ((cur.block_count == 0u32 && cur.seen_streaminfo != 0u8)
-        || (cur.block_count > 0u32 && cur.seen_streaminfo != 1u8)) {
+    if (
+        (cur.block_count == 0u32 && cur.seen_streaminfo != 0u8) || (
+            cur.block_count > 0u32 && cur.seen_streaminfo != 1u8
+        )
+    ) {
         return ERR_INVALID_STATE;
     }
     if (cur.sticky_err != ERR_OK) {
@@ -342,7 +334,6 @@ modifies cur, out_block
         cur.sticky_err = ERR_TRUNCATED;
         return ERR_TRUNCATED;
     }
-
     const u8 b0 = src[cur.pos];
     const u8 b1 = src[cur.pos + 1];
     const u8 b2 = src[cur.pos + 2];
@@ -350,12 +341,10 @@ modifies cur, out_block
     const u8 is_last = (b0 >> 7u8) & 1u8;
     const u8 btype = b0 & 0x7fu8;
     const u32 plen = (u32(b1) << 16u32) | (u32(b2) << 8u32) | u32(b3);
-
     if (btype == FLAC_BLOCK_INVALID) {
         cur.sticky_err = ERR_INVALID_BLOCK_TYPE;
         return ERR_INVALID_BLOCK_TYPE;
     }
-
     // RFC 9639 §8.2: First metadata block MUST be a 34-byte STREAMINFO, and no second STREAMINFO is permitted.
     if (cur.block_count == 0u32) {
         if (btype != FLAC_BLOCK_STREAMINFO) {
@@ -371,20 +360,17 @@ modifies cur, out_block
         cur.sticky_err = ERR_DUPLICATE_STREAMINFO;
         return ERR_DUPLICATE_STREAMINFO;
     }
-
     const usize payload_off = cur.pos + 4;
     const usize plen_sz = usize(plen);
     if (plen_sz > src.len - payload_off) {
         cur.sticky_err = ERR_TRUNCATED;
         return ERR_TRUNCATED;
     }
-
     out_block.block_type = btype;
     out_block.is_last = is_last;
     out_block.reserved = 0u16;
     out_block.payload_len = plen;
     out_block.payload_offset = payload_off;
-
     cur.pos = payload_off + plen_sz;
     cur.block_count += 1u32;
     if (is_last == 1u8) {
@@ -396,7 +382,6 @@ modifies cur, out_block
 // ============================================================================
 // Typed Metadata Block Parsers & Validators
 // ============================================================================
-
 /// Parses and validates a 34-byte `STREAMINFO` payload.
 pub i32 flac_parse_streaminfo(const u8[] payload, out FlacStreamInfo out_info)
 modifies out_info
@@ -405,32 +390,27 @@ modifies out_info
     if (payload.len != 34) {
         return ERR_INVALID_STREAMINFO;
     }
-
     const u16 min_bs = load_be16(payload, 0);
     const u16 max_bs = load_be16(payload, 2);
     if (min_bs < 16u16 || max_bs < min_bs) {
         return ERR_INVALID_STREAMINFO;
     }
-
     const u32 min_fs = (u32(payload[4]) << 16u32) | (u32(payload[5]) << 8u32) | u32(payload[6]);
     const u32 max_fs = (u32(payload[7]) << 16u32) | (u32(payload[8]) << 8u32) | u32(payload[9]);
     if (min_fs > 0u32 && max_fs > 0u32 && min_fs > max_fs) {
         return ERR_INVALID_STREAMINFO;
     }
-
     const u64 packed = load_be64(payload, 10);
     const u32 sr = u32((packed >> 44u64) & 0x000f_ffffu64);
     const u8 ch = u8(((packed >> 41u64) & 0x7u64) + 1u64);
     const u8 bps = u8(((packed >> 36u64) & 0x1fu64) + 1u64);
     const u64 total_samples = packed & 0x0000_000f_ffff_ffffu64;
-
     if (sr == 0u32 || sr > MAX_FLAC_SAMPLE_RATE) {
         return ERR_INVALID_STREAMINFO;
     }
     if (bps < 4u8 || bps > 32u8) {
         return ERR_INVALID_STREAMINFO;
     }
-
     out_info.min_block_size = min_bs;
     out_info.max_block_size = max_bs;
     out_info.min_frame_size = min_fs;
@@ -491,7 +471,6 @@ modifies out_count
     bool seen_placeholder = false;
     bool has_prev = false;
     u64 prev_snum = 0u64;
-
     for (usize i = 0; i < count; i++)
     invariant i <= count
     decreases count - i {
@@ -529,7 +508,6 @@ modifies out_sp
     out_sp.frame_samples = 0u16;
     out_sp.is_placeholder = 0u8;
     out_sp.reserved = 0u8;
-
     if (payload.len > MAX_FLAC_SIZE) {
         return ERR_INPUT_TOO_LARGE;
     }
@@ -557,7 +535,6 @@ modifies out_vc
     out_vc.vendor_len = 0u32;
     out_vc.comment_count = 0u32;
     out_vc.comments_offset = 0;
-
     if (payload.len > MAX_FLAC_SIZE) {
         return ERR_INPUT_TOO_LARGE;
     }
@@ -572,13 +549,11 @@ modifies out_vc
     const usize count_off = 4 + vlen;
     const u32 ncomments_u32 = load_le32(payload, count_off);
     const usize comments_start = count_off + 4;
-
     // Each comment requires at least a 4-byte length prefix; cap prevents DoS loops.
     const usize max_possible = (payload.len - comments_start) / 4;
     if (usize(ncomments_u32) > max_possible) {
         return ERR_TRUNCATED;
     }
-
     usize pos = comments_start;
     for (u32 i = 0u32; i < ncomments_u32; i++)
     invariant i <= ncomments_u32
@@ -598,7 +573,6 @@ modifies out_vc
     if (pos != payload.len) {
         return ERR_INVALID_BLOCK_DATA;
     }
-
     out_vc.vendor_offset = 4;
     out_vc.vendor_len = vlen_u32;
     out_vc.comment_count = ncomments_u32;
@@ -621,7 +595,6 @@ modifies out_pic
     out_pic.indexed_colors = 0u32;
     out_pic.data_offset = 0;
     out_pic.data_len = 0u32;
-
     if (payload.len > MAX_FLAC_SIZE) {
         return ERR_INPUT_TOO_LARGE;
     }
@@ -660,7 +633,6 @@ modifies out_pic
     if (usize(data_len) != payload.len - data_off) {
         return ERR_INVALID_BLOCK_DATA;
     }
-
     out_pic.picture_type = ptype;
     out_pic.mime_offset = mime_off;
     out_pic.mime_len = mime_len;
@@ -717,7 +689,6 @@ modifies out_cs
     out_cs.is_cd = 0u8;
     out_cs.num_tracks = 0u8;
     out_cs.reserved = 0u16;
-
     if (payload.len > MAX_FLAC_SIZE) {
         return ERR_INPUT_TOO_LARGE;
     }
@@ -745,12 +716,10 @@ modifies out_cs
     if (is_cd == 1u8 && num_tracks > 100u8) {
         return ERR_INVALID_BLOCK_DATA;
     }
-
     u64 seen0 = 0u64;
     u64 seen1 = 0u64;
     u64 seen2 = 0u64;
     u64 seen3 = 0u64;
-
     usize pos = 396;
     for (u32 t = 0u32; t < u32(num_tracks); t++)
     invariant t <= u32(num_tracks)
@@ -774,7 +743,6 @@ modifies out_cs
         }
         const u8 nidx = payload[pos + 35];
         const bool is_leadout = (t + 1u32 == u32(num_tracks));
-
         if (is_cd == 1u8 && (track_off % 588u64) != 0u64) {
             return ERR_INVALID_BLOCK_DATA;
         }
@@ -798,7 +766,6 @@ modifies out_cs
                 return ERR_INVALID_BLOCK_DATA;
             }
         }
-
         const usize idx_start = pos + 36;
         // Each index point: 8 offset + 1 number + 3 reserved zeros = 12 bytes.
         const usize idx_bytes = usize(nidx) * 12;
@@ -834,7 +801,6 @@ modifies out_cs
         }
         pos = idx_start + idx_bytes;
     }
-
     if (pos != payload.len) {
         return ERR_INVALID_BLOCK_DATA;
     }
@@ -847,7 +813,6 @@ modifies out_cs
 // ============================================================================
 // RFC 9639 §9.1 FLAC Frame Header Parser (with Canonical UTF-8 + CRC-8)
 // ============================================================================
-
 // Decodes strict canonical RFC 9639 §9.1.5 1..7-byte UTF-8-coded number starting at `pos`.
 inline i32 decode_flac_utf8_number(
     const u8[] frame,
@@ -863,18 +828,15 @@ modifies out_val, out_consumed
 {
     out_val = 0u64;
     out_consumed = 0;
-
     const u8 b0 = frame[start_pos];
     if ((b0 & 0x80u8) == 0u8) {
         out_val = u64(b0);
         out_consumed = 1;
         return ERR_OK;
     }
-
     usize total_len = 0;
     u64 val = 0u64;
     u64 min_canonical = 0u64;
-
     if ((b0 & 0xe0u8) == 0xc0u8) {
         total_len = 2;
         val = u64(b0 & 0x1fu8);
@@ -907,11 +869,9 @@ modifies out_val, out_consumed
         // Continuation byte (0x80..0xBF) or 0xFF.
         return ERR_INVALID_UTF8_NUMBER;
     }
-
     if (total_len > frame.len - start_pos) {
         return ERR_TRUNCATED;
     }
-
     for (usize i = 1; i < total_len; i++)
     invariant i >= 1 && i <= total_len
     invariant total_len <= 7
@@ -925,11 +885,9 @@ modifies out_val, out_consumed
             val = (val << 6u64) | u64(cont & 0x3fu8);
         }
     }
-
     if (val < min_canonical) {
         return ERR_OVERLONG_UTF8_NUMBER;
     }
-
     out_val = val;
     out_consumed = total_len;
     return ERR_OK;
@@ -1042,19 +1000,16 @@ pub i32 flac_parse_frame_header(const u8[] frame, out FlacFrameHeader out_hdr)
 modifies out_hdr
 {
     zero_frame_header(out_hdr);
-
     if (frame.len > MAX_FLAC_SIZE) {
         return ERR_INPUT_TOO_LARGE;
     }
     if (frame.len < 6) {
         return ERR_TRUNCATED;
     }
-
     const u8 b0 = frame[0];
     const u8 b1 = frame[1];
     const u8 b2 = frame[2];
     const u8 b3 = frame[3];
-
     // RFC 9639 §9.1: 15-bit sync code 0x7FFC (14-bit 0x3FFE + mandatory zero bit).
     if (b0 != 0xffu8 || (b1 & 0xfcu8) != 0xf8u8) {
         return ERR_INVALID_SYNC;
@@ -1064,7 +1019,6 @@ modifies out_hdr
         return ERR_RESERVED_FIELD;
     }
     const u8 blocking_strategy = b1 & 0x01u8;
-
     const u8 bs_code = (b2 >> 4u8) & 0x0fu8;
     const u8 sr_code = b2 & 0x0fu8;
     const u8 ch_code = (b3 >> 4u8) & 0x0fu8;
@@ -1073,7 +1027,6 @@ modifies out_hdr
     if ((b3 & 0x01u8) != 0u8) {
         return ERR_RESERVED_FIELD;
     }
-
     if (bs_code == 0u8) {
         return ERR_RESERVED_FIELD;
     }
@@ -1086,10 +1039,8 @@ modifies out_hdr
     if (ss_code == 3u8) {
         return ERR_RESERVED_FIELD;
     }
-
     const u8 channels = (ch_code <= 7u8) ? (ch_code + 1u8) : 2u8;
     const u8 bps = lookup_sample_size(ss_code);
-
     // Decode strict canonical 1..7-byte UTF-8 frame/sample number at offset 4.
     u64 frame_or_sample_num = 0u64;
     usize utf8_len = 0;
@@ -1101,7 +1052,6 @@ modifies out_hdr
         return ERR_TRUNCATED;
     }
     usize pos = 4 + utf8_len; // 5 .. 11
-
     // Uncommon block size (codes 6 and 7).
     u32 block_size = lookup_fixed_blocksize(bs_code);
     if (bs_code == 6u8) {
@@ -1122,7 +1072,6 @@ modifies out_hdr
         block_size = u32(raw_bs) + 1u32;
         pos += 2;
     }
-
     // Uncommon sample rate (codes 12, 13, 14).
     u32 sample_rate = lookup_fixed_samplerate(sr_code);
     if (sr_code == 12u8) {
@@ -1156,7 +1105,6 @@ modifies out_hdr
         sample_rate = tens_hz * 10u32;
         pos += 2;
     }
-
     // Trailing 8-bit header CRC-8 byte (pos is in 5 .. 15).
     if (pos >= frame.len || pos > 15) {
         return ERR_TRUNCATED;
@@ -1166,7 +1114,6 @@ modifies out_hdr
     if (computed_crc8 != expected_crc8) {
         return ERR_CRC8_MISMATCH;
     }
-
     out_hdr.blocking_strategy = blocking_strategy;
     out_hdr.channels = channels;
     out_hdr.channel_assignment = ch_code;
@@ -1191,10 +1138,9 @@ pub i32 flac_parse_frame_header_with_streaminfo(
 modifies out_hdr
 {
     zero_frame_header(out_hdr);
-    if (si.min_block_size < 16u16 || si.max_block_size < si.min_block_size
-        || si.sample_rate == 0u32 || si.sample_rate > MAX_FLAC_SAMPLE_RATE
-        || si.channels == 0u8 || si.channels > 8u8
-        || si.bits_per_sample < 4u8 || si.bits_per_sample > 32u8) {
+    if (
+        si.min_block_size < 16u16 || si.max_block_size < si.min_block_size || si.sample_rate == 0u32 || si.sample_rate > MAX_FLAC_SAMPLE_RATE || si.channels == 0u8 || si.channels > 8u8 || si.bits_per_sample < 4u8 || si.bits_per_sample > 32u8
+    ) {
         return ERR_INVALID_STREAMINFO;
     }
     const i32 rc = flac_parse_frame_header(frame, out_hdr);
@@ -1225,7 +1171,6 @@ modifies out_hdr
 // ============================================================================
 // One-Shot Container Metadata Validator
 // ============================================================================
-
 /// Validates the entire FLAC metadata section from `fLaC` magic through the `is_last`
 /// block, validating every recognized metadata block type (`STREAMINFO`, `PADDING`,
 /// `APPLICATION`, `SEEKTABLE`, `VORBIS_COMMENT`, `CUESHEET`, `PICTURE`), enforcing
@@ -1242,20 +1187,17 @@ modifies out_info, out_first_frame_offset, out_block_count
     zero_streaminfo(out_info);
     out_first_frame_offset = 0;
     out_block_count = 0u32;
-
     FlacMetaCursor cur;
     const i32 irc = flac_meta_init(cur, src);
     if (irc != ERR_OK) {
         return irc;
     }
-
     FlacStreamInfo parsed_si;
     zero_streaminfo(parsed_si);
     bool seen_seektable = false;
     bool seen_vorbis_comment = false;
     bool seen_pic_type1 = false;
     bool seen_pic_type2 = false;
-
     for (u32 step = 0u32; step < MAX_META_BLOCKS; step++)
     invariant step <= MAX_META_BLOCKS
     decreases MAX_META_BLOCKS - step {
@@ -1276,7 +1218,6 @@ modifies out_info, out_first_frame_offset, out_block_count
             return ERR_TRUNCATED;
         }
         const usize pe = po + pl;
-
         if (blk.block_type == FLAC_BLOCK_STREAMINFO) {
             const i32 src_rc = flac_parse_streaminfo(src[po..pe], parsed_si);
             if (src_rc != ERR_OK) {
@@ -1337,7 +1278,6 @@ modifies out_info, out_first_frame_offset, out_block_count
                 seen_pic_type2 = true;
             }
         }
-
         if (blk.is_last == 1u8) {
             out_info = parsed_si;
             out_first_frame_offset = cur.pos;
@@ -1345,14 +1285,12 @@ modifies out_info, out_first_frame_offset, out_block_count
             return ERR_OK;
         }
     }
-
     return ERR_TOO_MANY_BLOCKS;
 }
 
 // ============================================================================
 // C ABI Exports (`--checked-exports`)
 // ============================================================================
-
 export c u8 rhn_flac_crc8(const u8[] data) {
     return flac_crc8(data);
 }

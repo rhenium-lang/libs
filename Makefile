@@ -46,7 +46,9 @@ lib:
 	$(MAKE) -C csv       lib $(MAKE_VARS)
 	$(MAKE) -C hash      lib $(MAKE_VARS)
 	$(MAKE) -C archive   lib $(MAKE_VARS)
-	$(MAKE) -C image     lib $(MAKE_VARS)
+	$(MAKE) -C qoi       lib $(MAKE_VARS)
+	$(MAKE) -C gif       lib $(MAKE_VARS)
+	$(MAKE) -C bmp       lib $(MAKE_VARS)
 	$(MAKE) -C snappy    lib $(MAKE_VARS)
 	$(MAKE) -C msgpack   lib $(MAKE_VARS)
 	$(MAKE) -C elf       lib $(MAKE_VARS)
@@ -60,7 +62,9 @@ lib:
 	$(MAKE) -C semver    lib $(MAKE_VARS)
 	$(MAKE) -C hpack     lib $(MAKE_VARS)
 	$(MAKE) -C ini       lib $(MAKE_VARS)
-	$(MAKE) -C audio     lib $(MAKE_VARS)
+	$(MAKE) -C wav       lib $(MAKE_VARS)
+	$(MAKE) -C flac      lib $(MAKE_VARS)
+	$(MAKE) -C mp3       lib $(MAKE_VARS)
 	$(MAKE) -C zip       lib $(MAKE_VARS)
 	$(MAKE) -C bech32    lib $(MAKE_VARS)
 	$(MAKE) -C ogg       lib $(MAKE_VARS)
@@ -88,7 +92,9 @@ test:
 	$(MAKE) -C csv       test $(MAKE_VARS)
 	$(MAKE) -C hash      test $(MAKE_VARS)
 	$(MAKE) -C archive   test $(MAKE_VARS)
-	$(MAKE) -C image     test $(MAKE_VARS)
+	$(MAKE) -C qoi       test $(MAKE_VARS)
+	$(MAKE) -C gif       test $(MAKE_VARS)
+	$(MAKE) -C bmp       test $(MAKE_VARS)
 	$(MAKE) -C snappy    test $(MAKE_VARS)
 	$(MAKE) -C msgpack   test $(MAKE_VARS)
 	$(MAKE) -C elf       test $(MAKE_VARS)
@@ -102,7 +108,9 @@ test:
 	$(MAKE) -C semver    test $(MAKE_VARS)
 	$(MAKE) -C hpack     test $(MAKE_VARS)
 	$(MAKE) -C ini       test $(MAKE_VARS)
-	$(MAKE) -C audio     test $(MAKE_VARS)
+	$(MAKE) -C wav       test $(MAKE_VARS)
+	$(MAKE) -C flac      test $(MAKE_VARS)
+	$(MAKE) -C mp3       test $(MAKE_VARS)
 	$(MAKE) -C zip       test $(MAKE_VARS)
 	$(MAKE) -C bech32    test $(MAKE_VARS)
 	$(MAKE) -C ogg       test $(MAKE_VARS)
@@ -125,7 +133,9 @@ clean:
 	$(MAKE) -C ogg       clean
 	$(MAKE) -C bech32    clean
 	$(MAKE) -C zip       clean
-	$(MAKE) -C audio     clean
+	$(MAKE) -C mp3       clean
+	$(MAKE) -C flac      clean
+	$(MAKE) -C wav       clean
 	$(MAKE) -C ini       clean
 	$(MAKE) -C hpack     clean
 	$(MAKE) -C semver    clean
@@ -139,7 +149,9 @@ clean:
 	$(MAKE) -C elf       clean
 	$(MAKE) -C msgpack   clean
 	$(MAKE) -C snappy    clean
-	$(MAKE) -C image     clean
+	$(MAKE) -C bmp       clean
+	$(MAKE) -C gif       clean
+	$(MAKE) -C qoi       clean
 	$(MAKE) -C archive   clean
 	$(MAKE) -C hash      clean
 	$(MAKE) -C csv       clean
@@ -161,7 +173,7 @@ clean:
 
 help:
 	@echo "rhenium-lang/libs targets:"
-	@echo "  make lib    - Build & certify all 40 verified libraries (68 modules)"
+	@echo "  make lib    - Build & certify all 44 verified libraries (70 modules)"
 	@echo "  make check  - Build, verify .rhcert v5 proofs (--minimal-tcb), and run all test suites"
 	@echo "  make test   - Alias for make check"
 	@echo "  make bench  - Run SIMD-accelerated Rhenium benchmarks (png vs libpng/zlib and crypto vs OpenSSL)"

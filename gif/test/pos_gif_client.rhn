@@ -1,0 +1,30 @@
+//! Native Rhenium client composition test for `gif.decoder`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module gif.pos_gif_client;
+
+import gif.decoder as gif;
+
+pub i32 test_gif_first_frame(
+    out gif.GifDecoder dec,
+    const u8[] src,
+    noalias u8[] canvas,
+    noalias u8[] prev_buf,
+    out gif.GifHeaderInfo hdr,
+    out gif.GifFrameInfo frm
+)
+requires src.len <= gif.MAX_STREAM_SIZE
+modifies dec, canvas, prev_buf, hdr, frm
+{
+    const i32 orc = gif.gif_open(dec, src, hdr);
+    if (orc != gif.ERR_OK) {
+        return orc;
+    }
+    if (dec.state_status != 1u32 || dec.stream_len != src.len || dec.pos > src.len ||
+        dec.screen_w < 1u32 || dec.screen_w > 16_384u32 ||
+        dec.screen_h < 1u32 || dec.screen_h > 16_384u32 ||
+        u64(dec.screen_w) * u64(dec.screen_h) * 4u64 > 67_108_864u64) {
+        return gif.ERR_INVALID_HEADER;
+    }
+    return gif.gif_next_frame(dec, src, canvas, prev_buf, frm);
+}

@@ -1,0 +1,1944 @@
+//! Clean-room hardened zero-allocation bit-exact RFC 9639 FLAC lossless audio decoder
+//! (`flac.decoder`).
+//!
+//! Features:
+//!   - Imports `flac.meta` for container validation (`fLaC` magic, mandatory `STREAMINFO`,
+//!     all metadata blocks), frame header parsing + CRC-8 verification + `STREAMINFO`
+//!     cross-checking, and frame footer CRC-16 verification.
+//!   - Complete RFC 9639 §9.2 subframe decoder:
+//!       - `CONSTANT` (type `0`)
+//!       - `VERBATIM` (type `1`)
+//!       - `FIXED` linear prediction (orders `0..4`)
+//!       - `LPC` linear prediction (orders `1..32`, `qlp_prec` `1..15`, non-negative
+//!         `qlp_shift` `0..15`, overflow-proved `i64` accumulator)
+//!       - `RICE` (4-bit) & `RICE2` (5-bit) unary+binary residual partitions plus
+//!         unencoded escape partitions (including `raw_bps == 0` zero partitions)
+//!       - Wasted-bits-per-sample left shifting
+//!   - Full RFC 9639 channel decorrelation: Independent (`1..8` channels), Left-Side (`8`),
+//!     Right-Side (`9`), and Mid-Side (`10`), supporting `4..32`-bit audio including
+//!     33-bit side channels with zero heap allocation and `<= 4 KiB` stack budget.
+//!   - Enforces zero-padding alignment bits before the trailing CRC-16 and verifies the
+//!     complete frame CRC-16 before returning decoded PCM samples (zeroing caller output
+//!     on any mid-frame or CRC-16 error).
+//!   - Memory-, bounds-, arithmetic-, and termination-safety verified under zero `unsafe`,
+//!     `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`), `--verify-translation`,
+//!     `--checked-exports`, and zero libc/libm/runtime external symbols.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module flac.decoder;
+import flac.meta as fm;
+pub const i32 ERR_EOF = 1; // Positive status: clean end-of-stream
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_INVALID_STATE = -2;
+pub const i32 ERR_TRUNCATED = -3;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -4;
+pub const i32 ERR_INPUT_TOO_LARGE = -5;
+pub const i32 ERR_INVALID_HEADER = -6;
+pub const i32 ERR_INVALID_SUBFRAME = -7;
+pub const i32 ERR_INVALID_LPC = -8;
+pub const i32 ERR_INVALID_RESIDUAL = -9;
+pub const i32 ERR_SAMPLE_OVERFLOW = -10;
+pub const i32 ERR_NONZERO_PADDING = -11;
+pub const i32 ERR_CRC16_MISMATCH = -12;
+pub const i32 ERR_UNSUPPORTED_DEPTH = -13;
+pub const usize MAX_FLAC_STREAM_SIZE = fm.MAX_FLAC_SIZE; // 256 MiB
+pub const u32 MAX_FLAC_BLOCK_SIZE = 65_535u32;
+pub const u8 MAX_FLAC_CHANNELS = 8u8;
+pub const u32 MAX_FLAC_FRAMES = 16_777_216u32;
+const u32 FLAC_DEC_MAGIC = 0x464c4344u32; // "FLCD"
+const i64 MIN_S33 = -4_294_967_296i64;
+const i64 MAX_S33 = 4_294_967_295i64;
+const i64 MAX_LPC_TERM = 70_368_744_177_664i64; // 16384 * 2^32
+/// Caller-owned streaming RFC 9639 FLAC decoder state (zero heap allocation).
+pub struct FlacDecoder {
+    usize pos;
+    usize stream_len;
+    u64 total_samples;
+    u64 decoded_samples;
+    u64 expected_number;
+    u64 md5_hi;
+    u64 md5_lo;
+    u32 sample_rate;
+    u32 frame_count;
+    u32 min_frame_size;
+    u32 max_frame_size;
+    u32 magic;
+    i32 sticky_err;
+    u16 min_block_size;
+    u16 max_block_size;
+    u8 channels;
+    u8 bits_per_sample;
+    u8 finished;
+    u8 blocking_strategy; // 2 = unset, 0 = fixed-blocksize, 1 = variable-blocksize
+}
+
+/// Per-frame metadata populated on successful frame decode.
+pub struct FlacDecodedFrame {
+    u32 block_size;
+    u32 sample_rate;
+    u64 number;
+    usize bytes_consumed;
+    u8 channels;
+    u8 bits_per_sample;
+    u8 channel_assignment;
+    u8 blocking_strategy;
+    u16 crc16;
+    u16 reserved;
+}
+
+// MSB-first 64-bit buffered bit-reader over a bounded FLAC slice.
+// Invariant: top `bits` bits of `buf` hold unread data; bottom `64 - bits` bits are 0.
+struct MsbBitReader {
+    usize pos;
+    u64 buf;
+    u32 bits;
+    invariant bits <= 64u32;
+}
+
+// ============================================================================
+// Freestanding Zero Helpers (prevents LLVM LoopIdiomRecognize `memset` calls)
+// ============================================================================
+inline i32 opaque_zero_i32() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1i32, 0i32));
+}
+
+inline i16 opaque_zero_i16() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1i16, 0i16));
+}
+
+inline i64 opaque_zero_i64() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1i64, 0i64));
+}
+
+void zero_i32_slice(i32[] dst, usize n)
+requires n <= dst.len
+modifies dst
+{
+    const i32 z = opaque_zero_i32();
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        dst[i] = z;
+    }
+}
+
+void zero_i16_slice(i16[] dst, usize n)
+requires n <= dst.len
+modifies dst
+{
+    const i16 z = opaque_zero_i16();
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        dst[i] = z;
+    }
+}
+
+inline void zero_decoder(out FlacDecoder dec)
+modifies dec
+{
+    dec.pos = 0;
+    dec.stream_len = 0;
+    dec.total_samples = 0u64;
+    dec.decoded_samples = 0u64;
+    dec.expected_number = 0u64;
+    dec.md5_hi = 0u64;
+    dec.md5_lo = 0u64;
+    dec.sample_rate = 0u32;
+    dec.frame_count = 0u32;
+    dec.min_frame_size = 0u32;
+    dec.max_frame_size = 0u32;
+    dec.magic = 0u32;
+    dec.sticky_err = ERR_INVALID_STATE;
+    dec.min_block_size = 0u16;
+    dec.max_block_size = 0u16;
+    dec.channels = 0u8;
+    dec.bits_per_sample = 0u8;
+    dec.finished = 0u8;
+    dec.blocking_strategy = 2u8;
+}
+
+void zero_decoded_frame(out FlacDecodedFrame f)
+modifies f
+{
+    f.block_size = 0u32;
+    f.sample_rate = 0u32;
+    f.number = 0u64;
+    f.bytes_consumed = 0;
+    f.channels = 0u8;
+    f.bits_per_sample = 0u8;
+    f.channel_assignment = 0u8;
+    f.blocking_strategy = 0u8;
+    f.crc16 = 0u16;
+    f.reserved = 0u16;
+}
+
+// ============================================================================
+// Verified MSB-First Bit-Reader
+// ============================================================================
+void br_refill(const u8[] src, out MsbBitReader br)
+requires src.len <= MAX_FLAC_STREAM_SIZE
+requires br.pos <= src.len
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+modifies br
+{
+    if (br.bits <= 32u32 && src.len - br.pos >= 4) {
+        const u32 w = load_be32(src, br.pos);
+        const u32 sh = 32u32 - br.bits;
+        wrapping {
+            br.buf |= u64(w) << u64(sh);
+        }
+        br.pos += 4;
+        br.bits += 32u32;
+    }
+    while (br.bits <= 56u32 && br.pos < src.len)
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    decreases src.len - br.pos {
+        const u32 sh = 56u32 - br.bits;
+        wrapping {
+            br.buf |= u64(src[br.pos]) << u64(sh);
+        }
+        br.pos += 1;
+        br.bits += 8u32;
+    }
+}
+
+bool br_read_u64(const u8[] src, out MsbBitReader br, u32 n, out u64 out_val)
+requires src.len <= MAX_FLAC_STREAM_SIZE
+requires br.pos <= src.len
+requires n >= 1u32 && n <= 33u32
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+modifies br, out_val
+{
+    out_val = 0u64;
+    if (br.bits < n) {
+        br_refill(src, br);
+        if (br.bits < n) {
+            return false;
+        }
+    }
+    const u32 rshift = 64u32 - n;
+    out_val = br.buf >> u64(rshift);
+    wrapping {
+        br.buf = br.buf << u64(n);
+    }
+    br.bits -= n;
+    return true;
+}
+
+bool br_read_signed(const u8[] src, out MsbBitReader br, u32 n, out i64 out_val)
+requires src.len <= MAX_FLAC_STREAM_SIZE
+requires br.pos <= src.len
+requires n >= 1u32 && n <= 33u32
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+ensures out_val >= MIN_S33 && out_val <= MAX_S33
+modifies br, out_val
+{
+    out_val = 0i64;
+    u64 u = 0u64;
+    if (!br_read_u64(src, br, n, u)) {
+        return false;
+    }
+    const u64 sign_bit = 1u64 << u64(n - 1u32);
+    const u64 limit = sign_bit << 1u64;
+    if (u >= limit) {
+        return false;
+    }
+    if ((u & sign_bit) != 0u64) {
+        const u64 mag = limit - u;
+        if (mag > 4_294_967_296u64) {
+            return false;
+        }
+        out_val = -i64(mag);
+    } else {
+        if (u > 4_294_967_295u64) {
+            return false;
+        }
+        out_val = i64(u);
+    }
+    return true;
+}
+
+// Reads unary-coded non-negative integer: `zeros` zero bits terminated by a single `1` bit.
+// Rejects sequences exceeding `max_zeros` or hitting EOF.
+bool br_read_unary(const u8[] src, out MsbBitReader br, u64 max_zeros, out u64 out_zeros)
+requires src.len <= MAX_FLAC_STREAM_SIZE
+requires br.pos <= src.len
+requires max_zeros <= 0x0001_0000_0000_0000u64
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+ensures out_zeros <= max_zeros
+modifies br, out_zeros
+{
+    out_zeros = 0u64;
+    if (br.bits == 0u32) {
+        br_refill(src, br);
+        if (br.bits == 0u32) {
+            return false;
+        }
+    }
+    // Fast path: terminating `1` bit is already in `br.buf`.
+    if (br.buf != 0u64) {
+        const u32 lz = clz64(br.buf);
+        if (lz >= br.bits) {
+            return false;
+        }
+        if (u64(lz) > max_zeros) {
+            return false;
+        }
+        const u32 skip_bits = lz + 1u32;
+        if (skip_bits >= 64u32) {
+            br.buf = 0u64;
+            br.bits = 0u32;
+        } else {
+            wrapping {
+                br.buf = br.buf << u64(skip_bits);
+            }
+            br.bits -= skip_bits;
+        }
+        out_zeros = u64(lz);
+        return true;
+    }
+    // Slow path: all currently buffered bits are `0`; scan forward byte-by-byte.
+    u64 zeros = u64(br.bits);
+    br.buf = 0u64;
+    br.bits = 0u32;
+    if (zeros > max_zeros) {
+        return false;
+    }
+    while (br.pos < src.len)
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    invariant zeros <= max_zeros
+    decreases src.len - br.pos {
+        const u8 b = src[br.pos];
+        br.pos += 1;
+        if (b == 0u8) {
+            if (max_zeros - zeros < 8u64) {
+                return false;
+            }
+            zeros += 8u64;
+        } else {
+            const u64 top = u64(b) << 56u64;
+            const u32 lz = clz64(top);
+            if (lz > 7u32 || u64(lz) > max_zeros - zeros) {
+                return false;
+            }
+            zeros += u64(lz);
+            const u32 rem = 7u32 - lz;
+            if (rem > 0u32) {
+                const u32 lsh = 57u32 + lz;
+                wrapping {
+                    br.buf = u64(b) << u64(lsh);
+                }
+                br.bits = rem;
+            } else {
+                br.buf = 0u64;
+                br.bits = 0u32;
+            }
+            out_zeros = zeros;
+            return true;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// Sample Bounds, Wasted-Bits Shift & Channel Decorrelation Helpers
+// ============================================================================
+inline i64 min_signed_bits(u32 bits)
+requires bits >= 1u32 && bits <= 33u32
+ensures result >= MIN_S33 && result <= -1i64
+{
+    const u64 half = 1u64 << u64(bits - 1u32);
+    return -i64(half);
+}
+
+inline i64 max_signed_bits(u32 bits)
+requires bits >= 1u32 && bits <= 33u32
+ensures result >= 0i64 && result <= MAX_S33
+{
+    const u64 half = 1u64 << u64(bits - 1u32);
+    return i64(half - 1u64);
+}
+
+i32 apply_wasted_bits(
+    i64 s_eff,
+    u32 wasted_bits,
+    i64 min_eff,
+    i64 max_eff,
+    i64 min_sub,
+    i64 max_sub,
+    out i64 out_full
+)
+requires wasted_bits <= 32u32
+requires min_eff >= MIN_S33 && max_eff <= MAX_S33
+requires min_sub >= MIN_S33 && max_sub <= MAX_S33
+ensures out_full >= MIN_S33 && out_full <= MAX_S33
+modifies out_full
+{
+    out_full = 0i64;
+    if (s_eff < min_eff || s_eff > max_eff) {
+        return ERR_SAMPLE_OVERFLOW;
+    }
+    i64 full = s_eff;
+    if (wasted_bits > 0u32) {
+        wrapping {
+            full = i64(u64(s_eff) << u64(wasted_bits));
+        }
+    }
+    if (full < min_sub || full > max_sub) {
+        return ERR_SAMPLE_OVERFLOW;
+    }
+    out_full = full;
+    return ERR_OK;
+}
+
+i32 write_sample_i32(
+    i32[] out_pcm,
+    usize sample_idx,
+    usize ch,
+    usize channels,
+    u8 ch_assign,
+    i64 s_full,
+    i64 min_ch,
+    i64 max_ch
+)
+requires channels >= 1 && channels <= 8
+requires ch < channels
+requires sample_idx < 65_536
+requires s_full >= MIN_S33 && s_full <= MAX_S33
+requires min_ch >= -2_147_483_648i64 && max_ch <= 2_147_483_647i64
+modifies out_pcm
+{
+    const usize base = sample_idx * channels;
+    if (base > out_pcm.len || channels > out_pcm.len - base) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (ch_assign <= 7u8) {
+        if (s_full < min_ch || s_full > max_ch) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        out_pcm[base + ch] = i32(s_full);
+        return ERR_OK;
+    }
+    if (channels != 2) {
+        return ERR_INVALID_HEADER;
+    }
+    assert base + 1 < out_pcm.len;
+    if (ch_assign == fm.FLAC_CH_LEFT_SIDE) {
+        if (ch == 0) {
+            if (s_full < min_ch || s_full > max_ch) {
+                return ERR_SAMPLE_OVERFLOW;
+            }
+            out_pcm[base] = i32(s_full);
+            return ERR_OK;
+        }
+        const i64 left = i64(out_pcm[base]);
+        const i64 right = left - s_full;
+        if (right < min_ch || right > max_ch) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        out_pcm[base + 1] = i32(right);
+        return ERR_OK;
+    }
+    if (ch_assign == fm.FLAC_CH_RIGHT_SIDE) {
+        if (ch == 0) {
+            // Side channel precedes Right; pack lossless 64-bit value across (base, base + 1).
+            i32 lo = 0i32;
+            i32 hi = 0i32;
+            wrapping {
+                const u64 bits = u64(s_full);
+                lo = i32(u32(bits & 0xffff_ffffu64));
+                hi = i32(u32(bits >> 32u64));
+            }
+            out_pcm[base] = lo;
+            out_pcm[base + 1] = hi;
+            return ERR_OK;
+        }
+        if (s_full < min_ch || s_full > max_ch) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        i64 side = 0i64;
+        wrapping {
+            const u64 lo = u64(u32(out_pcm[base]));
+            const u64 hi = u64(u32(out_pcm[base + 1]));
+            side = i64((hi << 32u64) | lo);
+        }
+        if (side < MIN_S33 || side > MAX_S33) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        const i64 left = side + s_full;
+        if (left < min_ch || left > max_ch) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        out_pcm[base] = i32(left);
+        out_pcm[base + 1] = i32(s_full);
+        return ERR_OK;
+    }
+    if (ch_assign == fm.FLAC_CH_MID_SIDE) {
+        if (ch == 0) {
+            if (s_full < min_ch || s_full > max_ch) {
+                return ERR_SAMPLE_OVERFLOW;
+            }
+            out_pcm[base] = i32(s_full);
+            return ERR_OK;
+        }
+        const i64 mid = i64(out_pcm[base]);
+        const i64 odd = ((s_full % 2i64) != 0i64) ? 1i64 : 0i64;
+        const i64 mid2 = mid * 2i64 + odd;
+        const i64 left = (mid2 + s_full) / 2i64;
+        const i64 right = (mid2 - s_full) / 2i64;
+        if (left < min_ch || left > max_ch || right < min_ch || right > max_ch) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        out_pcm[base] = i32(left);
+        out_pcm[base + 1] = i32(right);
+        return ERR_OK;
+    }
+    return ERR_INVALID_HEADER;
+}
+
+i32 write_sample_i16(
+    i16[] out_pcm,
+    usize sample_idx,
+    usize ch,
+    usize channels,
+    u8 ch_assign,
+    i64 s_full,
+    i64 min_ch,
+    i64 max_ch
+)
+requires channels >= 1 && channels <= 8
+requires ch < channels
+requires sample_idx < 65_536
+requires s_full >= MIN_S33 && s_full <= MAX_S33
+requires min_ch >= -32_768i64 && max_ch <= 32_767i64
+modifies out_pcm
+{
+    const usize base = sample_idx * channels;
+    if (base > out_pcm.len || channels > out_pcm.len - base) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (ch_assign <= 7u8) {
+        if (s_full < min_ch || s_full > max_ch) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        out_pcm[base + ch] = i16(s_full);
+        return ERR_OK;
+    }
+    if (channels != 2) {
+        return ERR_INVALID_HEADER;
+    }
+    assert base + 1 < out_pcm.len;
+    if (ch_assign == fm.FLAC_CH_LEFT_SIDE) {
+        if (ch == 0) {
+            if (s_full < min_ch || s_full > max_ch) {
+                return ERR_SAMPLE_OVERFLOW;
+            }
+            out_pcm[base] = i16(s_full);
+            return ERR_OK;
+        }
+        const i64 left = i64(out_pcm[base]);
+        const i64 right = left - s_full;
+        if (right < min_ch || right > max_ch) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        out_pcm[base + 1] = i16(right);
+        return ERR_OK;
+    }
+    if (ch_assign == fm.FLAC_CH_RIGHT_SIDE) {
+        if (ch == 0) {
+            // 17-bit signed side channel fits losslessly in 32 bits across (base, base + 1).
+            i16 lo = 0i16;
+            i16 hi = 0i16;
+            wrapping {
+                const u32 bits = u32(i32(s_full));
+                lo = i16(u16(bits & 0xffffu32));
+                hi = i16(u16(bits >> 16u32));
+            }
+            out_pcm[base] = lo;
+            out_pcm[base + 1] = hi;
+            return ERR_OK;
+        }
+        if (s_full < min_ch || s_full > max_ch) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        i64 side = 0i64;
+        wrapping {
+            const u32 lo = u32(u16(out_pcm[base]));
+            const u32 hi = u32(u16(out_pcm[base + 1]));
+            side = i64(i32((hi << 16u32) | lo));
+        }
+        if (side < MIN_S33 || side > MAX_S33) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        const i64 left = side + s_full;
+        if (left < min_ch || left > max_ch) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        out_pcm[base] = i16(left);
+        out_pcm[base + 1] = i16(s_full);
+        return ERR_OK;
+    }
+    if (ch_assign == fm.FLAC_CH_MID_SIDE) {
+        if (ch == 0) {
+            if (s_full < min_ch || s_full > max_ch) {
+                return ERR_SAMPLE_OVERFLOW;
+            }
+            out_pcm[base] = i16(s_full);
+            return ERR_OK;
+        }
+        const i64 mid = i64(out_pcm[base]);
+        const i64 odd = ((s_full % 2i64) != 0i64) ? 1i64 : 0i64;
+        const i64 mid2 = mid * 2i64 + odd;
+        const i64 left = (mid2 + s_full) / 2i64;
+        const i64 right = (mid2 - s_full) / 2i64;
+        if (left < min_ch || left > max_ch || right < min_ch || right > max_ch) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        out_pcm[base] = i16(left);
+        out_pcm[base + 1] = i16(right);
+        return ERR_OK;
+    }
+    return ERR_INVALID_HEADER;
+}
+
+// ============================================================================
+// Linear Prediction Helpers (FIXED orders 0..4 & LPC orders 1..32)
+// ============================================================================
+i32 compute_fixed_pred(const i64[] hist, usize idx, u32 order, out i64 out_pred)
+requires hist.len == 32
+requires idx >= usize(order)
+requires order <= 4u32
+ensures out_pred >= -68_719_476_736i64 && out_pred <= 68_719_476_736i64
+modifies out_pred
+{
+    out_pred = 0i64;
+    if (order == 0u32) {
+        return ERR_OK;
+    }
+    const i64 s1 = hist[(idx - 1) & 31];
+    if (s1 < MIN_S33 || s1 > MAX_S33) {
+        return ERR_SAMPLE_OVERFLOW;
+    }
+    if (order == 1u32) {
+        out_pred = s1;
+        return ERR_OK;
+    }
+    const i64 s2 = hist[(idx - 2) & 31];
+    if (s2 < MIN_S33 || s2 > MAX_S33) {
+        return ERR_SAMPLE_OVERFLOW;
+    }
+    if (order == 2u32) {
+        out_pred = 2i64 * s1 - s2;
+        return ERR_OK;
+    }
+    const i64 s3 = hist[(idx - 3) & 31];
+    if (s3 < MIN_S33 || s3 > MAX_S33) {
+        return ERR_SAMPLE_OVERFLOW;
+    }
+    if (order == 3u32) {
+        out_pred = 3i64 * s1 - 3i64 * s2 + s3;
+        return ERR_OK;
+    }
+    const i64 s4 = hist[(idx - 4) & 31];
+    if (s4 < MIN_S33 || s4 > MAX_S33) {
+        return ERR_SAMPLE_OVERFLOW;
+    }
+    out_pred = 4i64 * s1 - 6i64 * s2 + 4i64 * s3 - s4;
+    return ERR_OK;
+}
+
+i32 compute_lpc_pred(
+    const i64[] hist,
+    const i32[] coeffs,
+    usize idx,
+    u32 order,
+    u32 qlp_shift,
+    out i64 out_pred
+)
+requires hist.len == 32
+requires coeffs.len == 32
+requires idx >= usize(order)
+requires order >= 1u32 && order <= 32u32
+requires qlp_shift <= 15u32
+ensures out_pred >= -2_251_799_813_718_015i64 && out_pred <= 2_251_799_813_685_248i64
+modifies out_pred
+{
+    out_pred = 0i64;
+    i64 sum = 0i64;
+    for (u32 j = 0u32; j < order; j++)
+    invariant j <= order
+    invariant sum >= -2_251_799_813_685_248i64 && sum <= 2_251_799_813_685_248i64
+    decreases order - j {
+        const usize ju = usize(j);
+        const i32 c = coeffs[ju];
+        const i64 s = hist[(idx - 1 - ju) & 31];
+        if (c < -16_384i32 || c > 16_383i32 || s < MIN_S33 || s > MAX_S33) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        const i64 next = sum + i64(c) * s;
+        if (next < -2_251_799_813_685_248i64 || next > 2_251_799_813_685_248i64) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        sum = next;
+    }
+    const i64 d = i64(1u64 << u64(qlp_shift));
+    if (sum >= 0i64) {
+        out_pred = sum / d;
+    } else {
+        out_pred = -(((-sum) + (d - 1i64)) / d);
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Subframe Header Parser + Residual Partition Decoder
+// ============================================================================
+i32 read_rice_residual(const u8[] src, out MsbBitReader br, bool is_escape, u32 param_or_raw_bps, out i64 out_res)
+requires src.len <= MAX_FLAC_STREAM_SIZE
+requires br.pos <= src.len
+requires param_or_raw_bps <= 31u32
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+ensures out_res >= -2_147_483_647i64 && out_res <= 2_147_483_647i64
+modifies br, out_res
+{
+    out_res = 0i64;
+    if (is_escape) {
+        if (param_or_raw_bps == 0u32) {
+            out_res = 0i64;
+            return ERR_OK;
+        }
+        i64 raw = 0i64;
+        if (!br_read_signed(src, br, param_or_raw_bps, raw)) {
+            return ERR_TRUNCATED;
+        }
+        if (raw < -2_147_483_647i64 || raw > 2_147_483_647i64) {
+            return ERR_INVALID_RESIDUAL;
+        }
+        out_res = raw;
+        return ERR_OK;
+    }
+    if (param_or_raw_bps > 30u32) {
+        return ERR_INVALID_RESIDUAL;
+    }
+    // RFC 9639 §9.2.7.3: signed residual MUST fit in signed 32-bit excluding -2^31,
+    // i.e. [-2^31 + 1, 2^31 - 1], corresponding to folded u64 in [0, 0xffff_fffe].
+    const u32 q_shift = 32u32 - param_or_raw_bps; // 2 .. 32
+    const u64 max_q = (1u64 << u64(q_shift)) - 1u64;
+    u64 q = 0u64;
+    if (!br_read_unary(src, br, max_q, q)) {
+        return ERR_INVALID_RESIDUAL;
+    }
+    u64 rem = 0u64;
+    if (param_or_raw_bps > 0u32) {
+        if (!br_read_u64(src, br, param_or_raw_bps, rem)) {
+            return ERR_TRUNCATED;
+        }
+        const u64 rem_limit = 1u64 << u64(param_or_raw_bps);
+        if (rem >= rem_limit) {
+            return ERR_INVALID_RESIDUAL;
+        }
+    }
+    u64 folded = 0u64;
+    wrapping {
+        folded = (q << u64(param_or_raw_bps)) | rem;
+    }
+    if (folded >= 0x0001_0000_0000u64) {
+        return ERR_INVALID_RESIDUAL;
+    }
+    const u64 half = folded >> 1u64;
+    if ((folded & 1u64) == 0u64) {
+        out_res = i64(half);
+    } else {
+        out_res = -i64(half) - 1i64;
+        if (out_res < -2_147_483_647i64) {
+            out_res = 0i64;
+            return ERR_INVALID_RESIDUAL;
+        }
+    }
+    return ERR_OK;
+}
+
+// Decodes one RFC 9639 subframe into `out_pcm` (`i32[]`).
+i32 decode_subframe_i32(
+    const u8[] src,
+    out MsbBitReader br,
+    i32[] out_pcm,
+    usize block_size,
+    usize ch,
+    usize channels,
+    u8 ch_assign,
+    u32 frame_bps,
+    u32 sub_bps
+)
+requires src.len <= MAX_FLAC_STREAM_SIZE
+requires br.pos <= src.len
+requires block_size >= 1 && block_size <= 65_535
+requires channels >= 1 && channels <= 8
+requires ch < channels
+requires frame_bps >= 4u32 && frame_bps <= 32u32
+requires sub_bps >= 4u32 && sub_bps <= 33u32
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+modifies br, out_pcm
+{
+    // Subframe header: 1-bit mandatory zero pad, 6-bit type, 1-bit wasted-bits flag.
+    u64 shdr = 0u64;
+    if (!br_read_u64(src, br, 8u32, shdr)) {
+        return ERR_TRUNCATED;
+    }
+    if ((shdr & 0x80u64) != 0u64) {
+        return ERR_INVALID_SUBFRAME;
+    }
+    const u32 stype = u32((shdr >> 1u64) & 0x3fu64);
+    const bool has_wasted = (shdr & 1u64) != 0u64;
+    u32 wasted_bits = 0u32;
+    if (has_wasted) {
+        u64 wzeros = 0u64;
+        if (!br_read_unary(src, br, u64(sub_bps - 1u32), wzeros)) {
+            return ERR_INVALID_SUBFRAME;
+        }
+        if (wzeros + 1u64 >= u64(sub_bps)) {
+            return ERR_INVALID_SUBFRAME;
+        }
+        wasted_bits = u32(wzeros) + 1u32;
+    }
+    if (wasted_bits >= sub_bps) {
+        return ERR_INVALID_SUBFRAME;
+    }
+    const u32 eff_bps = sub_bps - wasted_bits;
+    const i64 min_eff = min_signed_bits(eff_bps);
+    const i64 max_eff = max_signed_bits(eff_bps);
+    const i64 min_sub = min_signed_bits(sub_bps);
+    const i64 max_sub = max_signed_bits(sub_bps);
+    const i64 min_ch = min_signed_bits(frame_bps);
+    const i64 max_ch = max_signed_bits(frame_bps);
+    if (min_ch < -2_147_483_648i64 || max_ch > 2_147_483_647i64) {
+        return ERR_INVALID_HEADER;
+    }
+    // Subframe Type 0: CONSTANT
+    if (stype == 0u32) {
+        i64 raw_val = 0i64;
+        if (!br_read_signed(src, br, eff_bps, raw_val)) {
+            return ERR_TRUNCATED;
+        }
+        i64 s_full = 0i64;
+        const i32 wrc = apply_wasted_bits(raw_val, wasted_bits, min_eff, max_eff, min_sub, max_sub, s_full);
+        if (wrc != ERR_OK) {
+            return wrc;
+        }
+        for (usize i = 0; i < block_size; i++)
+        invariant i <= block_size
+        decreases block_size - i {
+            const i32 swrc = write_sample_i32(out_pcm, i, ch, channels, ch_assign, s_full, min_ch, max_ch);
+            if (swrc != ERR_OK) {
+                return swrc;
+            }
+        }
+        return ERR_OK;
+    }
+    // Subframe Type 1: VERBATIM
+    if (stype == 1u32) {
+        for (usize i = 0; i < block_size; i++)
+        invariant i <= block_size
+        invariant br.pos <= src.len
+        invariant br.bits <= 64u32
+        decreases block_size - i {
+            i64 raw_val = 0i64;
+            if (!br_read_signed(src, br, eff_bps, raw_val)) {
+                return ERR_TRUNCATED;
+            }
+            i64 s_full = 0i64;
+            const i32 wrc = apply_wasted_bits(raw_val, wasted_bits, min_eff, max_eff, min_sub, max_sub, s_full);
+            if (wrc != ERR_OK) {
+                return wrc;
+            }
+            const i32 swrc = write_sample_i32(out_pcm, i, ch, channels, ch_assign, s_full, min_ch, max_ch);
+            if (swrc != ERR_OK) {
+                return swrc;
+            }
+        }
+        return ERR_OK;
+    }
+    // Determine FIXED (8..12) vs LPC (32..63); all other types are reserved.
+    bool is_lpc = false;
+    u32 order = 0u32;
+    if (stype >= 8u32 && stype <= 12u32) {
+        is_lpc = false;
+        order = stype - 8u32;
+    } else if (stype >= 32u32 && stype <= 63u32) {
+        is_lpc = true;
+        order = stype - 31u32;
+    } else {
+        return ERR_INVALID_SUBFRAME;
+    }
+    if (usize(order) > block_size) {
+        return ERR_INVALID_SUBFRAME;
+    }
+    i64[32] hist;
+    i32[32] coeffs;
+    const i64 z64 = opaque_zero_i64();
+    const i32 z32 = opaque_zero_i32();
+    for (usize k = 0; k < 32; k++)
+    invariant k <= 32
+    decreases 32 - k {
+        hist[k] = z64;
+        coeffs[k] = z32;
+    }
+    // Read `order` warm-up samples.
+    for (usize i = 0; i < usize(order); i++)
+    invariant i <= usize(order)
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    decreases usize(order) - i {
+        i64 warm = 0i64;
+        if (!br_read_signed(src, br, eff_bps, warm)) {
+            return ERR_TRUNCATED;
+        }
+        if (warm < min_eff || warm > max_eff) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        hist[i & 31] = warm;
+        i64 s_full = 0i64;
+        const i32 wrc = apply_wasted_bits(warm, wasted_bits, min_eff, max_eff, min_sub, max_sub, s_full);
+        if (wrc != ERR_OK) {
+            return wrc;
+        }
+        const i32 swrc = write_sample_i32(out_pcm, i, ch, channels, ch_assign, s_full, min_ch, max_ch);
+        if (swrc != ERR_OK) {
+            return swrc;
+        }
+    }
+    // LPC parameters: 4-bit qlp_prec_minus_1 (!= 15), 5-bit signed qlp_shift (>= 0), `order` coeffs.
+    u32 qlp_shift = 0u32;
+    if (is_lpc) {
+        u64 qprec_raw = 0u64;
+        if (!br_read_u64(src, br, 4u32, qprec_raw)) {
+            return ERR_TRUNCATED;
+        }
+        if (qprec_raw >= 15u64) {
+            return ERR_INVALID_LPC;
+        }
+        const u32 qlp_prec = u32(qprec_raw) + 1u32; // 1 .. 15
+        i64 qshift_signed = 0i64;
+        if (!br_read_signed(src, br, 5u32, qshift_signed)) {
+            return ERR_TRUNCATED;
+        }
+        // RFC 9639 §9.2.4: negative QLP shift is forbidden.
+        if (qshift_signed < 0i64 || qshift_signed > 15i64) {
+            return ERR_INVALID_LPC;
+        }
+        qlp_shift = u32(qshift_signed);
+        for (u32 j = 0u32; j < order; j++)
+        invariant j <= order
+        invariant br.pos <= src.len
+        invariant br.bits <= 64u32
+        decreases order - j {
+            i64 cval = 0i64;
+            if (!br_read_signed(src, br, qlp_prec, cval)) {
+                return ERR_TRUNCATED;
+            }
+            if (cval < -16_384i64 || cval > 16_383i64) {
+                return ERR_INVALID_LPC;
+            }
+            coeffs[usize(j)] = i32(cval);
+        }
+    }
+    // Residual coding header: 2-bit method (0 = RICE, 1 = RICE2) + 4-bit partition_order.
+    u64 res_hdr = 0u64;
+    if (!br_read_u64(src, br, 6u32, res_hdr)) {
+        return ERR_TRUNCATED;
+    }
+    const u32 coding_method = u32((res_hdr >> 4u64) & 3u64);
+    const u32 part_order = u32(res_hdr & 0x0fu64);
+    if (coding_method > 1u32) {
+        return ERR_INVALID_RESIDUAL;
+    }
+    const u32 param_bits = (coding_method == 0u32) ? 4u32 : 5u32;
+    const u32 escape_code = (coding_method == 0u32) ? 15u32 : 31u32;
+    const usize num_parts = 1 << usize(part_order); // 1 .. 32768
+    if ((block_size % num_parts) != 0) {
+        return ERR_INVALID_RESIDUAL;
+    }
+    const usize part_samples = block_size / num_parts;
+    // RFC 9639 §9.2.7: (block_size >> partition_order) MUST be strictly larger than predictor order.
+    if (part_samples <= usize(order)) {
+        return ERR_INVALID_RESIDUAL;
+    }
+    usize sample_idx = usize(order);
+    for (usize p = 0; p < num_parts; p++)
+    invariant p <= num_parts
+    invariant sample_idx >= usize(order)
+    invariant sample_idx <= block_size
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    decreases num_parts - p {
+        u64 raw_param = 0u64;
+        if (!br_read_u64(src, br, param_bits, raw_param)) {
+            return ERR_TRUNCATED;
+        }
+        bool is_escape = false;
+        u32 param_or_bps = u32(raw_param & 31u64);
+        if (param_or_bps == escape_code) {
+            is_escape = true;
+            u64 rbps = 0u64;
+            if (!br_read_u64(src, br, 5u32, rbps)) {
+                return ERR_TRUNCATED;
+            }
+            param_or_bps = u32(rbps & 31u64);
+        }
+        const usize n_res = (p == 0) ? (part_samples - usize(order)) : part_samples;
+        if (n_res > block_size - sample_idx) {
+            return ERR_INVALID_RESIDUAL;
+        }
+        for (usize k = 0; k < n_res; k++)
+        invariant k <= n_res
+        invariant sample_idx >= usize(order)
+        invariant sample_idx <= block_size
+        invariant br.pos <= src.len
+        invariant br.bits <= 64u32
+        decreases n_res - k {
+            if (sample_idx >= block_size) {
+                return ERR_INVALID_RESIDUAL;
+            }
+            i64 residual = 0i64;
+            const i32 rrc = read_rice_residual(src, br, is_escape, param_or_bps, residual);
+            if (rrc != ERR_OK) {
+                return rrc;
+            }
+            i64 pred = 0i64;
+            if (is_lpc) {
+                if (order < 1u32 || order > 32u32) {
+                    return ERR_INVALID_SUBFRAME;
+                }
+                const i32 lrc = compute_lpc_pred(hist, coeffs, sample_idx, order, qlp_shift, pred);
+                if (lrc != ERR_OK) {
+                    return lrc;
+                }
+            } else {
+                if (order > 4u32) {
+                    return ERR_INVALID_SUBFRAME;
+                }
+                const i32 frc = compute_fixed_pred(hist, sample_idx, order, pred);
+                if (frc != ERR_OK) {
+                    return frc;
+                }
+            }
+            const i64 s_eff = pred + residual;
+            if (s_eff < min_eff || s_eff > max_eff) {
+                return ERR_SAMPLE_OVERFLOW;
+            }
+            hist[sample_idx & 31] = s_eff;
+            i64 s_full = 0i64;
+            const i32 wrc = apply_wasted_bits(s_eff, wasted_bits, min_eff, max_eff, min_sub, max_sub, s_full);
+            if (wrc != ERR_OK) {
+                return wrc;
+            }
+            const i32 swrc = write_sample_i32(
+                out_pcm,
+                sample_idx,
+                ch,
+                channels,
+                ch_assign,
+                s_full,
+                min_ch,
+                max_ch
+            );
+            if (swrc != ERR_OK) {
+                return swrc;
+            }
+            sample_idx += 1;
+        }
+    }
+    if (sample_idx != block_size) {
+        return ERR_INVALID_RESIDUAL;
+    }
+    return ERR_OK;
+}
+
+// Decodes one RFC 9639 subframe into `out_pcm` (`i16[]`, for `frame_bps <= 16`).
+i32 decode_subframe_i16(
+    const u8[] src,
+    out MsbBitReader br,
+    i16[] out_pcm,
+    usize block_size,
+    usize ch,
+    usize channels,
+    u8 ch_assign,
+    u32 frame_bps,
+    u32 sub_bps
+)
+requires src.len <= MAX_FLAC_STREAM_SIZE
+requires br.pos <= src.len
+requires block_size >= 1 && block_size <= 65_535
+requires channels >= 1 && channels <= 8
+requires ch < channels
+requires frame_bps >= 4u32 && frame_bps <= 16u32
+requires sub_bps >= 4u32 && sub_bps <= 17u32
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+modifies br, out_pcm
+{
+    u64 shdr = 0u64;
+    if (!br_read_u64(src, br, 8u32, shdr)) {
+        return ERR_TRUNCATED;
+    }
+    if ((shdr & 0x80u64) != 0u64) {
+        return ERR_INVALID_SUBFRAME;
+    }
+    const u32 stype = u32((shdr >> 1u64) & 0x3fu64);
+    const bool has_wasted = (shdr & 1u64) != 0u64;
+    u32 wasted_bits = 0u32;
+    if (has_wasted) {
+        u64 wzeros = 0u64;
+        if (!br_read_unary(src, br, u64(sub_bps - 1u32), wzeros)) {
+            return ERR_INVALID_SUBFRAME;
+        }
+        if (wzeros + 1u64 >= u64(sub_bps)) {
+            return ERR_INVALID_SUBFRAME;
+        }
+        wasted_bits = u32(wzeros) + 1u32;
+    }
+    if (wasted_bits >= sub_bps) {
+        return ERR_INVALID_SUBFRAME;
+    }
+    const u32 eff_bps = sub_bps - wasted_bits;
+    const i64 min_eff = min_signed_bits(eff_bps);
+    const i64 max_eff = max_signed_bits(eff_bps);
+    const i64 min_sub = min_signed_bits(sub_bps);
+    const i64 max_sub = max_signed_bits(sub_bps);
+    const i64 min_ch = min_signed_bits(frame_bps);
+    const i64 max_ch = max_signed_bits(frame_bps);
+    if (min_ch < -32_768i64 || max_ch > 32_767i64) {
+        return ERR_INVALID_HEADER;
+    }
+    if (stype == 0u32) {
+        i64 raw_val = 0i64;
+        if (!br_read_signed(src, br, eff_bps, raw_val)) {
+            return ERR_TRUNCATED;
+        }
+        i64 s_full = 0i64;
+        const i32 wrc = apply_wasted_bits(raw_val, wasted_bits, min_eff, max_eff, min_sub, max_sub, s_full);
+        if (wrc != ERR_OK) {
+            return wrc;
+        }
+        for (usize i = 0; i < block_size; i++)
+        invariant i <= block_size
+        decreases block_size - i {
+            const i32 swrc = write_sample_i16(out_pcm, i, ch, channels, ch_assign, s_full, min_ch, max_ch);
+            if (swrc != ERR_OK) {
+                return swrc;
+            }
+        }
+        return ERR_OK;
+    }
+    if (stype == 1u32) {
+        for (usize i = 0; i < block_size; i++)
+        invariant i <= block_size
+        invariant br.pos <= src.len
+        invariant br.bits <= 64u32
+        decreases block_size - i {
+            i64 raw_val = 0i64;
+            if (!br_read_signed(src, br, eff_bps, raw_val)) {
+                return ERR_TRUNCATED;
+            }
+            i64 s_full = 0i64;
+            const i32 wrc = apply_wasted_bits(raw_val, wasted_bits, min_eff, max_eff, min_sub, max_sub, s_full);
+            if (wrc != ERR_OK) {
+                return wrc;
+            }
+            const i32 swrc = write_sample_i16(out_pcm, i, ch, channels, ch_assign, s_full, min_ch, max_ch);
+            if (swrc != ERR_OK) {
+                return swrc;
+            }
+        }
+        return ERR_OK;
+    }
+    bool is_lpc = false;
+    u32 order = 0u32;
+    if (stype >= 8u32 && stype <= 12u32) {
+        is_lpc = false;
+        order = stype - 8u32;
+    } else if (stype >= 32u32 && stype <= 63u32) {
+        is_lpc = true;
+        order = stype - 31u32;
+    } else {
+        return ERR_INVALID_SUBFRAME;
+    }
+    if (usize(order) > block_size) {
+        return ERR_INVALID_SUBFRAME;
+    }
+    i64[32] hist;
+    i32[32] coeffs;
+    const i64 z64 = opaque_zero_i64();
+    const i32 z32 = opaque_zero_i32();
+    for (usize k = 0; k < 32; k++)
+    invariant k <= 32
+    decreases 32 - k {
+        hist[k] = z64;
+        coeffs[k] = z32;
+    }
+    for (usize i = 0; i < usize(order); i++)
+    invariant i <= usize(order)
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    decreases usize(order) - i {
+        i64 warm = 0i64;
+        if (!br_read_signed(src, br, eff_bps, warm)) {
+            return ERR_TRUNCATED;
+        }
+        if (warm < min_eff || warm > max_eff) {
+            return ERR_SAMPLE_OVERFLOW;
+        }
+        hist[i & 31] = warm;
+        i64 s_full = 0i64;
+        const i32 wrc = apply_wasted_bits(warm, wasted_bits, min_eff, max_eff, min_sub, max_sub, s_full);
+        if (wrc != ERR_OK) {
+            return wrc;
+        }
+        const i32 swrc = write_sample_i16(out_pcm, i, ch, channels, ch_assign, s_full, min_ch, max_ch);
+        if (swrc != ERR_OK) {
+            return swrc;
+        }
+    }
+    u32 qlp_shift = 0u32;
+    if (is_lpc) {
+        u64 qprec_raw = 0u64;
+        if (!br_read_u64(src, br, 4u32, qprec_raw)) {
+            return ERR_TRUNCATED;
+        }
+        if (qprec_raw >= 15u64) {
+            return ERR_INVALID_LPC;
+        }
+        const u32 qlp_prec = u32(qprec_raw) + 1u32;
+        i64 qshift_signed = 0i64;
+        if (!br_read_signed(src, br, 5u32, qshift_signed)) {
+            return ERR_TRUNCATED;
+        }
+        if (qshift_signed < 0i64 || qshift_signed > 15i64) {
+            return ERR_INVALID_LPC;
+        }
+        qlp_shift = u32(qshift_signed);
+        for (u32 j = 0u32; j < order; j++)
+        invariant j <= order
+        invariant br.pos <= src.len
+        invariant br.bits <= 64u32
+        decreases order - j {
+            i64 cval = 0i64;
+            if (!br_read_signed(src, br, qlp_prec, cval)) {
+                return ERR_TRUNCATED;
+            }
+            if (cval < -16_384i64 || cval > 16_383i64) {
+                return ERR_INVALID_LPC;
+            }
+            coeffs[usize(j)] = i32(cval);
+        }
+    }
+    u64 res_hdr = 0u64;
+    if (!br_read_u64(src, br, 6u32, res_hdr)) {
+        return ERR_TRUNCATED;
+    }
+    const u32 coding_method = u32((res_hdr >> 4u64) & 3u64);
+    const u32 part_order = u32(res_hdr & 0x0fu64);
+    if (coding_method > 1u32) {
+        return ERR_INVALID_RESIDUAL;
+    }
+    const u32 param_bits = (coding_method == 0u32) ? 4u32 : 5u32;
+    const u32 escape_code = (coding_method == 0u32) ? 15u32 : 31u32;
+    const usize num_parts = 1 << usize(part_order);
+    if ((block_size % num_parts) != 0) {
+        return ERR_INVALID_RESIDUAL;
+    }
+    const usize part_samples = block_size / num_parts;
+    // RFC 9639 §9.2.7: (block_size >> partition_order) MUST be strictly larger than predictor order.
+    if (part_samples <= usize(order)) {
+        return ERR_INVALID_RESIDUAL;
+    }
+    usize sample_idx = usize(order);
+    for (usize p = 0; p < num_parts; p++)
+    invariant p <= num_parts
+    invariant sample_idx >= usize(order)
+    invariant sample_idx <= block_size
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    decreases num_parts - p {
+        u64 raw_param = 0u64;
+        if (!br_read_u64(src, br, param_bits, raw_param)) {
+            return ERR_TRUNCATED;
+        }
+        bool is_escape = false;
+        u32 param_or_bps = u32(raw_param & 31u64);
+        if (param_or_bps == escape_code) {
+            is_escape = true;
+            u64 rbps = 0u64;
+            if (!br_read_u64(src, br, 5u32, rbps)) {
+                return ERR_TRUNCATED;
+            }
+            param_or_bps = u32(rbps & 31u64);
+        }
+        const usize n_res = (p == 0) ? (part_samples - usize(order)) : part_samples;
+        if (n_res > block_size - sample_idx) {
+            return ERR_INVALID_RESIDUAL;
+        }
+        for (usize k = 0; k < n_res; k++)
+        invariant k <= n_res
+        invariant sample_idx >= usize(order)
+        invariant sample_idx <= block_size
+        invariant br.pos <= src.len
+        invariant br.bits <= 64u32
+        decreases n_res - k {
+            if (sample_idx >= block_size) {
+                return ERR_INVALID_RESIDUAL;
+            }
+            i64 residual = 0i64;
+            const i32 rrc = read_rice_residual(src, br, is_escape, param_or_bps, residual);
+            if (rrc != ERR_OK) {
+                return rrc;
+            }
+            i64 pred = 0i64;
+            if (is_lpc) {
+                if (order < 1u32 || order > 32u32) {
+                    return ERR_INVALID_SUBFRAME;
+                }
+                const i32 lrc = compute_lpc_pred(hist, coeffs, sample_idx, order, qlp_shift, pred);
+                if (lrc != ERR_OK) {
+                    return lrc;
+                }
+            } else {
+                if (order > 4u32) {
+                    return ERR_INVALID_SUBFRAME;
+                }
+                const i32 frc = compute_fixed_pred(hist, sample_idx, order, pred);
+                if (frc != ERR_OK) {
+                    return frc;
+                }
+            }
+            const i64 s_eff = pred + residual;
+            if (s_eff < min_eff || s_eff > max_eff) {
+                return ERR_SAMPLE_OVERFLOW;
+            }
+            hist[sample_idx & 31] = s_eff;
+            i64 s_full = 0i64;
+            const i32 wrc = apply_wasted_bits(s_eff, wasted_bits, min_eff, max_eff, min_sub, max_sub, s_full);
+            if (wrc != ERR_OK) {
+                return wrc;
+            }
+            const i32 swrc = write_sample_i16(
+                out_pcm,
+                sample_idx,
+                ch,
+                channels,
+                ch_assign,
+                s_full,
+                min_ch,
+                max_ch
+            );
+            if (swrc != ERR_OK) {
+                return swrc;
+            }
+            sample_idx += 1;
+        }
+    }
+    if (sample_idx != block_size) {
+        return ERR_INVALID_RESIDUAL;
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Frame Footer (Zero-Padding + CRC-16 Verification) & State Helpers
+// ============================================================================
+i32 verify_frame_footer(
+    const u8[] src,
+    usize frame_start,
+    out MsbBitReader br,
+    out usize out_frame_end,
+    out u16 out_crc16
+)
+requires src.len <= MAX_FLAC_STREAM_SIZE
+requires frame_start < src.len
+requires br.pos <= src.len
+ensures out_frame_end <= src.len
+modifies br, out_frame_end, out_crc16
+{
+    out_frame_end = frame_start;
+    out_crc16 = 0u16;
+    const u32 pad_bits = br.bits & 7u32;
+    if (pad_bits > 0u32) {
+        u64 pad_val = 0u64;
+        if (!br_read_u64(src, br, pad_bits, pad_val)) {
+            return ERR_TRUNCATED;
+        }
+        if (pad_val != 0u64) {
+            return ERR_NONZERO_PADDING;
+        }
+    }
+    const usize buffered_bytes = usize(br.bits / 8u32);
+    if (buffered_bytes > br.pos) {
+        return ERR_INVALID_STATE;
+    }
+    const usize crc_off = br.pos - buffered_bytes;
+    if (crc_off <= frame_start || src.len - crc_off < 2) {
+        return ERR_TRUNCATED;
+    }
+    const usize frame_end = crc_off + 2;
+    if (frame_end - frame_start < 8) {
+        return ERR_TRUNCATED;
+    }
+    const i32 crc_rc = fm.flac_verify_frame_crc16(src[frame_start..frame_end]);
+    if (crc_rc != fm.ERR_OK) {
+        return ERR_CRC16_MISMATCH;
+    }
+    out_crc16 = load_be16(src, crc_off);
+    out_frame_end = frame_end;
+    return ERR_OK;
+}
+
+bool decoder_state_valid(const FlacDecoder dec, usize src_len) {
+    if (dec.magic != FLAC_DEC_MAGIC || dec.stream_len != src_len || src_len > MAX_FLAC_STREAM_SIZE) {
+        return false;
+    }
+    if (dec.pos < 42 || dec.pos > src_len) {
+        return false;
+    }
+    if (dec.min_block_size < 16u16 || dec.max_block_size < dec.min_block_size) {
+        return false;
+    }
+    if (dec.sample_rate == 0u32 || dec.sample_rate > fm.MAX_FLAC_SAMPLE_RATE) {
+        return false;
+    }
+    if (dec.channels == 0u8 || dec.channels > MAX_FLAC_CHANNELS) {
+        return false;
+    }
+    if (dec.bits_per_sample < 4u8 || dec.bits_per_sample > 32u8) {
+        return false;
+    }
+    if (dec.finished > 1u8 || dec.blocking_strategy > 2u8 || dec.sticky_err > 0i32) {
+        return false;
+    }
+    return true;
+}
+
+fm.FlacStreamInfo decoder_streaminfo(const FlacDecoder dec) {
+    fm.FlacStreamInfo si;
+    si.min_block_size = dec.min_block_size;
+    si.max_block_size = dec.max_block_size;
+    si.min_frame_size = dec.min_frame_size;
+    si.max_frame_size = dec.max_frame_size;
+    si.sample_rate = dec.sample_rate;
+    si.channels = dec.channels;
+    si.bits_per_sample = dec.bits_per_sample;
+    si.reserved = 0u16;
+    si.total_samples = dec.total_samples;
+    si.md5_hi = dec.md5_hi;
+    si.md5_lo = dec.md5_lo;
+    return si;
+}
+
+inline u32 channel_subframe_bps(u32 frame_bps, usize ch, u8 ch_assign)
+requires frame_bps >= 4u32 && frame_bps <= 32u32
+ensures result >= frame_bps && result <= frame_bps + 1u32
+{
+    if (ch_assign == fm.FLAC_CH_LEFT_SIDE && ch == 1) {
+        return frame_bps + 1u32;
+    }
+    if (ch_assign == fm.FLAC_CH_RIGHT_SIDE && ch == 0) {
+        return frame_bps + 1u32;
+    }
+    if (ch_assign == fm.FLAC_CH_MID_SIDE && ch == 1) {
+        return frame_bps + 1u32;
+    }
+    return frame_bps;
+}
+
+// ============================================================================
+// Public Streaming & One-Shot FLAC Decoder API
+// ============================================================================
+/// Initializes a streaming FLAC decoder by validating the entire metadata section
+/// (`fLaC` magic, `STREAMINFO`, and all metadata blocks) via `flac.meta`.
+pub i32 flac_decoder_init(out FlacDecoder dec, const u8[] src)
+modifies dec
+{
+    zero_decoder(dec);
+    if (src.len > MAX_FLAC_STREAM_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (src.len < 42) {
+        return ERR_TRUNCATED;
+    }
+    fm.FlacStreamInfo si;
+    usize first_frame_off = 0;
+    u32 nblocks = 0u32;
+    const i32 vrc = fm.flac_validate_container(src, si, first_frame_off, nblocks);
+    if (vrc != fm.ERR_OK) {
+        if (vrc == fm.ERR_TRUNCATED) {
+            return ERR_TRUNCATED;
+        }
+        if (vrc == fm.ERR_INPUT_TOO_LARGE) {
+            return ERR_INPUT_TOO_LARGE;
+        }
+        return ERR_INVALID_HEADER;
+    }
+    if (first_frame_off < 42 || first_frame_off > src.len) {
+        return ERR_INVALID_HEADER;
+    }
+    if (
+        si.min_block_size < 16u16 || si.max_block_size < si.min_block_size || si.sample_rate == 0u32 || si.sample_rate > fm.MAX_FLAC_SAMPLE_RATE || si.channels == 0u8 || si.channels > MAX_FLAC_CHANNELS || si.bits_per_sample < 4u8 || si.bits_per_sample > 32u8
+    ) {
+        return ERR_INVALID_HEADER;
+    }
+    dec.pos = first_frame_off;
+    dec.stream_len = src.len;
+    dec.total_samples = si.total_samples;
+    dec.decoded_samples = 0u64;
+    dec.expected_number = 0u64;
+    dec.md5_hi = si.md5_hi;
+    dec.md5_lo = si.md5_lo;
+    dec.sample_rate = si.sample_rate;
+    dec.frame_count = 0u32;
+    dec.min_frame_size = si.min_frame_size;
+    dec.max_frame_size = si.max_frame_size;
+    dec.magic = FLAC_DEC_MAGIC;
+    dec.sticky_err = ERR_OK;
+    dec.min_block_size = si.min_block_size;
+    dec.max_block_size = si.max_block_size;
+    dec.channels = si.channels;
+    dec.bits_per_sample = si.bits_per_sample;
+    dec.finished = (first_frame_off == src.len) ? 1u8 : 0u8;
+    dec.blocking_strategy = 2u8;
+    return ERR_OK;
+}
+
+/// Decodes the next FLAC frame into interleaved signed `i32` samples (`4..32`-bit exact).
+/// Returns `ERR_OK` (`0`) on frame decode, `ERR_EOF` (`1`) at clean end-of-stream,
+/// `ERR_OUTPUT_TOO_SMALL` (`-4`, non-sticky) if `out_pcm` is too small for the frame,
+/// or a sticky negative error code on corrupt/truncated frame data, blocking-strategy or
+/// frame/sample-number discontinuity, `total_samples` mismatch at EOF, or CRC-16 mismatch.
+pub i32 flac_decode_next_frame_i32(
+    out FlacDecoder dec,
+    noalias const u8[] src,
+    noalias i32[] out_pcm,
+    out FlacDecodedFrame out_frame
+)
+modifies dec, out_pcm, out_frame
+{
+    zero_decoded_frame(out_frame);
+    if (!decoder_state_valid(dec, src.len) || src.len > MAX_FLAC_STREAM_SIZE || dec.pos > src.len) {
+        return ERR_INVALID_STATE;
+    }
+    if (dec.sticky_err != ERR_OK) {
+        return dec.sticky_err;
+    }
+    if (dec.finished == 1u8 || dec.pos == src.len) {
+        dec.finished = 1u8;
+        if (dec.total_samples != 0u64 && dec.decoded_samples != dec.total_samples) {
+            dec.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+        return ERR_EOF;
+    }
+    if (dec.frame_count >= MAX_FLAC_FRAMES) {
+        dec.sticky_err = ERR_INPUT_TOO_LARGE;
+        return ERR_INPUT_TOO_LARGE;
+    }
+    const usize frame_start = dec.pos;
+    const fm.FlacStreamInfo si = decoder_streaminfo(dec);
+    fm.FlacFrameHeader hdr;
+    const i32 hrc = fm.flac_parse_frame_header_with_streaminfo(src[frame_start..src.len], si, hdr);
+    if (hrc != fm.ERR_OK) {
+        const i32 err = (hrc == fm.ERR_TRUNCATED) ? ERR_TRUNCATED : ERR_INVALID_HEADER;
+        dec.sticky_err = err;
+        return err;
+    }
+    if (
+        hdr.block_size == 0u32 || hdr.block_size > MAX_FLAC_BLOCK_SIZE || hdr.channels == 0u8 || hdr.channels > MAX_FLAC_CHANNELS || hdr.bits_per_sample < 4u8 || hdr.bits_per_sample > 32u8 || hdr.header_len < 6u8 || hdr.header_len > 16u8 || hdr.blocking_strategy > 1u8
+    ) {
+        dec.sticky_err = ERR_INVALID_HEADER;
+        return ERR_INVALID_HEADER;
+    }
+    if (dec.blocking_strategy != 2u8 && hdr.blocking_strategy != dec.blocking_strategy) {
+        dec.sticky_err = ERR_INVALID_HEADER;
+        return ERR_INVALID_HEADER;
+    }
+    if (hdr.number != dec.expected_number) {
+        dec.sticky_err = ERR_INVALID_HEADER;
+        return ERR_INVALID_HEADER;
+    }
+    if (
+        dec.total_samples != 0u64 && (
+            u64(hdr.block_size) > dec.total_samples || dec.decoded_samples > dec.total_samples - u64(hdr.block_size)
+        )
+    ) {
+        dec.sticky_err = ERR_INVALID_HEADER;
+        return ERR_INVALID_HEADER;
+    }
+    if (usize(hdr.header_len) > src.len - frame_start) {
+        dec.sticky_err = ERR_TRUNCATED;
+        return ERR_TRUNCATED;
+    }
+    const usize bs = usize(hdr.block_size);
+    const usize ch_cnt = usize(hdr.channels);
+    const usize total_pcm = bs * ch_cnt;
+    if (out_pcm.len < total_pcm) {
+        // Non-sticky: caller may retry with a larger buffer.
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    MsbBitReader br = { .pos = frame_start + usize(hdr.header_len), .buf = 0u64, .bits = 0u32, };
+    const u32 frame_bps = u32(hdr.bits_per_sample);
+    for (usize ch = 0; ch < ch_cnt; ch++)
+    invariant ch <= ch_cnt
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    decreases ch_cnt - ch {
+        const u32 sub_bps = channel_subframe_bps(frame_bps, ch, hdr.channel_assignment);
+        const i32 src_rc = decode_subframe_i32(
+            src,
+            br,
+            out_pcm,
+            bs,
+            ch,
+            ch_cnt,
+            hdr.channel_assignment,
+            frame_bps,
+            sub_bps
+        );
+        if (src_rc != ERR_OK) {
+            zero_i32_slice(out_pcm, total_pcm);
+            dec.sticky_err = src_rc;
+            return src_rc;
+        }
+    }
+    usize frame_end = 0;
+    u16 crc16 = 0u16;
+    const i32 frc = verify_frame_footer(src, frame_start, br, frame_end, crc16);
+    if (frc != ERR_OK) {
+        zero_i32_slice(out_pcm, total_pcm);
+        dec.sticky_err = frc;
+        return frc;
+    }
+    if (frame_end <= frame_start) {
+        zero_i32_slice(out_pcm, total_pcm);
+        dec.sticky_err = ERR_INVALID_STATE;
+        return ERR_INVALID_STATE;
+    }
+    dec.pos = frame_end;
+    dec.frame_count += 1u32;
+    dec.blocking_strategy = hdr.blocking_strategy;
+    if (hdr.blocking_strategy == 0u8) {
+        if (dec.expected_number < 0xffff_ffff_ffff_ffffu64) {
+            dec.expected_number += 1u64;
+        }
+    } else {
+        if (dec.expected_number <= 0xffff_ffff_ffff_ffffu64 - u64(hdr.block_size)) {
+            dec.expected_number += u64(hdr.block_size);
+        }
+    }
+    if (dec.decoded_samples <= 0xffff_ffff_ffff_ffffu64 - u64(hdr.block_size)) {
+        dec.decoded_samples += u64(hdr.block_size);
+    }
+    if (frame_end == src.len) {
+        dec.finished = 1u8;
+    }
+    out_frame.block_size = hdr.block_size;
+    out_frame.sample_rate = hdr.sample_rate;
+    out_frame.number = hdr.number;
+    out_frame.bytes_consumed = frame_end - frame_start;
+    out_frame.channels = hdr.channels;
+    out_frame.bits_per_sample = hdr.bits_per_sample;
+    out_frame.channel_assignment = hdr.channel_assignment;
+    out_frame.blocking_strategy = hdr.blocking_strategy;
+    out_frame.crc16 = crc16;
+    out_frame.reserved = 0u16;
+    return ERR_OK;
+}
+
+/// Decodes the next FLAC frame into interleaved signed `i16` samples (`4..16`-bit streams).
+/// Returns `ERR_UNSUPPORTED_DEPTH` (`-13`, non-sticky) if stream bit depth exceeds `16` bits.
+pub i32 flac_decode_next_frame_i16(
+    out FlacDecoder dec,
+    noalias const u8[] src,
+    noalias i16[] out_pcm,
+    out FlacDecodedFrame out_frame
+)
+modifies dec, out_pcm, out_frame
+{
+    zero_decoded_frame(out_frame);
+    if (!decoder_state_valid(dec, src.len) || src.len > MAX_FLAC_STREAM_SIZE || dec.pos > src.len) {
+        return ERR_INVALID_STATE;
+    }
+    if (dec.sticky_err != ERR_OK) {
+        return dec.sticky_err;
+    }
+    if (dec.bits_per_sample > 16u8) {
+        return ERR_UNSUPPORTED_DEPTH;
+    }
+    if (dec.finished == 1u8 || dec.pos == src.len) {
+        dec.finished = 1u8;
+        if (dec.total_samples != 0u64 && dec.decoded_samples != dec.total_samples) {
+            dec.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+        return ERR_EOF;
+    }
+    if (dec.frame_count >= MAX_FLAC_FRAMES) {
+        dec.sticky_err = ERR_INPUT_TOO_LARGE;
+        return ERR_INPUT_TOO_LARGE;
+    }
+    const usize frame_start = dec.pos;
+    const fm.FlacStreamInfo si = decoder_streaminfo(dec);
+    fm.FlacFrameHeader hdr;
+    const i32 hrc = fm.flac_parse_frame_header_with_streaminfo(src[frame_start..src.len], si, hdr);
+    if (hrc != fm.ERR_OK) {
+        const i32 err = (hrc == fm.ERR_TRUNCATED) ? ERR_TRUNCATED : ERR_INVALID_HEADER;
+        dec.sticky_err = err;
+        return err;
+    }
+    if (
+        hdr.block_size == 0u32 || hdr.block_size > MAX_FLAC_BLOCK_SIZE || hdr.channels == 0u8 || hdr.channels > MAX_FLAC_CHANNELS || hdr.bits_per_sample < 4u8 || hdr.bits_per_sample > 16u8 || hdr.header_len < 6u8 || hdr.header_len > 16u8 || hdr.blocking_strategy > 1u8
+    ) {
+        dec.sticky_err = ERR_INVALID_HEADER;
+        return ERR_INVALID_HEADER;
+    }
+    if (dec.blocking_strategy != 2u8 && hdr.blocking_strategy != dec.blocking_strategy) {
+        dec.sticky_err = ERR_INVALID_HEADER;
+        return ERR_INVALID_HEADER;
+    }
+    if (hdr.number != dec.expected_number) {
+        dec.sticky_err = ERR_INVALID_HEADER;
+        return ERR_INVALID_HEADER;
+    }
+    if (
+        dec.total_samples != 0u64 && (
+            u64(hdr.block_size) > dec.total_samples || dec.decoded_samples > dec.total_samples - u64(hdr.block_size)
+        )
+    ) {
+        dec.sticky_err = ERR_INVALID_HEADER;
+        return ERR_INVALID_HEADER;
+    }
+    if (usize(hdr.header_len) > src.len - frame_start) {
+        dec.sticky_err = ERR_TRUNCATED;
+        return ERR_TRUNCATED;
+    }
+    const usize bs = usize(hdr.block_size);
+    const usize ch_cnt = usize(hdr.channels);
+    const usize total_pcm = bs * ch_cnt;
+    if (out_pcm.len < total_pcm) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    MsbBitReader br = { .pos = frame_start + usize(hdr.header_len), .buf = 0u64, .bits = 0u32, };
+    const u32 frame_bps = u32(hdr.bits_per_sample);
+    for (usize ch = 0; ch < ch_cnt; ch++)
+    invariant ch <= ch_cnt
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    decreases ch_cnt - ch {
+        const u32 sub_bps = channel_subframe_bps(frame_bps, ch, hdr.channel_assignment);
+        assert sub_bps <= 17u32;
+        const i32 src_rc = decode_subframe_i16(
+            src,
+            br,
+            out_pcm,
+            bs,
+            ch,
+            ch_cnt,
+            hdr.channel_assignment,
+            frame_bps,
+            sub_bps
+        );
+        if (src_rc != ERR_OK) {
+            zero_i16_slice(out_pcm, total_pcm);
+            dec.sticky_err = src_rc;
+            return src_rc;
+        }
+    }
+    usize frame_end = 0;
+    u16 crc16 = 0u16;
+    const i32 frc = verify_frame_footer(src, frame_start, br, frame_end, crc16);
+    if (frc != ERR_OK) {
+        zero_i16_slice(out_pcm, total_pcm);
+        dec.sticky_err = frc;
+        return frc;
+    }
+    if (frame_end <= frame_start) {
+        zero_i16_slice(out_pcm, total_pcm);
+        dec.sticky_err = ERR_INVALID_STATE;
+        return ERR_INVALID_STATE;
+    }
+    dec.pos = frame_end;
+    dec.frame_count += 1u32;
+    dec.blocking_strategy = hdr.blocking_strategy;
+    if (hdr.blocking_strategy == 0u8) {
+        if (dec.expected_number < 0xffff_ffff_ffff_ffffu64) {
+            dec.expected_number += 1u64;
+        }
+    } else {
+        if (dec.expected_number <= 0xffff_ffff_ffff_ffffu64 - u64(hdr.block_size)) {
+            dec.expected_number += u64(hdr.block_size);
+        }
+    }
+    if (dec.decoded_samples <= 0xffff_ffff_ffff_ffffu64 - u64(hdr.block_size)) {
+        dec.decoded_samples += u64(hdr.block_size);
+    }
+    if (frame_end == src.len) {
+        dec.finished = 1u8;
+    }
+    out_frame.block_size = hdr.block_size;
+    out_frame.sample_rate = hdr.sample_rate;
+    out_frame.number = hdr.number;
+    out_frame.bytes_consumed = frame_end - frame_start;
+    out_frame.channels = hdr.channels;
+    out_frame.bits_per_sample = hdr.bits_per_sample;
+    out_frame.channel_assignment = hdr.channel_assignment;
+    out_frame.blocking_strategy = hdr.blocking_strategy;
+    out_frame.crc16 = crc16;
+    out_frame.reserved = 0u16;
+    return ERR_OK;
+}
+
+/// One-shot decoder: decodes an entire FLAC file into interleaved `i32` PCM samples.
+/// Writes total interleaved samples written (`frames * channels`) to `out_total_samples`.
+pub i32 flac_decode_all_i32(
+    noalias const u8[] src,
+    out FlacDecoder out_dec,
+    noalias i32[] out_pcm,
+    out usize out_total_samples
+)
+modifies out_dec, out_pcm, out_total_samples
+{
+    out_total_samples = 0;
+    const i32 irc = flac_decoder_init(out_dec, src);
+    if (irc != ERR_OK) {
+        return irc;
+    }
+    usize written = 0;
+    for (u32 step = 0u32; step < MAX_FLAC_FRAMES; step++)
+    invariant step <= MAX_FLAC_FRAMES
+    invariant written <= out_pcm.len
+    decreases MAX_FLAC_FRAMES - step {
+        FlacDecodedFrame f;
+        const i32 rc = flac_decode_next_frame_i32(out_dec, src, out_pcm[written..out_pcm.len], f);
+        if (rc == ERR_EOF) {
+            out_total_samples = written;
+            return ERR_OK;
+        }
+        if (rc != ERR_OK) {
+            zero_i32_slice(out_pcm, written);
+            return rc;
+        }
+        const usize n_pcm = usize(f.block_size) * usize(f.channels);
+        if (n_pcm > out_pcm.len - written) {
+            zero_i32_slice(out_pcm, written);
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        written += n_pcm;
+    }
+    zero_i32_slice(out_pcm, written);
+    return ERR_INPUT_TOO_LARGE;
+}
+
+/// One-shot decoder: decodes an entire `4..16`-bit FLAC file into interleaved `i16` PCM samples.
+pub i32 flac_decode_all_i16(
+    noalias const u8[] src,
+    out FlacDecoder out_dec,
+    noalias i16[] out_pcm,
+    out usize out_total_samples
+)
+modifies out_dec, out_pcm, out_total_samples
+{
+    out_total_samples = 0;
+    const i32 irc = flac_decoder_init(out_dec, src);
+    if (irc != ERR_OK) {
+        return irc;
+    }
+    if (out_dec.bits_per_sample > 16u8) {
+        return ERR_UNSUPPORTED_DEPTH;
+    }
+    usize written = 0;
+    for (u32 step = 0u32; step < MAX_FLAC_FRAMES; step++)
+    invariant step <= MAX_FLAC_FRAMES
+    invariant written <= out_pcm.len
+    decreases MAX_FLAC_FRAMES - step {
+        FlacDecodedFrame f;
+        const i32 rc = flac_decode_next_frame_i16(out_dec, src, out_pcm[written..out_pcm.len], f);
+        if (rc == ERR_EOF) {
+            out_total_samples = written;
+            return ERR_OK;
+        }
+        if (rc != ERR_OK) {
+            zero_i16_slice(out_pcm, written);
+            return rc;
+        }
+        const usize n_pcm = usize(f.block_size) * usize(f.channels);
+        if (n_pcm > out_pcm.len - written) {
+            zero_i16_slice(out_pcm, written);
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        written += n_pcm;
+    }
+    zero_i16_slice(out_pcm, written);
+    return ERR_INPUT_TOO_LARGE;
+}
+
+// ============================================================================
+// C ABI Exports (`--checked-exports`)
+// ============================================================================
+export c i32 rhn_flac_decoder_init(out FlacDecoder dec, const u8[] src)
+modifies dec
+{
+    return flac_decoder_init(dec, src);
+}
+
+export c i32 rhn_flac_decode_next_frame_i32(
+    out FlacDecoder dec,
+    noalias const u8[] src,
+    noalias i32[] out_pcm,
+    out FlacDecodedFrame out_frame
+)
+modifies dec, out_pcm, out_frame
+{
+    return flac_decode_next_frame_i32(dec, src, out_pcm, out_frame);
+}
+
+export c i32 rhn_flac_decode_next_frame_i16(
+    out FlacDecoder dec,
+    noalias const u8[] src,
+    noalias i16[] out_pcm,
+    out FlacDecodedFrame out_frame
+)
+modifies dec, out_pcm, out_frame
+{
+    return flac_decode_next_frame_i16(dec, src, out_pcm, out_frame);
+}
+
+export c i32 rhn_flac_decode_all_i32(
+    noalias const u8[] src,
+    out FlacDecoder out_dec,
+    noalias i32[] out_pcm,
+    out usize out_total_samples
+)
+modifies out_dec, out_pcm, out_total_samples
+{
+    return flac_decode_all_i32(src, out_dec, out_pcm, out_total_samples);
+}
+
+export c i32 rhn_flac_decode_all_i16(
+    noalias const u8[] src,
+    out FlacDecoder out_dec,
+    noalias i16[] out_pcm,
+    out usize out_total_samples
+)
+modifies out_dec, out_pcm, out_total_samples
+{
+    return flac_decode_all_i16(src, out_dec, out_pcm, out_total_samples);
+}
