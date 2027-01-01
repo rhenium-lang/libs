@@ -1,0 +1,179 @@
+//! Native Rhenium client composition test for `hpack.codec`:
+//! verifies prefix integers, canonical Huffman coding, string literals,
+//! static/dynamic tables, table size updates, and streaming header-block
+//! encode/decode compose cleanly under `--check --minimal-tcb` via `.rhi`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module hpack.pos_hpack_client;
+
+import hpack.codec as hpack;
+
+pub i32 encode_and_decode_roundtrip(
+    const u8[] name,
+    const u8[] value,
+    noalias u8[] wire,
+    noalias u8[] name_out,
+    noalias u8[] val_out,
+    out usize out_name_len,
+    out usize out_val_len
+)
+requires name.len <= hpack.HPACK_MAX_BUF_SIZE
+requires value.len <= hpack.HPACK_MAX_BUF_SIZE
+requires wire.len <= hpack.HPACK_MAX_WIRE_BUF_SIZE
+requires name_out.len <= hpack.HPACK_MAX_WIRE_BUF_SIZE
+requires val_out.len <= hpack.HPACK_MAX_WIRE_BUF_SIZE
+ensures out_name_len <= name_out.len
+ensures out_val_len <= val_out.len
+modifies wire, name_out, val_out, out_name_len, out_val_len
+{
+    out_name_len = 0;
+    out_val_len = 0;
+
+    u8[4096] enc_arena;
+    hpack.HpackDynEntry[128] enc_entries;
+    hpack.HpackTable enc_tbl;
+    i32 rc = hpack.hpack_table_init(enc_tbl, 4096, 128, 4096u32, 4096u32);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+
+    usize written = 0;
+    rc = hpack.hpack_encode_header(
+        enc_tbl, enc_arena, enc_entries,
+        name, value,
+        hpack.HPACK_ENC_INDEXED, hpack.HPACK_HUFF_AUTO,
+        wire, written
+    );
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+
+    u8[4096] dec_arena;
+    hpack.HpackDynEntry[128] dec_entries;
+    hpack.HpackTable dec_tbl;
+    rc = hpack.hpack_table_init(dec_tbl, 4096, 128, 4096u32, 4096u32);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+
+    hpack.HpackDecoder dec;
+    rc = hpack.hpack_decoder_init(dec, hpack.HPACK_DEFAULT_MAX_DECODED_BYTES);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+
+    hpack.HpackHeaderMeta meta;
+    rc = hpack.hpack_decode_next(
+        dec, dec_tbl, dec_arena, dec_entries,
+        wire[0..written], name_out, val_out, meta
+    );
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+    out_name_len = meta.name_len;
+    out_val_len = meta.value_len;
+    return hpack.ERR_OK;
+}
+
+pub i32 exercise_primitives(
+    const u8[] src,
+    noalias u8[] tmp,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires src.len <= hpack.HPACK_MAX_BUF_SIZE
+requires tmp.len <= hpack.HPACK_MAX_WIRE_BUF_SIZE
+requires dst.len <= hpack.HPACK_MAX_WIRE_BUF_SIZE
+ensures out_len <= dst.len
+modifies tmp, dst, out_len
+{
+    out_len = 0;
+
+    u8[8] ibuf;
+    usize iw = 0;
+    i32 rc = hpack.hpack_encode_int(ibuf, 5u8, 0x20u8, 1337u32, iw);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+    u32 iv = 0u32;
+    usize ic = 0;
+    rc = hpack.hpack_decode_int(ibuf[0..iw], 5u8, iv, ic);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+
+    usize hlen = 0;
+    rc = hpack.hpack_huffman_encoded_len(src, hlen);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+    usize hw = 0;
+    rc = hpack.hpack_huffman_encode(src, tmp, hw);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+    usize dlen = 0;
+    rc = hpack.hpack_huffman_decoded_len(tmp[0..hw], dlen);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+    usize dw = 0;
+    rc = hpack.hpack_huffman_decode(tmp[0..hw], dst, dw);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+
+    usize sw = 0;
+    rc = hpack.hpack_encode_string(src, hpack.HPACK_HUFF_AUTO, tmp, sw);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+    usize sl = 0;
+    u8 sh = 0u8;
+    usize sc = 0;
+    rc = hpack.hpack_decode_string(tmp[0..sw], dst, sl, sh, sc);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+    out_len = sl;
+    return hpack.ERR_OK;
+}
+
+pub i32 exercise_static_and_resize(
+    noalias u8[] name_dst,
+    noalias u8[] val_dst,
+    noalias u8[] upd_dst,
+    out usize out_nlen,
+    out usize out_vlen,
+    out usize out_upd_len
+)
+ensures out_nlen <= name_dst.len
+ensures out_vlen <= val_dst.len
+ensures out_upd_len <= upd_dst.len
+modifies name_dst, val_dst, upd_dst, out_nlen, out_vlen, out_upd_len
+{
+    out_nlen = 0;
+    out_vlen = 0;
+    out_upd_len = 0;
+
+    i32 rc = hpack.hpack_static_get(2, name_dst, out_nlen, val_dst, out_vlen);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+
+    hpack.HpackDynEntry[16] entries;
+    hpack.HpackTable tbl;
+    rc = hpack.hpack_table_init(tbl, 512, 16, 512u32, 512u32);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+    rc = hpack.hpack_encode_table_size_update(tbl, entries, 256u32, upd_dst, out_upd_len);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+    rc = hpack.hpack_table_set_protocol_max(tbl, entries, 256u32);
+    if (rc != hpack.ERR_OK) {
+        return rc;
+    }
+    return hpack.hpack_table_update_max_size(tbl, entries, 128u32);
+}
