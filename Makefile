@@ -52,6 +52,7 @@ lib:
 	$(MAKE) -C toml      lib $(MAKE_VARS)
 	$(MAKE) -C collections lib $(MAKE_VARS)
 	$(MAKE) -C websocket lib $(MAKE_VARS)
+	$(MAKE) -C uuid      lib $(MAKE_VARS)
 
 test:
 	$(MAKE) -C decimal   test $(MAKE_VARS)
@@ -81,6 +82,7 @@ test:
 	$(MAKE) -C toml      test $(MAKE_VARS)
 	$(MAKE) -C collections test $(MAKE_VARS)
 	$(MAKE) -C websocket test $(MAKE_VARS)
+	$(MAKE) -C uuid      test $(MAKE_VARS)
 
 check: test
 
@@ -89,6 +91,7 @@ bench:
 	$(MAKE) -C crypto bench $(MAKE_VARS)
 
 clean:
+	$(MAKE) -C uuid      clean
 	$(MAKE) -C websocket clean
 	$(MAKE) -C collections clean
 	$(MAKE) -C toml      clean
@@ -119,7 +122,7 @@ clean:
 
 help:
 	@echo "rhenium-lang/libs targets:"
-	@echo "  make lib    - Build & certify all 27 verified libraries (51 modules)"
+	@echo "  make lib    - Build & certify all 28 verified libraries (52 modules)"
 	@echo "  make check  - Build, verify .rhcert v5 proofs (--minimal-tcb), and run all test suites"
 	@echo "  make test   - Alias for make check"
 	@echo "  make bench  - Run SIMD-accelerated Rhenium benchmarks (png vs libpng/zlib and crypto vs OpenSSL)"

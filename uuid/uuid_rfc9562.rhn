@@ -1,0 +1,1494 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room, zero-allocation RFC 9562 UUID (v1/v4/v5/v6/v7/v8 + Nil/Max;
+//! v3 parse/inspect only) and ULID codec (`uuid.rfc9562`).
+//!
+//! Features:
+//!   - Strict RFC 9562 UUID parser: canonical 36-char hyphenated mode
+//!     (`parse_uuid_canonical`) and flexible unambiguous mode (`parse_uuid`)
+//!     supporting 36-char canonical, 32-char simple hex, 38-char `{...}` braced,
+//!     and 45-char case-insensitive `urn:uuid:...` forms.
+//!   - Atomic canonical lowercase (`36` B), uppercase (`36` B), simple (`32` B),
+//!     and URN (`45` B) formatters leaving `dst` untouched on error.
+//!   - Binary field accessors (`uuid_version`, `uuid_variant`, `uuid_is_nil`,
+//!     `uuid_is_max`, `uuid_cmp`), well-known RFC 9562 §6.6 namespaces (`DNS`,
+//!     `URL`, `OID`, `X.500`), and deterministic builders for UUIDv1, UUIDv4,
+//!     UUIDv5 (standalone zero-dependency FIPS 180-4 SHA-1), UUIDv6, UUIDv7
+//!     (with 48-bit Unix-ms timestamp extraction), and UUIDv8.
+//!   - Full ULID codec: strict and Crockford-forgiving (`I`/`L`->`1`, `O`->`0`)
+//!     26-char Base32 parsers with strict 128-bit overflow rejection (`c[0] > '7'`),
+//!     canonical 26-char uppercase encoder, `(unix_ms, rand10)` builder & timestamp
+//!     extractor, and lossless 128-bit UUID <-> ULID conversion.
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero undefined
+//!     external symbols (`nm -u` empty), with memory/bounds/overflow/termination
+//!     safety certified under `--minimal-tcb` (`domain_step=0`), built with
+//!     `--verify-translation` and `--checked-exports`.
+module uuid.rfc9562;
+// ============================================================================
+// Status Codes & Constants
+// ============================================================================
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_INVALID_SYNTAX = -2;
+pub const i32 ERR_INVALID_VERSION = -3;
+pub const i32 ERR_INVALID_VARIANT = -4;
+pub const i32 ERR_OVERFLOW = -5;
+pub const i32 ERR_BUFFER_TOO_SMALL = -6;
+pub const usize UUID_BYTES_LEN = 16;
+pub const usize UUID_SIMPLE_LEN = 32;
+pub const usize UUID_HYPHENATED_LEN = 36;
+pub const usize UUID_BRACED_LEN = 38;
+pub const usize UUID_URN_LEN = 45;
+pub const usize ULID_STR_LEN = 26;
+pub const usize MAX_NAME_LEN = 268_435_456; // 256 MiB cap for UUIDv5 name input
+// RFC 9562 §4.1 Variants
+pub const u8 VARIANT_NCS = 0u8; // 0xxx: NCS backward compatibility
+pub const u8 VARIANT_RFC9562 = 1u8; // 10xx: RFC 9562 / RFC 4122
+pub const u8 VARIANT_MICROSOFT = 2u8; // 110x: Microsoft COM/DCOM legacy
+pub const u8 VARIANT_FUTURE = 3u8; // 111x: Reserved for future definition
+// Namespace selector IDs for `uuid_namespace`
+pub const u8 NS_DNS = 0u8;
+pub const u8 NS_URL = 1u8;
+pub const u8 NS_OID = 2u8;
+pub const u8 NS_X500 = 3u8;
+// Exact bit-field maximums
+pub const u64 MAX_TIMESTAMP_MS = 281_474_976_710_655u64; // 2^48 - 1 (UUIDv7 / ULID)
+pub const u64 MAX_GREGORIAN_100NS = 1_152_921_504_606_846_975u64; // 2^60 - 1 (UUIDv1 / UUIDv6)
+pub const u16 MAX_CLOCK_SEQ = 16_383u16; // 2^14 - 1 (UUIDv1 / UUIDv6)
+// RFC 9562 §6.6 Well-Known Namespace UUIDs
+pub const u8[16] NAMESPACE_DNS = {
+    0x6bu8, 0xa7u8, 0xb8u8, 0x10u8, 0x9du8, 0xadu8, 0x11u8, 0xd1u8, 0x80u8, 0xb4u8, 0x00u8, 0xc0u8, 0x4fu8, 0xd4u8,
+    0x30u8, 0xc8u8,
+};
+pub const u8[16] NAMESPACE_URL = {
+    0x6bu8, 0xa7u8, 0xb8u8, 0x11u8, 0x9du8, 0xadu8, 0x11u8, 0xd1u8, 0x80u8, 0xb4u8, 0x00u8, 0xc0u8, 0x4fu8, 0xd4u8,
+    0x30u8, 0xc8u8,
+};
+pub const u8[16] NAMESPACE_OID = {
+    0x6bu8, 0xa7u8, 0xb8u8, 0x12u8, 0x9du8, 0xadu8, 0x11u8, 0xd1u8, 0x80u8, 0xb4u8, 0x00u8, 0xc0u8, 0x4fu8, 0xd4u8,
+    0x30u8, 0xc8u8,
+};
+pub const u8[16] NAMESPACE_X500 = {
+    0x6bu8, 0xa7u8, 0xb8u8, 0x14u8, 0x9du8, 0xadu8, 0x11u8, 0xd1u8, 0x80u8, 0xb4u8, 0x00u8, 0xc0u8, 0x4fu8, 0xd4u8,
+    0x30u8, 0xc8u8,
+};
+pub const u8[16] NIL_UUID = {
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+};
+pub const u8[16] MAX_UUID = {
+    0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+    0xffu8, 0xffu8,
+};
+const u8[16] HEX_LOWER = {
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
+};
+const u8[16] HEX_UPPER = {
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
+};
+const u8[32] CROCKFORD_ALPH = {
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H', b'J',
+    b'K', b'M', b'N', b'P', b'Q', b'R', b'S', b'T', b'V', b'W', b'X', b'Y', b'Z',
+};
+// ============================================================================
+// Internal Byte / Hex / Crockford Base32 Helpers (zero libc calls)
+// ============================================================================
+inline void zero_16(u8[] dst)
+requires dst.len == 16
+modifies dst
+{
+    dst[0] = 0u8;
+    dst[1] = 0u8;
+    dst[2] = 0u8;
+    dst[3] = 0u8;
+    dst[4] = 0u8;
+    dst[5] = 0u8;
+    dst[6] = 0u8;
+    dst[7] = 0u8;
+    dst[8] = 0u8;
+    dst[9] = 0u8;
+    dst[10] = 0u8;
+    dst[11] = 0u8;
+    dst[12] = 0u8;
+    dst[13] = 0u8;
+    dst[14] = 0u8;
+    dst[15] = 0u8;
+}
+
+inline void copy_16(noalias u8[] dst, const u8[] src)
+requires dst.len == 16 && src.len == 16
+modifies dst
+{
+    const u8 b0 = src[0];
+    const u8 b1 = src[1];
+    const u8 b2 = src[2];
+    const u8 b3 = src[3];
+    const u8 b4 = src[4];
+    const u8 b5 = src[5];
+    const u8 b6 = src[6];
+    const u8 b7 = src[7];
+    const u8 b8 = src[8];
+    const u8 b9 = src[9];
+    const u8 b10 = src[10];
+    const u8 b11 = src[11];
+    const u8 b12 = src[12];
+    const u8 b13 = src[13];
+    const u8 b14 = src[14];
+    const u8 b15 = src[15];
+    dst[0] = b0;
+    dst[1] = b1;
+    dst[2] = b2;
+    dst[3] = b3;
+    dst[4] = b4;
+    dst[5] = b5;
+    dst[6] = b6;
+    dst[7] = b7;
+    dst[8] = b8;
+    dst[9] = b9;
+    dst[10] = b10;
+    dst[11] = b11;
+    dst[12] = b12;
+    dst[13] = b13;
+    dst[14] = b14;
+    dst[15] = b15;
+}
+
+inline u8 hex_nibble(u8 c)
+ensures result <= 16u8
+{
+    if (c >= b'0' && c <= b'9') {
+        return c - b'0';
+    }
+    if (c >= b'a' && c <= b'f') {
+        return (c - b'a') + 10u8;
+    }
+    if (c >= b'A' && c <= b'F') {
+        return (c - b'A') + 10u8;
+    }
+    return 16u8;
+}
+
+inline bool parse_hex_byte(const u8[] src, usize pos, out u8 out_byte)
+requires pos <= src.len && src.len - pos >= 2
+modifies out_byte
+{
+    const u8 hi = hex_nibble(src[pos]);
+    const u8 lo = hex_nibble(src[pos + 1]);
+    if (hi > 15u8 || lo > 15u8) {
+        out_byte = 0u8;
+        return false;
+    }
+    out_byte = (hi << 4u8) | lo;
+    return true;
+}
+
+inline void write_hex_byte(u8[] dst, usize pos, u8 b, bool uppercase)
+requires pos <= dst.len && dst.len - pos >= 2
+modifies dst
+{
+    const usize hi = usize((b >> 4u8) & 0x0fu8);
+    const usize lo = usize(b & 0x0fu8);
+    if (uppercase) {
+        dst[pos] = HEX_UPPER[hi];
+        dst[pos + 1] = HEX_UPPER[lo];
+    } else {
+        dst[pos] = HEX_LOWER[hi];
+        dst[pos + 1] = HEX_LOWER[lo];
+    }
+}
+
+inline u8 ascii_to_lower(u8 c) {
+    if (c >= b'A' && c <= b'Z') {
+        return c + 32u8;
+    }
+    return c;
+}
+
+/// Decode a single Crockford Base32 character to `0..=31`, or `32` if invalid.
+/// When `forgiving` is `true`, additionally maps `I`/`i`/`L`/`l` -> `1` and
+/// `O`/`o` -> `0` per Crockford Base32; `U`/`u` is always rejected.
+inline u8 crockford_decode_char(u8 c, bool forgiving)
+ensures result <= 32u8
+{
+    if (c >= b'0' && c <= b'9') {
+        return c - b'0';
+    }
+    const u8 lc = ascii_to_lower(c);
+    if (lc >= b'a' && lc <= b'h') {
+        return (lc - b'a') + 10u8;
+    }
+    if (lc == b'j') {
+        return 18u8;
+    }
+    if (lc == b'k') {
+        return 19u8;
+    }
+    if (lc == b'm') {
+        return 20u8;
+    }
+    if (lc == b'n') {
+        return 21u8;
+    }
+    if (lc >= b'p' && lc <= b't') {
+        return (lc - b'p') + 22u8;
+    }
+    if (lc >= b'v' && lc <= b'z') {
+        return (lc - b'v') + 27u8;
+    }
+    if (forgiving) {
+        if (lc == b'o') {
+            return 0u8;
+        }
+        if (lc == b'i' || lc == b'l') {
+            return 1u8;
+        }
+    }
+    return 32u8;
+}
+
+// ============================================================================
+// UUID String Parsing & Formatting (RFC 9562 §4)
+// ============================================================================
+inline i32 parse_uuid_hyphenated_at(const u8[] src, usize base, noalias u8[] out_uuid)
+requires base <= src.len && src.len - base >= 36
+requires out_uuid.len == 16
+modifies out_uuid
+{
+    zero_16(out_uuid);
+    if (src[base + 8] != b'-' || src[base + 13] != b'-' || src[base + 18] != b'-' || src[base + 23] != b'-') {
+        return ERR_INVALID_SYNTAX;
+    }
+    u8[16] tmp;
+    if (!parse_hex_byte(src, base + 0, tmp[0])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 2, tmp[1])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 4, tmp[2])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 6, tmp[3])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 9, tmp[4])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 11, tmp[5])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 14, tmp[6])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 16, tmp[7])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 19, tmp[8])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 21, tmp[9])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 24, tmp[10])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 26, tmp[11])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 28, tmp[12])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 30, tmp[13])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 32, tmp[14])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_hex_byte(src, base + 34, tmp[15])) {
+        return ERR_INVALID_SYNTAX;
+    }
+    copy_16(out_uuid, tmp);
+    return ERR_OK;
+}
+
+/// Strictly parse a canonical 36-byte hyphenated UUID
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, case-insensitive hex).
+/// Zeroes `out_uuid` on error.
+pub i32 parse_uuid_canonical(const u8[] src, noalias u8[] out_uuid)
+requires out_uuid.len == 16
+modifies out_uuid
+{
+    zero_16(out_uuid);
+    if (src.len != UUID_HYPHENATED_LEN) {
+        return ERR_INVALID_SYNTAX;
+    }
+    return parse_uuid_hyphenated_at(src, 0, out_uuid);
+}
+
+/// Parse a UUID in any of the 4 standard unambiguous formats:
+///   - 36-byte canonical hyphenated (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
+///   - 32-byte simple hex (`xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`)
+///   - 38-byte braced (`{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`)
+///   - 45-byte case-insensitive URN (`urn:uuid:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
+/// Zeroes `out_uuid` on error.
+pub i32 parse_uuid(const u8[] src, noalias u8[] out_uuid)
+requires out_uuid.len == 16
+modifies out_uuid
+{
+    zero_16(out_uuid);
+    if (src.len == UUID_HYPHENATED_LEN) {
+        return parse_uuid_hyphenated_at(src, 0, out_uuid);
+    }
+    if (src.len == UUID_SIMPLE_LEN) {
+        u8[16] tmp;
+        for (usize i = 0; i < 16; i++)
+        invariant i <= 16
+        decreases 16 - i {
+            if (!parse_hex_byte(src, i * 2, tmp[i])) {
+                return ERR_INVALID_SYNTAX;
+            }
+        }
+        copy_16(out_uuid, tmp);
+        return ERR_OK;
+    }
+    if (src.len == UUID_BRACED_LEN) {
+        if (src[0] != b'{' || src[37] != b'}') {
+            return ERR_INVALID_SYNTAX;
+        }
+        return parse_uuid_hyphenated_at(src, 1, out_uuid);
+    }
+    if (src.len == UUID_URN_LEN) {
+        if (
+            ascii_to_lower(src[0]) != b'u' || ascii_to_lower(src[1]) != b'r' || ascii_to_lower(src[2]) != b'n' || src[3] != b':' || ascii_to_lower(
+                src[4]
+            ) != b'u' || ascii_to_lower(src[5]) != b'u' || ascii_to_lower(src[6]) != b'i' || ascii_to_lower(src[7]) != b'd' || src[8] != b':'
+        ) {
+            return ERR_INVALID_SYNTAX;
+        }
+        return parse_uuid_hyphenated_at(src, 9, out_uuid);
+    }
+    return ERR_INVALID_SYNTAX;
+}
+
+inline void write_uuid_hyphenated_at(const u8[] uuid, noalias u8[] dst, usize base, bool uppercase)
+requires uuid.len == 16
+requires base <= dst.len && dst.len - base >= 36
+modifies dst
+{
+    write_hex_byte(dst, base + 0, uuid[0], uppercase);
+    write_hex_byte(dst, base + 2, uuid[1], uppercase);
+    write_hex_byte(dst, base + 4, uuid[2], uppercase);
+    write_hex_byte(dst, base + 6, uuid[3], uppercase);
+    dst[base + 8] = b'-';
+    write_hex_byte(dst, base + 9, uuid[4], uppercase);
+    write_hex_byte(dst, base + 11, uuid[5], uppercase);
+    dst[base + 13] = b'-';
+    write_hex_byte(dst, base + 14, uuid[6], uppercase);
+    write_hex_byte(dst, base + 16, uuid[7], uppercase);
+    dst[base + 18] = b'-';
+    write_hex_byte(dst, base + 19, uuid[8], uppercase);
+    write_hex_byte(dst, base + 21, uuid[9], uppercase);
+    dst[base + 23] = b'-';
+    write_hex_byte(dst, base + 24, uuid[10], uppercase);
+    write_hex_byte(dst, base + 26, uuid[11], uppercase);
+    write_hex_byte(dst, base + 28, uuid[12], uppercase);
+    write_hex_byte(dst, base + 30, uuid[13], uppercase);
+    write_hex_byte(dst, base + 32, uuid[14], uppercase);
+    write_hex_byte(dst, base + 34, uuid[15], uppercase);
+}
+
+/// Format a 16-byte UUID as 36-byte canonical lowercase hex.
+/// Atomic: leaves `dst` untouched and sets `out_len = 0` on `ERR_BUFFER_TOO_SMALL`.
+pub i32 format_uuid_lower(const u8[] uuid, noalias u8[] dst, out usize out_len)
+requires uuid.len == 16
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (dst.len < UUID_HYPHENATED_LEN) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    write_uuid_hyphenated_at(uuid, dst, 0, false);
+    out_len = UUID_HYPHENATED_LEN;
+    return ERR_OK;
+}
+
+/// Format a 16-byte UUID as 36-byte uppercase hyphenated hex.
+/// Atomic: leaves `dst` untouched and sets `out_len = 0` on `ERR_BUFFER_TOO_SMALL`.
+pub i32 format_uuid_upper(const u8[] uuid, noalias u8[] dst, out usize out_len)
+requires uuid.len == 16
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (dst.len < UUID_HYPHENATED_LEN) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    write_uuid_hyphenated_at(uuid, dst, 0, true);
+    out_len = UUID_HYPHENATED_LEN;
+    return ERR_OK;
+}
+
+/// Format a 16-byte UUID as 32-byte simple hex (without hyphens).
+/// Atomic: leaves `dst` untouched and sets `out_len = 0` on `ERR_BUFFER_TOO_SMALL`.
+pub i32 format_uuid_simple(const u8[] uuid, bool uppercase, noalias u8[] dst, out usize out_len)
+requires uuid.len == 16
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (dst.len < UUID_SIMPLE_LEN) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        write_hex_byte(dst, i * 2, uuid[i], uppercase);
+    }
+    out_len = UUID_SIMPLE_LEN;
+    return ERR_OK;
+}
+
+/// Format a 16-byte UUID as a 45-byte canonical RFC 9562 URN
+/// (`urn:uuid:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+/// Atomic: leaves `dst` untouched and sets `out_len = 0` on `ERR_BUFFER_TOO_SMALL`.
+pub i32 format_uuid_urn(const u8[] uuid, noalias u8[] dst, out usize out_len)
+requires uuid.len == 16
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (dst.len < UUID_URN_LEN) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[0] = b'u';
+    dst[1] = b'r';
+    dst[2] = b'n';
+    dst[3] = b':';
+    dst[4] = b'u';
+    dst[5] = b'u';
+    dst[6] = b'i';
+    dst[7] = b'd';
+    dst[8] = b':';
+    write_uuid_hyphenated_at(uuid, dst, 9, false);
+    out_len = UUID_URN_LEN;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Binary Inspection, Namespaces & Lexicographic Comparison
+// ============================================================================
+/// Extract the raw 4-bit version nibble (`0..=15`) from byte 6 of a 16-byte UUID.
+pub u8 uuid_version(const u8[] uuid)
+requires uuid.len == 16
+ensures result <= 15u8
+{
+    return (uuid[6] >> 4u8) & 0x0fu8;
+}
+
+/// Classify the RFC 9562 §4.1 variant bits in byte 8 (`0=NCS, 1=RFC9562, 2=Microsoft, 3=Future`).
+pub u8 uuid_variant(const u8[] uuid)
+requires uuid.len == 16
+ensures result <= 3u8
+{
+    const u8 b8 = uuid[8];
+    if ((b8 & 0x80u8) == 0u8) {
+        return 0u8;
+    }
+    if ((b8 & 0xc0u8) == 0x80u8) {
+        return 1u8;
+    }
+    if ((b8 & 0xe0u8) == 0xc0u8) {
+        return 2u8;
+    }
+    return 3u8;
+}
+
+/// Returns `true` iff all 16 bytes equal `0x00` (RFC 9562 §5.9 Nil UUID).
+pub bool uuid_is_nil(const u8[] uuid)
+requires uuid.len == 16
+{
+    u8 acc = 0u8;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        acc |= uuid[i];
+    }
+    return acc == 0u8;
+}
+
+/// Returns `true` iff all 16 bytes equal `0xff` (RFC 9562 §5.10 Max UUID).
+pub bool uuid_is_max(const u8[] uuid)
+requires uuid.len == 16
+{
+    u8 acc = 0xffu8;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        acc &= uuid[i];
+    }
+    return acc == 0xffu8;
+}
+
+/// Unsigned big-endian lexicographic comparison of two 16-byte UUIDs/ULIDs.
+/// Returns `-1` if `a < b`, `0` if `a == b`, or `+1` if `a > b`.
+pub i32 uuid_cmp(const u8[] a, const u8[] b)
+requires a.len == 16 && b.len == 16
+ensures result >= -1 && result <= 1
+{
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        if (a[i] < b[i]) {
+            return -1;
+        }
+        if (a[i] > b[i]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/// Copy one of the four RFC 9562 §6.6 namespace UUIDs (`NS_DNS`, `NS_URL`,
+/// `NS_OID`, `NS_X500`) into `out_uuid`. Zeroes `out_uuid` on invalid `kind`.
+pub i32 uuid_namespace(u8 kind, noalias u8[] out_uuid)
+requires out_uuid.len == 16
+modifies out_uuid
+{
+    if (kind == NS_DNS) {
+        copy_16(out_uuid, NAMESPACE_DNS);
+        return ERR_OK;
+    }
+    if (kind == NS_URL) {
+        copy_16(out_uuid, NAMESPACE_URL);
+        return ERR_OK;
+    }
+    if (kind == NS_OID) {
+        copy_16(out_uuid, NAMESPACE_OID);
+        return ERR_OK;
+    }
+    if (kind == NS_X500) {
+        copy_16(out_uuid, NAMESPACE_X500);
+        return ERR_OK;
+    }
+    zero_16(out_uuid);
+    return ERR_INVALID_ARG;
+}
+
+// ============================================================================
+// Standalone Zero-Dependency FIPS 180-4 SHA-1 (for RFC 9562 §5.5 UUIDv5)
+// ============================================================================
+inline u32 sha1_round_add(u32 a_rot5, u32 f, u32 e, u32 k, u32 wt) {
+    wrapping {
+        return a_rot5 + f + e + k + wt;
+    }
+}
+
+void sha1_compress_block(u32[] state, const u8[] blk, usize off)
+requires state.len == 5
+requires off <= blk.len && blk.len - off >= 64
+modifies state
+{
+    u32[80] w;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        assert off + i * 4 + 4 <= blk.len;
+        w[i] = load_be32(blk, off + i * 4);
+    }
+    for (usize i = 16; i < 80; i++)
+    invariant i >= 16 && i <= 80
+    decreases 80 - i {
+        const u32 x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+        w[i] = rotl32(x, 1u32);
+    }
+    u32 a = state[0];
+    u32 b = state[1];
+    u32 c = state[2];
+    u32 d = state[3];
+    u32 e = state[4];
+    for (usize t = 0; t < 20; t++)
+    invariant t <= 20
+    decreases 20 - t {
+        const u32 f = (b & c) | ((~b) & d);
+        const u32 temp = sha1_round_add(rotl32(a, 5u32), f, e, 0x5a827999u32, w[t]);
+        e = d;
+        d = c;
+        c = rotl32(b, 30u32);
+        b = a;
+        a = temp;
+    }
+    for (usize t = 20; t < 40; t++)
+    invariant t >= 20 && t <= 40
+    decreases 40 - t {
+        const u32 f = b ^ c ^ d;
+        const u32 temp = sha1_round_add(rotl32(a, 5u32), f, e, 0x6ed9eba1u32, w[t]);
+        e = d;
+        d = c;
+        c = rotl32(b, 30u32);
+        b = a;
+        a = temp;
+    }
+    for (usize t = 40; t < 60; t++)
+    invariant t >= 40 && t <= 60
+    decreases 60 - t {
+        const u32 f = (b & c) | (b & d) | (c & d);
+        const u32 temp = sha1_round_add(rotl32(a, 5u32), f, e, 0x8f1bbcdcu32, w[t]);
+        e = d;
+        d = c;
+        c = rotl32(b, 30u32);
+        b = a;
+        a = temp;
+    }
+    for (usize t = 60; t < 80; t++)
+    invariant t >= 60 && t <= 80
+    decreases 80 - t {
+        const u32 f = b ^ c ^ d;
+        const u32 temp = sha1_round_add(rotl32(a, 5u32), f, e, 0xca62c1d6u32, w[t]);
+        e = d;
+        d = c;
+        c = rotl32(b, 30u32);
+        b = a;
+        a = temp;
+    }
+    const u32 s0 = state[0];
+    const u32 s1 = state[1];
+    const u32 s2 = state[2];
+    const u32 s3 = state[3];
+    const u32 s4 = state[4];
+    wrapping {
+        state[0] = s0 + a;
+        state[1] = s1 + b;
+        state[2] = s2 + c;
+        state[3] = s3 + d;
+        state[4] = s4 + e;
+    }
+}
+
+// ============================================================================
+// RFC 9562 UUID Builders & Timestamp Extractors (v1, v4, v5, v6, v7, v8)
+// ============================================================================
+/// Build an RFC 9562 §5.1 UUIDv1 from a 60-bit Gregorian 100ns timestamp, 14-bit
+/// `clock_seq`, and 6-byte `node`. Rejects overflowing `ts_100ns` or `clock_seq`
+/// with `ERR_OVERFLOW` and zeroes `out_uuid`.
+pub i32 uuid_build_v1(u64 ts_100ns, u16 clock_seq, const u8[] node6, noalias u8[] out_uuid)
+requires node6.len == 6 && out_uuid.len == 16
+modifies out_uuid
+{
+    if (ts_100ns > MAX_GREGORIAN_100NS || clock_seq > MAX_CLOCK_SEQ) {
+        zero_16(out_uuid);
+        return ERR_OVERFLOW;
+    }
+    const u8 n0 = node6[0];
+    const u8 n1 = node6[1];
+    const u8 n2 = node6[2];
+    const u8 n3 = node6[3];
+    const u8 n4 = node6[4];
+    const u8 n5 = node6[5];
+    // time_low (bits 0..31)
+    out_uuid[0] = u8((ts_100ns >> 24u64) & 0xffu64);
+    out_uuid[1] = u8((ts_100ns >> 16u64) & 0xffu64);
+    out_uuid[2] = u8((ts_100ns >> 8u64) & 0xffu64);
+    out_uuid[3] = u8(ts_100ns & 0xffu64);
+    // time_mid (bits 32..47)
+    out_uuid[4] = u8((ts_100ns >> 40u64) & 0xffu64);
+    out_uuid[5] = u8((ts_100ns >> 32u64) & 0xffu64);
+    // ver=1 + time_high (bits 48..59)
+    out_uuid[6] = 0x10u8 | u8((ts_100ns >> 56u64) & 0x0fu64);
+    out_uuid[7] = u8((ts_100ns >> 48u64) & 0xffu64);
+    // var=10b + clock_seq (14 bits)
+    out_uuid[8] = 0x80u8 | u8((clock_seq >> 8u16) & 0x3fu16);
+    out_uuid[9] = u8(clock_seq & 0xffu16);
+    // node (48 bits)
+    out_uuid[10] = n0;
+    out_uuid[11] = n1;
+    out_uuid[12] = n2;
+    out_uuid[13] = n3;
+    out_uuid[14] = n4;
+    out_uuid[15] = n5;
+    return ERR_OK;
+}
+
+/// Build an RFC 9562 §5.4 UUIDv4 from 16 caller-supplied random bytes, stamping
+/// version `4` and RFC 9562 variant `10b`.
+pub void uuid_build_v4(const u8[] rand16, noalias u8[] out_uuid)
+requires rand16.len == 16 && out_uuid.len == 16
+modifies out_uuid
+{
+    copy_16(out_uuid, rand16);
+    out_uuid[6] = (out_uuid[6] & 0x0fu8) | 0x40u8;
+    out_uuid[8] = (out_uuid[8] & 0x3fu8) | 0x80u8;
+}
+
+inline void zero_block_56(u8[] block)
+requires block.len == 64
+modifies block
+{
+    store_be32(block, 0, 0u32);
+    store_be32(block, 4, 0u32);
+    store_be32(block, 8, 0u32);
+    store_be32(block, 12, 0u32);
+    store_be32(block, 16, 0u32);
+    store_be32(block, 20, 0u32);
+    store_be32(block, 24, 0u32);
+    store_be32(block, 28, 0u32);
+    store_be32(block, 32, 0u32);
+    store_be32(block, 36, 0u32);
+    store_be32(block, 40, 0u32);
+    store_be32(block, 44, 0u32);
+    store_be32(block, 48, 0u32);
+    store_be32(block, 52, 0u32);
+}
+
+/// Build an RFC 9562 §5.5 UUIDv5 (`SHA-1(ns16 || name)` truncated to 16 bytes with
+/// version `5` and RFC 9562 variant `10b`).
+pub void uuid_build_v5(const u8[] ns16, const u8[] name, noalias u8[] out_uuid)
+requires ns16.len == 16 && name.len <= MAX_NAME_LEN && out_uuid.len == 16
+modifies out_uuid
+{
+    u32[5] st;
+    st[0] = 0x67452301u32;
+    st[1] = 0xefcdab89u32;
+    st[2] = 0x98badcfeu32;
+    st[3] = 0x10325476u32;
+    st[4] = 0xc3d2e1f0u32;
+    u8[64] block;
+    // Start with the 16-byte namespace UUID.
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        block[i] = ns16[i];
+    }
+    bool need_extra_block = false;
+    if (name.len >= 48) {
+        for (usize i = 0; i < 48; i++)
+        invariant i <= 48
+        decreases 48 - i {
+            block[16 + i] = name[i];
+        }
+        sha1_compress_block(st, block, 0);
+        usize pos = 48;
+        while (name.len - pos >= 64)
+        invariant pos <= name.len
+        decreases name.len - pos {
+            sha1_compress_block(st, name, pos);
+            pos += 64;
+        }
+        const usize rem = name.len - pos;
+        assert rem < 64;
+        // Copy remaining `rem` bytes, append `0x80`, and zero-fill to byte 64.
+        for (usize i = 0; i < 64; i++)
+        invariant i <= 64
+        decreases 64 - i {
+            if (i < rem) {
+                assert pos + i < name.len;
+                block[i] = name[pos + i];
+            } else if (i == rem) {
+                block[i] = 0x80u8;
+            } else {
+                block[i] = 0u8;
+            }
+        }
+        need_extra_block = rem >= 56;
+    } else {
+        // Copy `name[0..name.len]` into `block[16..]`, append `0x80`, and zero-fill to byte 64.
+        for (usize i = 0; i < 48; i++)
+        invariant i <= 48
+        decreases 48 - i {
+            if (i < name.len) {
+                block[16 + i] = name[i];
+            } else if (i == name.len) {
+                block[16 + i] = 0x80u8;
+            } else {
+                block[16 + i] = 0u8;
+            }
+        }
+        need_extra_block = name.len >= 40;
+    }
+    if (need_extra_block) {
+        sha1_compress_block(st, block, 0);
+        zero_block_56(block);
+    }
+    const u64 total_bits = (16u64 + u64(name.len)) * 8u64;
+    block[56] = u8((total_bits >> 56u64) & 0xffu64);
+    block[57] = u8((total_bits >> 48u64) & 0xffu64);
+    block[58] = u8((total_bits >> 40u64) & 0xffu64);
+    block[59] = u8((total_bits >> 32u64) & 0xffu64);
+    block[60] = u8((total_bits >> 24u64) & 0xffu64);
+    block[61] = u8((total_bits >> 16u64) & 0xffu64);
+    block[62] = u8((total_bits >> 8u64) & 0xffu64);
+    block[63] = u8(total_bits & 0xffu64);
+    sha1_compress_block(st, block, 0);
+    // Serialize first 128 bits (`st[0..4]`) in big-endian byte order and stamp v5/RFC variant.
+    store_be32(out_uuid, 0, st[0]);
+    store_be32(out_uuid, 4, st[1]);
+    store_be32(out_uuid, 8, st[2]);
+    store_be32(out_uuid, 12, st[3]);
+    out_uuid[6] = (out_uuid[6] & 0x0fu8) | 0x50u8;
+    out_uuid[8] = (out_uuid[8] & 0x3fu8) | 0x80u8;
+}
+
+/// Build an RFC 9562 §5.6 chronologically sortable UUIDv6 from a 60-bit Gregorian
+/// 100ns timestamp, 14-bit `clock_seq`, and 6-byte `node`.
+pub i32 uuid_build_v6(u64 ts_100ns, u16 clock_seq, const u8[] node6, noalias u8[] out_uuid)
+requires node6.len == 6 && out_uuid.len == 16
+modifies out_uuid
+{
+    if (ts_100ns > MAX_GREGORIAN_100NS || clock_seq > MAX_CLOCK_SEQ) {
+        zero_16(out_uuid);
+        return ERR_OVERFLOW;
+    }
+    const u8 n0 = node6[0];
+    const u8 n1 = node6[1];
+    const u8 n2 = node6[2];
+    const u8 n3 = node6[3];
+    const u8 n4 = node6[4];
+    const u8 n5 = node6[5];
+    // time_high (top 32 bits: bits 28..59)
+    const u64 th = ts_100ns >> 28u64;
+    out_uuid[0] = u8((th >> 24u64) & 0xffu64);
+    out_uuid[1] = u8((th >> 16u64) & 0xffu64);
+    out_uuid[2] = u8((th >> 8u64) & 0xffu64);
+    out_uuid[3] = u8(th & 0xffu64);
+    // time_mid (next 16 bits: bits 12..27)
+    const u64 tm = ts_100ns >> 12u64;
+    out_uuid[4] = u8((tm >> 8u64) & 0xffu64);
+    out_uuid[5] = u8(tm & 0xffu64);
+    // ver=6 + time_low (low 12 bits: bits 0..11)
+    out_uuid[6] = 0x60u8 | u8((ts_100ns >> 8u64) & 0x0fu64);
+    out_uuid[7] = u8(ts_100ns & 0xffu64);
+    // var=10b + clock_seq (14 bits)
+    out_uuid[8] = 0x80u8 | u8((clock_seq >> 8u16) & 0x3fu16);
+    out_uuid[9] = u8(clock_seq & 0xffu16);
+    // node (48 bits)
+    out_uuid[10] = n0;
+    out_uuid[11] = n1;
+    out_uuid[12] = n2;
+    out_uuid[13] = n3;
+    out_uuid[14] = n4;
+    out_uuid[15] = n5;
+    return ERR_OK;
+}
+
+/// Build an RFC 9562 §5.7 UUIDv7 from a 48-bit Unix millisecond timestamp and
+/// 10 caller-supplied random bytes. Rejects `unix_ms > MAX_TIMESTAMP_MS` (`2^48 - 1`)
+/// with `ERR_OVERFLOW` and zeroes `out_uuid`.
+pub i32 uuid_build_v7(u64 unix_ms, const u8[] rand10, noalias u8[] out_uuid)
+requires rand10.len == 10 && out_uuid.len == 16
+modifies out_uuid
+{
+    if (unix_ms > MAX_TIMESTAMP_MS) {
+        zero_16(out_uuid);
+        return ERR_OVERFLOW;
+    }
+    const u8 r0 = rand10[0];
+    const u8 r1 = rand10[1];
+    const u8 r2 = rand10[2];
+    const u8 r3 = rand10[3];
+    const u8 r4 = rand10[4];
+    const u8 r5 = rand10[5];
+    const u8 r6 = rand10[6];
+    const u8 r7 = rand10[7];
+    const u8 r8 = rand10[8];
+    const u8 r9 = rand10[9];
+    out_uuid[0] = u8((unix_ms >> 40u64) & 0xffu64);
+    out_uuid[1] = u8((unix_ms >> 32u64) & 0xffu64);
+    out_uuid[2] = u8((unix_ms >> 24u64) & 0xffu64);
+    out_uuid[3] = u8((unix_ms >> 16u64) & 0xffu64);
+    out_uuid[4] = u8((unix_ms >> 8u64) & 0xffu64);
+    out_uuid[5] = u8(unix_ms & 0xffu64);
+    // ver=7 + 12-bit rand_a
+    out_uuid[6] = 0x70u8 | (r0 & 0x0fu8);
+    out_uuid[7] = r1;
+    // var=10b + 62-bit rand_b
+    out_uuid[8] = 0x80u8 | (r2 & 0x3fu8);
+    out_uuid[9] = r3;
+    out_uuid[10] = r4;
+    out_uuid[11] = r5;
+    out_uuid[12] = r6;
+    out_uuid[13] = r7;
+    out_uuid[14] = r8;
+    out_uuid[15] = r9;
+    return ERR_OK;
+}
+
+/// Build an RFC 9562 §5.8 UUIDv8 from 16 custom bytes, stamping version `8` and
+/// RFC 9562 variant `10b` while preserving the remaining 122 custom bits.
+pub void uuid_build_v8(const u8[] custom16, noalias u8[] out_uuid)
+requires custom16.len == 16 && out_uuid.len == 16
+modifies out_uuid
+{
+    copy_16(out_uuid, custom16);
+    out_uuid[6] = (out_uuid[6] & 0x0fu8) | 0x80u8;
+    out_uuid[8] = (out_uuid[8] & 0x3fu8) | 0x80u8;
+}
+
+/// Extract the 48-bit Unix millisecond timestamp from an RFC 9562 UUIDv7.
+/// Strictly checks RFC 9562 variant (`ERR_INVALID_VARIANT`) and version 7
+/// (`ERR_INVALID_VERSION`), zeroing `out_ms` on error.
+pub i32 uuid_v7_timestamp_ms(const u8[] uuid, out u64 out_ms)
+requires uuid.len == 16
+ensures out_ms <= MAX_TIMESTAMP_MS
+modifies out_ms
+{
+    out_ms = 0u64;
+    if (uuid_variant(uuid) != VARIANT_RFC9562) {
+        return ERR_INVALID_VARIANT;
+    }
+    if (uuid_version(uuid) != 7u8) {
+        return ERR_INVALID_VERSION;
+    }
+    out_ms = (u64(uuid[0]) << 40u64) | (u64(uuid[1]) << 32u64) | (u64(uuid[2]) << 24u64) | (u64(uuid[3]) << 16u64) | (
+        u64(uuid[4]) << 8u64
+    ) | u64(uuid[5]);
+    return ERR_OK;
+}
+
+/// Extract the 60-bit Gregorian 100-nanosecond timestamp from an RFC 9562 UUIDv1 or UUIDv6.
+/// Strictly checks RFC 9562 variant (`ERR_INVALID_VARIANT`) and version 1 or 6
+/// (`ERR_INVALID_VERSION`), zeroing `out_ts_100ns` on error.
+pub i32 uuid_v1_v6_timestamp_100ns(const u8[] uuid, out u64 out_ts_100ns)
+requires uuid.len == 16
+ensures out_ts_100ns <= MAX_GREGORIAN_100NS
+modifies out_ts_100ns
+{
+    out_ts_100ns = 0u64;
+    if (uuid_variant(uuid) != VARIANT_RFC9562) {
+        return ERR_INVALID_VARIANT;
+    }
+    const u8 ver = uuid_version(uuid);
+    if (ver == 1u8) {
+        const u64 time_low = (u64(uuid[0]) << 24u64) | (u64(uuid[1]) << 16u64) | (u64(uuid[2]) << 8u64) | u64(
+            uuid[3]
+        );
+        const u64 time_mid = (u64(uuid[4]) << 8u64) | u64(uuid[5]);
+        const u64 time_hi = (u64(uuid[6] & 0x0fu8) << 8u64) | u64(uuid[7]);
+        out_ts_100ns = (time_hi << 48u64) | (time_mid << 32u64) | time_low;
+        return ERR_OK;
+    }
+    if (ver == 6u8) {
+        const u64 time_hi = (u64(uuid[0]) << 24u64) | (u64(uuid[1]) << 16u64) | (u64(uuid[2]) << 8u64) | u64(uuid[3]);
+        const u64 time_mid = (u64(uuid[4]) << 8u64) | u64(uuid[5]);
+        const u64 time_low = (u64(uuid[6] & 0x0fu8) << 8u64) | u64(uuid[7]);
+        out_ts_100ns = (time_hi << 28u64) | (time_mid << 12u64) | time_low;
+        return ERR_OK;
+    }
+    return ERR_INVALID_VERSION;
+}
+
+// ============================================================================
+// ULID Codec, Builder, Extractor & Lossless 128-Bit UUID <-> ULID Conversion
+// ============================================================================
+inline i32 parse_ulid_core(const u8[] src, bool forgiving, noalias u8[] out16)
+requires out16.len == 16
+modifies out16
+{
+    zero_16(out16);
+    if (src.len != ULID_STR_LEN) {
+        return ERR_INVALID_SYNTAX;
+    }
+    // Decode and syntax-validate all 26 characters first before checking 128-bit overflow.
+    u8[26] v;
+    for (usize i = 0; i < 26; i++)
+    invariant i <= 26
+    decreases 26 - i {
+        const u8 d = crockford_decode_char(src[i], forgiving);
+        if (d > 31u8) {
+            return ERR_INVALID_SYNTAX;
+        }
+        v[i] = d;
+    }
+    // First character holds only the top 3 bits of the 48-bit timestamp (`0..=7`);
+    // values `8..=31` represent 129..130-bit overflow beyond `7ZZZZZZZZZZZZZZZZZZZZZZZZZ`.
+    if (v[0] > 7u8) {
+        return ERR_OVERFLOW;
+    }
+    // 10 chars -> 48-bit big-endian timestamp (`out16[0..6]`)
+    const u64 ts = (u64(v[0]) << 45u64) | (u64(v[1]) << 40u64) | (u64(v[2]) << 35u64) | (u64(v[3]) << 30u64) | (
+        u64(v[4]) << 25u64
+    ) | (u64(v[5]) << 20u64) | (u64(v[6]) << 15u64) | (u64(v[7]) << 10u64) | (u64(v[8]) << 5u64) | u64(v[9]);
+    // 8 chars -> top 40 random bits (`out16[6..11]`)
+    const u64 r_hi = (u64(v[10]) << 35u64) | (u64(v[11]) << 30u64) | (u64(v[12]) << 25u64) | (u64(v[13]) << 20u64) | (
+        u64(v[14]) << 15u64
+    ) | (u64(v[15]) << 10u64) | (u64(v[16]) << 5u64) | u64(v[17]);
+    // 8 chars -> low 40 random bits (`out16[11..16]`)
+    const u64 r_lo = (u64(v[18]) << 35u64) | (u64(v[19]) << 30u64) | (u64(v[20]) << 25u64) | (u64(v[21]) << 20u64) | (
+        u64(v[22]) << 15u64
+    ) | (u64(v[23]) << 10u64) | (u64(v[24]) << 5u64) | u64(v[25]);
+    out16[0] = u8((ts >> 40u64) & 0xffu64);
+    out16[1] = u8((ts >> 32u64) & 0xffu64);
+    out16[2] = u8((ts >> 24u64) & 0xffu64);
+    out16[3] = u8((ts >> 16u64) & 0xffu64);
+    out16[4] = u8((ts >> 8u64) & 0xffu64);
+    out16[5] = u8(ts & 0xffu64);
+    out16[6] = u8((r_hi >> 32u64) & 0xffu64);
+    out16[7] = u8((r_hi >> 24u64) & 0xffu64);
+    out16[8] = u8((r_hi >> 16u64) & 0xffu64);
+    out16[9] = u8((r_hi >> 8u64) & 0xffu64);
+    out16[10] = u8(r_hi & 0xffu64);
+    out16[11] = u8((r_lo >> 32u64) & 0xffu64);
+    out16[12] = u8((r_lo >> 24u64) & 0xffu64);
+    out16[13] = u8((r_lo >> 16u64) & 0xffu64);
+    out16[14] = u8((r_lo >> 8u64) & 0xffu64);
+    out16[15] = u8(r_lo & 0xffu64);
+    return ERR_OK;
+}
+
+/// Strictly parse a 26-char Crockford Base32 ULID (case-insensitive alphabet,
+/// rejecting `I`/`L`/`O`/`U` with `ERR_INVALID_SYNTAX` and first char > `'7'`
+/// with `ERR_OVERFLOW`). Zeroes `out16` on error.
+pub i32 parse_ulid(const u8[] src, noalias u8[] out16)
+requires out16.len == 16
+modifies out16
+{
+    return parse_ulid_core(src, false, out16);
+}
+
+/// Parse a 26-char Crockford Base32 ULID with Crockford forgiving decoding
+/// (`I`/`i`/`L`/`l` -> `1`, `O`/`o` -> `0`; `U`/`u` still rejected; first
+/// decoded digit `> 7` rejected with `ERR_OVERFLOW`). Zeroes `out16` on error.
+pub i32 parse_ulid_forgiving(const u8[] src, noalias u8[] out16)
+requires out16.len == 16
+modifies out16
+{
+    return parse_ulid_core(src, true, out16);
+}
+
+/// Encode any 16-byte big-endian ULID/UUID into canonical 26-char uppercase
+/// Crockford Base32. Atomic: leaves `dst` untouched and sets `out_len = 0` on error.
+pub i32 format_ulid(const u8[] ulid16, noalias u8[] dst, out usize out_len)
+requires ulid16.len == 16
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (dst.len < ULID_STR_LEN) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    const u64 ts = (u64(ulid16[0]) << 40u64) | (u64(ulid16[1]) << 32u64) | (u64(ulid16[2]) << 24u64) | (
+        u64(ulid16[3]) << 16u64
+    ) | (u64(ulid16[4]) << 8u64) | u64(ulid16[5]);
+    const u64 r_hi = (u64(ulid16[6]) << 32u64) | (u64(ulid16[7]) << 24u64) | (u64(ulid16[8]) << 16u64) | (
+        u64(ulid16[9]) << 8u64
+    ) | u64(ulid16[10]);
+    const u64 r_lo = (u64(ulid16[11]) << 32u64) | (u64(ulid16[12]) << 24u64) | (u64(ulid16[13]) << 16u64) | (
+        u64(ulid16[14]) << 8u64
+    ) | u64(ulid16[15]);
+    dst[0] = CROCKFORD_ALPH[usize((ts >> 45u64) & 0x1fu64)];
+    dst[1] = CROCKFORD_ALPH[usize((ts >> 40u64) & 0x1fu64)];
+    dst[2] = CROCKFORD_ALPH[usize((ts >> 35u64) & 0x1fu64)];
+    dst[3] = CROCKFORD_ALPH[usize((ts >> 30u64) & 0x1fu64)];
+    dst[4] = CROCKFORD_ALPH[usize((ts >> 25u64) & 0x1fu64)];
+    dst[5] = CROCKFORD_ALPH[usize((ts >> 20u64) & 0x1fu64)];
+    dst[6] = CROCKFORD_ALPH[usize((ts >> 15u64) & 0x1fu64)];
+    dst[7] = CROCKFORD_ALPH[usize((ts >> 10u64) & 0x1fu64)];
+    dst[8] = CROCKFORD_ALPH[usize((ts >> 5u64) & 0x1fu64)];
+    dst[9] = CROCKFORD_ALPH[usize(ts & 0x1fu64)];
+    dst[10] = CROCKFORD_ALPH[usize((r_hi >> 35u64) & 0x1fu64)];
+    dst[11] = CROCKFORD_ALPH[usize((r_hi >> 30u64) & 0x1fu64)];
+    dst[12] = CROCKFORD_ALPH[usize((r_hi >> 25u64) & 0x1fu64)];
+    dst[13] = CROCKFORD_ALPH[usize((r_hi >> 20u64) & 0x1fu64)];
+    dst[14] = CROCKFORD_ALPH[usize((r_hi >> 15u64) & 0x1fu64)];
+    dst[15] = CROCKFORD_ALPH[usize((r_hi >> 10u64) & 0x1fu64)];
+    dst[16] = CROCKFORD_ALPH[usize((r_hi >> 5u64) & 0x1fu64)];
+    dst[17] = CROCKFORD_ALPH[usize(r_hi & 0x1fu64)];
+    dst[18] = CROCKFORD_ALPH[usize((r_lo >> 35u64) & 0x1fu64)];
+    dst[19] = CROCKFORD_ALPH[usize((r_lo >> 30u64) & 0x1fu64)];
+    dst[20] = CROCKFORD_ALPH[usize((r_lo >> 25u64) & 0x1fu64)];
+    dst[21] = CROCKFORD_ALPH[usize((r_lo >> 20u64) & 0x1fu64)];
+    dst[22] = CROCKFORD_ALPH[usize((r_lo >> 15u64) & 0x1fu64)];
+    dst[23] = CROCKFORD_ALPH[usize((r_lo >> 10u64) & 0x1fu64)];
+    dst[24] = CROCKFORD_ALPH[usize((r_lo >> 5u64) & 0x1fu64)];
+    dst[25] = CROCKFORD_ALPH[usize(r_lo & 0x1fu64)];
+    out_len = ULID_STR_LEN;
+    return ERR_OK;
+}
+
+/// Build a 16-byte binary ULID from a 48-bit Unix millisecond timestamp and
+/// 10 random bytes (preserving all 80 random bits). Rejects `unix_ms > MAX_TIMESTAMP_MS`
+/// with `ERR_OVERFLOW` and zeroes `out16`.
+pub i32 ulid_build(u64 unix_ms, const u8[] rand10, noalias u8[] out16)
+requires rand10.len == 10 && out16.len == 16
+modifies out16
+{
+    if (unix_ms > MAX_TIMESTAMP_MS) {
+        zero_16(out16);
+        return ERR_OVERFLOW;
+    }
+    const u8 r0 = rand10[0];
+    const u8 r1 = rand10[1];
+    const u8 r2 = rand10[2];
+    const u8 r3 = rand10[3];
+    const u8 r4 = rand10[4];
+    const u8 r5 = rand10[5];
+    const u8 r6 = rand10[6];
+    const u8 r7 = rand10[7];
+    const u8 r8 = rand10[8];
+    const u8 r9 = rand10[9];
+    out16[0] = u8((unix_ms >> 40u64) & 0xffu64);
+    out16[1] = u8((unix_ms >> 32u64) & 0xffu64);
+    out16[2] = u8((unix_ms >> 24u64) & 0xffu64);
+    out16[3] = u8((unix_ms >> 16u64) & 0xffu64);
+    out16[4] = u8((unix_ms >> 8u64) & 0xffu64);
+    out16[5] = u8(unix_ms & 0xffu64);
+    out16[6] = r0;
+    out16[7] = r1;
+    out16[8] = r2;
+    out16[9] = r3;
+    out16[10] = r4;
+    out16[11] = r5;
+    out16[12] = r6;
+    out16[13] = r7;
+    out16[14] = r8;
+    out16[15] = r9;
+    return ERR_OK;
+}
+
+/// Extract the 48-bit Unix millisecond timestamp (`0..=MAX_TIMESTAMP_MS`) from a 16-byte ULID.
+pub u64 ulid_timestamp_ms(const u8[] ulid16)
+requires ulid16.len == 16
+ensures result <= MAX_TIMESTAMP_MS
+{
+    return (u64(ulid16[0]) << 40u64) | (u64(ulid16[1]) << 32u64) | (u64(ulid16[2]) << 24u64) | (
+        u64(ulid16[3]) << 16u64
+    ) | (u64(ulid16[4]) << 8u64) | u64(ulid16[5]);
+}
+
+/// Losslessly convert any valid UUID string (32/36/38/45-char) to its 26-char
+/// canonical ULID string (preserving all 128 bits identically).
+/// Atomic: leaves `dst` untouched and sets `out_len = 0` on error.
+pub i32 uuid_str_to_ulid_str(const u8[] uuid_str, noalias u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    u8[16] raw;
+    const i32 rc = parse_uuid(uuid_str, raw);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    return format_ulid(raw, dst, out_len);
+}
+
+/// Losslessly convert a 26-char ULID string (strict or Crockford-forgiving) to its
+/// 36-char canonical lowercase UUID string (preserving all 128 bits identically).
+/// Atomic: leaves `dst` untouched and sets `out_len = 0` on error.
+pub i32 ulid_str_to_uuid_str(const u8[] ulid_str, bool forgiving, noalias u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    u8[16] raw;
+    const i32 rc = parse_ulid_core(ulid_str, forgiving, raw);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    return format_uuid_lower(raw, dst, out_len);
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+/// C ABI: Strictly parse a 36-byte canonical hyphenated UUID into 16 bytes.
+export c i32 rhn_uuid_parse_canonical(noalias const u8[] src, noalias u8[] out_uuid)
+modifies out_uuid
+{
+    if (out_uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return parse_uuid_canonical(src, out_uuid);
+}
+
+/// C ABI: Parse a UUID in canonical (36), simple (32), braced (38), or URN (45) form.
+export c i32 rhn_uuid_parse(noalias const u8[] src, noalias u8[] out_uuid)
+modifies out_uuid
+{
+    if (out_uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return parse_uuid(src, out_uuid);
+}
+
+/// C ABI: Format a 16-byte UUID as 36-byte canonical lowercase hyphenated hex.
+export c i32 rhn_uuid_format_lower(noalias const u8[] uuid, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    out_len = 0;
+    if (uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return format_uuid_lower(uuid, dst, out_len);
+}
+
+/// C ABI: Format a 16-byte UUID as 36-byte uppercase hyphenated hex.
+export c i32 rhn_uuid_format_upper(noalias const u8[] uuid, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    out_len = 0;
+    if (uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return format_uuid_upper(uuid, dst, out_len);
+}
+
+/// C ABI: Format a 16-byte UUID as 32-byte simple hex (`uppercase != 0` for A-F).
+export c i32 rhn_uuid_format_simple(noalias const u8[] uuid, u8 uppercase, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    out_len = 0;
+    if (uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return format_uuid_simple(uuid, uppercase != 0u8, dst, out_len);
+}
+
+/// C ABI: Format a 16-byte UUID as a 45-byte canonical RFC 9562 URN (`urn:uuid:...`).
+export c i32 rhn_uuid_format_urn(noalias const u8[] uuid, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    out_len = 0;
+    if (uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return format_uuid_urn(uuid, dst, out_len);
+}
+
+/// C ABI: Returns raw 4-bit version nibble (`0..=15`) or `ERR_INVALID_ARG` (`-1`).
+export c i32 rhn_uuid_version(const u8[] uuid) {
+    if (uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return i32(uuid_version(uuid));
+}
+
+/// C ABI: Returns RFC 9562 variant (`0=NCS, 1=RFC9562, 2=Microsoft, 3=Future`) or `-1`.
+export c i32 rhn_uuid_variant(const u8[] uuid) {
+    if (uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return i32(uuid_variant(uuid));
+}
+
+/// C ABI: Returns `1` if Nil UUID, `0` otherwise, or `ERR_INVALID_ARG` (`-1`).
+export c i32 rhn_uuid_is_nil(const u8[] uuid) {
+    if (uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return uuid_is_nil(uuid) ? 1 : 0;
+}
+
+/// C ABI: Returns `1` if Max UUID, `0` otherwise, or `ERR_INVALID_ARG` (`-1`).
+export c i32 rhn_uuid_is_max(const u8[] uuid) {
+    if (uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return uuid_is_max(uuid) ? 1 : 0;
+}
+
+/// C ABI: Unsigned big-endian lexicographic comparison of two 16-byte UUIDs/ULIDs.
+/// Writes `-1`, `0`, or `+1` to `*out_cmp` and returns `ERR_OK`, or `ERR_INVALID_ARG`
+/// (with `*out_cmp = 0`) if either length != 16.
+export c i32 rhn_uuid_cmp(const u8[] a, const u8[] b, out i32 out_cmp)
+modifies out_cmp
+{
+    out_cmp = 0;
+    if (a.len != UUID_BYTES_LEN || b.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    out_cmp = uuid_cmp(a, b);
+    return ERR_OK;
+}
+
+/// C ABI: Write RFC 9562 well-known namespace UUID (`0=DNS, 1=URL, 2=OID, 3=X500`).
+export c i32 rhn_uuid_namespace(u8 kind, noalias u8[] out_uuid)
+modifies out_uuid
+{
+    if (out_uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return uuid_namespace(kind, out_uuid);
+}
+
+/// C ABI: Build RFC 9562 UUIDv1 from 60-bit 100ns timestamp, 14-bit clock_seq, 6-byte node.
+export c i32 rhn_uuid_build_v1(u64 ts_100ns, u16 clock_seq, noalias const u8[] node6, noalias u8[] out_uuid)
+modifies out_uuid
+{
+    if (out_uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (node6.len != 6) {
+        zero_16(out_uuid);
+        return ERR_INVALID_ARG;
+    }
+    return uuid_build_v1(ts_100ns, clock_seq, node6, out_uuid);
+}
+
+/// C ABI: Build RFC 9562 UUIDv4 from 16 caller-supplied random bytes.
+export c i32 rhn_uuid_build_v4(noalias const u8[] rand16, noalias u8[] out_uuid)
+modifies out_uuid
+{
+    if (out_uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (rand16.len != UUID_BYTES_LEN) {
+        zero_16(out_uuid);
+        return ERR_INVALID_ARG;
+    }
+    uuid_build_v4(rand16, out_uuid);
+    return ERR_OK;
+}
+
+/// C ABI: Build RFC 9562 UUIDv5 via standalone FIPS 180-4 SHA-1 (`name.len <= 256 MiB`).
+export c i32 rhn_uuid_build_v5(noalias const u8[] ns16, noalias const u8[] name, noalias u8[] out_uuid)
+modifies out_uuid
+{
+    if (out_uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (ns16.len != UUID_BYTES_LEN || name.len > MAX_NAME_LEN) {
+        zero_16(out_uuid);
+        return ERR_INVALID_ARG;
+    }
+    uuid_build_v5(ns16, name, out_uuid);
+    return ERR_OK;
+}
+
+/// C ABI: Build RFC 9562 UUIDv6 from 60-bit 100ns timestamp, 14-bit clock_seq, 6-byte node.
+export c i32 rhn_uuid_build_v6(u64 ts_100ns, u16 clock_seq, noalias const u8[] node6, noalias u8[] out_uuid)
+modifies out_uuid
+{
+    if (out_uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (node6.len != 6) {
+        zero_16(out_uuid);
+        return ERR_INVALID_ARG;
+    }
+    return uuid_build_v6(ts_100ns, clock_seq, node6, out_uuid);
+}
+
+/// C ABI: Build RFC 9562 UUIDv7 from 48-bit Unix ms timestamp and 10 random bytes.
+export c i32 rhn_uuid_build_v7(u64 unix_ms, noalias const u8[] rand10, noalias u8[] out_uuid)
+modifies out_uuid
+{
+    if (out_uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (rand10.len != 10) {
+        zero_16(out_uuid);
+        return ERR_INVALID_ARG;
+    }
+    return uuid_build_v7(unix_ms, rand10, out_uuid);
+}
+
+/// C ABI: Build RFC 9562 UUIDv8 from 16 custom bytes (stamps ver=8 and RFC variant).
+export c i32 rhn_uuid_build_v8(noalias const u8[] custom16, noalias u8[] out_uuid)
+modifies out_uuid
+{
+    if (out_uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (custom16.len != UUID_BYTES_LEN) {
+        zero_16(out_uuid);
+        return ERR_INVALID_ARG;
+    }
+    uuid_build_v8(custom16, out_uuid);
+    return ERR_OK;
+}
+
+/// C ABI: Extract 48-bit Unix ms timestamp from an RFC 9562 UUIDv7.
+export c i32 rhn_uuid_v7_timestamp_ms(const u8[] uuid, out u64 out_ms)
+modifies out_ms
+{
+    out_ms = 0u64;
+    if (uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return uuid_v7_timestamp_ms(uuid, out_ms);
+}
+
+/// C ABI: Extract 60-bit Gregorian 100ns timestamp from an RFC 9562 UUIDv1 or UUIDv6.
+export c i32 rhn_uuid_v1_v6_timestamp_100ns(const u8[] uuid, out u64 out_ts_100ns)
+modifies out_ts_100ns
+{
+    out_ts_100ns = 0u64;
+    if (uuid.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return uuid_v1_v6_timestamp_100ns(uuid, out_ts_100ns);
+}
+
+/// C ABI: Strictly parse a 26-char Crockford Base32 ULID into 16 big-endian bytes.
+export c i32 rhn_ulid_parse(noalias const u8[] src, noalias u8[] out16)
+modifies out16
+{
+    if (out16.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return parse_ulid(src, out16);
+}
+
+/// C ABI: Parse a 26-char Crockford Base32 ULID with forgiving `I`/`L`->`1`, `O`->`0`.
+export c i32 rhn_ulid_parse_forgiving(noalias const u8[] src, noalias u8[] out16)
+modifies out16
+{
+    if (out16.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return parse_ulid_forgiving(src, out16);
+}
+
+/// C ABI: Encode 16 big-endian bytes as canonical 26-char uppercase Crockford Base32 ULID.
+export c i32 rhn_ulid_format(noalias const u8[] ulid16, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    out_len = 0;
+    if (ulid16.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    return format_ulid(ulid16, dst, out_len);
+}
+
+/// C ABI: Build a 16-byte ULID from 48-bit Unix ms timestamp and 10 random bytes.
+export c i32 rhn_ulid_build(u64 unix_ms, noalias const u8[] rand10, noalias u8[] out16)
+modifies out16
+{
+    if (out16.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (rand10.len != 10) {
+        zero_16(out16);
+        return ERR_INVALID_ARG;
+    }
+    return ulid_build(unix_ms, rand10, out16);
+}
+
+/// C ABI: Extract 48-bit Unix ms timestamp from a 16-byte ULID.
+export c i32 rhn_ulid_timestamp_ms(const u8[] ulid16, out u64 out_ms)
+modifies out_ms
+{
+    out_ms = 0u64;
+    if (ulid16.len != UUID_BYTES_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    out_ms = ulid_timestamp_ms(ulid16);
+    return ERR_OK;
+}
+
+/// C ABI: Losslessly convert a UUID string (32/36/38/45-char) to 26-char ULID string.
+export c i32 rhn_uuid_str_to_ulid_str(noalias const u8[] uuid_str, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    return uuid_str_to_ulid_str(uuid_str, dst, out_len);
+}
+
+/// C ABI: Losslessly convert a 26-char ULID string to 36-char canonical lowercase UUID string.
+export c i32 rhn_ulid_str_to_uuid_str(
+    noalias const u8[] ulid_str,
+    u8 forgiving,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return ulid_str_to_uuid_str(ulid_str, forgiving != 0u8, dst, out_len);
+}

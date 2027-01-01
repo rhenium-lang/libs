@@ -1,0 +1,69 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium composition check importing `uuid.rfc9562` via `.rhi`.
+module uuid.pos_uuid_client;
+import uuid.rfc9562 as u;
+pub i32 build_v7_as_ulid_and_extract_ms(
+    u64 unix_ms,
+    const u8[] rand10,
+    noalias u8[] ulid_str_out,
+    out usize ulid_str_len,
+    out u64 extracted_ms
+)
+requires rand10.len == 10
+ensures ulid_str_len <= ulid_str_out.len
+ensures extracted_ms <= u.MAX_TIMESTAMP_MS
+modifies ulid_str_out, ulid_str_len, extracted_ms
+{
+    ulid_str_len = 0;
+    extracted_ms = 0u64;
+    u8[16] raw;
+    const i32 rc1 = u.uuid_build_v7(unix_ms, rand10, raw);
+    if (rc1 != u.ERR_OK) {
+        return rc1;
+    }
+    const i32 rc2 = u.uuid_v7_timestamp_ms(raw, extracted_ms);
+    if (rc2 != u.ERR_OK) {
+        return rc2;
+    }
+    const i32 rc3 = u.format_ulid(raw, ulid_str_out, ulid_str_len);
+    if (rc3 != u.ERR_OK) {
+        extracted_ms = 0u64;
+    }
+    return rc3;
+}
+
+pub i32 derive_v5_dns_urn(const u8[] domain_name, noalias u8[] urn_out, out usize urn_len)
+requires domain_name.len <= u.MAX_NAME_LEN
+ensures urn_len <= urn_out.len
+modifies urn_out, urn_len
+{
+    urn_len = 0;
+    u8[16] ns;
+    const i32 rc_ns = u.uuid_namespace(u.NS_DNS, ns);
+    if (rc_ns != u.ERR_OK) {
+        return rc_ns;
+    }
+    u8[16] out_uuid;
+    u.uuid_build_v5(ns, domain_name, out_uuid);
+    return u.format_uuid_urn(out_uuid, urn_out, urn_len);
+}
+
+pub i32 ulid_roundtrip_cmp(const u8[] a_str, const u8[] b_str, out i32 cmp_out)
+ensures cmp_out >= -1 && cmp_out <= 1
+modifies cmp_out
+{
+    cmp_out = 0;
+    u8[16] a;
+    u8[16] b;
+    const i32 rc1 = u.parse_ulid(a_str, a);
+    if (rc1 != u.ERR_OK) {
+        return rc1;
+    }
+    const i32 rc2 = u.parse_ulid(b_str, b);
+    if (rc2 != u.ERR_OK) {
+        return rc2;
+    }
+    cmp_out = u.uuid_cmp(a, b);
+    return u.ERR_OK;
+}
