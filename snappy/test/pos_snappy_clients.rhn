@@ -1,0 +1,86 @@
+//! Native Rhenium client composition test for `snappy.codec`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module snappy.pos_snappy_clients;
+
+import snappy.codec as sn;
+
+pub i32 block_roundtrip_client(
+    noalias const u8[] src,
+    noalias u8[] cbuf,
+    noalias u8[] dbuf,
+    noalias u16[] ws,
+    out usize out_decoded
+)
+modifies cbuf, dbuf, ws, out_decoded
+{
+    out_decoded = 0;
+    usize c_len = 0;
+    const i32 crc = sn.compress_block_ws(src, cbuf, ws, c_len);
+    if (crc != sn.ERR_OK) {
+        return crc;
+    }
+    u32 declared_len = 0u32;
+    const i32 urc = sn.uncompressed_length(cbuf[0..c_len], declared_len);
+    if (urc != sn.ERR_OK) {
+        return urc;
+    }
+    u32 validated_len = 0u32;
+    const i32 vrc = sn.validate_compressed_block(cbuf[0..c_len], validated_len);
+    if (vrc != sn.ERR_OK) {
+        return vrc;
+    }
+    if (validated_len != declared_len) {
+        return sn.ERR_CORRUPT;
+    }
+    usize d_len = 0;
+    const i32 drc = sn.decompress_block(cbuf[0..c_len], dbuf, d_len);
+    if (drc != sn.ERR_OK) {
+        return drc;
+    }
+    if (u64(d_len) != u64(declared_len)) {
+        return sn.ERR_CORRUPT;
+    }
+    if (sn.crc32c(src) != sn.crc32c(dbuf[0..d_len])) {
+        return sn.ERR_CHECKSUM_MISMATCH;
+    }
+    out_decoded = d_len;
+    return sn.ERR_OK;
+}
+
+pub i32 frame_roundtrip_client(
+    noalias const u8[] src,
+    noalias u8[] fbuf,
+    noalias u8[] dbuf,
+    noalias u16[] ws,
+    out usize out_decoded
+)
+modifies fbuf, dbuf, ws, out_decoded
+{
+    out_decoded = 0;
+    usize f_len = 0;
+    const i32 frc = sn.frame_compress_ws(src, fbuf, ws, f_len);
+    if (frc != sn.ERR_OK) {
+        return frc;
+    }
+    usize expected_len = 0;
+    const i32 lrc = sn.frame_uncompressed_length(fbuf[0..f_len], expected_len);
+    if (lrc != sn.ERR_OK) {
+        return lrc;
+    }
+    usize d_len = 0;
+    const i32 drc = sn.frame_decompress(fbuf[0..f_len], dbuf, d_len);
+    if (drc != sn.ERR_OK) {
+        return drc;
+    }
+    if (d_len != expected_len) {
+        return sn.ERR_CORRUPT;
+    }
+    const u32 c1 = sn.mask_crc32c(sn.crc32c(src));
+    const u32 c2 = sn.mask_crc32c(sn.crc32c(dbuf[0..d_len]));
+    if (c1 != c2) {
+        return sn.ERR_CHECKSUM_MISMATCH;
+    }
+    out_decoded = d_len;
+    return sn.ERR_OK;
+}
