@@ -1,0 +1,958 @@
+//! Clean-room zero-allocation verified byte and u64 ring buffers (`ByteRing`, `U64Ring`).
+//!
+//! Features:
+//!   - Supports both power-of-2 and arbitrary capacities up to 256 MiB with
+//!     caller-provided backing slices (`u8[]` / `u64[]`) and zero heap allocation.
+//!   - Memory-, bounds-, arithmetic-, and termination-safety verified under
+//!     zero `unsafe`, `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`),
+//!     `--verify-translation`, `--checked-exports`, and empty `nm -u`.
+//!   - Runtime metadata validation (`head`/`tail`/`count`, `is_pow2`/`mask`,
+//!     exact `buf.len == cap`) on every entry point.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module collections.ring;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_INVALID_STATE = -2;
+pub const i32 ERR_EMPTY = -3;
+pub const i32 ERR_FULL = -4;
+pub const i32 ERR_CAPACITY_TOO_LARGE = -6;
+
+pub const usize MAX_BYTE_RING_CAP = 268_435_456; // 256 MiB
+pub const usize MAX_U64_RING_CAP = 33_554_432;   // 256 MiB of u64 elements
+
+const u32 BYTE_RING_MAGIC = 0x52494e47u32; // "RING"
+const u32 U64_RING_MAGIC = 0x52494e36u32;  // "RIN6"
+
+/// Caller-owned metadata for a fixed-capacity byte ring buffer backed by `u8[cap]`.
+pub struct ByteRing {
+    usize cap;
+    usize head;
+    usize tail;
+    usize count;
+    usize mask;
+    u32 is_pow2;
+    u32 magic;
+}
+
+/// Caller-owned metadata for a fixed-capacity `u64` ring buffer backed by `u64[cap]`.
+pub struct U64Ring {
+    usize cap;
+    usize head;
+    usize tail;
+    usize count;
+    usize mask;
+    u32 is_pow2;
+    u32 magic;
+}
+
+// ============================================================================
+// Freestanding Copy Helpers (zero external `memcpy` / `memset`)
+// ============================================================================
+
+inline u8 opaque_zero_u8() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u8, 0u8));
+}
+
+inline u64 opaque_zero_u64() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u64, 0u64));
+}
+
+inline void copy_u8_freestanding(
+    noalias const u8[] src,
+    usize src_off,
+    noalias u8[] dst,
+    usize dst_off,
+    usize n
+)
+requires src_off <= src.len && n <= src.len - src_off
+requires dst_off <= dst.len && n <= dst.len - dst_off
+modifies dst
+{
+    const u8 z = opaque_zero_u8();
+    const u8x16 z16 = u8x16(z);
+    const u64 z64 = u64(z);
+    usize rem = n;
+    while (rem >= 16)
+    invariant rem <= n
+    decreases rem {
+        rem -= 16;
+        assert src_off + rem + 16 <= src.len;
+        assert dst_off + rem + 16 <= dst.len;
+        vstore_bytes(dst, dst_off + rem, vload_bytes(u8x16, src, src_off + rem) ^ z16);
+    }
+    while (rem >= 8)
+    invariant rem <= n
+    decreases rem {
+        rem -= 8;
+        assert src_off + rem + 8 <= src.len;
+        assert dst_off + rem + 8 <= dst.len;
+        store_le64(dst, dst_off + rem, load_le64(src, src_off + rem) ^ z64);
+    }
+    while (rem > 0)
+    invariant rem <= n
+    decreases rem {
+        rem -= 1;
+        assert src_off + rem < src.len;
+        assert dst_off + rem < dst.len;
+        dst[dst_off + rem] = src[src_off + rem] ^ z;
+    }
+}
+
+inline void copy_u64_freestanding(
+    noalias const u64[] src,
+    usize src_off,
+    noalias u64[] dst,
+    usize dst_off,
+    usize n
+)
+requires src_off <= src.len && n <= src.len - src_off
+requires dst_off <= dst.len && n <= dst.len - dst_off
+modifies dst
+{
+    const u64 z = opaque_zero_u64();
+    usize rem = n;
+    while (rem >= 4)
+    invariant rem <= n
+    decreases rem {
+        rem -= 4;
+        dst[dst_off + rem] = src[src_off + rem] ^ z;
+        dst[dst_off + rem + 1] = src[src_off + rem + 1] ^ z;
+        dst[dst_off + rem + 2] = src[src_off + rem + 2] ^ z;
+        dst[dst_off + rem + 3] = src[src_off + rem + 3] ^ z;
+    }
+    while (rem > 0)
+    invariant rem <= n
+    decreases rem {
+        rem -= 1;
+        dst[dst_off + rem] = src[src_off + rem] ^ z;
+    }
+}
+
+inline usize min_usize(usize a, usize b)
+ensures result <= a
+ensures result <= b
+{
+    if (a < b) {
+        return a;
+    }
+    return b;
+}
+
+inline usize wrap_add(usize idx, usize delta, usize cap, usize mask, u32 is_pow2)
+requires cap >= 1 && cap <= 268_435_456
+requires idx < cap
+requires delta <= cap
+ensures result < cap
+{
+    const usize s = idx + delta;
+    if (is_pow2 == 1u32 && mask == cap - 1) {
+        const usize r = s & mask;
+        if (r < cap) {
+            return r;
+        }
+    }
+    if (s >= cap) {
+        return s - cap;
+    }
+    return s;
+}
+
+inline usize expected_tail_pos(usize head, usize count, usize cap)
+requires cap >= 1 && cap <= 268_435_456
+requires head < cap
+requires count <= cap
+ensures result < cap
+{
+    if (count == 0 || count == cap) {
+        return head;
+    }
+    const usize s = head + count;
+    if (s >= cap) {
+        return s - cap;
+    }
+    return s;
+}
+
+inline bool is_power_of_two(usize x) {
+    return x >= 1 && ((x & (x - 1)) == 0);
+}
+
+// ============================================================================
+// ByteRing Operations
+// ============================================================================
+
+inline bool byte_ring_meta_valid(const ByteRing r) {
+    if (r.magic != BYTE_RING_MAGIC) {
+        return false;
+    }
+    if (r.cap == 0 || r.cap > MAX_BYTE_RING_CAP) {
+        return false;
+    }
+    if (r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return false;
+    }
+    if (r.is_pow2 == 1u32) {
+        if (!is_power_of_two(r.cap) || r.mask != r.cap - 1) {
+            return false;
+        }
+    } else if (r.is_pow2 == 0u32) {
+        if (r.mask != 0) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    return r.tail == expected_tail_pos(r.head, r.count, r.cap);
+}
+
+inline bool byte_ring_valid(const ByteRing r, usize buf_len) {
+    return byte_ring_meta_valid(r) && buf_len == r.cap;
+}
+
+/// Initializes a `ByteRing` for a caller-owned buffer of length `cap` (`1 .. 256 MiB`).
+pub i32 byte_ring_init(out ByteRing r, usize cap)
+modifies r
+{
+    r.cap = 0;
+    r.head = 0;
+    r.tail = 0;
+    r.count = 0;
+    r.mask = 0;
+    r.is_pow2 = 0u32;
+    r.magic = 0u32;
+    if (cap == 0) {
+        return ERR_INVALID_ARG;
+    }
+    if (cap > MAX_BYTE_RING_CAP) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    r.cap = cap;
+    r.head = 0;
+    r.tail = 0;
+    r.count = 0;
+    if (is_power_of_two(cap)) {
+        r.is_pow2 = 1u32;
+        r.mask = cap - 1;
+    } else {
+        r.is_pow2 = 0u32;
+        r.mask = 0;
+    }
+    r.magic = BYTE_RING_MAGIC;
+    return ERR_OK;
+}
+
+/// Resets `r` to empty without changing its capacity.
+pub i32 byte_ring_clear(out ByteRing r, const u8[] buf)
+modifies r
+{
+    if (!byte_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    r.head = 0;
+    r.tail = 0;
+    r.count = 0;
+    return ERR_OK;
+}
+
+/// Returns the number of readable bytes in `r`, or `0` if invalid.
+pub usize byte_ring_len(const ByteRing r) {
+    if (!byte_ring_meta_valid(r)) {
+        return 0;
+    }
+    return r.count;
+}
+
+/// Returns the number of free writable bytes in `r`, or `0` if invalid.
+pub usize byte_ring_free(const ByteRing r) {
+    if (!byte_ring_meta_valid(r) || r.count > r.cap) {
+        return 0;
+    }
+    return r.cap - r.count;
+}
+
+/// Pushes a single byte into `r`. Returns `ERR_FULL` if the ring is full.
+pub i32 byte_ring_push(out ByteRing r, noalias u8[] buf, u8 val)
+modifies r, buf
+{
+    if (!byte_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_BYTE_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.count == r.cap) {
+        return ERR_FULL;
+    }
+    const usize t = r.tail;
+    assert t < buf.len;
+    buf[t] = val;
+    r.tail = wrap_add(t, 1, r.cap, r.mask, r.is_pow2);
+    r.count += 1;
+    return ERR_OK;
+}
+
+/// Pops a single byte from `r`. Returns `ERR_EMPTY` if the ring is empty.
+pub i32 byte_ring_pop(out ByteRing r, const u8[] buf, out u8 out_val)
+modifies r, out_val
+{
+    out_val = 0u8;
+    if (!byte_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_BYTE_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.count == 0) {
+        return ERR_EMPTY;
+    }
+    const usize h = r.head;
+    assert h < buf.len;
+    out_val = buf[h];
+    r.head = wrap_add(h, 1, r.cap, r.mask, r.is_pow2);
+    r.count -= 1;
+    return ERR_OK;
+}
+
+/// Peeks the byte at logical `offset` (`0 <= offset < count`) without consuming.
+pub i32 byte_ring_peek_at(const ByteRing r, const u8[] buf, usize offset, out u8 out_val)
+modifies out_val
+{
+    out_val = 0u8;
+    if (!byte_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_BYTE_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (offset >= r.count) {
+        return ERR_INVALID_ARG;
+    }
+    const usize phys = wrap_add(r.head, offset, r.cap, r.mask, r.is_pow2);
+    assert phys < buf.len;
+    out_val = buf[phys];
+    return ERR_OK;
+}
+
+/// Bulk-writes up to `src.len` bytes into `r` (wrapping around the end of `buf`).
+/// Sets `out_written` to the number of bytes actually written (`<= min(src.len, free)`).
+pub i32 byte_ring_write(
+    out ByteRing r,
+    noalias u8[] buf,
+    noalias const u8[] src,
+    out usize out_written
+)
+ensures out_written <= src.len
+modifies r, buf, out_written
+{
+    out_written = 0;
+    if (!byte_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_BYTE_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    const usize cap = r.cap;
+    const usize free_n = cap - r.count;
+    const usize n = min_usize(src.len, free_n);
+    if (n == 0) {
+        out_written = 0;
+        return ERR_OK;
+    }
+
+    const usize tail = r.tail;
+    const usize right_space = cap - tail;
+    const usize first = min_usize(n, right_space);
+    const usize second = n - first;
+    assert tail <= buf.len;
+    assert first <= buf.len - tail;
+    assert first <= src.len;
+    copy_u8_freestanding(src, 0, buf, tail, first);
+    if (second > 0) {
+        assert second <= buf.len;
+        assert second <= src.len - first;
+        copy_u8_freestanding(src, first, buf, 0, second);
+    }
+
+    r.tail = wrap_add(tail, n, cap, r.mask, r.is_pow2);
+    r.count += n;
+    out_written = n;
+    return ERR_OK;
+}
+
+/// Bulk-reads up to `dst.len` bytes from `r` into `dst` (wrapping around `buf`).
+/// Sets `out_read` to the number of bytes actually read and consumed.
+pub i32 byte_ring_read(
+    out ByteRing r,
+    noalias const u8[] buf,
+    noalias u8[] dst,
+    out usize out_read
+)
+ensures out_read <= dst.len
+modifies r, dst, out_read
+{
+    out_read = 0;
+    if (!byte_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_BYTE_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    const usize cap = r.cap;
+    const usize n = min_usize(dst.len, r.count);
+    if (n == 0) {
+        out_read = 0;
+        return ERR_OK;
+    }
+
+    const usize head = r.head;
+    const usize right_avail = cap - head;
+    const usize first = min_usize(n, right_avail);
+    const usize second = n - first;
+    assert head <= buf.len;
+    assert first <= buf.len - head;
+    assert first <= dst.len;
+    copy_u8_freestanding(buf, head, dst, 0, first);
+    if (second > 0) {
+        assert second <= buf.len;
+        assert second <= dst.len - first;
+        copy_u8_freestanding(buf, 0, dst, first, second);
+    }
+
+    r.head = wrap_add(head, n, cap, r.mask, r.is_pow2);
+    r.count -= n;
+    out_read = n;
+    return ERR_OK;
+}
+
+/// Bulk-peeks up to `dst.len` bytes from `r` into `dst` without consuming them.
+pub i32 byte_ring_peek(
+    const ByteRing r,
+    noalias const u8[] buf,
+    noalias u8[] dst,
+    out usize out_peeked
+)
+ensures out_peeked <= dst.len
+modifies dst, out_peeked
+{
+    out_peeked = 0;
+    if (!byte_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_BYTE_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    const usize cap = r.cap;
+    const usize n = min_usize(dst.len, r.count);
+    if (n == 0) {
+        out_peeked = 0;
+        return ERR_OK;
+    }
+
+    const usize head = r.head;
+    const usize right_avail = cap - head;
+    const usize first = min_usize(n, right_avail);
+    const usize second = n - first;
+    assert head <= buf.len;
+    assert first <= buf.len - head;
+    assert first <= dst.len;
+    copy_u8_freestanding(buf, head, dst, 0, first);
+    if (second > 0) {
+        assert second <= buf.len;
+        assert second <= dst.len - first;
+        copy_u8_freestanding(buf, 0, dst, first, second);
+    }
+
+    out_peeked = n;
+    return ERR_OK;
+}
+
+/// Discards up to `skip_len` bytes from the front of `r`, reporting `out_skipped`.
+pub i32 byte_ring_skip(out ByteRing r, const u8[] buf, usize skip_len, out usize out_skipped)
+modifies r, out_skipped
+{
+    out_skipped = 0;
+    if (!byte_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_BYTE_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    usize n = skip_len;
+    if (n > r.count) {
+        n = r.count;
+    }
+    r.head = wrap_add(r.head, n, r.cap, r.mask, r.is_pow2);
+    r.count -= n;
+    out_skipped = n;
+    return ERR_OK;
+}
+
+// ============================================================================
+// U64Ring Operations
+// ============================================================================
+
+inline bool u64_ring_meta_valid(const U64Ring r) {
+    if (r.magic != U64_RING_MAGIC) {
+        return false;
+    }
+    if (r.cap == 0 || r.cap > MAX_U64_RING_CAP) {
+        return false;
+    }
+    if (r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return false;
+    }
+    if (r.is_pow2 == 1u32) {
+        if (!is_power_of_two(r.cap) || r.mask != r.cap - 1) {
+            return false;
+        }
+    } else if (r.is_pow2 == 0u32) {
+        if (r.mask != 0) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    return r.tail == expected_tail_pos(r.head, r.count, r.cap);
+}
+
+inline bool u64_ring_valid(const U64Ring r, usize buf_len) {
+    return u64_ring_meta_valid(r) && buf_len == r.cap;
+}
+
+/// Initializes a `U64Ring` for a caller-owned buffer of length `cap` (`1 .. 33,554,432`).
+pub i32 u64_ring_init(out U64Ring r, usize cap)
+modifies r
+{
+    r.cap = 0;
+    r.head = 0;
+    r.tail = 0;
+    r.count = 0;
+    r.mask = 0;
+    r.is_pow2 = 0u32;
+    r.magic = 0u32;
+    if (cap == 0) {
+        return ERR_INVALID_ARG;
+    }
+    if (cap > MAX_U64_RING_CAP) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    r.cap = cap;
+    r.head = 0;
+    r.tail = 0;
+    r.count = 0;
+    if (is_power_of_two(cap)) {
+        r.is_pow2 = 1u32;
+        r.mask = cap - 1;
+    } else {
+        r.is_pow2 = 0u32;
+        r.mask = 0;
+    }
+    r.magic = U64_RING_MAGIC;
+    return ERR_OK;
+}
+
+/// Resets `r` to empty without changing its capacity.
+pub i32 u64_ring_clear(out U64Ring r, const u64[] buf)
+modifies r
+{
+    if (!u64_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    r.head = 0;
+    r.tail = 0;
+    r.count = 0;
+    return ERR_OK;
+}
+
+/// Returns the number of readable `u64` elements in `r`, or `0` if invalid.
+pub usize u64_ring_len(const U64Ring r) {
+    if (!u64_ring_meta_valid(r)) {
+        return 0;
+    }
+    return r.count;
+}
+
+/// Returns the number of free writable `u64` slots in `r`, or `0` if invalid.
+pub usize u64_ring_free(const U64Ring r) {
+    if (!u64_ring_meta_valid(r) || r.count > r.cap) {
+        return 0;
+    }
+    return r.cap - r.count;
+}
+
+/// Pushes a single `u64` into `r`. Returns `ERR_FULL` if full.
+pub i32 u64_ring_push(out U64Ring r, noalias u64[] buf, u64 val)
+modifies r, buf
+{
+    if (!u64_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_U64_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.count == r.cap) {
+        return ERR_FULL;
+    }
+    const usize t = r.tail;
+    assert t < buf.len;
+    buf[t] = val;
+    r.tail = wrap_add(t, 1, r.cap, r.mask, r.is_pow2);
+    r.count += 1;
+    return ERR_OK;
+}
+
+/// Pops a single `u64` from `r`. Returns `ERR_EMPTY` if empty.
+pub i32 u64_ring_pop(out U64Ring r, const u64[] buf, out u64 out_val)
+modifies r, out_val
+{
+    out_val = 0u64;
+    if (!u64_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_U64_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.count == 0) {
+        return ERR_EMPTY;
+    }
+    const usize h = r.head;
+    assert h < buf.len;
+    out_val = buf[h];
+    r.head = wrap_add(h, 1, r.cap, r.mask, r.is_pow2);
+    r.count -= 1;
+    return ERR_OK;
+}
+
+/// Peeks the `u64` at logical `offset` (`0 <= offset < count`) without consuming.
+pub i32 u64_ring_peek_at(const U64Ring r, const u64[] buf, usize offset, out u64 out_val)
+modifies out_val
+{
+    out_val = 0u64;
+    if (!u64_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_U64_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (offset >= r.count) {
+        return ERR_INVALID_ARG;
+    }
+    const usize phys = wrap_add(r.head, offset, r.cap, r.mask, r.is_pow2);
+    assert phys < buf.len;
+    out_val = buf[phys];
+    return ERR_OK;
+}
+
+/// Bulk-writes up to `src.len` elements into `r` (wrapping around `buf`).
+pub i32 u64_ring_write(
+    out U64Ring r,
+    noalias u64[] buf,
+    noalias const u64[] src,
+    out usize out_written
+)
+ensures out_written <= src.len
+modifies r, buf, out_written
+{
+    out_written = 0;
+    if (!u64_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_U64_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    const usize cap = r.cap;
+    const usize free_n = cap - r.count;
+    const usize n = min_usize(src.len, free_n);
+    if (n == 0) {
+        out_written = 0;
+        return ERR_OK;
+    }
+
+    const usize tail = r.tail;
+    const usize right_space = cap - tail;
+    const usize first = min_usize(n, right_space);
+    const usize second = n - first;
+    assert tail <= buf.len;
+    assert first <= buf.len - tail;
+    assert first <= src.len;
+    copy_u64_freestanding(src, 0, buf, tail, first);
+    if (second > 0) {
+        assert second <= buf.len;
+        assert second <= src.len - first;
+        copy_u64_freestanding(src, first, buf, 0, second);
+    }
+
+    r.tail = wrap_add(tail, n, cap, r.mask, r.is_pow2);
+    r.count += n;
+    out_written = n;
+    return ERR_OK;
+}
+
+/// Bulk-reads up to `dst.len` elements from `r` into `dst` (wrapping around `buf`).
+pub i32 u64_ring_read(
+    out U64Ring r,
+    noalias const u64[] buf,
+    noalias u64[] dst,
+    out usize out_read
+)
+ensures out_read <= dst.len
+modifies r, dst, out_read
+{
+    out_read = 0;
+    if (!u64_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_U64_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    const usize cap = r.cap;
+    const usize n = min_usize(dst.len, r.count);
+    if (n == 0) {
+        out_read = 0;
+        return ERR_OK;
+    }
+
+    const usize head = r.head;
+    const usize right_avail = cap - head;
+    const usize first = min_usize(n, right_avail);
+    const usize second = n - first;
+    assert head <= buf.len;
+    assert first <= buf.len - head;
+    assert first <= dst.len;
+    copy_u64_freestanding(buf, head, dst, 0, first);
+    if (second > 0) {
+        assert second <= buf.len;
+        assert second <= dst.len - first;
+        copy_u64_freestanding(buf, 0, dst, first, second);
+    }
+
+    r.head = wrap_add(head, n, cap, r.mask, r.is_pow2);
+    r.count -= n;
+    out_read = n;
+    return ERR_OK;
+}
+
+/// Bulk-peeks up to `dst.len` elements from `r` into `dst` without consuming them.
+pub i32 u64_ring_peek(
+    const U64Ring r,
+    noalias const u64[] buf,
+    noalias u64[] dst,
+    out usize out_peeked
+)
+ensures out_peeked <= dst.len
+modifies dst, out_peeked
+{
+    out_peeked = 0;
+    if (!u64_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_U64_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    const usize cap = r.cap;
+    const usize n = min_usize(dst.len, r.count);
+    if (n == 0) {
+        out_peeked = 0;
+        return ERR_OK;
+    }
+
+    const usize head = r.head;
+    const usize right_avail = cap - head;
+    const usize first = min_usize(n, right_avail);
+    const usize second = n - first;
+    assert head <= buf.len;
+    assert first <= buf.len - head;
+    assert first <= dst.len;
+    copy_u64_freestanding(buf, head, dst, 0, first);
+    if (second > 0) {
+        assert second <= buf.len;
+        assert second <= dst.len - first;
+        copy_u64_freestanding(buf, 0, dst, first, second);
+    }
+
+    out_peeked = n;
+    return ERR_OK;
+}
+
+/// Discards up to `skip_len` elements from the front of `r`, reporting `out_skipped`.
+pub i32 u64_ring_skip(out U64Ring r, const u64[] buf, usize skip_len, out usize out_skipped)
+modifies r, out_skipped
+{
+    out_skipped = 0;
+    if (!u64_ring_valid(r, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (r.cap == 0 || r.cap > MAX_U64_RING_CAP || buf.len != r.cap || r.head >= r.cap || r.tail >= r.cap || r.count > r.cap) {
+        return ERR_INVALID_STATE;
+    }
+    usize n = skip_len;
+    if (n > r.count) {
+        n = r.count;
+    }
+    r.head = wrap_add(r.head, n, r.cap, r.mask, r.is_pow2);
+    r.count -= n;
+    out_skipped = n;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`--checked-exports`)
+// ============================================================================
+
+export c i32 rhn_byte_ring_init(out ByteRing r, usize cap)
+modifies r
+{
+    return byte_ring_init(r, cap);
+}
+
+export c i32 rhn_byte_ring_clear(out ByteRing r, const u8[] buf)
+modifies r
+{
+    return byte_ring_clear(r, buf);
+}
+
+export c usize rhn_byte_ring_len(out ByteRing r) {
+    return byte_ring_len(r);
+}
+
+export c usize rhn_byte_ring_free(out ByteRing r) {
+    return byte_ring_free(r);
+}
+
+export c i32 rhn_byte_ring_push(out ByteRing r, noalias u8[] buf, u8 val)
+modifies r, buf
+{
+    return byte_ring_push(r, buf, val);
+}
+
+export c i32 rhn_byte_ring_pop(out ByteRing r, const u8[] buf, out u8 out_val)
+modifies r, out_val
+{
+    return byte_ring_pop(r, buf, out_val);
+}
+
+export c i32 rhn_byte_ring_peek_at(out ByteRing r, const u8[] buf, usize offset, out u8 out_val)
+modifies out_val
+{
+    return byte_ring_peek_at(r, buf, offset, out_val);
+}
+
+export c i32 rhn_byte_ring_write(
+    out ByteRing r,
+    noalias u8[] buf,
+    noalias const u8[] src,
+    out usize out_written
+)
+modifies r, buf, out_written
+{
+    return byte_ring_write(r, buf, src, out_written);
+}
+
+export c i32 rhn_byte_ring_read(
+    out ByteRing r,
+    noalias const u8[] buf,
+    noalias u8[] dst,
+    out usize out_read
+)
+modifies r, dst, out_read
+{
+    return byte_ring_read(r, buf, dst, out_read);
+}
+
+export c i32 rhn_byte_ring_peek(
+    out ByteRing r,
+    noalias const u8[] buf,
+    noalias u8[] dst,
+    out usize out_peeked
+)
+modifies dst, out_peeked
+{
+    return byte_ring_peek(r, buf, dst, out_peeked);
+}
+
+export c i32 rhn_byte_ring_skip(out ByteRing r, const u8[] buf, usize skip_len, out usize out_skipped)
+modifies r, out_skipped
+{
+    return byte_ring_skip(r, buf, skip_len, out_skipped);
+}
+
+export c i32 rhn_u64_ring_init(out U64Ring r, usize cap)
+modifies r
+{
+    return u64_ring_init(r, cap);
+}
+
+export c i32 rhn_u64_ring_clear(out U64Ring r, const u64[] buf)
+modifies r
+{
+    return u64_ring_clear(r, buf);
+}
+
+export c usize rhn_u64_ring_len(out U64Ring r) {
+    return u64_ring_len(r);
+}
+
+export c usize rhn_u64_ring_free(out U64Ring r) {
+    return u64_ring_free(r);
+}
+
+export c i32 rhn_u64_ring_push(out U64Ring r, noalias u64[] buf, u64 val)
+modifies r, buf
+{
+    return u64_ring_push(r, buf, val);
+}
+
+export c i32 rhn_u64_ring_pop(out U64Ring r, const u64[] buf, out u64 out_val)
+modifies r, out_val
+{
+    return u64_ring_pop(r, buf, out_val);
+}
+
+export c i32 rhn_u64_ring_peek_at(out U64Ring r, const u64[] buf, usize offset, out u64 out_val)
+modifies out_val
+{
+    return u64_ring_peek_at(r, buf, offset, out_val);
+}
+
+export c i32 rhn_u64_ring_write(
+    out U64Ring r,
+    noalias u64[] buf,
+    noalias const u64[] src,
+    out usize out_written
+)
+modifies r, buf, out_written
+{
+    return u64_ring_write(r, buf, src, out_written);
+}
+
+export c i32 rhn_u64_ring_read(
+    out U64Ring r,
+    noalias const u64[] buf,
+    noalias u64[] dst,
+    out usize out_read
+)
+modifies r, dst, out_read
+{
+    return u64_ring_read(r, buf, dst, out_read);
+}
+
+export c i32 rhn_u64_ring_peek(
+    out U64Ring r,
+    noalias const u64[] buf,
+    noalias u64[] dst,
+    out usize out_peeked
+)
+modifies dst, out_peeked
+{
+    return u64_ring_peek(r, buf, dst, out_peeked);
+}
+
+export c i32 rhn_u64_ring_skip(out U64Ring r, const u64[] buf, usize skip_len, out usize out_skipped)
+modifies r, out_skipped
+{
+    return u64_ring_skip(r, buf, skip_len, out_skipped);
+}

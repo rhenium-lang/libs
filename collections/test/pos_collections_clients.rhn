@@ -1,0 +1,122 @@
+//! Native Rhenium client composition test across all 5 `collections.*` modules.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module collections.pos_collections_clients;
+
+import collections.ring as rg;
+import collections.bitset as bs;
+import collections.bloom as bl;
+import collections.heap as hp;
+import collections.lru as lru;
+
+pub i32 compose_ring_and_bitset(
+    noalias u8[] ring_buf,
+    noalias const u8[] input,
+    noalias u8[] out_buf,
+    noalias u64[] bits,
+    out usize out_read,
+    out usize out_pop
+)
+modifies ring_buf, out_buf, bits, out_read, out_pop
+{
+    out_read = 0;
+    out_pop = 0;
+    rg.ByteRing r;
+    const i32 irc = rg.byte_ring_init(r, ring_buf.len);
+    if (irc != rg.ERR_OK) {
+        return irc;
+    }
+    usize written = 0;
+    const i32 wrc = rg.byte_ring_write(r, ring_buf, input, written);
+    if (wrc != rg.ERR_OK) {
+        return wrc;
+    }
+    usize read_n = 0;
+    const i32 rrc = rg.byte_ring_read(r, ring_buf, out_buf, read_n);
+    if (rrc != rg.ERR_OK) {
+        return rrc;
+    }
+    const i32 brc = bs.bitset_clear_all(bits, 256);
+    if (brc != bs.ERR_OK) {
+        return brc;
+    }
+    for (usize i = 0; i < read_n; i++)
+    invariant i <= read_n
+    decreases read_n - i {
+        const i32 src = bs.bitset_set(bits, 256, usize(out_buf[i]));
+        if (src != bs.ERR_OK) {
+            return src;
+        }
+    }
+    usize pop = 0;
+    const i32 prc = bs.bitset_popcount(bits, 256, pop);
+    if (prc != bs.ERR_OK) {
+        return prc;
+    }
+    out_read = read_n;
+    out_pop = pop;
+    return 0;
+}
+
+pub i32 compose_bloom_heap_lru(
+    noalias u64[] bloom_words,
+    noalias hp.HeapEntry[] heap_buf,
+    noalias lru.LruSlot[] lru_slots,
+    noalias u32[] lru_buckets,
+    u64 key,
+    u64 val,
+    out u8 out_seen,
+    out u64 out_cached
+)
+modifies bloom_words, heap_buf, lru_slots, lru_buckets, out_seen, out_cached
+{
+    out_seen = 0u8;
+    out_cached = 0u64;
+
+    bl.BloomMeta bm;
+    const i32 brc = bl.bloom_init(bm, bloom_words, 512, 5u32);
+    if (brc != bl.ERR_OK) {
+        return brc;
+    }
+    const i32 birc = bl.bloom_insert_u64(bm, bloom_words, key);
+    if (birc != bl.ERR_OK) {
+        return birc;
+    }
+    const i32 bqrc = bl.bloom_might_contain_u64(bm, bloom_words, key, out_seen);
+    if (bqrc != bl.ERR_OK) {
+        return bqrc;
+    }
+
+    hp.KvHeap h;
+    const i32 hrc = hp.kv_heap_init(h, heap_buf.len, hp.HEAP_MIN);
+    if (hrc != hp.ERR_OK) {
+        return hrc;
+    }
+    const i32 hprc = hp.kv_heap_push(h, heap_buf, key, val);
+    if (hprc != hp.ERR_OK) {
+        return hprc;
+    }
+    hp.HeapEntry top;
+    const i32 poprc = hp.kv_heap_pop(h, heap_buf, top);
+    if (poprc != hp.ERR_OK) {
+        return poprc;
+    }
+
+    lru.LruCache cache;
+    const i32 lrc = lru.lru_init_seeded(cache, lru_slots, lru_buckets, 0x1122334455667788u64, 0x99aabbccddeeff00u64);
+    if (lrc != lru.ERR_OK) {
+        return lrc;
+    }
+    u8 evicted = 0u8;
+    u64 ev_k = 0u64;
+    u64 ev_v = 0u64;
+    const i32 lprc = lru.lru_put(cache, lru_slots, lru_buckets, top.key, top.val, evicted, ev_k, ev_v);
+    if (lprc != lru.ERR_OK) {
+        return lprc;
+    }
+    const i32 lgrc = lru.lru_get(cache, lru_slots, lru_buckets, key, out_cached);
+    if (lgrc != lru.ERR_OK) {
+        return lgrc;
+    }
+    return 0;
+}

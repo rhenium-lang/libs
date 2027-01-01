@@ -50,6 +50,7 @@ lib:
 	$(MAKE) -C time      lib $(MAKE_VARS)
 	$(MAKE) -C net       lib $(MAKE_VARS)
 	$(MAKE) -C toml      lib $(MAKE_VARS)
+	$(MAKE) -C collections lib $(MAKE_VARS)
 
 test:
 	$(MAKE) -C decimal   test $(MAKE_VARS)
@@ -77,6 +78,7 @@ test:
 	$(MAKE) -C time      test $(MAKE_VARS)
 	$(MAKE) -C net       test $(MAKE_VARS)
 	$(MAKE) -C toml      test $(MAKE_VARS)
+	$(MAKE) -C collections test $(MAKE_VARS)
 
 check: test
 
@@ -85,6 +87,7 @@ bench:
 	$(MAKE) -C crypto bench $(MAKE_VARS)
 
 clean:
+	$(MAKE) -C collections clean
 	$(MAKE) -C toml      clean
 	$(MAKE) -C net       clean
 	$(MAKE) -C time      clean
@@ -113,7 +116,7 @@ clean:
 
 help:
 	@echo "rhenium-lang/libs targets:"
-	@echo "  make lib    - Build & certify all 25 verified libraries (45 modules)"
+	@echo "  make lib    - Build & certify all 26 verified libraries (50 modules)"
 	@echo "  make check  - Build, verify .rhcert v5 proofs (--minimal-tcb), and run all test suites"
 	@echo "  make test   - Alias for make check"
 	@echo "  make bench  - Run SIMD-accelerated Rhenium benchmarks (png vs libpng/zlib and crypto vs OpenSSL)"

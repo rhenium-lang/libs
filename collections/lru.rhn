@@ -1,0 +1,1339 @@
+//! Clean-room zero-allocation fixed-capacity Intrusive LRU Cache (`collections.lru`).
+//!
+//! Features:
+//!   - Caller-provided slot table (`LruSlot[cap]`) and power-of-2 open-addressed hash
+//!     bucket array (`u32[bucket_count]`, with `bucket_count >= max(4, 2 * cap)`).
+//!   - Zero pointers and zero heap allocation: all MRU/LRU doubly-linked list links,
+//!     free-slot list links, and hash bucket references use bounded `u32` slot indices
+//!     with sentinel `LRU_NONE = 0xFFFF_FFFF`.
+//!   - $O(1)$ expected/amortized `get` (promotes to MRU), `peek` (non-mutating),
+//!     `put` (update/insert/evict-LRU), `delete`, `evict_lru`, `peek_mru`, `peek_lru`,
+//!     and `clear`, using keyed SipHash-2-4 bucket hashing (`lru_init_seeded` with
+//!     per-instance random 128-bit seeds for untrusted/adversarial keys; `lru_init`
+//!     uses fixed default seeds for trusted keys) and automatic zero-allocation
+//!     in-place bucket rehashing when tombstones reach `bucket_count / 4`.
+//!   - Full structural verifier `lru_verify` (including key-reachability, duplicate
+//!     detection, and tombstone-bound checks) and fail-closed corruption handling.
+//!   - Memory-, bounds-, arithmetic-, and termination-safety verified under
+//!     zero `unsafe`, `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`),
+//!     `--verify-translation`, `--checked-exports`, and empty `nm -u`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module collections.lru;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_INVALID_STATE = -2;
+pub const i32 ERR_EMPTY = -3;
+pub const i32 ERR_NOT_FOUND = -5;
+pub const i32 ERR_CAPACITY_TOO_LARGE = -6;
+
+pub const usize MAX_LRU_CAP = 1_048_576;     // 1M cache slots
+pub const usize MAX_LRU_BUCKETS = 4_194_304; // 4M hash buckets (power of 2)
+pub const u32 LRU_NONE = 0xffff_ffffu32;
+
+const u32 BUCKET_EMPTY = 0xffff_ffffu32;
+const u32 BUCKET_TOMBSTONE = 0xffff_fffeu32;
+const u32 SLOT_FREE = 0u32;
+const u32 SLOT_OCCUPIED = 1u32;
+const u32 LRU_MAGIC = 0x4c525532u32; // "LRU2"
+const u64 DEFAULT_SEED1 = 0x243f6a8885a308d3u64;
+const u64 DEFAULT_SEED2 = 0x13198a2e03707344u64;
+
+/// Intrusive slot storing a `(key, val)` pair, MRU/LRU doubly-linked indices, and bucket back-index.
+pub struct LruSlot {
+    u64 key;
+    u64 val;
+    u32 prev;
+    u32 next;
+    u32 bucket_idx;
+    u32 state;
+}
+
+/// Caller-owned metadata for a fixed-capacity intrusive `u64 -> u64` LRU cache.
+pub struct LruCache {
+    usize cap;
+    usize bucket_count;
+    usize bucket_mask;
+    usize len;
+    usize tombstones;
+    u32 head;
+    u32 tail;
+    u32 free_head;
+    u32 magic;
+    u64 seed1;
+    u64 seed2;
+}
+
+// ============================================================================
+// Internal Helpers (zero external `memset`/`memcpy`)
+// ============================================================================
+
+inline u32 opaque_zero_u32() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u32, 0u32));
+}
+
+inline void sip_round(out u64 v0, out u64 v1, out u64 v2, out u64 v3)
+modifies v0, v1, v2, v3
+{
+    wrapping {
+        v0 += v1;
+        v1 = rotl64(v1, 13u32);
+        v1 ^= v0;
+        v0 = rotl64(v0, 32u32);
+        v2 += v3;
+        v3 = rotl64(v3, 16u32);
+        v3 ^= v2;
+        v0 += v3;
+        v3 = rotl64(v3, 21u32);
+        v3 ^= v0;
+        v2 += v1;
+        v1 = rotl64(v1, 17u32);
+        v1 ^= v2;
+        v2 = rotl64(v2, 32u32);
+    }
+}
+
+// Keyed SipHash-2-4 over an 8-byte little-endian `u64` key (PRF resistant to hash flooding
+// when initialized with a random 128-bit secret `(seed1, seed2)` via `lru_init_seeded`).
+u64 lru_hash_key(u64 key, u64 seed1, u64 seed2) {
+    u64 v0 = 0u64;
+    u64 v1 = 0u64;
+    u64 v2 = 0u64;
+    u64 v3 = 0u64;
+    wrapping {
+        v0 = seed1 ^ 0x736f6d6570736575u64;
+        v1 = seed2 ^ 0x646f72616e646f6du64;
+        v2 = seed1 ^ 0x6c7967656e657261u64;
+        v3 = seed2 ^ 0x7465646279746573u64;
+        v3 ^= key;
+    }
+    sip_round(v0, v1, v2, v3);
+    sip_round(v0, v1, v2, v3);
+    const u64 b = 8u64 << 56u64;
+    wrapping {
+        v0 ^= key;
+        v3 ^= b;
+    }
+    sip_round(v0, v1, v2, v3);
+    sip_round(v0, v1, v2, v3);
+    wrapping {
+        v0 ^= b;
+        v2 ^= 0xffu64;
+    }
+    sip_round(v0, v1, v2, v3);
+    sip_round(v0, v1, v2, v3);
+    sip_round(v0, v1, v2, v3);
+    sip_round(v0, v1, v2, v3);
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+inline bool is_power_of_two(usize x) {
+    return x >= 1 && ((x & (x - 1)) == 0);
+}
+
+/// Computes the minimum required power-of-2 bucket count `>= max(4, 2 * cap)` for `cap` slots.
+/// Returns `0` if `cap == 0` or `cap > MAX_LRU_CAP`.
+pub usize lru_min_buckets(usize cap) {
+    if (cap == 0 || cap > 1_048_576) {
+        return 0;
+    }
+    const usize target = (cap * 2 < 4) ? 4 : (cap * 2);
+    usize p = 4;
+    for (u32 step = 0u32; step < 22u32; step++)
+    invariant p >= 4 && p <= 4_194_304
+    invariant step <= 22u32
+    decreases 22u32 - step {
+        if (p >= target) {
+            return p;
+        }
+        p = p * 2;
+    }
+    return p;
+}
+
+inline usize next_bucket(usize b, usize bcount)
+requires b < bcount
+requires bcount <= MAX_LRU_BUCKETS
+ensures result < bcount
+{
+    const usize nb = b + 1;
+    if (nb >= bcount) {
+        return 0;
+    }
+    return nb;
+}
+
+inline void clear_buckets_empty(noalias u32[] buckets)
+modifies buckets
+{
+    const u32 empty_v = BUCKET_EMPTY ^ opaque_zero_u32();
+    usize rem = buckets.len;
+    while (rem >= 4)
+    invariant rem <= buckets.len
+    decreases rem {
+        rem -= 4;
+        buckets[rem] = empty_v;
+        buckets[rem + 1] = empty_v;
+        buckets[rem + 2] = empty_v;
+        buckets[rem + 3] = empty_v;
+    }
+    while (rem > 0)
+    invariant rem <= buckets.len
+    decreases rem {
+        rem -= 1;
+        buckets[rem] = empty_v;
+    }
+}
+
+inline bool lru_meta_only_valid(const LruCache c) {
+    if (c.magic != LRU_MAGIC) {
+        return false;
+    }
+    if (c.cap == 0 || c.cap > MAX_LRU_CAP) {
+        return false;
+    }
+    if (c.bucket_count < 4 || c.bucket_count > MAX_LRU_BUCKETS) {
+        return false;
+    }
+    if (c.bucket_count < c.cap * 2 || !is_power_of_two(c.bucket_count) || c.bucket_mask != c.bucket_count - 1) {
+        return false;
+    }
+    if (c.len > c.cap || c.tombstones > c.bucket_count) {
+        return false;
+    }
+    if (c.len == 0) {
+        if (c.head != LRU_NONE || c.tail != LRU_NONE) {
+            return false;
+        }
+    } else {
+        if (c.head == LRU_NONE || c.tail == LRU_NONE) {
+            return false;
+        }
+        if (usize(c.head) >= c.cap || usize(c.tail) >= c.cap) {
+            return false;
+        }
+    }
+    if (c.free_head != LRU_NONE && usize(c.free_head) >= c.cap) {
+        return false;
+    }
+    return true;
+}
+
+inline bool lru_meta_valid(const LruCache c, usize slots_len, usize buckets_len) {
+    return lru_meta_only_valid(c) && slots_len == c.cap && buckets_len == c.bucket_count;
+}
+
+// Searches `buckets[]` for `key`.
+// Sets `out_found = true` and `out_slot` if present, otherwise sets `out_insert_bucket`
+// to the first reusable (TOMBSTONE or EMPTY) bucket index if one exists.
+i32 lru_probe(
+    const LruCache c,
+    const LruSlot[] slots,
+    const u32[] buckets,
+    u64 key,
+    out bool out_found,
+    out usize out_slot,
+    out bool out_has_insert,
+    out usize out_insert_bucket
+)
+requires c.cap >= 1 && c.cap <= MAX_LRU_CAP && slots.len == c.cap
+requires c.bucket_count >= 4 && c.bucket_count <= MAX_LRU_BUCKETS && buckets.len == c.bucket_count
+requires c.bucket_mask == c.bucket_count - 1
+ensures out_slot < slots.len
+ensures out_insert_bucket < buckets.len
+modifies out_found, out_slot, out_has_insert, out_insert_bucket
+{
+    out_found = false;
+    out_slot = 0;
+    out_has_insert = false;
+    out_insert_bucket = 0;
+
+    const usize bcount = c.bucket_count;
+    const u64 h = lru_hash_key(key, c.seed1, c.seed2);
+    usize b = usize(h & u64(c.bucket_mask));
+    if (b >= bcount) {
+        return ERR_INVALID_STATE;
+    }
+
+    for (usize step = 0; step < bcount; step++)
+    invariant step <= bcount
+    invariant b < bcount
+    invariant out_insert_bucket < bcount
+    decreases bcount - step {
+        const u32 entry = buckets[b];
+        if (entry == BUCKET_EMPTY) {
+            if (!out_has_insert) {
+                out_has_insert = true;
+                out_insert_bucket = b;
+            }
+            return ERR_OK;
+        }
+        if (entry == BUCKET_TOMBSTONE) {
+            if (!out_has_insert) {
+                out_has_insert = true;
+                out_insert_bucket = b;
+            }
+        } else {
+            const usize s_idx = usize(entry);
+            if (s_idx >= c.cap) {
+                return ERR_INVALID_STATE;
+            }
+            if (slots[s_idx].state != SLOT_OCCUPIED) {
+                return ERR_INVALID_STATE;
+            }
+            if (slots[s_idx].key == key) {
+                out_found = true;
+                out_slot = s_idx;
+                return ERR_OK;
+            }
+        }
+        b = next_bucket(b, bcount);
+    }
+    return ERR_OK;
+}
+
+// Rebuilds `buckets[]` in-place from the live MRU->LRU doubly-linked list, eliminating all tombstones.
+// Pre-validates the entire doubly-linked list before mutating `buckets[]`; if any post-mutation
+// corruption occurs, poisons `c.magic = 0` so subsequent operations fail closed.
+i32 lru_rehash_buckets(
+    out LruCache c,
+    noalias LruSlot[] slots,
+    noalias u32[] buckets
+)
+requires c.cap >= 1 && c.cap <= MAX_LRU_CAP && slots.len == c.cap
+requires c.bucket_count >= 4 && c.bucket_count <= MAX_LRU_BUCKETS && buckets.len == c.bucket_count
+requires c.bucket_mask == c.bucket_count - 1
+requires c.len <= c.cap
+modifies c, slots, buckets
+{
+    const usize bcount = c.bucket_count;
+    const usize live_n = c.len;
+
+    // Pre-validate the entire MRU -> LRU doubly-linked list BEFORE clearing `buckets[]`.
+    u32 check_cur = c.head;
+    u32 check_prev = LRU_NONE;
+    for (usize i = 0; i < live_n; i++)
+    invariant i <= live_n
+    decreases live_n - i {
+        if (check_cur == LRU_NONE) {
+            return ERR_INVALID_STATE;
+        }
+        const usize s_idx = usize(check_cur);
+        if (s_idx >= c.cap) {
+            return ERR_INVALID_STATE;
+        }
+        if (slots[s_idx].state != SLOT_OCCUPIED || slots[s_idx].prev != check_prev) {
+            return ERR_INVALID_STATE;
+        }
+        check_prev = check_cur;
+        check_cur = slots[s_idx].next;
+    }
+    if (check_cur != LRU_NONE || check_prev != c.tail) {
+        return ERR_INVALID_STATE;
+    }
+
+    clear_buckets_empty(buckets);
+    c.tombstones = 0;
+
+    u32 cur = c.head;
+    for (usize i = 0; i < live_n; i++)
+    invariant i <= live_n
+    decreases live_n - i {
+        if (cur == LRU_NONE) {
+            c.magic = 0u32;
+            return ERR_INVALID_STATE;
+        }
+        const usize s_idx = usize(cur);
+        if (s_idx >= c.cap) {
+            c.magic = 0u32;
+            return ERR_INVALID_STATE;
+        }
+        if (slots[s_idx].state != SLOT_OCCUPIED) {
+            c.magic = 0u32;
+            return ERR_INVALID_STATE;
+        }
+        const u64 k = slots[s_idx].key;
+        const u32 next_cur = slots[s_idx].next;
+
+        usize b = usize(lru_hash_key(k, c.seed1, c.seed2) & u64(c.bucket_mask));
+        if (b >= bcount) {
+            c.magic = 0u32;
+            return ERR_INVALID_STATE;
+        }
+        bool placed = false;
+        for (usize step = 0; step < bcount; step++)
+        invariant step <= bcount
+        invariant b < bcount
+        decreases bcount - step {
+            if (buckets[b] == BUCKET_EMPTY) {
+                buckets[b] = cur;
+                slots[s_idx].bucket_idx = u32(b);
+                placed = true;
+                break;
+            }
+            b = next_bucket(b, bcount);
+        }
+        if (!placed) {
+            c.magic = 0u32;
+            return ERR_INVALID_STATE;
+        }
+        cur = next_cur;
+    }
+
+    if (cur != LRU_NONE) {
+        c.magic = 0u32;
+        return ERR_INVALID_STATE;
+    }
+    return ERR_OK;
+}
+
+// Atomically unlinks occupied slot `s_idx` from the MRU..LRU doubly-linked list.
+// Validates both neighbour links and head/tail pointers before mutating any field.
+inline bool lru_list_unlink(out LruCache c, noalias LruSlot[] slots, usize s_idx)
+requires c.cap >= 1 && c.cap <= MAX_LRU_CAP && slots.len == c.cap
+requires s_idx < c.cap
+modifies c, slots
+{
+    const u32 p = slots[s_idx].prev;
+    const u32 n = slots[s_idx].next;
+
+    if (p != LRU_NONE) {
+        const usize p_idx = usize(p);
+        if (p_idx >= c.cap || p_idx == s_idx) {
+            return false;
+        }
+        if (slots[p_idx].state != SLOT_OCCUPIED || slots[p_idx].next != u32(s_idx)) {
+            return false;
+        }
+    } else {
+        if (c.head != u32(s_idx)) {
+            return false;
+        }
+    }
+
+    if (n != LRU_NONE) {
+        const usize n_idx = usize(n);
+        if (n_idx >= c.cap || n_idx == s_idx) {
+            return false;
+        }
+        if (slots[n_idx].state != SLOT_OCCUPIED || slots[n_idx].prev != u32(s_idx)) {
+            return false;
+        }
+    } else {
+        if (c.tail != u32(s_idx)) {
+            return false;
+        }
+    }
+
+    if (p != LRU_NONE && n != LRU_NONE && p == n) {
+        return false;
+    }
+
+    // All link checks passed: commit atomically.
+    if (p != LRU_NONE) {
+        const usize p_idx = usize(p);
+        if (p_idx < c.cap) {
+            slots[p_idx].next = n;
+        }
+    } else {
+        c.head = n;
+    }
+
+    if (n != LRU_NONE) {
+        const usize n_idx = usize(n);
+        if (n_idx < c.cap) {
+            slots[n_idx].prev = p;
+        }
+    } else {
+        c.tail = p;
+    }
+
+    slots[s_idx].prev = LRU_NONE;
+    slots[s_idx].next = LRU_NONE;
+    return true;
+}
+
+// Atomically pushes unlinked slot `s_idx` to the MRU front (`c.head`).
+// Validates existing head link before mutating any field.
+inline bool lru_list_push_front(out LruCache c, noalias LruSlot[] slots, usize s_idx)
+requires c.cap >= 1 && c.cap <= MAX_LRU_CAP && slots.len == c.cap
+requires s_idx < c.cap
+modifies c, slots
+{
+    const u32 old_head = c.head;
+    if (old_head != LRU_NONE) {
+        const usize h_idx = usize(old_head);
+        if (h_idx >= c.cap || h_idx == s_idx) {
+            return false;
+        }
+        if (slots[h_idx].state != SLOT_OCCUPIED || slots[h_idx].prev != LRU_NONE) {
+            return false;
+        }
+        slots[s_idx].prev = LRU_NONE;
+        slots[s_idx].next = old_head;
+        slots[h_idx].prev = u32(s_idx);
+        c.head = u32(s_idx);
+        return true;
+    }
+    if (c.tail != LRU_NONE) {
+        return false;
+    }
+    slots[s_idx].prev = LRU_NONE;
+    slots[s_idx].next = LRU_NONE;
+    c.head = u32(s_idx);
+    c.tail = u32(s_idx);
+    return true;
+}
+
+// ============================================================================
+// Public LRU Cache Operations
+// ============================================================================
+
+/// Initializes a fixed-capacity LRU cache with custom 128-bit SipHash-2-4 seeds `(seed1, seed2)`.
+/// Use random per-instance seeds when keys may be attacker-controlled.
+pub i32 lru_init_seeded(
+    out LruCache c,
+    noalias LruSlot[] slots,
+    noalias u32[] buckets,
+    u64 seed1,
+    u64 seed2
+)
+modifies c, slots, buckets
+{
+    c.cap = 0;
+    c.bucket_count = 0;
+    c.bucket_mask = 0;
+    c.len = 0;
+    c.tombstones = 0;
+    c.head = LRU_NONE;
+    c.tail = LRU_NONE;
+    c.free_head = LRU_NONE;
+    c.magic = 0u32;
+    c.seed1 = 0u64;
+    c.seed2 = 0u64;
+
+    if (slots.len == 0) {
+        return ERR_INVALID_ARG;
+    }
+    if (slots.len > MAX_LRU_CAP || buckets.len > MAX_LRU_BUCKETS) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    const usize cap = slots.len;
+    const usize bcount = buckets.len;
+    if (bcount < 4 || bcount < cap * 2 || !is_power_of_two(bcount)) {
+        return ERR_INVALID_ARG;
+    }
+
+    clear_buckets_empty(buckets);
+
+    // Build initial free-slot singly-linked list: 0 -> 1 -> ... -> (cap - 1) -> LRU_NONE.
+    const u32 z32 = opaque_zero_u32();
+    const u64 z64 = u64(z32);
+    for (usize i = 0; i < cap; i++)
+    invariant i <= cap
+    decreases cap - i {
+        slots[i].key = z64;
+        slots[i].val = z64;
+        slots[i].prev = LRU_NONE ^ z32;
+        slots[i].next = (i + 1 < cap) ? u32(i + 1) : (LRU_NONE ^ z32);
+        slots[i].bucket_idx = LRU_NONE ^ z32;
+        slots[i].state = SLOT_FREE ^ z32;
+    }
+
+    c.cap = cap;
+    c.bucket_count = bcount;
+    c.bucket_mask = bcount - 1;
+    c.len = 0;
+    c.tombstones = 0;
+    c.head = LRU_NONE;
+    c.tail = LRU_NONE;
+    c.free_head = 0u32;
+    c.seed1 = seed1;
+    c.seed2 = seed2;
+    c.magic = LRU_MAGIC;
+    return ERR_OK;
+}
+
+/// Initializes a fixed-capacity LRU cache with fixed default SipHash-2-4 seeds (trusted keys).
+pub i32 lru_init(out LruCache c, noalias LruSlot[] slots, noalias u32[] buckets)
+modifies c, slots, buckets
+{
+    return lru_init_seeded(c, slots, buckets, DEFAULT_SEED1, DEFAULT_SEED2);
+}
+
+/// Clears all entries from an initialized LRU cache, preserving its configured hash seeds.
+pub i32 lru_clear(out LruCache c, noalias LruSlot[] slots, noalias u32[] buckets)
+modifies c, slots, buckets
+{
+    if (!lru_meta_valid(c, slots.len, buckets.len)) {
+        return ERR_INVALID_STATE;
+    }
+    const u64 s1 = c.seed1;
+    const u64 s2 = c.seed2;
+    return lru_init_seeded(c, slots, buckets, s1, s2);
+}
+
+/// Returns the number of live entries in `c`, or `0` if invalid.
+pub usize lru_len(const LruCache c) {
+    if (!lru_meta_only_valid(c)) {
+        return 0;
+    }
+    return c.len;
+}
+
+/// Returns the slot capacity of `c`, or `0` if invalid.
+pub usize lru_cap(const LruCache c) {
+    if (!lru_meta_only_valid(c)) {
+        return 0;
+    }
+    return c.cap;
+}
+
+/// Looks up `key` without modifying recency order. Returns `ERR_NOT_FOUND` on miss.
+pub i32 lru_peek(
+    const LruCache c,
+    const LruSlot[] slots,
+    const u32[] buckets,
+    u64 key,
+    out u64 out_val
+)
+modifies out_val
+{
+    out_val = 0u64;
+    if (!lru_meta_valid(c, slots.len, buckets.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.cap == 0 || c.cap > MAX_LRU_CAP || slots.len != c.cap
+        || c.bucket_count < 4 || c.bucket_count > MAX_LRU_BUCKETS || buckets.len != c.bucket_count
+        || c.bucket_mask != c.bucket_count - 1 || c.len > c.cap || c.tombstones > c.bucket_count) {
+        return ERR_INVALID_STATE;
+    }
+    bool found = false;
+    usize s_idx = 0;
+    bool has_ins = false;
+    usize ins_b = 0;
+    const i32 prc = lru_probe(c, slots, buckets, key, found, s_idx, has_ins, ins_b);
+    if (prc != ERR_OK) {
+        return prc;
+    }
+    if (!found) {
+        return ERR_NOT_FOUND;
+    }
+    out_val = slots[s_idx].val;
+    return ERR_OK;
+}
+
+/// Looks up `key` and promotes it to MRU (`head`) on hit. Returns `ERR_NOT_FOUND` on miss.
+pub i32 lru_get(
+    out LruCache c,
+    noalias LruSlot[] slots,
+    const u32[] buckets,
+    u64 key,
+    out u64 out_val
+)
+modifies c, slots, out_val
+{
+    out_val = 0u64;
+    if (!lru_meta_valid(c, slots.len, buckets.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.cap == 0 || c.cap > MAX_LRU_CAP || slots.len != c.cap
+        || c.bucket_count < 4 || c.bucket_count > MAX_LRU_BUCKETS || buckets.len != c.bucket_count
+        || c.bucket_mask != c.bucket_count - 1 || c.len > c.cap || c.tombstones > c.bucket_count) {
+        return ERR_INVALID_STATE;
+    }
+    bool found = false;
+    usize s_idx = 0;
+    bool has_ins = false;
+    usize ins_b = 0;
+    const i32 prc = lru_probe(c, slots, buckets, key, found, s_idx, has_ins, ins_b);
+    if (prc != ERR_OK) {
+        return prc;
+    }
+    if (!found) {
+        return ERR_NOT_FOUND;
+    }
+    const u64 hit_val = slots[s_idx].val;
+    if (c.head != u32(s_idx)) {
+        if (!lru_list_unlink(c, slots, s_idx)) {
+            return ERR_INVALID_STATE;
+        }
+        if (!lru_list_push_front(c, slots, s_idx)) {
+            c.magic = 0u32;
+            return ERR_INVALID_STATE;
+        }
+    }
+    out_val = hit_val;
+    return ERR_OK;
+}
+
+/// Peeks the most-recently-used `(key, val)` without mutating `c`. Returns `ERR_EMPTY` if empty.
+pub i32 lru_peek_mru(
+    const LruCache c,
+    const LruSlot[] slots,
+    const u32[] buckets,
+    out u64 out_key,
+    out u64 out_val
+)
+modifies out_key, out_val
+{
+    out_key = 0u64;
+    out_val = 0u64;
+    if (!lru_meta_valid(c, slots.len, buckets.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.cap == 0 || c.cap > MAX_LRU_CAP || slots.len != c.cap || c.len > c.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.len == 0) {
+        return ERR_EMPTY;
+    }
+    if (c.head == LRU_NONE || usize(c.head) >= c.cap) {
+        return ERR_INVALID_STATE;
+    }
+    const usize h = usize(c.head);
+    assert h < slots.len;
+    if (slots[h].state != SLOT_OCCUPIED) {
+        return ERR_INVALID_STATE;
+    }
+    out_key = slots[h].key;
+    out_val = slots[h].val;
+    return ERR_OK;
+}
+
+/// Peeks the least-recently-used `(key, val)` without mutating `c`. Returns `ERR_EMPTY` if empty.
+pub i32 lru_peek_lru(
+    const LruCache c,
+    const LruSlot[] slots,
+    const u32[] buckets,
+    out u64 out_key,
+    out u64 out_val
+)
+modifies out_key, out_val
+{
+    out_key = 0u64;
+    out_val = 0u64;
+    if (!lru_meta_valid(c, slots.len, buckets.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.cap == 0 || c.cap > MAX_LRU_CAP || slots.len != c.cap || c.len > c.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.len == 0) {
+        return ERR_EMPTY;
+    }
+    if (c.tail == LRU_NONE || usize(c.tail) >= c.cap) {
+        return ERR_INVALID_STATE;
+    }
+    const usize t = usize(c.tail);
+    assert t < slots.len;
+    if (slots[t].state != SLOT_OCCUPIED) {
+        return ERR_INVALID_STATE;
+    }
+    out_key = slots[t].key;
+    out_val = slots[t].val;
+    return ERR_OK;
+}
+
+/// Inserts or updates `(key, val)` and moves it to MRU (`head`).
+/// When full and `key` is new, evicts the LRU (`tail`) entry and sets `out_evicted = 1`
+/// along with `out_evicted_key` and `out_evicted_val`.
+pub i32 lru_put(
+    out LruCache c,
+    noalias LruSlot[] slots,
+    noalias u32[] buckets,
+    u64 key,
+    u64 val,
+    out u8 out_evicted,
+    out u64 out_evicted_key,
+    out u64 out_evicted_val
+)
+modifies c, slots, buckets, out_evicted, out_evicted_key, out_evicted_val
+{
+    out_evicted = 0u8;
+    out_evicted_key = 0u64;
+    out_evicted_val = 0u64;
+    if (!lru_meta_valid(c, slots.len, buckets.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.cap == 0 || c.cap > MAX_LRU_CAP || slots.len != c.cap
+        || c.bucket_count < 4 || c.bucket_count > MAX_LRU_BUCKETS || buckets.len != c.bucket_count
+        || c.bucket_mask != c.bucket_count - 1 || c.len > c.cap || c.tombstones > c.bucket_count) {
+        return ERR_INVALID_STATE;
+    }
+
+    bool found = false;
+    usize s_idx = 0;
+    bool has_ins = false;
+    usize ins_b = 0;
+    const i32 prc = lru_probe(c, slots, buckets, key, found, s_idx, has_ins, ins_b);
+    if (prc != ERR_OK) {
+        return prc;
+    }
+
+    // Case 1: Key already present -> promote to MRU first, then update value.
+    if (found) {
+        if (c.head != u32(s_idx)) {
+            if (!lru_list_unlink(c, slots, s_idx)) {
+                return ERR_INVALID_STATE;
+            }
+            if (!lru_list_push_front(c, slots, s_idx)) {
+                c.magic = 0u32;
+                return ERR_INVALID_STATE;
+            }
+        }
+        slots[s_idx].val = val;
+        return ERR_OK;
+    }
+
+    // Case 2: Cache has free slots -> pop from free list.
+    if (c.len < c.cap) {
+        if (c.free_head == LRU_NONE || usize(c.free_head) >= c.cap) {
+            return ERR_INVALID_STATE;
+        }
+        const usize new_slot = usize(c.free_head);
+        assert new_slot < slots.len;
+        if (slots[new_slot].state != SLOT_FREE) {
+            return ERR_INVALID_STATE;
+        }
+        const u32 next_free = slots[new_slot].next;
+        if (next_free != LRU_NONE && usize(next_free) >= c.cap) {
+            return ERR_INVALID_STATE;
+        }
+
+        // Ensure a valid insertion bucket exists (rehash if tombstones crowded buckets).
+        usize target_b = ins_b;
+        if (!has_ins) {
+            const i32 rrc = lru_rehash_buckets(c, slots, buckets);
+            if (rrc != ERR_OK) {
+                return rrc;
+            }
+            bool f2 = false;
+            usize s2 = 0;
+            bool hi2 = false;
+            usize ib2 = 0;
+            const i32 p2 = lru_probe(c, slots, buckets, key, f2, s2, hi2, ib2);
+            if (p2 != ERR_OK || f2 || !hi2) {
+                c.magic = 0u32;
+                return ERR_INVALID_STATE;
+            }
+            target_b = ib2;
+        }
+
+        // Validate head before mutating `c` or `buckets`.
+        if (c.head != LRU_NONE) {
+            const usize h_idx = usize(c.head);
+            if (h_idx >= c.cap || h_idx == new_slot
+                || slots[h_idx].state != SLOT_OCCUPIED || slots[h_idx].prev != LRU_NONE) {
+                return ERR_INVALID_STATE;
+            }
+        } else if (c.tail != LRU_NONE) {
+            return ERR_INVALID_STATE;
+        }
+
+        if (buckets[target_b] == BUCKET_TOMBSTONE && c.tombstones > 0) {
+            c.tombstones -= 1;
+        }
+        c.free_head = next_free;
+        slots[new_slot].key = key;
+        slots[new_slot].val = val;
+        slots[new_slot].bucket_idx = u32(target_b);
+        slots[new_slot].state = SLOT_OCCUPIED;
+        buckets[target_b] = u32(new_slot);
+        if (!lru_list_push_front(c, slots, new_slot)) {
+            c.magic = 0u32;
+            return ERR_INVALID_STATE;
+        }
+        c.len += 1;
+        return ERR_OK;
+    }
+
+    // Case 3: Cache is full (`c.len == c.cap >= 1`) -> evict LRU (`tail`) and reuse its slot.
+    if (c.tail == LRU_NONE || usize(c.tail) >= c.cap) {
+        return ERR_INVALID_STATE;
+    }
+    const usize ev_slot = usize(c.tail);
+    assert ev_slot < slots.len;
+    if (slots[ev_slot].state != SLOT_OCCUPIED) {
+        return ERR_INVALID_STATE;
+    }
+    const u32 old_b_u32 = slots[ev_slot].bucket_idx;
+    if (old_b_u32 == LRU_NONE || usize(old_b_u32) >= c.bucket_count) {
+        return ERR_INVALID_STATE;
+    }
+    const usize old_b = usize(old_b_u32);
+    if (buckets[old_b] != u32(ev_slot)) {
+        return ERR_INVALID_STATE;
+    }
+
+    const u64 ev_key = slots[ev_slot].key;
+    const u64 ev_val = slots[ev_slot].val;
+
+    if (!lru_list_unlink(c, slots, ev_slot)) {
+        return ERR_INVALID_STATE;
+    }
+    slots[ev_slot].state = SLOT_FREE;
+    slots[ev_slot].bucket_idx = LRU_NONE;
+    buckets[old_b] = BUCKET_TOMBSTONE;
+    c.len -= 1;
+    if (c.tombstones < c.bucket_count) {
+        c.tombstones += 1;
+    }
+
+    // Rehash in-place whenever tombstones reach bucket_count / 4 so empty buckets always exist.
+    if (c.tombstones >= c.bucket_count / 4) {
+        const i32 rrc = lru_rehash_buckets(c, slots, buckets);
+        if (rrc != ERR_OK) {
+            c.magic = 0u32;
+            return rrc;
+        }
+    }
+
+    // Probe fresh bucket for the new key (may reuse `old_b` or a cleaner slot after rehash).
+    bool f3 = false;
+    usize s3 = 0;
+    bool hi3 = false;
+    usize ib3 = 0;
+    const i32 p3 = lru_probe(c, slots, buckets, key, f3, s3, hi3, ib3);
+    if (p3 != ERR_OK || f3 || !hi3) {
+        c.magic = 0u32;
+        return ERR_INVALID_STATE;
+    }
+
+    if (buckets[ib3] == BUCKET_TOMBSTONE && c.tombstones > 0) {
+        c.tombstones -= 1;
+    }
+    slots[ev_slot].key = key;
+    slots[ev_slot].val = val;
+    slots[ev_slot].bucket_idx = u32(ib3);
+    slots[ev_slot].state = SLOT_OCCUPIED;
+    buckets[ib3] = u32(ev_slot);
+    if (!lru_list_push_front(c, slots, ev_slot)) {
+        c.magic = 0u32;
+        return ERR_INVALID_STATE;
+    }
+    c.len += 1;
+
+    out_evicted = 1u8;
+    out_evicted_key = ev_key;
+    out_evicted_val = ev_val;
+    return ERR_OK;
+}
+
+/// Deletes `key` from `c`, returning its value in `out_val`. Returns `ERR_NOT_FOUND` on miss.
+pub i32 lru_delete(
+    out LruCache c,
+    noalias LruSlot[] slots,
+    noalias u32[] buckets,
+    u64 key,
+    out u64 out_val
+)
+modifies c, slots, buckets, out_val
+{
+    out_val = 0u64;
+    if (!lru_meta_valid(c, slots.len, buckets.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.cap == 0 || c.cap > MAX_LRU_CAP || slots.len != c.cap
+        || c.bucket_count < 4 || c.bucket_count > MAX_LRU_BUCKETS || buckets.len != c.bucket_count
+        || c.bucket_mask != c.bucket_count - 1 || c.len > c.cap || c.tombstones > c.bucket_count) {
+        return ERR_INVALID_STATE;
+    }
+    bool found = false;
+    usize s_idx = 0;
+    bool has_ins = false;
+    usize ins_b = 0;
+    const i32 prc = lru_probe(c, slots, buckets, key, found, s_idx, has_ins, ins_b);
+    if (prc != ERR_OK) {
+        return prc;
+    }
+    if (!found) {
+        return ERR_NOT_FOUND;
+    }
+    if (c.len == 0) {
+        return ERR_INVALID_STATE;
+    }
+
+    const u32 b_u32 = slots[s_idx].bucket_idx;
+    if (b_u32 == LRU_NONE || usize(b_u32) >= c.bucket_count) {
+        return ERR_INVALID_STATE;
+    }
+    const usize b_idx = usize(b_u32);
+    if (buckets[b_idx] != u32(s_idx)) {
+        return ERR_INVALID_STATE;
+    }
+
+    const u64 removed_val = slots[s_idx].val;
+    if (!lru_list_unlink(c, slots, s_idx)) {
+        return ERR_INVALID_STATE;
+    }
+    buckets[b_idx] = BUCKET_TOMBSTONE;
+    slots[s_idx].key = 0u64;
+    slots[s_idx].val = 0u64;
+    slots[s_idx].bucket_idx = LRU_NONE;
+    slots[s_idx].state = SLOT_FREE;
+    slots[s_idx].next = c.free_head;
+    c.free_head = u32(s_idx);
+
+    c.len -= 1;
+    if (c.tombstones < c.bucket_count) {
+        c.tombstones += 1;
+    }
+
+    if (c.tombstones >= c.bucket_count / 4) {
+        const i32 rrc = lru_rehash_buckets(c, slots, buckets);
+        if (rrc != ERR_OK) {
+            c.magic = 0u32;
+            return rrc;
+        }
+    }
+
+    out_val = removed_val;
+    return ERR_OK;
+}
+
+/// Explicitly evicts the least-recently-used (`tail`) entry from `c`. Returns `ERR_EMPTY` if empty.
+pub i32 lru_evict_lru(
+    out LruCache c,
+    noalias LruSlot[] slots,
+    noalias u32[] buckets,
+    out u64 out_key,
+    out u64 out_val
+)
+modifies c, slots, buckets, out_key, out_val
+{
+    out_key = 0u64;
+    out_val = 0u64;
+    if (!lru_meta_valid(c, slots.len, buckets.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.cap == 0 || c.cap > MAX_LRU_CAP || slots.len != c.cap
+        || c.bucket_count < 4 || c.bucket_count > MAX_LRU_BUCKETS || buckets.len != c.bucket_count
+        || c.bucket_mask != c.bucket_count - 1 || c.len > c.cap || c.tombstones > c.bucket_count) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.len == 0) {
+        return ERR_EMPTY;
+    }
+    if (c.tail == LRU_NONE || usize(c.tail) >= c.cap) {
+        return ERR_INVALID_STATE;
+    }
+    const usize t_idx = usize(c.tail);
+    assert t_idx < slots.len;
+    if (slots[t_idx].state != SLOT_OCCUPIED) {
+        return ERR_INVALID_STATE;
+    }
+    const u32 b_u32 = slots[t_idx].bucket_idx;
+    if (b_u32 == LRU_NONE || usize(b_u32) >= c.bucket_count) {
+        return ERR_INVALID_STATE;
+    }
+    const usize b_idx = usize(b_u32);
+    if (buckets[b_idx] != u32(t_idx)) {
+        return ERR_INVALID_STATE;
+    }
+
+    const u64 ev_key = slots[t_idx].key;
+    const u64 ev_val = slots[t_idx].val;
+
+    if (!lru_list_unlink(c, slots, t_idx)) {
+        return ERR_INVALID_STATE;
+    }
+    buckets[b_idx] = BUCKET_TOMBSTONE;
+    slots[t_idx].key = 0u64;
+    slots[t_idx].val = 0u64;
+    slots[t_idx].bucket_idx = LRU_NONE;
+    slots[t_idx].state = SLOT_FREE;
+    slots[t_idx].next = c.free_head;
+    c.free_head = u32(t_idx);
+
+    c.len -= 1;
+    if (c.tombstones < c.bucket_count) {
+        c.tombstones += 1;
+    }
+    if (c.tombstones >= c.bucket_count / 4) {
+        const i32 rrc = lru_rehash_buckets(c, slots, buckets);
+        if (rrc != ERR_OK) {
+            c.magic = 0u32;
+            return rrc;
+        }
+    }
+
+    out_key = ev_key;
+    out_val = ev_val;
+    return ERR_OK;
+}
+
+/// Full structural verifier checking doubly-linked list symmetry, exact `len`, free-list
+/// count, tombstone bound (`< bucket_count / 4`), bijection between occupied slots and
+/// `buckets[]`, key reachability via `lru_probe`, and absence of duplicate keys.
+pub i32 lru_verify(
+    const LruCache c,
+    const LruSlot[] slots,
+    const u32[] buckets,
+    out u8 out_valid
+)
+modifies out_valid
+{
+    out_valid = 0u8;
+    if (!lru_meta_valid(c, slots.len, buckets.len)) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.cap == 0 || c.cap > MAX_LRU_CAP || slots.len != c.cap
+        || c.bucket_count < 4 || c.bucket_count > MAX_LRU_BUCKETS || buckets.len != c.bucket_count
+        || c.bucket_mask != c.bucket_count - 1 || c.len > c.cap || c.tombstones > c.bucket_count) {
+        return ERR_INVALID_STATE;
+    }
+    if (c.tombstones >= c.bucket_count / 4) {
+        return ERR_OK;
+    }
+
+    // 1. Walk MRU -> LRU list for exact `c.len` steps, checking prev/next symmetry and bucket back-links.
+    u32 cur = c.head;
+    u32 prev_seen = LRU_NONE;
+    for (usize i = 0; i < c.len; i++)
+    invariant i <= c.len
+    decreases c.len - i {
+        if (cur == LRU_NONE || usize(cur) >= c.cap) {
+            return ERR_OK;
+        }
+        const usize idx = usize(cur);
+        if (slots[idx].state != SLOT_OCCUPIED || slots[idx].prev != prev_seen) {
+            return ERR_OK;
+        }
+        const u32 b_u32 = slots[idx].bucket_idx;
+        if (b_u32 == LRU_NONE || usize(b_u32) >= c.bucket_count) {
+            return ERR_OK;
+        }
+        if (buckets[usize(b_u32)] != cur) {
+            return ERR_OK;
+        }
+        prev_seen = cur;
+        cur = slots[idx].next;
+    }
+    if (cur != LRU_NONE || prev_seen != c.tail) {
+        return ERR_OK;
+    }
+
+    // 2. Walk free-slot list for exact `c.cap - c.len` steps.
+    const usize free_expected = c.cap - c.len;
+    u32 fcur = c.free_head;
+    for (usize i = 0; i < free_expected; i++)
+    invariant i <= free_expected
+    decreases free_expected - i {
+        if (fcur == LRU_NONE || usize(fcur) >= c.cap) {
+            return ERR_OK;
+        }
+        const usize fidx = usize(fcur);
+        if (slots[fidx].state != SLOT_FREE || slots[fidx].bucket_idx != LRU_NONE) {
+            return ERR_OK;
+        }
+        fcur = slots[fidx].next;
+    }
+    if (fcur != LRU_NONE) {
+        return ERR_OK;
+    }
+
+    // 3. Verify bucket array counts match `c.len` occupied + `c.tombstones` tombstones,
+    //    and every occupied bucket maps back cleanly to its occupied slot.
+    usize b_occ = 0;
+    usize b_tomb = 0;
+    for (usize b = 0; b < c.bucket_count; b++)
+    invariant b <= c.bucket_count
+    invariant b_occ <= c.bucket_count
+    invariant b_tomb <= c.bucket_count
+    decreases c.bucket_count - b {
+        const u32 e = buckets[b];
+        if (e == BUCKET_TOMBSTONE) {
+            if (b_tomb >= c.bucket_count) {
+                return ERR_OK;
+            }
+            b_tomb += 1;
+        } else if (e != BUCKET_EMPTY) {
+            const usize s_idx = usize(e);
+            if (s_idx >= c.cap) {
+                return ERR_OK;
+            }
+            if (slots[s_idx].state != SLOT_OCCUPIED || slots[s_idx].bucket_idx != u32(b)) {
+                return ERR_OK;
+            }
+            if (b_occ >= c.bucket_count) {
+                return ERR_OK;
+            }
+            b_occ += 1;
+        }
+    }
+    if (b_occ != c.len || b_tomb != c.tombstones) {
+        return ERR_OK;
+    }
+
+    // 4. Verify slot-array occupied count equals `c.len` and every occupied slot's key is
+    //    uniquely reachable at its exact slot via `lru_probe` (catches duplicates & misplaced keys).
+    usize s_occ = 0;
+    for (usize s = 0; s < c.cap; s++)
+    invariant s <= c.cap
+    invariant s_occ <= c.cap
+    decreases c.cap - s {
+        if (slots[s].state == SLOT_OCCUPIED) {
+            if (s_occ >= c.cap) {
+                return ERR_OK;
+            }
+            bool found = false;
+            usize found_slot = 0;
+            bool has_ins = false;
+            usize ins_b = 0;
+            const i32 prc = lru_probe(c, slots, buckets, slots[s].key, found, found_slot, has_ins, ins_b);
+            if (prc != ERR_OK || !found || found_slot != s) {
+                return ERR_OK;
+            }
+            s_occ += 1;
+        } else if (slots[s].state != SLOT_FREE) {
+            return ERR_OK;
+        }
+    }
+    if (s_occ != c.len) {
+        return ERR_OK;
+    }
+
+    out_valid = 1u8;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`--checked-exports`)
+// ============================================================================
+
+export c usize rhn_lru_min_buckets(usize cap) {
+    return lru_min_buckets(cap);
+}
+
+export c i32 rhn_lru_init(out LruCache c, noalias LruSlot[] slots, noalias u32[] buckets)
+modifies c, slots, buckets
+{
+    return lru_init(c, slots, buckets);
+}
+
+export c i32 rhn_lru_init_seeded(
+    out LruCache c,
+    noalias LruSlot[] slots,
+    noalias u32[] buckets,
+    u64 seed1,
+    u64 seed2
+)
+modifies c, slots, buckets
+{
+    return lru_init_seeded(c, slots, buckets, seed1, seed2);
+}
+
+export c i32 rhn_lru_clear(out LruCache c, noalias LruSlot[] slots, noalias u32[] buckets)
+modifies c, slots, buckets
+{
+    return lru_clear(c, slots, buckets);
+}
+
+export c usize rhn_lru_len(out LruCache c) {
+    return lru_len(c);
+}
+
+export c usize rhn_lru_cap(out LruCache c) {
+    return lru_cap(c);
+}
+
+export c i32 rhn_lru_peek(
+    out LruCache c,
+    const LruSlot[] slots,
+    const u32[] buckets,
+    u64 key,
+    out u64 out_val
+)
+modifies out_val
+{
+    return lru_peek(c, slots, buckets, key, out_val);
+}
+
+export c i32 rhn_lru_get(
+    out LruCache c,
+    noalias LruSlot[] slots,
+    const u32[] buckets,
+    u64 key,
+    out u64 out_val
+)
+modifies c, slots, out_val
+{
+    return lru_get(c, slots, buckets, key, out_val);
+}
+
+export c i32 rhn_lru_peek_mru(
+    out LruCache c,
+    const LruSlot[] slots,
+    const u32[] buckets,
+    out u64 out_key,
+    out u64 out_val
+)
+modifies out_key, out_val
+{
+    return lru_peek_mru(c, slots, buckets, out_key, out_val);
+}
+
+export c i32 rhn_lru_peek_lru(
+    out LruCache c,
+    const LruSlot[] slots,
+    const u32[] buckets,
+    out u64 out_key,
+    out u64 out_val
+)
+modifies out_key, out_val
+{
+    return lru_peek_lru(c, slots, buckets, out_key, out_val);
+}
+
+export c i32 rhn_lru_put(
+    out LruCache c,
+    noalias LruSlot[] slots,
+    noalias u32[] buckets,
+    u64 key,
+    u64 val,
+    out u8 out_evicted,
+    out u64 out_evicted_key,
+    out u64 out_evicted_val
+)
+modifies c, slots, buckets, out_evicted, out_evicted_key, out_evicted_val
+{
+    return lru_put(c, slots, buckets, key, val, out_evicted, out_evicted_key, out_evicted_val);
+}
+
+export c i32 rhn_lru_delete(
+    out LruCache c,
+    noalias LruSlot[] slots,
+    noalias u32[] buckets,
+    u64 key,
+    out u64 out_val
+)
+modifies c, slots, buckets, out_val
+{
+    return lru_delete(c, slots, buckets, key, out_val);
+}
+
+export c i32 rhn_lru_evict_lru(
+    out LruCache c,
+    noalias LruSlot[] slots,
+    noalias u32[] buckets,
+    out u64 out_key,
+    out u64 out_val
+)
+modifies c, slots, buckets, out_key, out_val
+{
+    return lru_evict_lru(c, slots, buckets, out_key, out_val);
+}
+
+export c i32 rhn_lru_verify(
+    out LruCache c,
+    const LruSlot[] slots,
+    const u32[] buckets,
+    out u8 out_valid
+)
+modifies out_valid
+{
+    return lru_verify(c, slots, buckets, out_valid);
+}

@@ -1,0 +1,693 @@
+//! Clean-room zero-allocation verified binary Min-Heap and Max-Heap (`collections.heap`).
+//!
+//! Features:
+//!   - Caller-slice binary heaps for both scalar `u64` (`U64Heap`) and `(u64 key, u64 val)`
+//!     priority queue entries (`KvHeap`, ordered by `key`).
+//!   - Both Min-Heap (`HEAP_MIN = 0`) and Max-Heap (`HEAP_MAX = 1`) modes.
+//!   - Sift-up, sift-down, Floyd's linear-time $O(n)$ `heapify`, `push`, `pop`,
+//!     `peek`, `replace_root`, `clear`, and `verify` (full heap-property checker),
+//!     with runtime metadata validation (`buf.len == cap`, `kind`, `len <= cap`).
+//!   - Memory-, bounds-, arithmetic-, and termination-safety verified under
+//!     zero `unsafe`, `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`),
+//!     `--verify-translation`, `--checked-exports`, and empty `nm -u`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module collections.heap;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_INVALID_STATE = -2;
+pub const i32 ERR_EMPTY = -3;
+pub const i32 ERR_FULL = -4;
+pub const i32 ERR_CAPACITY_TOO_LARGE = -6;
+
+pub const usize MAX_HEAP_CAP = 33_554_432; // 33,554,432 entries
+pub const u32 HEAP_MIN = 0u32;
+pub const u32 HEAP_MAX = 1u32;
+
+const u32 U64_HEAP_MAGIC = 0x48454150u32; // "HEAP"
+const u32 KV_HEAP_MAGIC = 0x4b564850u32;  // "KVHP"
+
+/// Priority queue entry `(key, val)` ordered by `key`.
+pub struct HeapEntry {
+    u64 key;
+    u64 val;
+}
+
+/// Caller-owned metadata for a fixed-capacity binary `u64` heap backed by `u64[cap]`.
+pub struct U64Heap {
+    usize len;
+    usize cap;
+    u32 kind;
+    u32 magic;
+}
+
+/// Caller-owned metadata for a fixed-capacity binary `(key, val)` heap backed by `HeapEntry[cap]`.
+pub struct KvHeap {
+    usize len;
+    usize cap;
+    u32 kind;
+    u32 magic;
+}
+
+// ============================================================================
+// Ordering & Sift Primitives
+// ============================================================================
+
+inline bool key_better(u64 a, u64 b, u32 kind) {
+    if (kind == HEAP_MAX) {
+        return a > b;
+    }
+    return a < b;
+}
+
+inline void u64_sift_up(noalias u64[] buf, usize start_idx, u32 kind)
+requires buf.len <= MAX_HEAP_CAP
+requires start_idx < buf.len
+modifies buf
+{
+    usize idx = start_idx;
+    while (idx > 0)
+    invariant idx < buf.len
+    decreases idx {
+        const usize parent = (idx - 1) / 2;
+        assert parent < idx && parent < buf.len;
+        const u64 child_v = buf[idx];
+        const u64 parent_v = buf[parent];
+        if (!key_better(child_v, parent_v, kind)) {
+            break;
+        }
+        buf[idx] = parent_v;
+        buf[parent] = child_v;
+        idx = parent;
+    }
+}
+
+inline void u64_sift_down(noalias u64[] buf, usize n, usize start_idx, u32 kind)
+requires n <= buf.len && n <= MAX_HEAP_CAP
+requires start_idx < n
+modifies buf
+{
+    usize idx = start_idx;
+    while (idx < n)
+    invariant idx < n
+    decreases n - idx {
+        const usize left = idx * 2 + 1;
+        if (left >= n) {
+            break;
+        }
+        usize best = left;
+        const usize right = left + 1;
+        if (right < n) {
+            if (key_better(buf[right], buf[left], kind)) {
+                best = right;
+            }
+        }
+        assert best > idx && best < n;
+        const u64 cur_v = buf[idx];
+        const u64 best_v = buf[best];
+        if (!key_better(best_v, cur_v, kind)) {
+            break;
+        }
+        buf[idx] = best_v;
+        buf[best] = cur_v;
+        idx = best;
+    }
+}
+
+inline void kv_sift_up(noalias HeapEntry[] buf, usize start_idx, u32 kind)
+requires buf.len <= MAX_HEAP_CAP
+requires start_idx < buf.len
+modifies buf
+{
+    usize idx = start_idx;
+    while (idx > 0)
+    invariant idx < buf.len
+    decreases idx {
+        const usize parent = (idx - 1) / 2;
+        assert parent < idx && parent < buf.len;
+        const u64 ck = buf[idx].key;
+        const u64 cv = buf[idx].val;
+        const u64 pk = buf[parent].key;
+        const u64 pv = buf[parent].val;
+        if (!key_better(ck, pk, kind)) {
+            break;
+        }
+        buf[idx].key = pk;
+        buf[idx].val = pv;
+        buf[parent].key = ck;
+        buf[parent].val = cv;
+        idx = parent;
+    }
+}
+
+inline void kv_sift_down(noalias HeapEntry[] buf, usize n, usize start_idx, u32 kind)
+requires n <= buf.len && n <= MAX_HEAP_CAP
+requires start_idx < n
+modifies buf
+{
+    usize idx = start_idx;
+    while (idx < n)
+    invariant idx < n
+    decreases n - idx {
+        const usize left = idx * 2 + 1;
+        if (left >= n) {
+            break;
+        }
+        usize best = left;
+        const usize right = left + 1;
+        if (right < n) {
+            if (key_better(buf[right].key, buf[left].key, kind)) {
+                best = right;
+            }
+        }
+        assert best > idx && best < n;
+        const u64 cur_k = buf[idx].key;
+        const u64 cur_v = buf[idx].val;
+        const u64 best_k = buf[best].key;
+        const u64 best_v = buf[best].val;
+        if (!key_better(best_k, cur_k, kind)) {
+            break;
+        }
+        buf[idx].key = best_k;
+        buf[idx].val = best_v;
+        buf[best].key = cur_k;
+        buf[best].val = cur_v;
+        idx = best;
+    }
+}
+
+// ============================================================================
+// U64Heap Operations
+// ============================================================================
+
+inline bool u64_heap_valid(const U64Heap h, usize buf_len) {
+    if (h.magic != U64_HEAP_MAGIC) {
+        return false;
+    }
+    if (h.kind != HEAP_MIN && h.kind != HEAP_MAX) {
+        return false;
+    }
+    if (h.cap == 0 || h.cap > MAX_HEAP_CAP || buf_len != h.cap) {
+        return false;
+    }
+    return h.len <= h.cap;
+}
+
+/// Initializes an empty `U64Heap` (`kind = HEAP_MIN` or `HEAP_MAX`) for `u64[cap]`.
+pub i32 u64_heap_init(out U64Heap h, usize cap, u32 kind)
+modifies h
+{
+    h.len = 0;
+    h.cap = 0;
+    h.kind = 0u32;
+    h.magic = 0u32;
+    if (cap == 0 || (kind != HEAP_MIN && kind != HEAP_MAX)) {
+        return ERR_INVALID_ARG;
+    }
+    if (cap > MAX_HEAP_CAP) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    h.len = 0;
+    h.cap = cap;
+    h.kind = kind;
+    h.magic = U64_HEAP_MAGIC;
+    return ERR_OK;
+}
+
+/// Resets `h` to empty.
+pub i32 u64_heap_clear(out U64Heap h, const u64[] buf)
+modifies h
+{
+    if (!u64_heap_valid(h, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    h.len = 0;
+    return ERR_OK;
+}
+
+/// Returns current element count in `h`, or `0` if invalid.
+pub usize u64_heap_len(const U64Heap h) {
+    if (h.magic != U64_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || h.len > h.cap) {
+        return 0;
+    }
+    return h.len;
+}
+
+/// Peeks the root (minimum or maximum) of `h` without removing it.
+pub i32 u64_heap_peek(const U64Heap h, const u64[] buf, out u64 out_val)
+modifies out_val
+{
+    out_val = 0u64;
+    if (h.magic != U64_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || buf.len != h.cap || h.len > h.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (h.len == 0) {
+        return ERR_EMPTY;
+    }
+    out_val = buf[0];
+    return ERR_OK;
+}
+
+/// Pushes `val` into `h` and restores the heap property via sift-up.
+pub i32 u64_heap_push(out U64Heap h, noalias u64[] buf, u64 val)
+modifies h, buf
+{
+    if (h.magic != U64_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || buf.len != h.cap || h.len > h.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (h.len == h.cap) {
+        return ERR_FULL;
+    }
+    const usize pos = h.len;
+    assert pos < buf.len;
+    buf[pos] = val;
+    u64_sift_up(buf, pos, h.kind);
+    h.len = pos + 1;
+    return ERR_OK;
+}
+
+/// Pops the root of `h` into `out_val` and restores the heap property via sift-down.
+pub i32 u64_heap_pop(out U64Heap h, noalias u64[] buf, out u64 out_val)
+modifies h, buf, out_val
+{
+    out_val = 0u64;
+    if (h.magic != U64_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || buf.len != h.cap || h.len > h.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (h.len == 0) {
+        return ERR_EMPTY;
+    }
+    out_val = buf[0];
+    const usize new_len = h.len - 1;
+    h.len = new_len;
+    if (new_len > 0) {
+        assert new_len < buf.len;
+        buf[0] = buf[new_len];
+        u64_sift_down(buf, new_len, 0, h.kind);
+    }
+    return ERR_OK;
+}
+
+/// Atomically replaces the root of `h` with `new_val`, returning the previous root
+/// in `out_old` with a single $O(\log n)$ sift-down. Returns `ERR_EMPTY` if empty.
+pub i32 u64_heap_replace_root(out U64Heap h, noalias u64[] buf, u64 new_val, out u64 out_old)
+modifies h, buf, out_old
+{
+    out_old = 0u64;
+    if (h.magic != U64_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || buf.len != h.cap || h.len > h.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (h.len == 0) {
+        return ERR_EMPTY;
+    }
+    out_old = buf[0];
+    buf[0] = new_val;
+    u64_sift_down(buf, h.len, 0, h.kind);
+    return ERR_OK;
+}
+
+/// Builds a valid heap in-place over `buf[0..count]` using Floyd's $O(n)$ bottom-up algorithm.
+/// Validates arguments before mutating `h`, preserving any existing handle on error.
+pub i32 u64_heap_heapify(out U64Heap h, noalias u64[] buf, usize count, u32 kind)
+modifies h, buf
+{
+    if (buf.len == 0 || count > buf.len || (kind != HEAP_MIN && kind != HEAP_MAX)) {
+        return ERR_INVALID_ARG;
+    }
+    if (buf.len > MAX_HEAP_CAP) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    if (count >= 2) {
+        const usize half = count / 2;
+        usize i = half;
+        while (i > 0)
+        invariant i <= half
+        decreases i {
+            i -= 1;
+            assert i < count;
+            u64_sift_down(buf, count, i, kind);
+        }
+    }
+    h.len = count;
+    h.cap = buf.len;
+    h.kind = kind;
+    h.magic = U64_HEAP_MAGIC;
+    return ERR_OK;
+}
+
+/// Verifies metadata invariants and the binary heap property across `buf[0..h.len]`.
+pub i32 u64_heap_verify(const U64Heap h, const u64[] buf, out u8 out_valid)
+modifies out_valid
+{
+    out_valid = 0u8;
+    if (h.magic != U64_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || buf.len != h.cap || h.len > h.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (h.len <= 1) {
+        out_valid = 1u8;
+        return ERR_OK;
+    }
+    for (usize i = 1; i < h.len; i++)
+    invariant i >= 1 && i <= h.len
+    decreases h.len - i {
+        const usize p = (i - 1) / 2;
+        assert p < i && i < buf.len;
+        if (key_better(buf[i], buf[p], h.kind)) {
+            out_valid = 0u8;
+            return ERR_OK;
+        }
+    }
+    out_valid = 1u8;
+    return ERR_OK;
+}
+
+// ============================================================================
+// KvHeap (`(u64 key, u64 val)` Priority Queue) Operations
+// ============================================================================
+
+inline bool kv_heap_valid(const KvHeap h, usize buf_len) {
+    if (h.magic != KV_HEAP_MAGIC) {
+        return false;
+    }
+    if (h.kind != HEAP_MIN && h.kind != HEAP_MAX) {
+        return false;
+    }
+    if (h.cap == 0 || h.cap > MAX_HEAP_CAP || buf_len != h.cap) {
+        return false;
+    }
+    return h.len <= h.cap;
+}
+
+/// Initializes an empty `KvHeap` (`kind = HEAP_MIN` or `HEAP_MAX`) for `HeapEntry[cap]`.
+pub i32 kv_heap_init(out KvHeap h, usize cap, u32 kind)
+modifies h
+{
+    h.len = 0;
+    h.cap = 0;
+    h.kind = 0u32;
+    h.magic = 0u32;
+    if (cap == 0 || (kind != HEAP_MIN && kind != HEAP_MAX)) {
+        return ERR_INVALID_ARG;
+    }
+    if (cap > MAX_HEAP_CAP) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    h.len = 0;
+    h.cap = cap;
+    h.kind = kind;
+    h.magic = KV_HEAP_MAGIC;
+    return ERR_OK;
+}
+
+/// Resets `h` to empty.
+pub i32 kv_heap_clear(out KvHeap h, const HeapEntry[] buf)
+modifies h
+{
+    if (!kv_heap_valid(h, buf.len)) {
+        return ERR_INVALID_STATE;
+    }
+    h.len = 0;
+    return ERR_OK;
+}
+
+/// Returns current element count in `h`, or `0` if invalid.
+pub usize kv_heap_len(const KvHeap h) {
+    if (h.magic != KV_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || h.len > h.cap) {
+        return 0;
+    }
+    return h.len;
+}
+
+/// Peeks the root `(key, val)` of `h` without removing it.
+pub i32 kv_heap_peek(const KvHeap h, const HeapEntry[] buf, out HeapEntry out_entry)
+modifies out_entry
+{
+    out_entry.key = 0u64;
+    out_entry.val = 0u64;
+    if (h.magic != KV_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || buf.len != h.cap || h.len > h.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (h.len == 0) {
+        return ERR_EMPTY;
+    }
+    out_entry.key = buf[0].key;
+    out_entry.val = buf[0].val;
+    return ERR_OK;
+}
+
+/// Pushes `(key, val)` into `h` and restores the heap property via sift-up.
+pub i32 kv_heap_push(out KvHeap h, noalias HeapEntry[] buf, u64 key, u64 val)
+modifies h, buf
+{
+    if (h.magic != KV_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || buf.len != h.cap || h.len > h.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (h.len == h.cap) {
+        return ERR_FULL;
+    }
+    const usize pos = h.len;
+    assert pos < buf.len;
+    buf[pos].key = key;
+    buf[pos].val = val;
+    kv_sift_up(buf, pos, h.kind);
+    h.len = pos + 1;
+    return ERR_OK;
+}
+
+/// Pops the root `(key, val)` into `out_entry` and restores the heap property via sift-down.
+pub i32 kv_heap_pop(out KvHeap h, noalias HeapEntry[] buf, out HeapEntry out_entry)
+modifies h, buf, out_entry
+{
+    out_entry.key = 0u64;
+    out_entry.val = 0u64;
+    if (h.magic != KV_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || buf.len != h.cap || h.len > h.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (h.len == 0) {
+        return ERR_EMPTY;
+    }
+    out_entry.key = buf[0].key;
+    out_entry.val = buf[0].val;
+    const usize new_len = h.len - 1;
+    h.len = new_len;
+    if (new_len > 0) {
+        assert new_len < buf.len;
+        buf[0].key = buf[new_len].key;
+        buf[0].val = buf[new_len].val;
+        kv_sift_down(buf, new_len, 0, h.kind);
+    }
+    return ERR_OK;
+}
+
+/// Atomically replaces the root of `h` with `(new_key, new_val)`, returning the old root.
+pub i32 kv_heap_replace_root(
+    out KvHeap h,
+    noalias HeapEntry[] buf,
+    u64 new_key,
+    u64 new_val,
+    out HeapEntry out_old
+)
+modifies h, buf, out_old
+{
+    out_old.key = 0u64;
+    out_old.val = 0u64;
+    if (h.magic != KV_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || buf.len != h.cap || h.len > h.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (h.len == 0) {
+        return ERR_EMPTY;
+    }
+    out_old.key = buf[0].key;
+    out_old.val = buf[0].val;
+    buf[0].key = new_key;
+    buf[0].val = new_val;
+    kv_sift_down(buf, h.len, 0, h.kind);
+    return ERR_OK;
+}
+
+/// Builds a valid `KvHeap` in-place over `buf[0..count]` using Floyd's $O(n)$ algorithm.
+/// Validates arguments before mutating `h`, preserving any existing handle on error.
+pub i32 kv_heap_heapify(out KvHeap h, noalias HeapEntry[] buf, usize count, u32 kind)
+modifies h, buf
+{
+    if (buf.len == 0 || count > buf.len || (kind != HEAP_MIN && kind != HEAP_MAX)) {
+        return ERR_INVALID_ARG;
+    }
+    if (buf.len > MAX_HEAP_CAP) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    if (count >= 2) {
+        const usize half = count / 2;
+        usize i = half;
+        while (i > 0)
+        invariant i <= half
+        decreases i {
+            i -= 1;
+            assert i < count;
+            kv_sift_down(buf, count, i, kind);
+        }
+    }
+    h.len = count;
+    h.cap = buf.len;
+    h.kind = kind;
+    h.magic = KV_HEAP_MAGIC;
+    return ERR_OK;
+}
+
+/// Verifies metadata invariants and the binary heap property across `buf[0..h.len]`.
+pub i32 kv_heap_verify(const KvHeap h, const HeapEntry[] buf, out u8 out_valid)
+modifies out_valid
+{
+    out_valid = 0u8;
+    if (h.magic != KV_HEAP_MAGIC || (h.kind != HEAP_MIN && h.kind != HEAP_MAX)
+        || h.cap == 0 || h.cap > MAX_HEAP_CAP || buf.len != h.cap || h.len > h.cap) {
+        return ERR_INVALID_STATE;
+    }
+    if (h.len <= 1) {
+        out_valid = 1u8;
+        return ERR_OK;
+    }
+    for (usize i = 1; i < h.len; i++)
+    invariant i >= 1 && i <= h.len
+    decreases h.len - i {
+        const usize p = (i - 1) / 2;
+        assert p < i && i < buf.len;
+        if (key_better(buf[i].key, buf[p].key, h.kind)) {
+            out_valid = 0u8;
+            return ERR_OK;
+        }
+    }
+    out_valid = 1u8;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`--checked-exports`)
+// ============================================================================
+
+export c i32 rhn_u64_heap_init(out U64Heap h, usize cap, u32 kind)
+modifies h
+{
+    return u64_heap_init(h, cap, kind);
+}
+
+export c i32 rhn_u64_heap_clear(out U64Heap h, const u64[] buf)
+modifies h
+{
+    return u64_heap_clear(h, buf);
+}
+
+export c usize rhn_u64_heap_len(out U64Heap h) {
+    return u64_heap_len(h);
+}
+
+export c i32 rhn_u64_heap_peek(out U64Heap h, const u64[] buf, out u64 out_val)
+modifies out_val
+{
+    return u64_heap_peek(h, buf, out_val);
+}
+
+export c i32 rhn_u64_heap_push(out U64Heap h, noalias u64[] buf, u64 val)
+modifies h, buf
+{
+    return u64_heap_push(h, buf, val);
+}
+
+export c i32 rhn_u64_heap_pop(out U64Heap h, noalias u64[] buf, out u64 out_val)
+modifies h, buf, out_val
+{
+    return u64_heap_pop(h, buf, out_val);
+}
+
+export c i32 rhn_u64_heap_replace_root(
+    out U64Heap h,
+    noalias u64[] buf,
+    u64 new_val,
+    out u64 out_old
+)
+modifies h, buf, out_old
+{
+    return u64_heap_replace_root(h, buf, new_val, out_old);
+}
+
+export c i32 rhn_u64_heap_heapify(out U64Heap h, noalias u64[] buf, usize count, u32 kind)
+modifies h, buf
+{
+    return u64_heap_heapify(h, buf, count, kind);
+}
+
+export c i32 rhn_u64_heap_verify(out U64Heap h, const u64[] buf, out u8 out_valid)
+modifies out_valid
+{
+    return u64_heap_verify(h, buf, out_valid);
+}
+
+export c i32 rhn_kv_heap_init(out KvHeap h, usize cap, u32 kind)
+modifies h
+{
+    return kv_heap_init(h, cap, kind);
+}
+
+export c i32 rhn_kv_heap_clear(out KvHeap h, const HeapEntry[] buf)
+modifies h
+{
+    return kv_heap_clear(h, buf);
+}
+
+export c usize rhn_kv_heap_len(out KvHeap h) {
+    return kv_heap_len(h);
+}
+
+export c i32 rhn_kv_heap_peek(out KvHeap h, const HeapEntry[] buf, out HeapEntry out_entry)
+modifies out_entry
+{
+    return kv_heap_peek(h, buf, out_entry);
+}
+
+export c i32 rhn_kv_heap_push(out KvHeap h, noalias HeapEntry[] buf, u64 key, u64 val)
+modifies h, buf
+{
+    return kv_heap_push(h, buf, key, val);
+}
+
+export c i32 rhn_kv_heap_pop(out KvHeap h, noalias HeapEntry[] buf, out HeapEntry out_entry)
+modifies h, buf, out_entry
+{
+    return kv_heap_pop(h, buf, out_entry);
+}
+
+export c i32 rhn_kv_heap_replace_root(
+    out KvHeap h,
+    noalias HeapEntry[] buf,
+    u64 new_key,
+    u64 new_val,
+    out HeapEntry out_old
+)
+modifies h, buf, out_old
+{
+    return kv_heap_replace_root(h, buf, new_key, new_val, out_old);
+}
+
+export c i32 rhn_kv_heap_heapify(out KvHeap h, noalias HeapEntry[] buf, usize count, u32 kind)
+modifies h, buf
+{
+    return kv_heap_heapify(h, buf, count, kind);
+}
+
+export c i32 rhn_kv_heap_verify(out KvHeap h, const HeapEntry[] buf, out u8 out_valid)
+modifies out_valid
+{
+    return kv_heap_verify(h, buf, out_valid);
+}

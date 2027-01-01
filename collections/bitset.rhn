@@ -1,0 +1,782 @@
+//! Clean-room zero-allocation verified caller-slice `u64[]` BitSet (`collections.bitset`).
+//!
+//! Features:
+//!   - Caller-owned `u64[]` storage supporting `0 .. 268,435,456` bits (32 MiB).
+//!   - Proved bit-index bounds for `set`, `clear`, `test`, `flip`, `clear_all`, `set_all`.
+//!   - Bulk bitwise `and`, `or`, `xor` (both 3-operand and in-place `*_assign`), `not`,
+//!     and `equals`, rigorously masking trailing padding bits when `num_bits % 64 != 0`.
+//!   - Hardware/portable `popcnt64` population count (`popcount`) and `ctz64`-accelerated
+//!     `find_first_set`, `find_next_set`, `find_first_zero`, and `find_next_zero`.
+//!   - Memory-, bounds-, arithmetic-, and termination-safety verified under
+//!     zero `unsafe`, `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`),
+//!     `--verify-translation`, `--checked-exports`, and empty `nm -u`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module collections.bitset;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_NOT_FOUND = -5;
+pub const i32 ERR_CAPACITY_TOO_LARGE = -6;
+
+pub const usize MAX_BITSET_BITS = 268_435_456; // 256M bits = 4,194,304 u64 words (32 MiB)
+
+// ============================================================================
+// Internal Helpers (zero external `memset`/`memcpy`)
+// ============================================================================
+
+inline u64 opaque_zero_u64() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u64, 0u64));
+}
+
+/// Returns the number of `u64` words required to hold `num_bits` bits.
+/// Returns `0` if `num_bits == 0` or `num_bits > MAX_BITSET_BITS`.
+pub usize bitset_words_for_bits(usize num_bits) {
+    if (num_bits == 0 || num_bits > 268_435_456) {
+        return 0;
+    }
+    return ((num_bits - 1) / 64) + 1;
+}
+
+inline u64 tail_bit_mask(usize num_bits)
+requires num_bits >= 1
+{
+    const usize rem = num_bits & 63;
+    if (rem == 0) {
+        return 0xffff_ffff_ffff_ffffu64;
+    }
+    return (1u64 << u64(rem)) - 1u64;
+}
+
+inline i32 check_words(usize words_len, usize num_bits, out usize out_nwords)
+ensures out_nwords <= words_len
+ensures result != ERR_OK || num_bits <= MAX_BITSET_BITS
+ensures result != ERR_OK || num_bits == 0 || out_nwords >= 1
+ensures result != ERR_OK || num_bits == 0 || out_nwords <= 4_194_304
+ensures result != ERR_OK || num_bits == 0 || out_nwords * 64 >= num_bits
+modifies out_nwords
+{
+    out_nwords = 0;
+    if (num_bits > MAX_BITSET_BITS) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    if (num_bits == 0) {
+        return ERR_OK;
+    }
+    const usize need = ((num_bits - 1) / 64) + 1;
+    if (words_len < need) {
+        return ERR_INVALID_ARG;
+    }
+    out_nwords = need;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Single-Bit & Whole-Set Operations
+// ============================================================================
+
+/// Clears all bits `[0 .. num_bits)` (zeroing the required `u64` words).
+pub i32 bitset_clear_all(noalias u64[] words, usize num_bits)
+modifies words
+{
+    usize nwords = 0;
+    const i32 rc = check_words(words.len, num_bits, nwords);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const u64 z = opaque_zero_u64();
+    usize rem = nwords;
+    while (rem >= 4)
+    invariant rem <= nwords
+    decreases rem {
+        rem -= 4;
+        words[rem] = z;
+        words[rem + 1] = z;
+        words[rem + 2] = z;
+        words[rem + 3] = z;
+    }
+    while (rem > 0)
+    invariant rem <= nwords
+    decreases rem {
+        rem -= 1;
+        words[rem] = z;
+    }
+    return ERR_OK;
+}
+
+/// Sets all bits `[0 .. num_bits)` to `1`, masking unused trailing bits to `0`.
+pub i32 bitset_set_all(noalias u64[] words, usize num_bits)
+modifies words
+{
+    usize nwords = 0;
+    const i32 rc = check_words(words.len, num_bits, nwords);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (num_bits == 0 || nwords == 0) {
+        return ERR_OK;
+    }
+    const u64 all1 = 0xffff_ffff_ffff_ffffu64 ^ opaque_zero_u64();
+    const usize full = nwords - 1;
+    usize i = 0;
+    while (i < full)
+    invariant i <= full
+    decreases full - i {
+        words[i] = all1;
+        i += 1;
+    }
+    assert full < words.len;
+    words[full] = tail_bit_mask(num_bits);
+    return ERR_OK;
+}
+
+/// Sets bit `bit_idx` (`0 <= bit_idx < num_bits`) to `1`.
+pub i32 bitset_set(noalias u64[] words, usize num_bits, usize bit_idx)
+modifies words
+{
+    if (num_bits > MAX_BITSET_BITS) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    if (num_bits == 0) {
+        return ERR_INVALID_ARG;
+    }
+    const usize nwords = ((num_bits - 1) / 64) + 1;
+    if (words.len < nwords || bit_idx >= num_bits) {
+        return ERR_INVALID_ARG;
+    }
+    const usize w = bit_idx / 64;
+    const u64 b = u64(bit_idx & 63);
+    assert w < nwords && nwords <= words.len;
+    words[w] |= (1u64 << b);
+    return ERR_OK;
+}
+
+/// Clears bit `bit_idx` (`0 <= bit_idx < num_bits`) to `0`.
+pub i32 bitset_clear(noalias u64[] words, usize num_bits, usize bit_idx)
+modifies words
+{
+    if (num_bits > MAX_BITSET_BITS) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    if (num_bits == 0) {
+        return ERR_INVALID_ARG;
+    }
+    const usize nwords = ((num_bits - 1) / 64) + 1;
+    if (words.len < nwords || bit_idx >= num_bits) {
+        return ERR_INVALID_ARG;
+    }
+    const usize w = bit_idx / 64;
+    const u64 b = u64(bit_idx & 63);
+    assert w < nwords && nwords <= words.len;
+    words[w] &= ~(1u64 << b);
+    return ERR_OK;
+}
+
+/// Flips bit `bit_idx` (`0 <= bit_idx < num_bits`).
+pub i32 bitset_flip(noalias u64[] words, usize num_bits, usize bit_idx)
+modifies words
+{
+    if (num_bits > MAX_BITSET_BITS) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    if (num_bits == 0) {
+        return ERR_INVALID_ARG;
+    }
+    const usize nwords = ((num_bits - 1) / 64) + 1;
+    if (words.len < nwords || bit_idx >= num_bits) {
+        return ERR_INVALID_ARG;
+    }
+    const usize w = bit_idx / 64;
+    const u64 b = u64(bit_idx & 63);
+    assert w < nwords && nwords <= words.len;
+    words[w] ^= (1u64 << b);
+    return ERR_OK;
+}
+
+/// Tests bit `bit_idx` (`0 <= bit_idx < num_bits`), writing `0` or `1` to `out_bit`.
+pub i32 bitset_test(const u64[] words, usize num_bits, usize bit_idx, out u8 out_bit)
+modifies out_bit
+{
+    out_bit = 0u8;
+    if (num_bits > MAX_BITSET_BITS) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    if (num_bits == 0) {
+        return ERR_INVALID_ARG;
+    }
+    const usize nwords = ((num_bits - 1) / 64) + 1;
+    if (words.len < nwords || bit_idx >= num_bits) {
+        return ERR_INVALID_ARG;
+    }
+    const usize w = bit_idx / 64;
+    const u64 b = u64(bit_idx & 63);
+    assert w < nwords && nwords <= words.len;
+    out_bit = u8((words[w] >> b) & 1u64);
+    return ERR_OK;
+}
+
+// ============================================================================
+// Bulk Bitwise Operations (3-Operand & In-Place)
+// ============================================================================
+
+/// Computes `dst = a & b` over `[0 .. num_bits)`, zeroing trailing padding bits in `dst`.
+pub i32 bitset_and(
+    noalias u64[] dst,
+    noalias const u64[] a,
+    noalias const u64[] b,
+    usize num_bits
+)
+modifies dst
+{
+    usize nwords = 0;
+    const i32 rc = check_words(dst.len, num_bits, nwords);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (a.len < nwords || b.len < nwords) {
+        return ERR_INVALID_ARG;
+    }
+    if (num_bits == 0 || nwords == 0) {
+        return ERR_OK;
+    }
+    const usize full = nwords - 1;
+    for (usize i = 0; i < full; i++)
+    invariant i <= full
+    decreases full - i {
+        dst[i] = a[i] & b[i];
+    }
+    dst[full] = (a[full] & b[full]) & tail_bit_mask(num_bits);
+    return ERR_OK;
+}
+
+/// Computes `dst = a | b` over `[0 .. num_bits)`, zeroing trailing padding bits in `dst`.
+pub i32 bitset_or(
+    noalias u64[] dst,
+    noalias const u64[] a,
+    noalias const u64[] b,
+    usize num_bits
+)
+modifies dst
+{
+    usize nwords = 0;
+    const i32 rc = check_words(dst.len, num_bits, nwords);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (a.len < nwords || b.len < nwords) {
+        return ERR_INVALID_ARG;
+    }
+    if (num_bits == 0 || nwords == 0) {
+        return ERR_OK;
+    }
+    const usize full = nwords - 1;
+    for (usize i = 0; i < full; i++)
+    invariant i <= full
+    decreases full - i {
+        dst[i] = a[i] | b[i];
+    }
+    dst[full] = (a[full] | b[full]) & tail_bit_mask(num_bits);
+    return ERR_OK;
+}
+
+/// Computes `dst = a ^ b` over `[0 .. num_bits)`, zeroing trailing padding bits in `dst`.
+pub i32 bitset_xor(
+    noalias u64[] dst,
+    noalias const u64[] a,
+    noalias const u64[] b,
+    usize num_bits
+)
+modifies dst
+{
+    usize nwords = 0;
+    const i32 rc = check_words(dst.len, num_bits, nwords);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (a.len < nwords || b.len < nwords) {
+        return ERR_INVALID_ARG;
+    }
+    if (num_bits == 0 || nwords == 0) {
+        return ERR_OK;
+    }
+    const usize full = nwords - 1;
+    for (usize i = 0; i < full; i++)
+    invariant i <= full
+    decreases full - i {
+        dst[i] = a[i] ^ b[i];
+    }
+    dst[full] = (a[full] ^ b[full]) & tail_bit_mask(num_bits);
+    return ERR_OK;
+}
+
+/// In-place `dst &= other` over `[0 .. num_bits)`, masking trailing padding bits.
+pub i32 bitset_and_assign(noalias u64[] dst, noalias const u64[] other, usize num_bits)
+modifies dst
+{
+    usize nwords = 0;
+    const i32 rc = check_words(dst.len, num_bits, nwords);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (other.len < nwords) {
+        return ERR_INVALID_ARG;
+    }
+    if (num_bits == 0 || nwords == 0) {
+        return ERR_OK;
+    }
+    const usize full = nwords - 1;
+    for (usize i = 0; i < full; i++)
+    invariant i <= full
+    decreases full - i {
+        dst[i] &= other[i];
+    }
+    dst[full] = (dst[full] & other[full]) & tail_bit_mask(num_bits);
+    return ERR_OK;
+}
+
+/// In-place `dst |= other` over `[0 .. num_bits)`, masking trailing padding bits.
+pub i32 bitset_or_assign(noalias u64[] dst, noalias const u64[] other, usize num_bits)
+modifies dst
+{
+    usize nwords = 0;
+    const i32 rc = check_words(dst.len, num_bits, nwords);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (other.len < nwords) {
+        return ERR_INVALID_ARG;
+    }
+    if (num_bits == 0 || nwords == 0) {
+        return ERR_OK;
+    }
+    const usize full = nwords - 1;
+    for (usize i = 0; i < full; i++)
+    invariant i <= full
+    decreases full - i {
+        dst[i] |= other[i];
+    }
+    dst[full] = (dst[full] | other[full]) & tail_bit_mask(num_bits);
+    return ERR_OK;
+}
+
+/// In-place `dst ^= other` over `[0 .. num_bits)`, masking trailing padding bits.
+pub i32 bitset_xor_assign(noalias u64[] dst, noalias const u64[] other, usize num_bits)
+modifies dst
+{
+    usize nwords = 0;
+    const i32 rc = check_words(dst.len, num_bits, nwords);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (other.len < nwords) {
+        return ERR_INVALID_ARG;
+    }
+    if (num_bits == 0 || nwords == 0) {
+        return ERR_OK;
+    }
+    const usize full = nwords - 1;
+    for (usize i = 0; i < full; i++)
+    invariant i <= full
+    decreases full - i {
+        dst[i] ^= other[i];
+    }
+    dst[full] = (dst[full] ^ other[full]) & tail_bit_mask(num_bits);
+    return ERR_OK;
+}
+
+/// In-place bitwise NOT (`~dst`) over `[0 .. num_bits)`, keeping trailing padding bits zero.
+pub i32 bitset_not(noalias u64[] dst, usize num_bits)
+modifies dst
+{
+    usize nwords = 0;
+    const i32 rc = check_words(dst.len, num_bits, nwords);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (num_bits == 0 || nwords == 0) {
+        return ERR_OK;
+    }
+    const usize full = nwords - 1;
+    for (usize i = 0; i < full; i++)
+    invariant i <= full
+    decreases full - i {
+        dst[i] = ~dst[i];
+    }
+    dst[full] = (~dst[full]) & tail_bit_mask(num_bits);
+    return ERR_OK;
+}
+
+/// Compares two BitSets over `[0 .. num_bits)` (ignoring trailing padding bits).
+pub i32 bitset_equals(const u64[] a, const u64[] b, usize num_bits, out u8 out_eq)
+modifies out_eq
+{
+    out_eq = 0u8;
+    usize nwords = 0;
+    const i32 rc = check_words(a.len, num_bits, nwords);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (b.len < nwords) {
+        return ERR_INVALID_ARG;
+    }
+    if (num_bits == 0 || nwords == 0) {
+        out_eq = 1u8;
+        return ERR_OK;
+    }
+    const usize full = nwords - 1;
+    for (usize i = 0; i < full; i++)
+    invariant i <= full
+    decreases full - i {
+        if (a[i] != b[i]) {
+            out_eq = 0u8;
+            return ERR_OK;
+        }
+    }
+    const u64 tmask = tail_bit_mask(num_bits);
+    out_eq = ((a[full] & tmask) == (b[full] & tmask)) ? 1u8 : 0u8;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Popcount & Bit Search (`popcnt64` / `ctz64`)
+// ============================================================================
+
+/// Counts the number of `1` bits in `[0 .. num_bits)` (masking trailing padding bits).
+pub i32 bitset_popcount(const u64[] words, usize num_bits, out usize out_count)
+ensures out_count <= num_bits
+modifies out_count
+{
+    out_count = 0;
+    if (num_bits > MAX_BITSET_BITS) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    if (num_bits == 0) {
+        return ERR_OK;
+    }
+    const usize nwords = ((num_bits - 1) / 64) + 1;
+    if (words.len < nwords) {
+        return ERR_INVALID_ARG;
+    }
+    const usize full = nwords - 1;
+    usize total = 0;
+    for (usize i = 0; i < full; i++)
+    invariant i <= full
+    invariant total <= i * 64
+    decreases full - i {
+        const u32 pc = popcnt64(words[i]);
+        assert pc <= 64u32;
+        total += usize(pc);
+    }
+    const u64 last_w = words[full] & tail_bit_mask(num_bits);
+    const u32 last_pc = popcnt64(last_w);
+    assert last_pc <= 64u32;
+    const usize sum = total + usize(last_pc);
+    if (sum > num_bits) {
+        out_count = num_bits;
+    } else {
+        out_count = sum;
+    }
+    return ERR_OK;
+}
+
+/// Finds the smallest set bit index `>= from_bit` (inclusive) within `[0 .. num_bits)`.
+/// Returns `ERR_NOT_FOUND` if no set bit exists at or after `from_bit`.
+pub i32 bitset_find_next_set(
+    const u64[] words,
+    usize num_bits,
+    usize from_bit,
+    out usize out_bit
+)
+modifies out_bit
+{
+    out_bit = 0;
+    if (num_bits > MAX_BITSET_BITS) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    if (num_bits == 0) {
+        return ERR_NOT_FOUND;
+    }
+    const usize nwords = ((num_bits - 1) / 64) + 1;
+    if (words.len < nwords) {
+        return ERR_INVALID_ARG;
+    }
+    if (from_bit >= num_bits) {
+        return ERR_NOT_FOUND;
+    }
+    const usize last_idx = nwords - 1;
+    const u64 tmask = tail_bit_mask(num_bits);
+    const usize start_w = from_bit / 64;
+    const u64 start_b = u64(from_bit & 63);
+    assert start_w <= last_idx && last_idx < words.len;
+
+    u64 lo_mask = 0u64;
+    wrapping {
+        lo_mask = 0xffff_ffff_ffff_ffffu64 << start_b;
+    }
+    u64 w0 = words[start_w] & lo_mask;
+    if (start_w == last_idx) {
+        w0 &= tmask;
+    }
+    if (w0 != 0u64) {
+        const usize tz = usize(ctz64(w0));
+        const usize cand = start_w * 64 + tz;
+        if (cand < num_bits) {
+            out_bit = cand;
+            return ERR_OK;
+        }
+        return ERR_NOT_FOUND;
+    }
+
+    usize w = start_w + 1;
+    while (w < nwords)
+    invariant w >= start_w + 1 && w <= nwords
+    decreases nwords - w {
+        u64 val = words[w];
+        if (w == last_idx) {
+            val &= tmask;
+        }
+        if (val != 0u64) {
+            const usize tz = usize(ctz64(val));
+            const usize cand = w * 64 + tz;
+            if (cand < num_bits) {
+                out_bit = cand;
+                return ERR_OK;
+            }
+            return ERR_NOT_FOUND;
+        }
+        w += 1;
+    }
+    return ERR_NOT_FOUND;
+}
+
+/// Finds the smallest set bit index in `[0 .. num_bits)`. Returns `ERR_NOT_FOUND` if all zero.
+pub i32 bitset_find_first_set(const u64[] words, usize num_bits, out usize out_bit)
+modifies out_bit
+{
+    return bitset_find_next_set(words, num_bits, 0, out_bit);
+}
+
+/// Finds the smallest zero bit index `>= from_bit` (inclusive) within `[0 .. num_bits)`.
+/// Returns `ERR_NOT_FOUND` if all bits at or after `from_bit` are `1`.
+pub i32 bitset_find_next_zero(
+    const u64[] words,
+    usize num_bits,
+    usize from_bit,
+    out usize out_bit
+)
+modifies out_bit
+{
+    out_bit = 0;
+    if (num_bits > MAX_BITSET_BITS) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    if (num_bits == 0) {
+        return ERR_NOT_FOUND;
+    }
+    const usize nwords = ((num_bits - 1) / 64) + 1;
+    if (words.len < nwords) {
+        return ERR_INVALID_ARG;
+    }
+    if (from_bit >= num_bits) {
+        return ERR_NOT_FOUND;
+    }
+    const usize last_idx = nwords - 1;
+    const u64 tmask = tail_bit_mask(num_bits);
+    const usize start_w = from_bit / 64;
+    const u64 start_b = u64(from_bit & 63);
+    assert start_w <= last_idx && last_idx < words.len;
+
+    u64 lo_mask = 0u64;
+    wrapping {
+        lo_mask = 0xffff_ffff_ffff_ffffu64 << start_b;
+    }
+    u64 z0 = (~words[start_w]) & lo_mask;
+    if (start_w == last_idx) {
+        z0 &= tmask;
+    }
+    if (z0 != 0u64) {
+        const usize tz = usize(ctz64(z0));
+        const usize cand = start_w * 64 + tz;
+        if (cand < num_bits) {
+            out_bit = cand;
+            return ERR_OK;
+        }
+        return ERR_NOT_FOUND;
+    }
+
+    usize w = start_w + 1;
+    while (w < nwords)
+    invariant w >= start_w + 1 && w <= nwords
+    decreases nwords - w {
+        u64 val = ~words[w];
+        if (w == last_idx) {
+            val &= tmask;
+        }
+        if (val != 0u64) {
+            const usize tz = usize(ctz64(val));
+            const usize cand = w * 64 + tz;
+            if (cand < num_bits) {
+                out_bit = cand;
+                return ERR_OK;
+            }
+            return ERR_NOT_FOUND;
+        }
+        w += 1;
+    }
+    return ERR_NOT_FOUND;
+}
+
+/// Finds the smallest zero bit index in `[0 .. num_bits)`. Returns `ERR_NOT_FOUND` if all ones.
+pub i32 bitset_find_first_zero(const u64[] words, usize num_bits, out usize out_bit)
+modifies out_bit
+{
+    return bitset_find_next_zero(words, num_bits, 0, out_bit);
+}
+
+// ============================================================================
+// C ABI Exports (`--checked-exports`)
+// ============================================================================
+
+export c usize rhn_bitset_words_for_bits(usize num_bits) {
+    return bitset_words_for_bits(num_bits);
+}
+
+export c i32 rhn_bitset_clear_all(noalias u64[] words, usize num_bits)
+modifies words
+{
+    return bitset_clear_all(words, num_bits);
+}
+
+export c i32 rhn_bitset_set_all(noalias u64[] words, usize num_bits)
+modifies words
+{
+    return bitset_set_all(words, num_bits);
+}
+
+export c i32 rhn_bitset_set(noalias u64[] words, usize num_bits, usize bit_idx)
+modifies words
+{
+    return bitset_set(words, num_bits, bit_idx);
+}
+
+export c i32 rhn_bitset_clear(noalias u64[] words, usize num_bits, usize bit_idx)
+modifies words
+{
+    return bitset_clear(words, num_bits, bit_idx);
+}
+
+export c i32 rhn_bitset_flip(noalias u64[] words, usize num_bits, usize bit_idx)
+modifies words
+{
+    return bitset_flip(words, num_bits, bit_idx);
+}
+
+export c i32 rhn_bitset_test(const u64[] words, usize num_bits, usize bit_idx, out u8 out_bit)
+modifies out_bit
+{
+    return bitset_test(words, num_bits, bit_idx, out_bit);
+}
+
+export c i32 rhn_bitset_and(
+    noalias u64[] dst,
+    noalias const u64[] a,
+    noalias const u64[] b,
+    usize num_bits
+)
+modifies dst
+{
+    return bitset_and(dst, a, b, num_bits);
+}
+
+export c i32 rhn_bitset_or(
+    noalias u64[] dst,
+    noalias const u64[] a,
+    noalias const u64[] b,
+    usize num_bits
+)
+modifies dst
+{
+    return bitset_or(dst, a, b, num_bits);
+}
+
+export c i32 rhn_bitset_xor(
+    noalias u64[] dst,
+    noalias const u64[] a,
+    noalias const u64[] b,
+    usize num_bits
+)
+modifies dst
+{
+    return bitset_xor(dst, a, b, num_bits);
+}
+
+export c i32 rhn_bitset_and_assign(noalias u64[] dst, noalias const u64[] other, usize num_bits)
+modifies dst
+{
+    return bitset_and_assign(dst, other, num_bits);
+}
+
+export c i32 rhn_bitset_or_assign(noalias u64[] dst, noalias const u64[] other, usize num_bits)
+modifies dst
+{
+    return bitset_or_assign(dst, other, num_bits);
+}
+
+export c i32 rhn_bitset_xor_assign(noalias u64[] dst, noalias const u64[] other, usize num_bits)
+modifies dst
+{
+    return bitset_xor_assign(dst, other, num_bits);
+}
+
+export c i32 rhn_bitset_not(noalias u64[] dst, usize num_bits)
+modifies dst
+{
+    return bitset_not(dst, num_bits);
+}
+
+export c i32 rhn_bitset_equals(const u64[] a, const u64[] b, usize num_bits, out u8 out_eq)
+modifies out_eq
+{
+    return bitset_equals(a, b, num_bits, out_eq);
+}
+
+export c i32 rhn_bitset_popcount(const u64[] words, usize num_bits, out usize out_count)
+modifies out_count
+{
+    return bitset_popcount(words, num_bits, out_count);
+}
+
+export c i32 rhn_bitset_find_first_set(const u64[] words, usize num_bits, out usize out_bit)
+modifies out_bit
+{
+    return bitset_find_first_set(words, num_bits, out_bit);
+}
+
+export c i32 rhn_bitset_find_next_set(
+    const u64[] words,
+    usize num_bits,
+    usize from_bit,
+    out usize out_bit
+)
+modifies out_bit
+{
+    return bitset_find_next_set(words, num_bits, from_bit, out_bit);
+}
+
+export c i32 rhn_bitset_find_first_zero(const u64[] words, usize num_bits, out usize out_bit)
+modifies out_bit
+{
+    return bitset_find_first_zero(words, num_bits, out_bit);
+}
+
+export c i32 rhn_bitset_find_next_zero(
+    const u64[] words,
+    usize num_bits,
+    usize from_bit,
+    out usize out_bit
+)
+modifies out_bit
+{
+    return bitset_find_next_zero(words, num_bits, from_bit, out_bit);
+}

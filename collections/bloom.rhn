@@ -1,0 +1,810 @@
+//! Clean-room zero-allocation verified caller-slice `u64[]` Bloom Filter (`collections.bloom`).
+//!
+//! Features:
+//!   - Caller-owned `u64[]` bit array (`1 .. 268,435,456` bits, `1 .. 32` hash probes).
+//!   - Full-width 64-bit double hashing (`g_i = fmix64_a((h1 + i * (h2 | 1)) ^ (i * C))`,
+//!     reduced via Lemire wide-multiply `lemire_reduce_u64(g_i, m)` per probe) eliminating
+//!     modular subgroup collapse across composite `m` and low false-positive targets.
+//!   - Compatible-filter `union` (verifying identical `num_bits`, `num_hashes`, and
+//!     seeds), `clear`, `popcount`, and freestanding (zero `libm`) optimal-bits,
+//!     optimal-hash-count, and false-positive-rate estimator helpers.
+//!   - Memory-, bounds-, arithmetic-, and termination-safety verified under
+//!     zero `unsafe`, `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`),
+//!     `--verify-translation`, `--checked-exports`, and empty `nm -u`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module collections.bloom;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_INVALID_STATE = -2;
+pub const i32 ERR_CAPACITY_TOO_LARGE = -6;
+
+pub const usize MAX_BLOOM_BITS = 268_435_456; // 256M bits = 4,194,304 u64 words (32 MiB)
+pub const u32 MAX_BLOOM_HASHES = 32u32;
+
+const u32 BLOOM_MAGIC = 0x424c4f32u32; // "BLO2"
+const u64 DEFAULT_SEED1 = 0x243f6a8885a308d3u64;
+const u64 DEFAULT_SEED2 = 0x13198a2e03707344u64;
+
+/// Caller-owned metadata for a fixed-size Bloom filter backed by `u64[words_for_bits(num_bits)]`.
+pub struct BloomMeta {
+    usize num_bits;
+    u32 num_hashes;
+    u32 magic;
+    u64 seed1;
+    u64 seed2;
+}
+
+// ============================================================================
+// Internal Freestanding Helpers (zero `libm`, zero `memset`/`memcpy`)
+// ============================================================================
+
+inline u64 opaque_zero_u64() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u64, 0u64));
+}
+
+inline u64 tail_bit_mask(usize num_bits)
+requires num_bits >= 1
+{
+    const usize rem = num_bits & 63;
+    if (rem == 0) {
+        return 0xffff_ffff_ffff_ffffu64;
+    }
+    return (1u64 << u64(rem)) - 1u64;
+}
+
+inline u64 fmix64_a(u64 x) {
+    u64 h = x;
+    wrapping {
+        h ^= h >> 33u64;
+        h *= 0xff51afd7ed558ccdu64;
+        h ^= h >> 33u64;
+        h *= 0xc4ceb9fe1a85ec53u64;
+        h ^= h >> 33u64;
+    }
+    return h;
+}
+
+inline u64 fmix64_b(u64 x) {
+    u64 h = x;
+    wrapping {
+        h ^= h >> 30u64;
+        h *= 0xbf58476d1ce4e5b9u64;
+        h ^= h >> 27u64;
+        h *= 0x94d049bb133111ebu64;
+        h ^= h >> 31u64;
+    }
+    return h;
+}
+
+// Computes two independent 64-bit hashes `(out_h1, out_h2)` for byte slice `data`.
+void bloom_hash_bytes(const u8[] data, u64 seed1, u64 seed2, out u64 out_h1, out u64 out_h2)
+modifies out_h1, out_h2
+{
+    u64 h1 = 0u64;
+    u64 h2 = 0u64;
+    wrapping {
+        h1 = seed1 ^ (u64(data.len) * 0x9e3779b97f4a7c15u64);
+        h2 = seed2 ^ (u64(data.len) * 0xbf58476d1ce4e5b9u64);
+    }
+
+    const usize n = data.len;
+    usize i = 0;
+    while (n - i >= 8)
+    invariant i <= n
+    decreases n - i {
+        assert i + 8 <= data.len;
+        const u64 w = load_le64(data, i);
+        wrapping {
+            const u64 k1 = rotl64(w * 0x87c37b91114253d5u64, 31u32) * 0x4cf5ad432745937fu64;
+            h1 ^= k1;
+            h1 = rotl64(h1, 27u32) * 5u64 + 0x52dce729u64;
+            const u64 k2 = rotl64(w * 0x4cf5ad432745937fu64, 33u32) * 0x87c37b91114253d5u64;
+            h2 ^= k2;
+            h2 = rotl64(h2, 31u32) * 5u64 + 0x38495ab5u64;
+        }
+        i += 8;
+    }
+
+    const usize tail_rem = n - i;
+    u64 tail = 0u64;
+    if (tail_rem > 0 && tail_rem < 8) {
+        const u8[] rem_bytes = data[i..n];
+        for (usize k = 0; k < rem_bytes.len; k++)
+        invariant k <= rem_bytes.len
+        decreases rem_bytes.len - k {
+            const u64 shift = u64(k * 8);
+            tail |= u64(rem_bytes[k]) << shift;
+        }
+        wrapping {
+            h1 ^= rotl64(tail * 0x87c37b91114253d5u64, 31u32) * 0x4cf5ad432745937fu64;
+            h2 ^= rotl64(tail * 0x4cf5ad432745937fu64, 33u32) * 0x87c37b91114253d5u64;
+        }
+    }
+
+    wrapping {
+        h1 ^= u64(n);
+        h2 ^= u64(n);
+        h1 += h2;
+        h2 += h1;
+    }
+    h1 = fmix64_a(h1);
+    h2 = fmix64_b(h2);
+    wrapping {
+        h1 += h2;
+        h2 += h1;
+    }
+    out_h1 = h1;
+    out_h2 = h2;
+}
+
+inline void bloom_hash_u64(u64 key, u64 seed1, u64 seed2, out u64 out_h1, out u64 out_h2)
+modifies out_h1, out_h2
+{
+    u64 a = 0u64;
+    u64 b = 0u64;
+    wrapping {
+        a = key ^ seed1;
+        b = (key * 0x9e3779b97f4a7c15u64) ^ seed2;
+    }
+    const u64 h1 = fmix64_a(a);
+    const u64 h2 = fmix64_b(b);
+    wrapping {
+        out_h1 = h1 + h2;
+        out_h2 = h2 + (h1 ^ 0x517cc1b727220a95u64);
+    }
+}
+
+// Pure-Rhenium natural log for x in (0, 1] (zero libm, ~1e-12 accuracy).
+float64 approx_ln_unit(float64 x_in) {
+    if (!(x_in > 0.0) || x_in > 1.0) {
+        return 0.0;
+    }
+    float64 x = x_in;
+    i32 exp2 = 0i32;
+    // Scale x up into [sqrt(0.5), sqrt(2.0)] (at most 1075 doublings across all subnormal+normal f64).
+    for (u32 step = 0u32; step < 1080u32; step++)
+    invariant step <= 1080u32
+    decreases 1080u32 - step {
+        if (x >= 0.7071067811865475) {
+            break;
+        }
+        x = x * 2.0;
+        wrapping {
+            exp2 -= 1i32;
+        }
+    }
+    const float64 u = (x - 1.0) / (x + 1.0);
+    const float64 u2 = u * u;
+    const float64 poly = 1.0
+        + u2 * ((1.0 / 3.0)
+        + u2 * ((1.0 / 5.0)
+        + u2 * ((1.0 / 7.0)
+        + u2 * ((1.0 / 9.0)
+        + u2 * ((1.0 / 11.0)
+        + u2 * (1.0 / 13.0))))));
+    return 2.0 * u * poly + float64(exp2) * 0.6931471805599453;
+}
+
+// Pure-Rhenium exact floor(x) for finite x >= 0.0 clamped to [0, max_val] (zero libm).
+inline u32 f64_floor_u32(float64 x, u32 max_val)
+requires max_val <= 268_435_456u32
+ensures result <= max_val
+{
+    if (max_val == 0u32 || !(x >= 1.0)) {
+        return 0u32;
+    }
+    if (x >= float64(max_val)) {
+        return max_val;
+    }
+    u32 lo = 0u32;
+    u32 hi = max_val;
+    for (u32 step = 0u32; step < 30u32; step++)
+    invariant step <= 30u32
+    invariant lo <= hi
+    invariant hi <= max_val
+    decreases 30u32 - step {
+        if (hi - lo <= 1u32) {
+            break;
+        }
+        const u32 mid = lo + (hi - lo) / 2u32;
+        if (float64(mid) <= x) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Pure-Rhenium exp(-x) for x >= 0 (zero libm, < 1e-14 relative accuracy over [0, 709)).
+float64 approx_exp_neg(float64 x_in) {
+    if (!(x_in >= 0.0)) {
+        return 1.0;
+    }
+    if (x_in >= 709.0) {
+        return 0.0;
+    }
+    // Write x = q * ln(2) + r with 0 <= r < ln(2), 0 <= q <= 1023.
+    const float64 ln2 = 0.6931471805599453;
+    const float64 qf = x_in / ln2;
+    const u32 q = f64_floor_u32(qf, 1023u32);
+    const float64 r = x_in - float64(q) * ln2;
+    const float64 nr = -r;
+    // 14-term Horner polynomial for exp(-r) on r in [0, ln(2)] (max error < 2e-15).
+    const float64 er = 1.0
+        + nr * (1.0
+        + nr * ((1.0 / 2.0)
+        + nr * ((1.0 / 6.0)
+        + nr * ((1.0 / 24.0)
+        + nr * ((1.0 / 120.0)
+        + nr * ((1.0 / 720.0)
+        + nr * ((1.0 / 5040.0)
+        + nr * ((1.0 / 40320.0)
+        + nr * ((1.0 / 362880.0)
+        + nr * ((1.0 / 3628800.0)
+        + nr * ((1.0 / 39916800.0)
+        + nr * ((1.0 / 479001600.0)
+        + nr * ((1.0 / 6227020800.0)
+        + nr * (1.0 / 87178291200.0))))))))))))));
+    float64 res = er;
+    u32 rem = q;
+    while (rem >= 16u32)
+    invariant rem <= q
+    decreases rem {
+        res = res * (1.0 / 65536.0);
+        rem -= 16u32;
+    }
+    while (rem > 0u32)
+    invariant rem <= q
+    decreases rem {
+        res = res * 0.5;
+        rem -= 1u32;
+    }
+    return res;
+}
+
+inline bool bloom_meta_valid(const BloomMeta meta, usize words_len, out usize out_nwords)
+ensures out_nwords <= words_len
+modifies out_nwords
+{
+    out_nwords = 0;
+    if (meta.magic != BLOOM_MAGIC) {
+        return false;
+    }
+    if (meta.num_bits == 0 || meta.num_bits > MAX_BLOOM_BITS) {
+        return false;
+    }
+    if (meta.num_hashes == 0u32 || meta.num_hashes > MAX_BLOOM_HASHES) {
+        return false;
+    }
+    const usize need = ((meta.num_bits - 1) / 64) + 1;
+    if (words_len < need) {
+        return false;
+    }
+    out_nwords = need;
+    return true;
+}
+
+// ============================================================================
+// Sizing & False-Positive Rate Estimator Helpers
+// ============================================================================
+
+/// Returns the number of `u64` words required for `num_bits` (`1 .. 268,435,456`), or `0` on invalid size.
+pub usize bloom_words_for_bits(usize num_bits) {
+    if (num_bits == 0 || num_bits > 268_435_456) {
+        return 0;
+    }
+    return ((num_bits - 1) / 64) + 1;
+}
+
+/// Computes optimal bit count `ceil(-n * ln(p) / (ln 2)^2)` for `expected_items` and
+/// target false-positive rate `fp_rate` in `(0, 1)`. Returns `0` on invalid args or > `MAX_BLOOM_BITS`.
+pub usize bloom_optimal_bits(u64 expected_items, float64 fp_rate) {
+    if (expected_items == 0u64) {
+        return 0;
+    }
+    if (!(fp_rate > 0.0) || !(fp_rate < 1.0)) {
+        return 0;
+    }
+    const float64 neg_ln_p = -approx_ln_unit(fp_rate);
+    // (ln 2)^2 = 0.4804530139182014
+    const float64 bits_f = (float64(expected_items) * neg_ln_p) / 0.4804530139182014;
+    if (bits_f >= 1.0 && bits_f <= 268435456.0) {
+        const usize base = usize(f64_floor_u32(bits_f, 268_435_456u32));
+        if (float64(base) < bits_f && base < 268_435_456) {
+            return base + 1;
+        }
+        return base;
+    }
+    if (bits_f > 0.0 && bits_f < 1.0) {
+        return 1;
+    }
+    return 0;
+}
+
+/// Computes optimal hash count `round((m / n) * ln 2)` clamped to `[1, MAX_BLOOM_HASHES]`.
+/// Returns `0` if `num_bits == 0`, `num_bits > MAX_BLOOM_BITS`, or `expected_items == 0`.
+pub u32 bloom_optimal_hashes(usize num_bits, u64 expected_items) {
+    if (num_bits == 0 || num_bits > 268_435_456 || expected_items == 0u64) {
+        return 0u32;
+    }
+    const float64 kf = (float64(num_bits) / float64(expected_items)) * 0.6931471805599453;
+    if (kf <= 1.0) {
+        return 1u32;
+    }
+    if (kf >= 32.0) {
+        return 32u32;
+    }
+    return f64_floor_u32(kf + 0.5, 32u32);
+}
+
+/// Estimates theoretical false-positive probability `(1 - exp(-k * n / m))^k`.
+/// Returns `1.0` on invalid parameters (`num_bits == 0` or `num_hashes == 0`).
+pub float64 bloom_estimate_fp_rate(usize num_bits, u32 num_hashes, u64 inserted_items) {
+    if (num_bits == 0 || num_bits > 268_435_456 || num_hashes == 0u32 || num_hashes > 32u32) {
+        return 1.0;
+    }
+    if (inserted_items == 0u64) {
+        return 0.0;
+    }
+    const float64 x = (float64(num_hashes) * float64(inserted_items)) / float64(num_bits);
+    const float64 base = 1.0 - approx_exp_neg(x);
+    float64 acc = 1.0;
+    for (u32 i = 0u32; i < num_hashes; i++)
+    invariant i <= num_hashes
+    decreases num_hashes - i {
+        acc = acc * base;
+    }
+    return acc;
+}
+
+// ============================================================================
+// Bloom Filter Operations
+// ============================================================================
+
+/// Initializes a Bloom filter with custom seeds and zeroes its backing `words` slice.
+pub i32 bloom_init_seeded(
+    out BloomMeta meta,
+    noalias u64[] words,
+    usize num_bits,
+    u32 num_hashes,
+    u64 seed1,
+    u64 seed2
+)
+modifies meta, words
+{
+    meta.num_bits = 0;
+    meta.num_hashes = 0u32;
+    meta.magic = 0u32;
+    meta.seed1 = 0u64;
+    meta.seed2 = 0u64;
+
+    if (num_bits == 0 || num_hashes == 0u32 || num_hashes > MAX_BLOOM_HASHES) {
+        return ERR_INVALID_ARG;
+    }
+    if (num_bits > MAX_BLOOM_BITS) {
+        return ERR_CAPACITY_TOO_LARGE;
+    }
+    const usize nwords = ((num_bits - 1) / 64) + 1;
+    if (words.len < nwords) {
+        return ERR_INVALID_ARG;
+    }
+
+    const u64 z = opaque_zero_u64();
+    usize rem = nwords;
+    while (rem >= 4)
+    invariant rem <= nwords
+    decreases rem {
+        rem -= 4;
+        words[rem] = z;
+        words[rem + 1] = z;
+        words[rem + 2] = z;
+        words[rem + 3] = z;
+    }
+    while (rem > 0)
+    invariant rem <= nwords
+    decreases rem {
+        rem -= 1;
+        words[rem] = z;
+    }
+
+    meta.num_bits = num_bits;
+    meta.num_hashes = num_hashes;
+    meta.seed1 = seed1;
+    meta.seed2 = seed2;
+    meta.magic = BLOOM_MAGIC;
+    return ERR_OK;
+}
+
+/// Initializes a Bloom filter with default seeds and zeroes its backing `words` slice.
+pub i32 bloom_init(out BloomMeta meta, noalias u64[] words, usize num_bits, u32 num_hashes)
+modifies meta, words
+{
+    return bloom_init_seeded(meta, words, num_bits, num_hashes, DEFAULT_SEED1, DEFAULT_SEED2);
+}
+
+/// Clears all bits in an initialized Bloom filter.
+pub i32 bloom_clear(const BloomMeta meta, noalias u64[] words)
+modifies words
+{
+    usize nwords = 0;
+    if (!bloom_meta_valid(meta, words.len, nwords)) {
+        return ERR_INVALID_STATE;
+    }
+    const u64 z = opaque_zero_u64();
+    usize rem = nwords;
+    while (rem >= 4)
+    invariant rem <= nwords
+    decreases rem {
+        rem -= 4;
+        words[rem] = z;
+        words[rem + 1] = z;
+        words[rem + 2] = z;
+        words[rem + 3] = z;
+    }
+    while (rem > 0)
+    invariant rem <= nwords
+    decreases rem {
+        rem -= 1;
+        words[rem] = z;
+    }
+    return ERR_OK;
+}
+
+// Lemire fast range reduction: `floor((x * m) / 2^64)` maps 64-bit hash uniformly
+// into `[0, m)` using a single wide multiply (zero division instructions).
+inline u64 lemire_reduce_u64(u64 x, u64 m)
+requires m >= 1u64
+requires m <= 268_435_456u64
+ensures result < m
+{
+    u64 hi = 0u64;
+    const u64 lo = mul_wide_u64(x, m, hi);
+    if (hi < m) {
+        return hi;
+    }
+    return (lo == 0u64) ? 0u64 : 0u64;
+}
+
+inline void bloom_set_probes(
+    noalias u64[] words,
+    usize num_bits,
+    usize nwords,
+    u32 num_hashes,
+    u64 h1,
+    u64 h2
+)
+requires num_bits >= 1
+requires num_bits <= MAX_BLOOM_BITS
+requires nwords <= words.len
+requires nwords <= 4_194_304
+requires num_bits <= nwords * 64
+requires num_hashes >= 1u32
+requires num_hashes <= MAX_BLOOM_HASHES
+modifies words
+{
+    const u64 m64 = u64(num_bits);
+    const u64 step = h2 | 1u64;
+    u64 acc = h1;
+
+    for (u32 i = 0u32; i < num_hashes; i++)
+    invariant i <= num_hashes
+    decreases num_hashes - i {
+        u64 probe_seed = 0u64;
+        wrapping {
+            probe_seed = acc ^ (u64(i) * 0x9e3779b97f4a7c15u64);
+        }
+        const u64 mixed = fmix64_a(probe_seed);
+        const u64 pos = lemire_reduce_u64(mixed, m64);
+        const usize bit_idx = usize(pos);
+        const usize w = bit_idx / 64;
+        const u64 b = u64(bit_idx & 63);
+        assert w < nwords;
+        words[w] |= (1u64 << b);
+
+        wrapping {
+            acc += step;
+        }
+    }
+}
+
+inline bool bloom_test_probes(
+    const u64[] words,
+    usize num_bits,
+    usize nwords,
+    u32 num_hashes,
+    u64 h1,
+    u64 h2
+)
+requires num_bits >= 1
+requires num_bits <= MAX_BLOOM_BITS
+requires nwords <= words.len
+requires nwords <= 4_194_304
+requires num_bits <= nwords * 64
+requires num_hashes >= 1u32
+requires num_hashes <= MAX_BLOOM_HASHES
+{
+    const u64 m64 = u64(num_bits);
+    const u64 step = h2 | 1u64;
+    u64 acc = h1;
+
+    for (u32 i = 0u32; i < num_hashes; i++)
+    invariant i <= num_hashes
+    decreases num_hashes - i {
+        u64 probe_seed = 0u64;
+        wrapping {
+            probe_seed = acc ^ (u64(i) * 0x9e3779b97f4a7c15u64);
+        }
+        const u64 mixed = fmix64_a(probe_seed);
+        const u64 pos = lemire_reduce_u64(mixed, m64);
+        const usize bit_idx = usize(pos);
+        const usize w = bit_idx / 64;
+        const u64 b = u64(bit_idx & 63);
+        assert w < nwords;
+        if (((words[w] >> b) & 1u64) == 0u64) {
+            return false;
+        }
+
+        wrapping {
+            acc += step;
+        }
+    }
+    return true;
+}
+
+/// Inserts a byte-slice item into the Bloom filter using Kirsch-Mitzenmacher double hashing.
+pub i32 bloom_insert(const BloomMeta meta, noalias u64[] words, noalias const u8[] item)
+modifies words
+{
+    if (meta.magic != BLOOM_MAGIC || meta.num_bits == 0 || meta.num_bits > MAX_BLOOM_BITS
+        || meta.num_hashes == 0u32 || meta.num_hashes > MAX_BLOOM_HASHES) {
+        return ERR_INVALID_STATE;
+    }
+    const usize nwords = ((meta.num_bits - 1) / 64) + 1;
+    if (words.len < nwords) {
+        return ERR_INVALID_STATE;
+    }
+    u64 h1 = 0u64;
+    u64 h2 = 0u64;
+    bloom_hash_bytes(item, meta.seed1, meta.seed2, h1, h2);
+    bloom_set_probes(words, meta.num_bits, nwords, meta.num_hashes, h1, h2);
+    return ERR_OK;
+}
+
+/// Inserts a `u64` key into the Bloom filter using Kirsch-Mitzenmacher double hashing.
+pub i32 bloom_insert_u64(const BloomMeta meta, noalias u64[] words, u64 key)
+modifies words
+{
+    if (meta.magic != BLOOM_MAGIC || meta.num_bits == 0 || meta.num_bits > MAX_BLOOM_BITS
+        || meta.num_hashes == 0u32 || meta.num_hashes > MAX_BLOOM_HASHES) {
+        return ERR_INVALID_STATE;
+    }
+    const usize nwords = ((meta.num_bits - 1) / 64) + 1;
+    if (words.len < nwords) {
+        return ERR_INVALID_STATE;
+    }
+    u64 h1 = 0u64;
+    u64 h2 = 0u64;
+    bloom_hash_u64(key, meta.seed1, meta.seed2, h1, h2);
+    bloom_set_probes(words, meta.num_bits, nwords, meta.num_hashes, h1, h2);
+    return ERR_OK;
+}
+
+/// Queries whether byte-slice `item` might be in the Bloom filter (`out_present`: `1` or `0`).
+/// Zero false negatives: any previously inserted item is guaranteed to return `1`.
+pub i32 bloom_might_contain(
+    const BloomMeta meta,
+    const u64[] words,
+    const u8[] item,
+    out u8 out_present
+)
+modifies out_present
+{
+    out_present = 0u8;
+    if (meta.magic != BLOOM_MAGIC || meta.num_bits == 0 || meta.num_bits > MAX_BLOOM_BITS
+        || meta.num_hashes == 0u32 || meta.num_hashes > MAX_BLOOM_HASHES) {
+        return ERR_INVALID_STATE;
+    }
+    const usize nwords = ((meta.num_bits - 1) / 64) + 1;
+    if (words.len < nwords) {
+        return ERR_INVALID_STATE;
+    }
+    u64 h1 = 0u64;
+    u64 h2 = 0u64;
+    bloom_hash_bytes(item, meta.seed1, meta.seed2, h1, h2);
+    out_present = bloom_test_probes(words, meta.num_bits, nwords, meta.num_hashes, h1, h2) ? 1u8 : 0u8;
+    return ERR_OK;
+}
+
+/// Queries whether `u64` `key` might be in the Bloom filter (`out_present`: `1` or `0`).
+pub i32 bloom_might_contain_u64(
+    const BloomMeta meta,
+    const u64[] words,
+    u64 key,
+    out u8 out_present
+)
+modifies out_present
+{
+    out_present = 0u8;
+    if (meta.magic != BLOOM_MAGIC || meta.num_bits == 0 || meta.num_bits > MAX_BLOOM_BITS
+        || meta.num_hashes == 0u32 || meta.num_hashes > MAX_BLOOM_HASHES) {
+        return ERR_INVALID_STATE;
+    }
+    const usize nwords = ((meta.num_bits - 1) / 64) + 1;
+    if (words.len < nwords) {
+        return ERR_INVALID_STATE;
+    }
+    u64 h1 = 0u64;
+    u64 h2 = 0u64;
+    bloom_hash_u64(key, meta.seed1, meta.seed2, h1, h2);
+    out_present = bloom_test_probes(words, meta.num_bits, nwords, meta.num_hashes, h1, h2) ? 1u8 : 0u8;
+    return ERR_OK;
+}
+
+/// Merges compatible Bloom filter `(src_meta, src_words)` into `(dst_meta, dst_words)` via bitwise OR.
+/// Returns `ERR_INVALID_ARG` if `num_bits`, `num_hashes`, or seeds do not match.
+pub i32 bloom_union(
+    const BloomMeta dst_meta,
+    noalias u64[] dst_words,
+    const BloomMeta src_meta,
+    noalias const u64[] src_words
+)
+modifies dst_words
+{
+    if (dst_meta.magic != BLOOM_MAGIC || dst_meta.num_bits == 0 || dst_meta.num_bits > MAX_BLOOM_BITS
+        || dst_meta.num_hashes == 0u32 || dst_meta.num_hashes > MAX_BLOOM_HASHES) {
+        return ERR_INVALID_STATE;
+    }
+    if (src_meta.magic != BLOOM_MAGIC || src_meta.num_bits == 0 || src_meta.num_bits > MAX_BLOOM_BITS
+        || src_meta.num_hashes == 0u32 || src_meta.num_hashes > MAX_BLOOM_HASHES) {
+        return ERR_INVALID_STATE;
+    }
+    if (dst_meta.num_bits != src_meta.num_bits
+        || dst_meta.num_hashes != src_meta.num_hashes
+        || dst_meta.seed1 != src_meta.seed1
+        || dst_meta.seed2 != src_meta.seed2) {
+        return ERR_INVALID_ARG;
+    }
+    const usize nwords = ((dst_meta.num_bits - 1) / 64) + 1;
+    if (dst_words.len < nwords || src_words.len < nwords) {
+        return ERR_INVALID_STATE;
+    }
+    const usize full = nwords - 1;
+    for (usize i = 0; i < full; i++)
+    invariant i <= full
+    decreases full - i {
+        dst_words[i] |= src_words[i];
+    }
+    dst_words[full] = (dst_words[full] | src_words[full]) & tail_bit_mask(dst_meta.num_bits);
+    return ERR_OK;
+}
+
+/// Counts set bits in the Bloom filter (`[0 .. num_bits)`).
+pub i32 bloom_popcount(const BloomMeta meta, const u64[] words, out usize out_count)
+modifies out_count
+{
+    out_count = 0;
+    if (meta.magic != BLOOM_MAGIC || meta.num_bits == 0 || meta.num_bits > MAX_BLOOM_BITS
+        || meta.num_hashes == 0u32 || meta.num_hashes > MAX_BLOOM_HASHES) {
+        return ERR_INVALID_STATE;
+    }
+    const usize nwords = ((meta.num_bits - 1) / 64) + 1;
+    if (words.len < nwords) {
+        return ERR_INVALID_STATE;
+    }
+    const usize full = nwords - 1;
+    usize total = 0;
+    for (usize i = 0; i < full; i++)
+    invariant i <= full
+    invariant total <= i * 64
+    decreases full - i {
+        const u32 pc = popcnt64(words[i]);
+        assert pc <= 64u32;
+        total += usize(pc);
+    }
+    const u64 last_w = words[full] & tail_bit_mask(meta.num_bits);
+    const u32 last_pc = popcnt64(last_w);
+    assert last_pc <= 64u32;
+    const usize sum = total + usize(last_pc);
+    out_count = (sum > meta.num_bits) ? meta.num_bits : sum;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`--checked-exports`)
+// ============================================================================
+
+export c usize rhn_bloom_words_for_bits(usize num_bits) {
+    return bloom_words_for_bits(num_bits);
+}
+
+export c usize rhn_bloom_optimal_bits(u64 expected_items, float64 fp_rate) {
+    return bloom_optimal_bits(expected_items, fp_rate);
+}
+
+export c u32 rhn_bloom_optimal_hashes(usize num_bits, u64 expected_items) {
+    return bloom_optimal_hashes(num_bits, expected_items);
+}
+
+export c float64 rhn_bloom_estimate_fp_rate(usize num_bits, u32 num_hashes, u64 inserted_items) {
+    return bloom_estimate_fp_rate(num_bits, num_hashes, inserted_items);
+}
+
+export c i32 rhn_bloom_init(out BloomMeta meta, noalias u64[] words, usize num_bits, u32 num_hashes)
+modifies meta, words
+{
+    return bloom_init(meta, words, num_bits, num_hashes);
+}
+
+export c i32 rhn_bloom_init_seeded(
+    out BloomMeta meta,
+    noalias u64[] words,
+    usize num_bits,
+    u32 num_hashes,
+    u64 seed1,
+    u64 seed2
+)
+modifies meta, words
+{
+    return bloom_init_seeded(meta, words, num_bits, num_hashes, seed1, seed2);
+}
+
+export c i32 rhn_bloom_clear(out BloomMeta meta, noalias u64[] words)
+modifies words
+{
+    return bloom_clear(meta, words);
+}
+
+export c i32 rhn_bloom_insert(out BloomMeta meta, noalias u64[] words, noalias const u8[] item)
+modifies words
+{
+    return bloom_insert(meta, words, item);
+}
+
+export c i32 rhn_bloom_insert_u64(out BloomMeta meta, noalias u64[] words, u64 key)
+modifies words
+{
+    return bloom_insert_u64(meta, words, key);
+}
+
+export c i32 rhn_bloom_might_contain(
+    out BloomMeta meta,
+    const u64[] words,
+    const u8[] item,
+    out u8 out_present
+)
+modifies out_present
+{
+    return bloom_might_contain(meta, words, item, out_present);
+}
+
+export c i32 rhn_bloom_might_contain_u64(
+    out BloomMeta meta,
+    const u64[] words,
+    u64 key,
+    out u8 out_present
+)
+modifies out_present
+{
+    return bloom_might_contain_u64(meta, words, key, out_present);
+}
+
+export c i32 rhn_bloom_union(
+    out BloomMeta dst_meta,
+    noalias u64[] dst_words,
+    out BloomMeta src_meta,
+    noalias const u64[] src_words
+)
+modifies dst_words
+{
+    return bloom_union(dst_meta, dst_words, src_meta, src_words);
+}
+
+export c i32 rhn_bloom_popcount(out BloomMeta meta, const u64[] words, out usize out_count)
+modifies out_count
+{
+    return bloom_popcount(meta, words, out_count);
+}
