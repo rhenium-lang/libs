@@ -1,0 +1,1662 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room, overflow-free proleptic Gregorian calendar, RFC 3339 / ISO-8601
+//! timestamp parser & formatter, and RFC 9110 §5.6.7 IMF-fixdate HTTP-date
+//! parser & formatter (`time.rfc3339`).
+//!
+//! Features:
+//!   - Mathematically proved overflow-free proleptic Gregorian calendar conversions
+//!     (`days_from_civil`, `civil_from_days`, `is_leap_year`, `days_in_month`,
+//!     `weekday_from_days`) across years `-999_999..=+999_999` (`[-365_961_662,
+//!     +364_522_971]` Unix days) using a 400-year-aligned nonnegative bias so every
+//!     division and remainder operates on strictly bounded unsigned integers.
+//!   - Strict RFC 3339 timestamp parser & formatter
+//!     (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`):
+//!     * Nanosecond fractional seconds (`1..=9` ASCII digits when `.` is present;
+//!       `0` digits or `> 9` digits are rejected with `ERR_INVALID_SYNTAX` to avoid
+//!       silent sub-nanosecond precision loss).
+//!     * Exact proleptic Gregorian leap-year Feb 29 validation (`1900` invalid,
+//!       `0000` / `2000` / `2024` valid).
+//!     * Timezone offsets bounded strictly to `-23:59..=+23:59` (`-1439..=+1439`
+//!       minutes), preserving RFC 3339 §4.3 `-00:00` unknown-local-offset metadata
+//!       via `DT_FLAG_UNKNOWN_LOCAL_OFFSET`.
+//!     * Clean leap-second policy: default `parse_rfc3339` /
+//!       `parse_rfc3339_timestamp` enforce POSIX `00..=59` seconds (bijective with
+//!       `(i64 unix_secs, u32 nanos)`); explicit `parse_rfc3339_allow_leap_second`
+//!       accepts `:60` strictly at UTC `23:59` on the last day of a UTC calendar
+//!       month (RFC 3339 §5.7, without embedding a finite historical IERS table)
+//!       and sets `DT_FLAG_LEAP_SECOND`.
+//!   - Strict RFC 9110 §5.6.7 IMF-fixdate HTTP-date parser & formatter
+//!     (`Sun, 06 Nov 1994 08:49:37 GMT`, exact 29 bytes, case-sensitive weekday /
+//!     month / `GMT`, exact calendar date check, `00:00:00..=23:59:59`, and strict
+//!     proleptic Gregorian weekday consistency check returning
+//!     `ERR_WEEKDAY_MISMATCH` on disagreement; obsolete RFC 850 and `asctime()`
+//!     forms are intentionally rejected).
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero undefined
+//!     external symbols (`nm -u` empty), certified under `--minimal-tcb`
+//!     (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+module time.rfc3339;
+// ============================================================================
+// Status Codes & Constants
+// ============================================================================
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_INVALID_SYNTAX = -2;
+pub const i32 ERR_INVALID_DATE = -3;
+pub const i32 ERR_INVALID_TIME = -4;
+pub const i32 ERR_INVALID_OFFSET = -5;
+pub const i32 ERR_WEEKDAY_MISMATCH = -6;
+pub const i32 ERR_OUT_OF_RANGE = -7;
+pub const i32 ERR_BUFFER_TOO_SMALL = -8;
+// Supported extended proleptic Gregorian year range (`-999_999..=+999_999`).
+pub const i32 MIN_CIVIL_YEAR = -999_999;
+pub const i32 MAX_CIVIL_YEAR = 999_999;
+// Exact Unix-day bounds corresponding to `-999999-01-01` .. `+999999-12-31`.
+pub const i64 MIN_CIVIL_DAYS = -365_961_662i64;
+pub const i64 MAX_CIVIL_DAYS = 364_522_971i64;
+// Exact Unix-second bounds corresponding to `-999999-01-01T00:00:00Z` .. `+999999-12-31T23:59:59Z`.
+pub const i64 MIN_UNIX_SECS = -31_619_087_596_800i64;
+pub const i64 MAX_UNIX_SECS = 31_494_784_780_799i64;
+// RFC 3339 & RFC 9110 four-digit year (`0000..=9999`) bounds.
+pub const i32 MIN_RFC3339_YEAR = 0;
+pub const i32 MAX_RFC3339_YEAR = 9999;
+pub const i64 MIN_RFC3339_DAYS = -719_528i64;
+pub const i64 MAX_RFC3339_DAYS = 2_932_896i64;
+pub const i64 MIN_RFC3339_UTC_SECS = -62_167_219_200i64;
+pub const i64 MAX_RFC3339_UTC_SECS = 253_402_300_799i64;
+// Offset bounds (`-23:59..=+23:59`).
+pub const i16 MIN_OFFSET_MINUTES = -1439i16;
+pub const i16 MAX_OFFSET_MINUTES = 1439i16;
+// Nanosecond upper bound (`0..=999_999_999`).
+pub const u32 MAX_NANOS = 999_999_999u32;
+// Formatted length constants.
+pub const usize RFC3339_MIN_LEN = 20;
+pub const usize RFC3339_MAX_LEN = 35;
+pub const usize IMF_FIXDATE_LEN = 29;
+// Fractional-second precision modes for RFC 3339 formatting (`0..=9` or `FRAC_AUTO`).
+pub const u8 FRAC_NONE = 0u8;
+pub const u8 FRAC_MILLIS = 3u8;
+pub const u8 FRAC_MICROS = 6u8;
+pub const u8 FRAC_NANOS = 9u8;
+pub const u8 FRAC_AUTO = 255u8;
+// `DateTime.flags` bit masks.
+pub const u8 DT_FLAG_UNKNOWN_LOCAL_OFFSET = 1u8; // RFC 3339 §4.3 `-00:00`
+pub const u8 DT_FLAG_LEAP_SECOND = 2u8; // RFC 3339 §5.7 `:60` at 23:59 UTC
+// Weekday numbering (`0 = Sunday .. 6 = Saturday`).
+pub const u8 WEEKDAY_SUN = 0u8;
+pub const u8 WEEKDAY_MON = 1u8;
+pub const u8 WEEKDAY_TUE = 2u8;
+pub const u8 WEEKDAY_WED = 3u8;
+pub const u8 WEEKDAY_THU = 4u8;
+pub const u8 WEEKDAY_FRI = 5u8;
+pub const u8 WEEKDAY_SAT = 6u8;
+// Internal 400-year-aligned shift constants (`1_000_000 = 2500 * 400` years).
+// `2500 * 146_097 = 365_242_500` days; adding `719_468` aligns Unix epoch
+// (`1970-01-01`, `z = 0`) to `z_shifted = 365_961_968`.
+const i64 YEAR_BIAS_I64 = 1_000_000i64;
+const i64 DAYS_BIAS_I64 = 365_961_968i64;
+const i64 SECS_BIAS_I64 = 31_619_114_035_200i64; // DAYS_BIAS_I64 * 86_400
+// ============================================================================
+// Public C-ABI-Compatible Data Structures (explicitly padded, zero hidden holes)
+// ============================================================================
+/// Proleptic Gregorian civil calendar date (`weekday`: `0 = Sun .. 6 = Sat`).
+pub struct CivilDate {
+    i32 year;
+    u8 month;
+    u8 day;
+    u8 weekday;
+    u8 pad0;
+}
+
+/// Instant represented as Unix seconds since `1970-01-01T00:00:00Z` plus
+/// nanoseconds (`0..=999_999_999`).
+pub struct Timestamp {
+    i64 unix_secs;
+    u32 nanos;
+    u32 pad0;
+}
+
+/// Broken-down RFC 3339 / civil date-time with UTC offset in minutes (`-1439..=+1439`).
+pub struct DateTime {
+    i32 year;
+    u32 nanos;
+    i16 offset_minutes;
+    u8 month;
+    u8 day;
+    u8 hour;
+    u8 minute;
+    u8 second;
+    u8 flags;
+}
+
+// ============================================================================
+// Internal Zeroing & Character Helpers
+// ============================================================================
+inline void zero_civil_date(out CivilDate d)
+modifies d
+{
+    d.year = 0;
+    d.month = 0u8;
+    d.day = 0u8;
+    d.weekday = 0u8;
+    d.pad0 = 0u8;
+}
+
+inline void zero_timestamp(out Timestamp ts)
+modifies ts
+{
+    ts.unix_secs = 0i64;
+    ts.nanos = 0u32;
+    ts.pad0 = 0u32;
+}
+
+inline void zero_datetime(out DateTime dt)
+modifies dt
+{
+    dt.year = 0;
+    dt.nanos = 0u32;
+    dt.offset_minutes = 0i16;
+    dt.month = 0u8;
+    dt.day = 0u8;
+    dt.hour = 0u8;
+    dt.minute = 0u8;
+    dt.second = 0u8;
+    dt.flags = 0u8;
+}
+
+inline bool parse_2digits(const u8[] src, usize pos, out u8 out_val)
+requires pos <= src.len && src.len - pos >= 2
+ensures out_val <= 99u8
+modifies out_val
+{
+    const u8 c0 = src[pos];
+    const u8 c1 = src[pos + 1];
+    if (c0 < b'0' || c0 > b'9' || c1 < b'0' || c1 > b'9') {
+        out_val = 0u8;
+        return false;
+    }
+    const u32 v = u32(c0 - b'0') * 10u32 + u32(c1 - b'0');
+    out_val = u8(v);
+    return true;
+}
+
+inline bool parse_4digits(const u8[] src, usize pos, out i32 out_val)
+requires pos <= src.len && src.len - pos >= 4
+ensures out_val >= 0 && out_val <= 9999
+modifies out_val
+{
+    const u8 c0 = src[pos];
+    const u8 c1 = src[pos + 1];
+    const u8 c2 = src[pos + 2];
+    const u8 c3 = src[pos + 3];
+    if (c0 < b'0' || c0 > b'9' || c1 < b'0' || c1 > b'9' || c2 < b'0' || c2 > b'9' || c3 < b'0' || c3 > b'9') {
+        out_val = 0;
+        return false;
+    }
+    const u32 v = u32(c0 - b'0') * 1000u32 + u32(c1 - b'0') * 100u32 + u32(c2 - b'0') * 10u32 + u32(c3 - b'0');
+    out_val = i32(v);
+    return true;
+}
+
+inline void write_2digits(u8[] dst, usize pos, u32 val)
+requires pos <= dst.len && dst.len - pos >= 2
+requires val <= 99u32
+modifies dst
+{
+    const u32 tens = val / 10u32;
+    const u32 ones = val - tens * 10u32;
+    dst[pos] = b'0' + u8(tens);
+    dst[pos + 1] = b'0' + u8(ones);
+}
+
+inline void write_4digits(u8[] dst, usize pos, u32 val)
+requires pos <= dst.len && dst.len - pos >= 4
+requires val <= 9999u32
+modifies dst
+{
+    const u32 d0 = val / 1000u32;
+    const u32 d1 = (val / 100u32) % 10u32;
+    const u32 d2 = (val / 10u32) % 10u32;
+    const u32 d3 = val % 10u32;
+    dst[pos] = b'0' + u8(d0);
+    dst[pos + 1] = b'0' + u8(d1);
+    dst[pos + 2] = b'0' + u8(d2);
+    dst[pos + 3] = b'0' + u8(d3);
+}
+
+// ============================================================================
+// Proleptic Gregorian Calendar Math (Overflow-Free across -999_999..=+999_999)
+// ============================================================================
+/// Returns `true` iff `year` is a leap year in the proleptic Gregorian calendar.
+pub bool is_leap_year(i32 year)
+requires year >= MIN_CIVIL_YEAR && year <= MAX_CIVIL_YEAR
+{
+    // Adding 1_000_000 (an exact multiple of 400) makes the dividend strictly
+    // positive (`1..=1_999_999`) while preserving divisibility by 4, 100, and 400.
+    const u32 y_pos = u32(i64(year) + 1_000_000i64);
+    const bool div4 = (y_pos % 4u32) == 0u32;
+    const bool div100 = (y_pos % 100u32) == 0u32;
+    const bool div400 = (y_pos % 400u32) == 0u32;
+    return div4 && (!div100 || div400);
+}
+
+/// Exact number of days (`28..=31`) in `(year, month)` under the proleptic Gregorian calendar.
+pub u8 days_in_month(i32 year, u8 month)
+requires year >= MIN_CIVIL_YEAR && year <= MAX_CIVIL_YEAR
+requires month >= 1u8 && month <= 12u8
+ensures result >= 28u8 && result <= 31u8
+{
+    if (month == 2u8) {
+        return is_leap_year(year) ? 29u8 : 28u8;
+    }
+    if (month == 4u8 || month == 6u8 || month == 9u8 || month == 11u8) {
+        return 30u8;
+    }
+    return 31u8;
+}
+
+/// Returns `true` iff `(year, month, day)` is a valid proleptic Gregorian date.
+pub bool is_valid_civil_date(i32 year, u8 month, u8 day)
+requires year >= MIN_CIVIL_YEAR && year <= MAX_CIVIL_YEAR
+{
+    if (month < 1u8 || month > 12u8 || day < 1u8) {
+        return false;
+    }
+    return day <= days_in_month(year, month);
+}
+
+/// Day of week (`0 = Sunday .. 6 = Saturday`) from Unix days (`1970-01-01 = 0 = Thursday`).
+pub u8 weekday_from_days(i64 days)
+requires days >= MIN_CIVIL_DAYS && days <= MAX_CIVIL_DAYS
+ensures result <= 6u8
+{
+    // `365_961_968 ≡ 1 (mod 7)`, so `(days + 365_961_968 + 3) % 7` yields `4`
+    // (Thursday) at `days = 0` (`1970-01-01`) with a strictly positive dividend.
+    const u64 z_shifted = u64(days + 365_961_968i64);
+    return u8((z_shifted + 3u64) % 7u64);
+}
+
+inline i64 days_from_shifted_janfeb(u64 y_shifted, u64 m_adj, u64 day_zero_based)
+requires y_shifted <= 1_999_998u64
+requires m_adj >= 10u64 && m_adj <= 11u64
+requires day_zero_based <= 30u64
+ensures result >= MIN_CIVIL_DAYS && result <= MAX_CIVIL_DAYS
+{
+    const u64 era = y_shifted / 400u64;
+    const u64 yoe = y_shifted - era * 400u64;
+    const u64 doy = (153u64 * m_adj + 2u64) / 5u64 + day_zero_based;
+    const u64 y4 = yoe / 4u64;
+    const u64 y100 = yoe / 100u64;
+    assert y4 >= y100;
+    const u64 doe = yoe * 365u64 + y4 - y100 + doy;
+    const u64 z_shifted = era * 146_097u64 + doe;
+    assert doy >= 306u64 && doy <= 367u64;
+    if (era == 4999u64) {
+        assert yoe <= 398u64;
+        assert y4 <= 99u64;
+        assert doe <= 145_736u64;
+        assert z_shifted <= 730_484_639u64;
+    } else {
+        assert era <= 4998u64;
+        assert yoe <= 399u64 && y4 <= 99u64;
+        assert doe <= 146_101u64;
+        assert z_shifted <= 730_338_907u64;
+    }
+    assert z_shifted >= 306u64 && z_shifted <= 730_484_939u64;
+    return i64(z_shifted) - DAYS_BIAS_I64;
+}
+
+inline i64 days_from_shifted_mardec(u64 y_shifted, u64 m_adj, u64 day_zero_based)
+requires y_shifted >= 1u64 && y_shifted <= 1_999_999u64
+requires m_adj <= 9u64
+requires day_zero_based <= 30u64
+ensures result >= MIN_CIVIL_DAYS && result <= MAX_CIVIL_DAYS
+{
+    const u64 era = y_shifted / 400u64;
+    const u64 yoe = y_shifted - era * 400u64;
+    const u64 doy = (153u64 * m_adj + 2u64) / 5u64 + day_zero_based;
+    const u64 y4 = yoe / 4u64;
+    const u64 y100 = yoe / 100u64;
+    assert y4 >= y100;
+    const u64 doe = yoe * 365u64 + y4 - y100 + doy;
+    const u64 z_shifted = era * 146_097u64 + doe;
+    assert doy <= 305u64;
+    if (era == 0u64) {
+        assert yoe >= 1u64;
+        assert doe >= 365u64;
+        assert z_shifted >= 365u64;
+    } else {
+        assert era >= 1u64;
+        assert z_shifted >= 146_097u64;
+    }
+    if (yoe == 399u64) {
+        assert y4 == 99u64 && y100 == 3u64;
+        assert doe <= 146_036u64;
+    } else {
+        assert yoe <= 398u64 && y4 <= 99u64;
+        assert doe <= 145_674u64;
+    }
+    assert z_shifted >= 306u64 && z_shifted <= 730_484_939u64;
+    return i64(z_shifted) - DAYS_BIAS_I64;
+}
+
+/// Exact proleptic Gregorian civil date to Unix days (`1970-01-01` -> `0`).
+/// Uses Howard Hinnant's March-based era decomposition shifted by `1_000_000` years
+/// (`2500` complete 400-year eras) so all divisions are unsigned and overflow-free.
+///
+/// Note: assumes a valid calendar date (`1 <= day <= days_in_month(year, month)`)
+/// for bijective results; impossible days such as Feb 31 normalize into March.
+/// Native callers without a prior calendar check should call `try_days_from_civil`.
+pub i64 days_from_civil(i32 year, u8 month, u8 day)
+requires year >= MIN_CIVIL_YEAR && year <= MAX_CIVIL_YEAR
+requires month >= 1u8 && month <= 12u8
+requires day >= 1u8 && day <= 31u8
+ensures result >= MIN_CIVIL_DAYS && result <= MAX_CIVIL_DAYS
+{
+    const u64 d0 = u64(day - 1u8);
+    if (month <= 2u8) {
+        const u64 y_shifted = u64(i64(year) - 1i64 + YEAR_BIAS_I64);
+        const u64 m_adj = u64(month) + 9u64;
+        return days_from_shifted_janfeb(y_shifted, m_adj, d0);
+    }
+    const u64 y_shifted = u64(i64(year) + YEAR_BIAS_I64);
+    const u64 m_adj = u64(month - 3u8);
+    return days_from_shifted_mardec(y_shifted, m_adj, d0);
+}
+
+/// Validating civil-date-to-Unix-days conversion for native Rhenium callers.
+/// Rejects years outside `[MIN_CIVIL_YEAR, MAX_CIVIL_YEAR]` with `ERR_OUT_OF_RANGE`
+/// and impossible calendar dates (such as non-leap Feb 29 or Apr 31) with
+/// `ERR_INVALID_DATE`, zeroing `out_days` on error.
+pub i32 try_days_from_civil(i32 year, u8 month, u8 day, out i64 out_days)
+ensures out_days >= MIN_CIVIL_DAYS && out_days <= MAX_CIVIL_DAYS
+modifies out_days
+{
+    out_days = 0i64;
+    if (year < MIN_CIVIL_YEAR || year > MAX_CIVIL_YEAR) {
+        return ERR_OUT_OF_RANGE;
+    }
+    if (month < 1u8 || month > 12u8 || day < 1u8) {
+        return ERR_INVALID_DATE;
+    }
+    const u8 dim = days_in_month(year, month);
+    if (day > dim) {
+        return ERR_INVALID_DATE;
+    }
+    out_days = days_from_civil(year, month, day);
+    return ERR_OK;
+}
+
+inline void finish_civil_mid(u64 z_shifted, u64 y_shifted, u64 doy, out CivilDate out_date)
+requires z_shifted >= 365u64 && z_shifted <= 730_484_633u64
+requires y_shifted >= 1u64 && y_shifted <= 1_999_998u64
+requires doy <= 365u64
+ensures out_date.year >= MIN_CIVIL_YEAR && out_date.year <= MAX_CIVIL_YEAR
+ensures out_date.month >= 1u8 && out_date.month <= 12u8
+ensures out_date.day >= 1u8 && out_date.day <= 31u8
+ensures out_date.weekday <= 6u8
+modifies out_date
+{
+    const u64 mp = (5u64 * doy + 2u64) / 153u64;
+    assert mp <= 11u64;
+    assert 153u64 * mp <= 5u64 * doy + 2u64;
+    assert 5u64 * doy + 2u64 <= 153u64 * mp + 154u64;
+    const u64 month_start = (153u64 * mp + 2u64) / 5u64;
+    assert 5u64 * month_start <= 153u64 * mp + 2u64;
+    assert 153u64 * mp + 2u64 <= 5u64 * month_start + 4u64;
+    assert month_start <= doy;
+    assert doy - month_start <= 30u64;
+    const u64 d = doy - month_start + 1u64;
+    assert d >= 1u64 && d <= 31u64;
+    u64 m = 0u64;
+    i64 y_raw = 0i64;
+    if (mp < 10u64) {
+        m = mp + 3u64;
+        y_raw = i64(y_shifted) - YEAR_BIAS_I64;
+    } else {
+        m = mp - 9u64;
+        y_raw = i64(y_shifted) - YEAR_BIAS_I64 + 1i64;
+    }
+    assert m >= 1u64 && m <= 12u64;
+    assert y_raw >= i64(MIN_CIVIL_YEAR) && y_raw <= i64(MAX_CIVIL_YEAR);
+    out_date.year = i32(y_raw);
+    out_date.month = u8(m);
+    out_date.day = u8(d);
+    out_date.weekday = u8((z_shifted + 3u64) % 7u64);
+    out_date.pad0 = 0u8;
+}
+
+/// Exact Unix days (`1970-01-01` = `0`) to proleptic Gregorian `CivilDate` + weekday.
+pub void civil_from_days(i64 days, out CivilDate out_date)
+requires days >= MIN_CIVIL_DAYS && days <= MAX_CIVIL_DAYS
+ensures out_date.year >= MIN_CIVIL_YEAR && out_date.year <= MAX_CIVIL_YEAR
+ensures out_date.month >= 1u8 && out_date.month <= 12u8
+ensures out_date.day >= 1u8 && out_date.day <= 31u8
+ensures out_date.weekday <= 6u8
+modifies out_date
+{
+    const u64 z_shifted = u64(days + DAYS_BIAS_I64);
+    assert z_shifted >= 306u64 && z_shifted <= 730_484_939u64;
+    // Boundary 1: `-999999-01-01 .. -999999-02-28` (`z_shifted in 306..=364`).
+    if (z_shifted < 365u64) {
+        const u64 doy = z_shifted;
+        const u64 mp = (5u64 * doy + 2u64) / 153u64;
+        assert mp >= 10u64 && mp <= 11u64;
+        assert 153u64 * mp <= 5u64 * doy + 2u64;
+        assert 5u64 * doy + 2u64 <= 153u64 * mp + 154u64;
+        const u64 month_start = (153u64 * mp + 2u64) / 5u64;
+        assert 5u64 * month_start <= 153u64 * mp + 2u64;
+        assert 153u64 * mp + 2u64 <= 5u64 * month_start + 4u64;
+        assert month_start <= doy && doy - month_start <= 30u64;
+        out_date.year = MIN_CIVIL_YEAR;
+        out_date.month = u8(mp - 9u64);
+        out_date.day = u8(doy - month_start + 1u64);
+        out_date.weekday = u8((z_shifted + 3u64) % 7u64);
+        out_date.pad0 = 0u8;
+        return;
+    }
+    // Boundary 2: `+999999-03-01 .. +999999-12-31` (`z_shifted in 730_484_634..=730_484_939`).
+    if (z_shifted >= 730_484_634u64) {
+        const u64 doy = z_shifted - 730_484_634u64;
+        assert doy <= 305u64;
+        const u64 mp = (5u64 * doy + 2u64) / 153u64;
+        assert mp <= 9u64;
+        assert 153u64 * mp <= 5u64 * doy + 2u64;
+        assert 5u64 * doy + 2u64 <= 153u64 * mp + 154u64;
+        const u64 month_start = (153u64 * mp + 2u64) / 5u64;
+        assert 5u64 * month_start <= 153u64 * mp + 2u64;
+        assert 153u64 * mp + 2u64 <= 5u64 * month_start + 4u64;
+        assert month_start <= doy && doy - month_start <= 30u64;
+        out_date.year = MAX_CIVIL_YEAR;
+        out_date.month = u8(mp + 3u64);
+        out_date.day = u8(doy - month_start + 1u64);
+        out_date.weekday = u8((z_shifted + 3u64) % 7u64);
+        out_date.pad0 = 0u8;
+        return;
+    }
+    // Interior: `-999999-03-01 .. +999999-02-28`, where shifted March-year lies
+    // strictly inside `[1, 1_999_998]`.
+    const u64 era = z_shifted / 146_097u64;
+    const u64 doe = z_shifted - era * 146_097u64;
+    assert era <= 4999u64 && doe <= 146_096u64;
+    if (doe >= 146_096u64) {
+        assert doe == 146_096u64;
+        assert era <= 4998u64;
+        const u64 y_shifted = era * 400u64 + 399u64;
+        assert y_shifted >= 1u64 && y_shifted <= 1_999_998u64;
+        finish_civil_mid(z_shifted, y_shifted, 365u64, out_date);
+        return;
+    }
+    const u64 c = doe / 36_524u64;
+    const u64 doc = doe - c * 36_524u64;
+    assert c <= 3u64 && doc <= 36_523u64;
+    const u64 q = doc / 1_461u64;
+    const u64 doq = doc - q * 1_461u64;
+    assert q <= 24u64 && doq <= 1_460u64;
+    if (doq >= 1_460u64) {
+        assert doq == 1_460u64;
+        const u64 y_shifted = era * 400u64 + c * 100u64 + q * 4u64 + 3u64;
+        assert z_shifted == era * 146_097u64 + c * 36_524u64 + q * 1_461u64 + 1_460u64;
+        assert 366u64 * (1_999_999u64 - y_shifted) >= 730_484_634u64 - z_shifted;
+        assert y_shifted >= 1u64 && y_shifted <= 1_999_998u64;
+        finish_civil_mid(z_shifted, y_shifted, 365u64, out_date);
+        return;
+    }
+    const u64 y4 = doq / 365u64;
+    const u64 doy = doq - y4 * 365u64;
+    assert y4 <= 3u64 && doy <= 364u64;
+    const u64 y_shifted = era * 400u64 + c * 100u64 + q * 4u64 + y4;
+    assert z_shifted <= era * 146_097u64 + c * 36_524u64 + q * 1_461u64 + doq;
+    assert z_shifted >= era * 146_097u64 + c * 36_524u64 + q * 1_461u64 + doq;
+    assert z_shifted <= era * 146_097u64 + c * 36_524u64 + q * 1_461u64 + y4 * 365u64 + doy;
+    assert z_shifted >= era * 146_097u64 + c * 36_524u64 + q * 1_461u64 + y4 * 365u64 + doy;
+    assert z_shifted <= 366u64 * y_shifted + doy;
+    assert 366u64 * y_shifted >= 1u64;
+    assert y_shifted >= 1u64;
+    assert 730_484_634u64 <= z_shifted + (4999u64 - era) * 146_097u64 + (3u64 - c) * 36_524u64 + (24u64 - q) * 1_461u64 + (
+        3u64 - y4
+    ) * 365u64;
+    assert 366u64 * (1_999_999u64 - y_shifted) >= 730_484_634u64 - z_shifted;
+    assert 366u64 * (1_999_999u64 - y_shifted) >= 1u64;
+    assert y_shifted <= 1_999_998u64;
+    finish_civil_mid(z_shifted, y_shifted, doy, out_date);
+}
+
+// ============================================================================
+// Leap-Second UTC Check & Timestamp <-> DateTime Conversions
+// ============================================================================
+/// Returns `true` iff `(year, month, day, hour, minute, offset_minutes)` falls at
+/// `23:59` UTC on the last day of a UTC calendar month (RFC 3339 §5.7).
+inline bool is_valid_utc_leap_second(i32 year, u8 month, u8 day, u8 hour, u8 minute, i16 offset_minutes)
+requires year >= MIN_RFC3339_YEAR && year <= MAX_RFC3339_YEAR
+requires month >= 1u8 && month <= 12u8
+requires day >= 1u8 && day <= 31u8
+requires hour <= 23u8 && minute <= 59u8
+requires offset_minutes >= MIN_OFFSET_MINUTES && offset_minutes <= MAX_OFFSET_MINUTES
+{
+    const i64 days = days_from_civil(year, month, day);
+    // Compute the UTC second immediately preceding `:60` (`23:59:59 UTC`).
+    const i64 local_secs_59 = days * 86_400i64 + i64(hour) * 3600i64 + i64(minute) * 60i64 + 59i64;
+    const i64 utc_secs_59 = local_secs_59 - i64(offset_minutes) * 60i64;
+    if (utc_secs_59 < MIN_UNIX_SECS || utc_secs_59 > MAX_UNIX_SECS) {
+        return false;
+    }
+    const u64 secs_shifted = u64(utc_secs_59 + SECS_BIAS_I64);
+    const u64 z_shifted = secs_shifted / 86_400u64;
+    const u32 sec_of_day = u32(secs_shifted - z_shifted * 86_400u64);
+    if (sec_of_day != 86_399u32) {
+        return false;
+    }
+    const i64 utc_days = i64(z_shifted) - DAYS_BIAS_I64;
+    assert utc_days >= MIN_CIVIL_DAYS && utc_days <= MAX_CIVIL_DAYS;
+    CivilDate utc_cd;
+    civil_from_days(utc_days, utc_cd);
+    const u8 utc_dim = days_in_month(utc_cd.year, utc_cd.month);
+    return utc_cd.day == utc_dim;
+}
+
+/// Convert validated civil date-time components + UTC offset to `Timestamp`.
+/// Rejects `second == 60` (`ERR_INVALID_TIME`) for bijective POSIX timestamps.
+pub i32 civil_to_timestamp(
+    i32 year,
+    u8 month,
+    u8 day,
+    u8 hour,
+    u8 minute,
+    u8 second,
+    u32 nanos,
+    i16 offset_minutes,
+    out Timestamp out_ts
+)
+modifies out_ts
+{
+    zero_timestamp(out_ts);
+    if (year < MIN_CIVIL_YEAR || year > MAX_CIVIL_YEAR) {
+        return ERR_OUT_OF_RANGE;
+    }
+    if (month < 1u8 || month > 12u8 || day < 1u8) {
+        return ERR_INVALID_DATE;
+    }
+    if (day > days_in_month(year, month)) {
+        return ERR_INVALID_DATE;
+    }
+    if (offset_minutes < MIN_OFFSET_MINUTES || offset_minutes > MAX_OFFSET_MINUTES) {
+        return ERR_INVALID_OFFSET;
+    }
+    if (hour > 23u8 || minute > 59u8 || second > 59u8 || nanos > MAX_NANOS) {
+        return ERR_INVALID_TIME;
+    }
+    const i64 days = days_from_civil(year, month, day);
+    const i64 local_secs = days * 86_400i64 + i64(hour) * 3600i64 + i64(minute) * 60i64 + i64(second);
+    const i64 offset_secs = i64(offset_minutes) * 60i64;
+    out_ts.unix_secs = local_secs - offset_secs;
+    out_ts.nanos = nanos;
+    out_ts.pad0 = 0u32;
+    return ERR_OK;
+}
+
+/// Validate a `DateTime` and convert it to a POSIX `(unix_secs, nanos)` `Timestamp`.
+/// Uses uniform validation order (`flags -> year -> date -> offset -> time/leap`)
+/// and rejects leap-second values (`second == 60` or `DT_FLAG_LEAP_SECOND`) with
+/// `ERR_INVALID_TIME`.
+pub i32 datetime_to_timestamp(DateTime dt, out Timestamp out_ts)
+modifies out_ts
+{
+    zero_timestamp(out_ts);
+    if ((dt.flags & (~3u8)) != 0u8) {
+        return ERR_INVALID_ARG;
+    }
+    if (dt.year < MIN_CIVIL_YEAR || dt.year > MAX_CIVIL_YEAR) {
+        return ERR_OUT_OF_RANGE;
+    }
+    if (dt.month < 1u8 || dt.month > 12u8 || dt.day < 1u8) {
+        return ERR_INVALID_DATE;
+    }
+    const u8 dim = days_in_month(dt.year, dt.month);
+    if (dt.day > dim) {
+        return ERR_INVALID_DATE;
+    }
+    if (dt.offset_minutes < MIN_OFFSET_MINUTES || dt.offset_minutes > MAX_OFFSET_MINUTES) {
+        return ERR_INVALID_OFFSET;
+    }
+    if ((dt.flags & DT_FLAG_UNKNOWN_LOCAL_OFFSET) != 0u8 && dt.offset_minutes != 0i16) {
+        return ERR_INVALID_OFFSET;
+    }
+    if ((dt.flags & DT_FLAG_LEAP_SECOND) != 0u8) {
+        return ERR_INVALID_TIME;
+    }
+    if (dt.hour > 23u8 || dt.minute > 59u8 || dt.second > 59u8 || dt.nanos > MAX_NANOS) {
+        return ERR_INVALID_TIME;
+    }
+    const i64 days = days_from_civil(dt.year, dt.month, dt.day);
+    const i64 local_secs = days * 86_400i64 + i64(dt.hour) * 3600i64 + i64(dt.minute) * 60i64 + i64(dt.second);
+    const i64 offset_secs = i64(dt.offset_minutes) * 60i64;
+    out_ts.unix_secs = local_secs - offset_secs;
+    out_ts.nanos = dt.nanos;
+    out_ts.pad0 = 0u32;
+    return ERR_OK;
+}
+
+/// Convert a POSIX `(unix_secs, nanos)` instant + `offset_minutes` into a `DateTime`.
+pub i32 timestamp_to_datetime(i64 unix_secs, u32 nanos, i16 offset_minutes, out DateTime out_dt)
+modifies out_dt
+{
+    zero_datetime(out_dt);
+    if (offset_minutes < MIN_OFFSET_MINUTES || offset_minutes > MAX_OFFSET_MINUTES) {
+        return ERR_INVALID_OFFSET;
+    }
+    if (nanos > MAX_NANOS) {
+        return ERR_INVALID_TIME;
+    }
+    const i64 offset_secs = i64(offset_minutes) * 60i64;
+    // Overflow-free check that `unix_secs + offset_secs` fits `[MIN_UNIX_SECS, MAX_UNIX_SECS]`.
+    if (unix_secs < MIN_UNIX_SECS - offset_secs || unix_secs > MAX_UNIX_SECS - offset_secs) {
+        return ERR_OUT_OF_RANGE;
+    }
+    const i64 local_secs = unix_secs + offset_secs;
+    assert local_secs >= MIN_UNIX_SECS && local_secs <= MAX_UNIX_SECS;
+    const u64 secs_shifted = u64(local_secs + SECS_BIAS_I64);
+    const u64 z_shifted = secs_shifted / 86_400u64;
+    const u32 sec_of_day = u32(secs_shifted - z_shifted * 86_400u64);
+    assert sec_of_day <= 86_399u32;
+    const i64 days = i64(z_shifted) - DAYS_BIAS_I64;
+    assert days >= MIN_CIVIL_DAYS && days <= MAX_CIVIL_DAYS;
+    CivilDate cd;
+    civil_from_days(days, cd);
+    const u32 hour = sec_of_day / 3600u32;
+    const u32 rem = sec_of_day - hour * 3600u32;
+    const u32 minute = rem / 60u32;
+    const u32 second = rem - minute * 60u32;
+    out_dt.year = cd.year;
+    out_dt.nanos = nanos;
+    out_dt.offset_minutes = offset_minutes;
+    out_dt.month = cd.month;
+    out_dt.day = cd.day;
+    out_dt.hour = u8(hour);
+    out_dt.minute = u8(minute);
+    out_dt.second = u8(second);
+    out_dt.flags = 0u8;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Strict RFC 3339 Parser & Formatter
+// ============================================================================
+inline i32 parse_rfc3339_core(const u8[] src, bool allow_leap_second, out DateTime out_dt)
+modifies out_dt
+{
+    zero_datetime(out_dt);
+    // Minimum valid RFC 3339: `YYYY-MM-DDTHH:MM:SSZ` (20 bytes).
+    // Maximum valid RFC 3339 (1..9 frac digits): `YYYY-MM-DDTHH:MM:SS.123456789+23:59` (35 bytes).
+    if (src.len < RFC3339_MIN_LEN || src.len > RFC3339_MAX_LEN) {
+        return ERR_INVALID_SYNTAX;
+    }
+    // Structural separators for `YYYY-MM-DD[T|t| ]HH:MM:SS`.
+    if (src[4] != b'-' || src[7] != b'-' || src[13] != b':' || src[16] != b':') {
+        return ERR_INVALID_SYNTAX;
+    }
+    const u8 sep = src[10];
+    if (sep != b'T' && sep != b't' && sep != b' ') {
+        return ERR_INVALID_SYNTAX;
+    }
+    i32 year = 0;
+    u8 month = 0u8;
+    u8 day = 0u8;
+    u8 hour = 0u8;
+    u8 minute = 0u8;
+    u8 second = 0u8;
+    if (!parse_4digits(src, 0, year)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_2digits(src, 5, month)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_2digits(src, 8, day)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_2digits(src, 11, hour)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_2digits(src, 14, minute)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_2digits(src, 17, second)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    // Optional fractional seconds (`.` followed by strictly 1..=9 ASCII digits).
+    usize pos = 19;
+    u32 nanos = 0u32;
+    if (src[pos] == b'.') {
+        pos += 1;
+        if (pos >= src.len) {
+            return ERR_INVALID_SYNTAX;
+        }
+        const u8 d0 = src[pos];
+        if (d0 < b'0' || d0 > b'9') {
+            return ERR_INVALID_SYNTAX;
+        }
+        nanos += u32(d0 - b'0') * 100_000_000u32;
+        pos += 1;
+        if (pos < src.len) {
+            const u8 d1 = src[pos];
+            if (d1 >= b'0' && d1 <= b'9') {
+                nanos += u32(d1 - b'0') * 10_000_000u32;
+                pos += 1;
+                if (pos < src.len) {
+                    const u8 d2 = src[pos];
+                    if (d2 >= b'0' && d2 <= b'9') {
+                        nanos += u32(d2 - b'0') * 1_000_000u32;
+                        pos += 1;
+                        if (pos < src.len) {
+                            const u8 d3 = src[pos];
+                            if (d3 >= b'0' && d3 <= b'9') {
+                                nanos += u32(d3 - b'0') * 100_000u32;
+                                pos += 1;
+                                if (pos < src.len) {
+                                    const u8 d4 = src[pos];
+                                    if (d4 >= b'0' && d4 <= b'9') {
+                                        nanos += u32(d4 - b'0') * 10_000u32;
+                                        pos += 1;
+                                        if (pos < src.len) {
+                                            const u8 d5 = src[pos];
+                                            if (d5 >= b'0' && d5 <= b'9') {
+                                                nanos += u32(d5 - b'0') * 1_000u32;
+                                                pos += 1;
+                                                if (pos < src.len) {
+                                                    const u8 d6 = src[pos];
+                                                    if (d6 >= b'0' && d6 <= b'9') {
+                                                        nanos += u32(d6 - b'0') * 100u32;
+                                                        pos += 1;
+                                                        if (pos < src.len) {
+                                                            const u8 d7 = src[pos];
+                                                            if (d7 >= b'0' && d7 <= b'9') {
+                                                                nanos += u32(d7 - b'0') * 10u32;
+                                                                pos += 1;
+                                                                if (pos < src.len) {
+                                                                    const u8 d8 = src[pos];
+                                                                    if (d8 >= b'0' && d8 <= b'9') {
+                                                                        nanos += u32(d8 - b'0');
+                                                                        pos += 1;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Reject > 9 fractional digits (and any trailing digit before offset).
+        if (pos < src.len && src[pos] >= b'0' && src[pos] <= b'9') {
+            return ERR_INVALID_SYNTAX;
+        }
+    }
+    assert nanos <= MAX_NANOS;
+    // Strict timezone offset consuming the exact remainder of `src`.
+    if (pos >= src.len) {
+        return ERR_INVALID_SYNTAX;
+    }
+    const usize rem = src.len - pos;
+    bool offset_neg = false;
+    u8 off_h = 0u8;
+    u8 off_m = 0u8;
+    bool numeric_offset = false;
+    if (rem == 1 && (src[pos] == b'Z' || src[pos] == b'z')) {
+        // UTC `Z` / `z`
+    } else if (rem == 6 && (src[pos] == b'+' || src[pos] == b'-') && src[pos + 3] == b':') {
+        offset_neg = src[pos] == b'-';
+        numeric_offset = true;
+        if (!parse_2digits(src, pos + 1, off_h)) {
+            return ERR_INVALID_SYNTAX;
+        }
+        if (!parse_2digits(src, pos + 4, off_m)) {
+            return ERR_INVALID_SYNTAX;
+        }
+    } else {
+        return ERR_INVALID_SYNTAX;
+    }
+    // Semantic validation after full syntax verification.
+    if (month < 1u8 || month > 12u8 || day < 1u8) {
+        return ERR_INVALID_DATE;
+    }
+    const u8 dim = days_in_month(year, month);
+    if (day > dim) {
+        return ERR_INVALID_DATE;
+    }
+    if (off_h > 23u8 || off_m > 59u8) {
+        return ERR_INVALID_OFFSET;
+    }
+    const i16 mag = i16(i32(off_h) * 60 + i32(off_m));
+    const i16 offset_minutes = offset_neg ? -mag : mag;
+    assert offset_minutes >= MIN_OFFSET_MINUTES && offset_minutes <= MAX_OFFSET_MINUTES;
+    if (hour > 23u8 || minute > 59u8) {
+        return ERR_INVALID_TIME;
+    }
+    u8 flags = 0u8;
+    if (numeric_offset && offset_neg && mag == 0i16) {
+        flags |= DT_FLAG_UNKNOWN_LOCAL_OFFSET;
+    }
+    if (second == 60u8) {
+        if (!allow_leap_second || !is_valid_utc_leap_second(year, month, day, hour, minute, offset_minutes)) {
+            return ERR_INVALID_TIME;
+        }
+        flags |= DT_FLAG_LEAP_SECOND;
+    } else if (second > 59u8) {
+        return ERR_INVALID_TIME;
+    }
+    out_dt.year = year;
+    out_dt.nanos = nanos;
+    out_dt.offset_minutes = offset_minutes;
+    out_dt.month = month;
+    out_dt.day = day;
+    out_dt.hour = hour;
+    out_dt.minute = minute;
+    out_dt.second = second;
+    out_dt.flags = flags;
+    return ERR_OK;
+}
+
+/// Strictly parse an RFC 3339 timestamp (`second in 00..=59`, `1..=9` frac digits).
+pub i32 parse_rfc3339(const u8[] src, out DateTime out_dt)
+modifies out_dt
+{
+    return parse_rfc3339_core(src, false, out_dt);
+}
+
+/// Strictly parse an RFC 3339 timestamp, additionally permitting leap second `:60`
+/// strictly when the UTC time-of-day is `23:59` (RFC 3339 §5.7).
+pub i32 parse_rfc3339_allow_leap_second(const u8[] src, out DateTime out_dt)
+modifies out_dt
+{
+    return parse_rfc3339_core(src, true, out_dt);
+}
+
+/// Strictly parse an RFC 3339 timestamp directly to `(i64 unix_secs, u32 nanos)`.
+pub i32 parse_rfc3339_timestamp(const u8[] src, out Timestamp out_ts)
+modifies out_ts
+{
+    zero_timestamp(out_ts);
+    DateTime dt;
+    const i32 rc = parse_rfc3339_core(src, false, dt);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    return datetime_to_timestamp(dt, out_ts);
+}
+
+inline usize auto_frac_digits(u32 nanos)
+requires nanos <= MAX_NANOS
+ensures result <= 9
+{
+    if ((nanos % 10u32) != 0u32) {
+        return 9;
+    }
+    if (((nanos / 10u32) % 10u32) != 0u32) {
+        return 8;
+    }
+    if (((nanos / 100u32) % 10u32) != 0u32) {
+        return 7;
+    }
+    if (((nanos / 1_000u32) % 10u32) != 0u32) {
+        return 6;
+    }
+    if (((nanos / 10_000u32) % 10u32) != 0u32) {
+        return 5;
+    }
+    if (((nanos / 100_000u32) % 10u32) != 0u32) {
+        return 4;
+    }
+    if (((nanos / 1_000_000u32) % 10u32) != 0u32) {
+        return 3;
+    }
+    if (((nanos / 10_000_000u32) % 10u32) != 0u32) {
+        return 2;
+    }
+    if (((nanos / 100_000_000u32) % 10u32) != 0u32) {
+        return 1;
+    }
+    return 0;
+}
+
+inline bool resolve_frac_digits(u32 nanos, u8 frac_digits, out usize out_actual)
+requires nanos <= MAX_NANOS
+ensures out_actual <= 9
+modifies out_actual
+{
+    if (frac_digits == FRAC_AUTO) {
+        out_actual = auto_frac_digits(nanos);
+        return true;
+    }
+    if (frac_digits <= 9u8) {
+        out_actual = usize(frac_digits);
+        return true;
+    }
+    out_actual = 0;
+    return false;
+}
+
+inline i32 format_rfc3339_validated(
+    i32 year,
+    u8 month,
+    u8 day,
+    u8 hour,
+    u8 minute,
+    u8 second,
+    u32 nanos,
+    i16 offset_minutes,
+    u8 flags,
+    usize actual_frac,
+    u8[] out_buf,
+    out usize out_len
+)
+requires year >= MIN_RFC3339_YEAR && year <= MAX_RFC3339_YEAR
+requires month >= 1u8 && month <= 12u8
+requires day >= 1u8 && day <= 31u8
+requires hour <= 23u8 && minute <= 59u8 && second <= 60u8
+requires nanos <= MAX_NANOS
+requires offset_minutes >= MIN_OFFSET_MINUTES && offset_minutes <= MAX_OFFSET_MINUTES
+requires actual_frac <= 9
+ensures out_len <= out_buf.len
+modifies out_buf, out_len
+{
+    out_len = 0;
+    // Extract 9 decimal digits of `nanos` (`0..=999_999_999`), each proved in `0..=9`.
+    const u32 f0 = (nanos / 100_000_000u32) % 10u32;
+    const u32 f1 = (nanos / 10_000_000u32) % 10u32;
+    const u32 f2 = (nanos / 1_000_000u32) % 10u32;
+    const u32 f3 = (nanos / 100_000u32) % 10u32;
+    const u32 f4 = (nanos / 10_000u32) % 10u32;
+    const u32 f5 = (nanos / 1_000u32) % 10u32;
+    const u32 f6 = (nanos / 100u32) % 10u32;
+    const u32 f7 = (nanos / 10u32) % 10u32;
+    const u32 f8 = nanos % 10u32;
+    const usize tz_pos = actual_frac == 0 ? 19 : (20 + actual_frac);
+    const bool emit_z = offset_minutes == 0i16 && (flags & DT_FLAG_UNKNOWN_LOCAL_OFFSET) == 0u8;
+    const usize tz_bytes = emit_z ? 1 : 6;
+    const usize needed = tz_pos + tz_bytes;
+    assert needed >= RFC3339_MIN_LEN && needed <= RFC3339_MAX_LEN;
+    // Atomic capacity check: leave `out_buf` untouched if too small.
+    if (out_buf.len < needed) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    if (actual_frac > 0) {
+        if (out_buf.len < 20 + actual_frac + tz_bytes) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+    }
+    if (!emit_z) {
+        if (out_buf.len < tz_pos + 6) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+    }
+    write_4digits(out_buf, 0, u32(year));
+    out_buf[4] = b'-';
+    write_2digits(out_buf, 5, u32(month));
+    out_buf[7] = b'-';
+    write_2digits(out_buf, 8, u32(day));
+    out_buf[10] = b'T';
+    write_2digits(out_buf, 11, u32(hour));
+    out_buf[13] = b':';
+    write_2digits(out_buf, 14, u32(minute));
+    out_buf[16] = b':';
+    write_2digits(out_buf, 17, u32(second));
+    if (actual_frac > 0 && out_buf.len >= 20 + actual_frac) {
+        out_buf[19] = b'.';
+        out_buf[20] = b'0' + u8(f0);
+        if (actual_frac >= 2) {
+            out_buf[21] = b'0' + u8(f1);
+        }
+        if (actual_frac >= 3) {
+            out_buf[22] = b'0' + u8(f2);
+        }
+        if (actual_frac >= 4) {
+            out_buf[23] = b'0' + u8(f3);
+        }
+        if (actual_frac >= 5) {
+            out_buf[24] = b'0' + u8(f4);
+        }
+        if (actual_frac >= 6) {
+            out_buf[25] = b'0' + u8(f5);
+        }
+        if (actual_frac >= 7) {
+            out_buf[26] = b'0' + u8(f6);
+        }
+        if (actual_frac >= 8) {
+            out_buf[27] = b'0' + u8(f7);
+        }
+        if (actual_frac >= 9) {
+            out_buf[28] = b'0' + u8(f8);
+        }
+    }
+    if (emit_z) {
+        out_buf[tz_pos] = b'Z';
+    } else if (out_buf.len >= tz_pos + 6) {
+        if (offset_minutes == 0i16) {
+            // RFC 3339 §4.3 `-00:00`
+            out_buf[tz_pos] = b'-';
+            out_buf[tz_pos + 1] = b'0';
+            out_buf[tz_pos + 2] = b'0';
+            out_buf[tz_pos + 3] = b':';
+            out_buf[tz_pos + 4] = b'0';
+            out_buf[tz_pos + 5] = b'0';
+        } else {
+            u32 abs_min = 0u32;
+            u8 sign_ch = b'+';
+            if (offset_minutes < 0i16) {
+                abs_min = u32(-i32(offset_minutes));
+                sign_ch = b'-';
+            } else {
+                abs_min = u32(i32(offset_minutes));
+                sign_ch = b'+';
+            }
+            assert abs_min <= 1439u32;
+            const u32 oh = abs_min / 60u32;
+            const u32 om = abs_min - oh * 60u32;
+            out_buf[tz_pos] = sign_ch;
+            write_2digits(out_buf, tz_pos + 1, oh);
+            out_buf[tz_pos + 3] = b':';
+            write_2digits(out_buf, tz_pos + 4, om);
+        }
+    }
+    out_len = needed;
+    return ERR_OK;
+}
+
+/// Format a validated `DateTime` (`year in 0000..=9999`) as RFC 3339 into `out_buf`.
+/// Leaves `out_buf` untouched on error and sets `out_len = 0`.
+pub i32 format_rfc3339_datetime(DateTime dt, u8 frac_digits, u8[] out_buf, out usize out_len)
+ensures out_len <= out_buf.len
+modifies out_buf, out_len
+{
+    out_len = 0;
+    if ((dt.flags & (~3u8)) != 0u8) {
+        return ERR_INVALID_ARG;
+    }
+    if (frac_digits > 9u8 && frac_digits != FRAC_AUTO) {
+        return ERR_INVALID_ARG;
+    }
+    if (dt.year < MIN_RFC3339_YEAR || dt.year > MAX_RFC3339_YEAR) {
+        return ERR_OUT_OF_RANGE;
+    }
+    if (dt.month < 1u8 || dt.month > 12u8 || dt.day < 1u8) {
+        return ERR_INVALID_DATE;
+    }
+    const u8 dim = days_in_month(dt.year, dt.month);
+    if (dt.day > dim) {
+        return ERR_INVALID_DATE;
+    }
+    if (dt.offset_minutes < MIN_OFFSET_MINUTES || dt.offset_minutes > MAX_OFFSET_MINUTES) {
+        return ERR_INVALID_OFFSET;
+    }
+    if ((dt.flags & DT_FLAG_UNKNOWN_LOCAL_OFFSET) != 0u8 && dt.offset_minutes != 0i16) {
+        return ERR_INVALID_OFFSET;
+    }
+    if (dt.hour > 23u8 || dt.minute > 59u8 || dt.nanos > MAX_NANOS) {
+        return ERR_INVALID_TIME;
+    }
+    const bool has_leap_flag = (dt.flags & DT_FLAG_LEAP_SECOND) != 0u8;
+    if (dt.second == 60u8) {
+        if (
+            !has_leap_flag || !is_valid_utc_leap_second(
+                dt.year,
+                dt.month,
+                dt.day,
+                dt.hour,
+                dt.minute,
+                dt.offset_minutes
+            )
+        ) {
+            return ERR_INVALID_TIME;
+        }
+    } else if (dt.second > 59u8 || has_leap_flag) {
+        return ERR_INVALID_TIME;
+    }
+    usize actual_frac = 0;
+    if (!resolve_frac_digits(dt.nanos, frac_digits, actual_frac)) {
+        return ERR_INVALID_ARG;
+    }
+    return format_rfc3339_validated(
+        dt.year,
+        dt.month,
+        dt.day,
+        dt.hour,
+        dt.minute,
+        dt.second,
+        dt.nanos,
+        dt.offset_minutes,
+        dt.flags,
+        actual_frac,
+        out_buf,
+        out_len
+    );
+}
+
+/// Format `(unix_secs, nanos)` at `offset_minutes` (`-1439..=+1439`) as RFC 3339.
+/// Emits `Z` when `offset_minutes == 0`, else `±HH:MM`.
+/// Leaves `out_buf` untouched on error and sets `out_len = 0`.
+pub i32 format_rfc3339(
+    i64 unix_secs,
+    u32 nanos,
+    i16 offset_minutes,
+    u8 frac_digits,
+    u8[] out_buf,
+    out usize out_len
+)
+ensures out_len <= out_buf.len
+modifies out_buf, out_len
+{
+    out_len = 0;
+    if (frac_digits > 9u8 && frac_digits != FRAC_AUTO) {
+        return ERR_INVALID_ARG;
+    }
+    if (offset_minutes < MIN_OFFSET_MINUTES || offset_minutes > MAX_OFFSET_MINUTES) {
+        return ERR_INVALID_OFFSET;
+    }
+    if (nanos > MAX_NANOS) {
+        return ERR_INVALID_TIME;
+    }
+    const i64 offset_secs = i64(offset_minutes) * 60i64;
+    if (unix_secs < MIN_RFC3339_UTC_SECS - offset_secs || unix_secs > MAX_RFC3339_UTC_SECS - offset_secs) {
+        return ERR_OUT_OF_RANGE;
+    }
+    DateTime dt;
+    const i32 rc = timestamp_to_datetime(unix_secs, nanos, offset_minutes, dt);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (
+        dt.year < MIN_RFC3339_YEAR || dt.year > MAX_RFC3339_YEAR || dt.month < 1u8 || dt.month > 12u8 || dt.day < 1u8 || dt.day > 31u8 || dt.hour > 23u8 || dt.minute > 59u8 || dt.second > 59u8 || dt.nanos > MAX_NANOS || dt.offset_minutes < MIN_OFFSET_MINUTES || dt.offset_minutes > MAX_OFFSET_MINUTES
+    ) {
+        return ERR_OUT_OF_RANGE;
+    }
+    usize actual_frac = 0;
+    if (!resolve_frac_digits(dt.nanos, frac_digits, actual_frac)) {
+        return ERR_INVALID_ARG;
+    }
+    return format_rfc3339_validated(
+        dt.year,
+        dt.month,
+        dt.day,
+        dt.hour,
+        dt.minute,
+        dt.second,
+        dt.nanos,
+        dt.offset_minutes,
+        0u8,
+        actual_frac,
+        out_buf,
+        out_len
+    );
+}
+
+// ============================================================================
+// Strict RFC 9110 §5.6.7 IMF-fixdate HTTP-Date Parser & Formatter
+// ============================================================================
+inline u8 parse_imf_weekday(u8 c0, u8 c1, u8 c2)
+ensures result <= 7u8
+{
+    if (c0 == b'S' && c1 == b'u' && c2 == b'n') {
+        return 0u8;
+    }
+    if (c0 == b'M' && c1 == b'o' && c2 == b'n') {
+        return 1u8;
+    }
+    if (c0 == b'T' && c1 == b'u' && c2 == b'e') {
+        return 2u8;
+    }
+    if (c0 == b'W' && c1 == b'e' && c2 == b'd') {
+        return 3u8;
+    }
+    if (c0 == b'T' && c1 == b'h' && c2 == b'u') {
+        return 4u8;
+    }
+    if (c0 == b'F' && c1 == b'r' && c2 == b'i') {
+        return 5u8;
+    }
+    if (c0 == b'S' && c1 == b'a' && c2 == b't') {
+        return 6u8;
+    }
+    return 7u8;
+}
+
+inline u8 parse_imf_month(u8 c0, u8 c1, u8 c2)
+ensures result <= 12u8
+{
+    if (c0 == b'J' && c1 == b'a' && c2 == b'n') {
+        return 1u8;
+    }
+    if (c0 == b'F' && c1 == b'e' && c2 == b'b') {
+        return 2u8;
+    }
+    if (c0 == b'M' && c1 == b'a' && c2 == b'r') {
+        return 3u8;
+    }
+    if (c0 == b'A' && c1 == b'p' && c2 == b'r') {
+        return 4u8;
+    }
+    if (c0 == b'M' && c1 == b'a' && c2 == b'y') {
+        return 5u8;
+    }
+    if (c0 == b'J' && c1 == b'u' && c2 == b'n') {
+        return 6u8;
+    }
+    if (c0 == b'J' && c1 == b'u' && c2 == b'l') {
+        return 7u8;
+    }
+    if (c0 == b'A' && c1 == b'u' && c2 == b'g') {
+        return 8u8;
+    }
+    if (c0 == b'S' && c1 == b'e' && c2 == b'p') {
+        return 9u8;
+    }
+    if (c0 == b'O' && c1 == b'c' && c2 == b't') {
+        return 10u8;
+    }
+    if (c0 == b'N' && c1 == b'o' && c2 == b'v') {
+        return 11u8;
+    }
+    if (c0 == b'D' && c1 == b'e' && c2 == b'c') {
+        return 12u8;
+    }
+    return 0u8;
+}
+
+inline void write_imf_weekday(u8[] dst, usize pos, u8 wday)
+requires pos <= dst.len && dst.len - pos >= 3
+requires wday <= 6u8
+modifies dst
+{
+    if (wday == 0u8) {
+        dst[pos] = b'S';
+        dst[pos + 1] = b'u';
+        dst[pos + 2] = b'n';
+    } else if (wday == 1u8) {
+        dst[pos] = b'M';
+        dst[pos + 1] = b'o';
+        dst[pos + 2] = b'n';
+    } else if (wday == 2u8) {
+        dst[pos] = b'T';
+        dst[pos + 1] = b'u';
+        dst[pos + 2] = b'e';
+    } else if (wday == 3u8) {
+        dst[pos] = b'W';
+        dst[pos + 1] = b'e';
+        dst[pos + 2] = b'd';
+    } else if (wday == 4u8) {
+        dst[pos] = b'T';
+        dst[pos + 1] = b'h';
+        dst[pos + 2] = b'u';
+    } else if (wday == 5u8) {
+        dst[pos] = b'F';
+        dst[pos + 1] = b'r';
+        dst[pos + 2] = b'i';
+    } else {
+        dst[pos] = b'S';
+        dst[pos + 1] = b'a';
+        dst[pos + 2] = b't';
+    }
+}
+
+inline void write_imf_month(u8[] dst, usize pos, u8 month)
+requires pos <= dst.len && dst.len - pos >= 3
+requires month >= 1u8 && month <= 12u8
+modifies dst
+{
+    if (month == 1u8) {
+        dst[pos] = b'J';
+        dst[pos + 1] = b'a';
+        dst[pos + 2] = b'n';
+    } else if (month == 2u8) {
+        dst[pos] = b'F';
+        dst[pos + 1] = b'e';
+        dst[pos + 2] = b'b';
+    } else if (month == 3u8) {
+        dst[pos] = b'M';
+        dst[pos + 1] = b'a';
+        dst[pos + 2] = b'r';
+    } else if (month == 4u8) {
+        dst[pos] = b'A';
+        dst[pos + 1] = b'p';
+        dst[pos + 2] = b'r';
+    } else if (month == 5u8) {
+        dst[pos] = b'M';
+        dst[pos + 1] = b'a';
+        dst[pos + 2] = b'y';
+    } else if (month == 6u8) {
+        dst[pos] = b'J';
+        dst[pos + 1] = b'u';
+        dst[pos + 2] = b'n';
+    } else if (month == 7u8) {
+        dst[pos] = b'J';
+        dst[pos + 1] = b'u';
+        dst[pos + 2] = b'l';
+    } else if (month == 8u8) {
+        dst[pos] = b'A';
+        dst[pos + 1] = b'u';
+        dst[pos + 2] = b'g';
+    } else if (month == 9u8) {
+        dst[pos] = b'S';
+        dst[pos + 1] = b'e';
+        dst[pos + 2] = b'p';
+    } else if (month == 10u8) {
+        dst[pos] = b'O';
+        dst[pos + 1] = b'c';
+        dst[pos + 2] = b't';
+    } else if (month == 11u8) {
+        dst[pos] = b'N';
+        dst[pos + 1] = b'o';
+        dst[pos + 2] = b'v';
+    } else {
+        dst[pos] = b'D';
+        dst[pos + 1] = b'e';
+        dst[pos + 2] = b'c';
+    }
+}
+
+/// Strictly parse an RFC 9110 §5.6.7 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`)
+/// into a `DateTime` (`offset_minutes = 0`, `nanos = 0`, `flags = 0`) and Unix seconds.
+/// Enforces exact 29-byte grammar, case-sensitive names/`GMT`, valid Gregorian calendar
+/// date, valid `00:00:00..=23:59:59` time, and weekday consistency (`ERR_WEEKDAY_MISMATCH`).
+pub i32 parse_http_date_full(const u8[] src, out DateTime out_dt, out i64 out_unix_secs)
+modifies out_dt, out_unix_secs
+{
+    zero_datetime(out_dt);
+    out_unix_secs = 0i64;
+    if (src.len != IMF_FIXDATE_LEN) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (
+        src[3] != b',' || src[4] != b' ' || src[7] != b' ' || src[11] != b' ' || src[16] != b' ' || src[19] != b':' || src[22] != b':' || src[25] != b' ' || src[26] != b'G' || src[27] != b'M' || src[28] != b'T'
+    ) {
+        return ERR_INVALID_SYNTAX;
+    }
+    const u8 parsed_wday = parse_imf_weekday(src[0], src[1], src[2]);
+    const u8 month = parse_imf_month(src[8], src[9], src[10]);
+    if (parsed_wday > 6u8 || month == 0u8) {
+        return ERR_INVALID_SYNTAX;
+    }
+    u8 day = 0u8;
+    i32 year = 0;
+    u8 hour = 0u8;
+    u8 minute = 0u8;
+    u8 second = 0u8;
+    if (!parse_2digits(src, 5, day)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_4digits(src, 12, year)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_2digits(src, 17, hour)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_2digits(src, 20, minute)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!parse_2digits(src, 23, second)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    const u8 dim = days_in_month(year, month);
+    if (day < 1u8 || day > dim) {
+        return ERR_INVALID_DATE;
+    }
+    if (hour > 23u8 || minute > 59u8 || second > 59u8) {
+        return ERR_INVALID_TIME;
+    }
+    const i64 days = days_from_civil(year, month, day);
+    const u8 actual_wday = weekday_from_days(days);
+    if (parsed_wday != actual_wday) {
+        return ERR_WEEKDAY_MISMATCH;
+    }
+    out_dt.year = year;
+    out_dt.nanos = 0u32;
+    out_dt.offset_minutes = 0i16;
+    out_dt.month = month;
+    out_dt.day = day;
+    out_dt.hour = hour;
+    out_dt.minute = minute;
+    out_dt.second = second;
+    out_dt.flags = 0u8;
+    out_unix_secs = days * 86_400i64 + i64(hour) * 3600i64 + i64(minute) * 60i64 + i64(second);
+    return ERR_OK;
+}
+
+/// Strictly parse an RFC 9110 §5.6.7 IMF-fixdate directly to Unix seconds (`i64`).
+pub i32 parse_http_date(const u8[] src, out i64 out_unix_secs)
+modifies out_unix_secs
+{
+    DateTime dt;
+    return parse_http_date_full(src, dt, out_unix_secs);
+}
+
+/// Strictly parse an RFC 9110 §5.6.7 IMF-fixdate into a UTC `DateTime`.
+pub i32 parse_http_date_datetime(const u8[] src, out DateTime out_dt)
+modifies out_dt
+{
+    i64 secs = 0i64;
+    return parse_http_date_full(src, out_dt, secs);
+}
+
+/// Format Unix seconds (`0000-01-01T00:00:00Z` .. `9999-12-31T23:59:59Z`) as a
+/// 29-byte RFC 9110 §5.6.7 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
+/// Leaves `out_buf` untouched on error and sets `out_len = 0`.
+pub i32 format_http_date(i64 unix_secs, u8[] out_buf, out usize out_len)
+ensures out_len <= out_buf.len
+modifies out_buf, out_len
+{
+    out_len = 0;
+    if (unix_secs < MIN_RFC3339_UTC_SECS || unix_secs > MAX_RFC3339_UTC_SECS) {
+        return ERR_OUT_OF_RANGE;
+    }
+    if (out_buf.len < IMF_FIXDATE_LEN) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    const u64 secs_shifted = u64(unix_secs + SECS_BIAS_I64);
+    const u64 z_shifted = secs_shifted / 86_400u64;
+    const u32 sec_of_day = u32(secs_shifted - z_shifted * 86_400u64);
+    assert sec_of_day <= 86_399u32;
+    const i64 days = i64(z_shifted) - DAYS_BIAS_I64;
+    assert days >= MIN_RFC3339_DAYS && days <= MAX_RFC3339_DAYS;
+    CivilDate cd;
+    civil_from_days(days, cd);
+    if (cd.year < MIN_RFC3339_YEAR || cd.year > MAX_RFC3339_YEAR) {
+        return ERR_OUT_OF_RANGE;
+    }
+    const u32 hour = sec_of_day / 3600u32;
+    const u32 rem = sec_of_day - hour * 3600u32;
+    const u32 minute = rem / 60u32;
+    const u32 second = rem - minute * 60u32;
+    write_imf_weekday(out_buf, 0, cd.weekday);
+    out_buf[3] = b',';
+    out_buf[4] = b' ';
+    write_2digits(out_buf, 5, u32(cd.day));
+    out_buf[7] = b' ';
+    write_imf_month(out_buf, 8, cd.month);
+    out_buf[11] = b' ';
+    write_4digits(out_buf, 12, u32(cd.year));
+    out_buf[16] = b' ';
+    write_2digits(out_buf, 17, hour);
+    out_buf[19] = b':';
+    write_2digits(out_buf, 20, minute);
+    out_buf[22] = b':';
+    write_2digits(out_buf, 23, second);
+    out_buf[25] = b' ';
+    out_buf[26] = b'G';
+    out_buf[27] = b'M';
+    out_buf[28] = b'T';
+    out_len = IMF_FIXDATE_LEN;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+/// C ABI: Returns `1` if `year` is a proleptic Gregorian leap year, `0` if not,
+/// or `ERR_OUT_OF_RANGE` (`-7`) if `year` is outside `[-999_999, +999_999]`.
+export c i32 rhn_time_is_leap_year(i32 year) {
+    if (year < MIN_CIVIL_YEAR || year > MAX_CIVIL_YEAR) {
+        return ERR_OUT_OF_RANGE;
+    }
+    return is_leap_year(year) ? 1 : 0;
+}
+
+/// C ABI: Returns days in `(year, month)` (`28..=31`), `ERR_OUT_OF_RANGE` (`-7`),
+/// or `ERR_INVALID_DATE` (`-3`).
+export c i32 rhn_time_days_in_month(i32 year, u8 month) {
+    if (year < MIN_CIVIL_YEAR || year > MAX_CIVIL_YEAR) {
+        return ERR_OUT_OF_RANGE;
+    }
+    if (month < 1u8 || month > 12u8) {
+        return ERR_INVALID_DATE;
+    }
+    return i32(days_in_month(year, month));
+}
+
+/// C ABI: Returns weekday (`0 = Sun .. 6 = Sat`) for Unix `days`, or
+/// `ERR_OUT_OF_RANGE` (`-7`) if outside `[MIN_CIVIL_DAYS, MAX_CIVIL_DAYS]`.
+export c i32 rhn_time_weekday_from_days(i64 days) {
+    if (days < MIN_CIVIL_DAYS || days > MAX_CIVIL_DAYS) {
+        return ERR_OUT_OF_RANGE;
+    }
+    return i32(weekday_from_days(days));
+}
+
+/// C ABI: Returns weekday (`0 = Sun .. 6 = Sat`) for civil `(year, month, day)`,
+/// or `ERR_OUT_OF_RANGE` / `ERR_INVALID_DATE`.
+export c i32 rhn_time_weekday_from_civil(i32 year, u8 month, u8 day) {
+    if (year < MIN_CIVIL_YEAR || year > MAX_CIVIL_YEAR) {
+        return ERR_OUT_OF_RANGE;
+    }
+    if (month < 1u8 || month > 12u8 || day < 1u8) {
+        return ERR_INVALID_DATE;
+    }
+    const u8 dim = days_in_month(year, month);
+    if (day > dim) {
+        return ERR_INVALID_DATE;
+    }
+    return i32(weekday_from_days(days_from_civil(year, month, day)));
+}
+
+/// C ABI: Convert proleptic Gregorian `(year, month, day)` to Unix days.
+export c i32 rhn_time_days_from_civil(i32 year, u8 month, u8 day, out i64 out_days)
+modifies out_days
+{
+    return try_days_from_civil(year, month, day, out_days);
+}
+
+/// C ABI: Convert Unix days to proleptic Gregorian `CivilDate` (including weekday).
+export c i32 rhn_time_civil_from_days(i64 days, out CivilDate out_date)
+modifies out_date
+{
+    zero_civil_date(out_date);
+    if (days < MIN_CIVIL_DAYS || days > MAX_CIVIL_DAYS) {
+        return ERR_OUT_OF_RANGE;
+    }
+    civil_from_days(days, out_date);
+    return ERR_OK;
+}
+
+/// C ABI: Convert civil date-time components + offset to POSIX `Timestamp`.
+export c i32 rhn_time_civil_to_timestamp(
+    i32 year,
+    u8 month,
+    u8 day,
+    u8 hour,
+    u8 minute,
+    u8 second,
+    u32 nanos,
+    i16 offset_minutes,
+    out Timestamp out_ts
+)
+modifies out_ts
+{
+    return civil_to_timestamp(year, month, day, hour, minute, second, nanos, offset_minutes, out_ts);
+}
+
+/// C ABI: Convert a `DateTime` (read-only) to POSIX `Timestamp`.
+export c i32 rhn_time_datetime_to_timestamp(out DateTime dt, out Timestamp out_ts)
+modifies out_ts
+{
+    return datetime_to_timestamp(dt, out_ts);
+}
+
+/// C ABI: Convert POSIX `(unix_secs, nanos)` + `offset_minutes` to `DateTime`.
+export c i32 rhn_time_timestamp_to_datetime(i64 unix_secs, u32 nanos, i16 offset_minutes, out DateTime out_dt)
+modifies out_dt
+{
+    return timestamp_to_datetime(unix_secs, nanos, offset_minutes, out_dt);
+}
+
+/// C ABI: Strictly parse an RFC 3339 timestamp (`second in 00..=59`) to `DateTime`.
+export c i32 rhn_time_parse_rfc3339(noalias const u8[] src, out DateTime out_dt)
+modifies out_dt
+{
+    return parse_rfc3339(src, out_dt);
+}
+
+/// C ABI: Strictly parse an RFC 3339 timestamp, allowing leap second `:60` only at 23:59 UTC.
+export c i32 rhn_time_parse_rfc3339_allow_leap_second(noalias const u8[] src, out DateTime out_dt)
+modifies out_dt
+{
+    return parse_rfc3339_allow_leap_second(src, out_dt);
+}
+
+/// C ABI: Strictly parse an RFC 3339 timestamp directly to POSIX `Timestamp`.
+export c i32 rhn_time_parse_rfc3339_timestamp(noalias const u8[] src, out Timestamp out_ts)
+modifies out_ts
+{
+    return parse_rfc3339_timestamp(src, out_ts);
+}
+
+/// C ABI: Format POSIX `(unix_secs, nanos)` + `offset_minutes` as RFC 3339.
+export c i32 rhn_time_format_rfc3339(
+    i64 unix_secs,
+    u32 nanos,
+    i16 offset_minutes,
+    u8 frac_digits,
+    noalias u8[] out_buf,
+    out usize out_len
+)
+modifies out_buf, out_len
+{
+    return format_rfc3339(unix_secs, nanos, offset_minutes, frac_digits, out_buf, out_len);
+}
+
+/// C ABI: Format a `DateTime` (read-only; preserves `-00:00` and `:60` when flagged) as RFC 3339.
+export c i32 rhn_time_format_rfc3339_datetime(
+    out DateTime dt,
+    u8 frac_digits,
+    noalias u8[] out_buf,
+    out usize out_len
+)
+modifies out_buf, out_len
+{
+    return format_rfc3339_datetime(dt, frac_digits, out_buf, out_len);
+}
+
+/// C ABI: Strictly parse an RFC 9110 §5.6.7 IMF-fixdate to Unix seconds.
+export c i32 rhn_time_parse_http_date(noalias const u8[] src, out i64 out_unix_secs)
+modifies out_unix_secs
+{
+    return parse_http_date(src, out_unix_secs);
+}
+
+/// C ABI: Strictly parse an RFC 9110 §5.6.7 IMF-fixdate to UTC `DateTime`.
+export c i32 rhn_time_parse_http_date_datetime(noalias const u8[] src, out DateTime out_dt)
+modifies out_dt
+{
+    return parse_http_date_datetime(src, out_dt);
+}
+
+/// C ABI: Format Unix seconds as a 29-byte RFC 9110 §5.6.7 IMF-fixdate (`GMT`).
+export c i32 rhn_time_format_http_date(i64 unix_secs, noalias u8[] out_buf, out usize out_len)
+modifies out_buf, out_len
+{
+    return format_http_date(unix_secs, out_buf, out_len);
+}

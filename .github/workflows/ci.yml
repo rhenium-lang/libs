@@ -77,7 +77,7 @@ jobs:
             ENABLE_C_IMPORT=0 \
             build/bin/rheniumc build/bin/rhenium-verify-cert
 
-      - name: Verify all 22 libraries (42 --minimal-tcb certificates + differential and adversarial test suites)
+      - name: Verify all 23 libraries (43 --minimal-tcb certificates + differential and adversarial test suites)
         run: |
           mkdir -p "$PWD/.proof_cache"
           RHENIUM_PROOF_CACHE="$PWD/.proof_cache" make -j"$(nproc)" check \

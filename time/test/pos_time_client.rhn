@@ -1,0 +1,63 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium composition check importing `time.rfc3339` via `.rhi`.
+module time.pos_time_client;
+import time.rfc3339 as tm;
+pub i32 roundtrip_rfc3339_to_http_date(
+    const u8[] rfc3339_in,
+    noalias u8[] rfc3339_out,
+    out usize rfc3339_out_len,
+    noalias u8[] http_out,
+    out usize http_out_len
+)
+ensures rfc3339_out_len <= rfc3339_out.len
+ensures http_out_len <= http_out.len
+modifies rfc3339_out, rfc3339_out_len, http_out, http_out_len
+{
+    rfc3339_out_len = 0;
+    http_out_len = 0;
+    tm.DateTime dt;
+    const i32 rc1 = tm.parse_rfc3339(rfc3339_in, dt);
+    if (rc1 != tm.ERR_OK) {
+        return rc1;
+    }
+    tm.Timestamp ts;
+    const i32 rc2 = tm.datetime_to_timestamp(dt, ts);
+    if (rc2 != tm.ERR_OK) {
+        return rc2;
+    }
+    const i32 rc3 = tm.format_http_date(ts.unix_secs, http_out, http_out_len);
+    if (rc3 != tm.ERR_OK) {
+        return rc3;
+    }
+    return tm.format_rfc3339_datetime(dt, tm.FRAC_AUTO, rfc3339_out, rfc3339_out_len);
+}
+
+pub i32 validated_civil_weekday(i32 year, u8 month, u8 day, out u8 out_wday)
+ensures out_wday <= 6u8
+modifies out_wday
+{
+    out_wday = 0u8;
+    i64 d = 0i64;
+    const i32 rc = tm.try_days_from_civil(year, month, day, d);
+    if (rc != tm.ERR_OK) {
+        return rc;
+    }
+    tm.CivilDate cd;
+    tm.civil_from_days(d, cd);
+    out_wday = cd.weekday;
+    return tm.ERR_OK;
+}
+
+pub i32 parse_http_and_reformat_utc(const u8[] http_in, noalias u8[] rfc3339_out, out usize out_len)
+ensures out_len <= rfc3339_out.len
+modifies rfc3339_out, out_len
+{
+    out_len = 0;
+    i64 secs = 0i64;
+    const i32 rc = tm.parse_http_date(http_in, secs);
+    if (rc != tm.ERR_OK) {
+        return rc;
+    }
+    return tm.format_rfc3339(secs, 0u32, 0i16, tm.FRAC_NONE, rfc3339_out, out_len);
+}
