@@ -63,6 +63,11 @@ lib:
 	$(MAKE) -C audio     lib $(MAKE_VARS)
 	$(MAKE) -C zip       lib $(MAKE_VARS)
 	$(MAKE) -C bech32    lib $(MAKE_VARS)
+	$(MAKE) -C ogg       lib $(MAKE_VARS)
+	$(MAKE) -C vorbis    lib $(MAKE_VARS)
+	$(MAKE) -C webp      lib $(MAKE_VARS)
+	$(MAKE) -C jpeg      lib $(MAKE_VARS)
+	$(MAKE) -C bdelta    lib $(MAKE_VARS)
 
 test:
 	$(MAKE) -C decimal   test $(MAKE_VARS)
@@ -100,6 +105,11 @@ test:
 	$(MAKE) -C audio     test $(MAKE_VARS)
 	$(MAKE) -C zip       test $(MAKE_VARS)
 	$(MAKE) -C bech32    test $(MAKE_VARS)
+	$(MAKE) -C ogg       test $(MAKE_VARS)
+	$(MAKE) -C vorbis    test $(MAKE_VARS)
+	$(MAKE) -C webp      test $(MAKE_VARS)
+	$(MAKE) -C jpeg      test $(MAKE_VARS)
+	$(MAKE) -C bdelta    test $(MAKE_VARS)
 
 check: test
 
@@ -108,6 +118,11 @@ bench:
 	$(MAKE) -C crypto bench $(MAKE_VARS)
 
 clean:
+	$(MAKE) -C bdelta    clean
+	$(MAKE) -C jpeg      clean
+	$(MAKE) -C webp      clean
+	$(MAKE) -C vorbis    clean
+	$(MAKE) -C ogg       clean
 	$(MAKE) -C bech32    clean
 	$(MAKE) -C zip       clean
 	$(MAKE) -C audio     clean
@@ -146,7 +161,7 @@ clean:
 
 help:
 	@echo "rhenium-lang/libs targets:"
-	@echo "  make lib    - Build & certify all 35 verified libraries (60 modules)"
+	@echo "  make lib    - Build & certify all 40 verified libraries (68 modules)"
 	@echo "  make check  - Build, verify .rhcert v5 proofs (--minimal-tcb), and run all test suites"
 	@echo "  make test   - Alias for make check"
 	@echo "  make bench  - Run SIMD-accelerated Rhenium benchmarks (png vs libpng/zlib and crypto vs OpenSSL)"

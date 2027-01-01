@@ -1,0 +1,1522 @@
+//! Clean-room hardened zero-allocation RFC 3533 Ogg container demuxer/muxer &
+//! stream header inspector (`ogg.stream`).
+//!
+//! Features:
+//!   - Verified RFC 3533 unreflected CRC-32 (`0x04c11db7`, init `0`, no final XOR).
+//!   - Full `OggS` page header parser (`ogg_read_page`) and atomic page writers
+//!     (`ogg_write_page`, `ogg_write_page_segments`) enforcing exact version, reserved
+//!     flag bits, lacing segment table bounds, and CRC-32 integrity.
+//!   - Streaming zero-allocation packet reassembler (`OggDemuxer`) handling arbitrary
+//!     multi-page spanning packets (`255`-byte lacing continuation segments), multi-packet
+//!     pages, BOS/EOS/continued-packet flags, auto-lock or explicit serial-number filtering,
+//!     exact RFC 3533 granule-position attribution, strict page-sequence tracking, bounded
+//!     page counts, and sticky error states.
+//!   - Stream header inspectors for RFC 7845 Opus (`OpusHead` / `OpusTags`), Xiph Vorbis I
+//!     (`\x01vorbis` / `\x03vorbis` / `\x05vorbis`), and Xiph Ogg FLAC (`\x7fFLAC`).
+//!   - Memory-, bounds-, arithmetic-, and termination-safety verified under zero `unsafe`,
+//!     `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`), `--verify-translation`,
+//!     `--checked-exports`, empty `nm -u`, zero trap instructions, and `<= 4096 B` stack.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module ogg.stream;
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_END_OF_STREAM = 1; // Positive status: EOS cleanly reached
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_INVALID_STATE = -2;
+pub const i32 ERR_TRUNCATED = -3;
+pub const i32 ERR_INVALID_MAGIC = -4;
+pub const i32 ERR_INVALID_VERSION = -5;
+pub const i32 ERR_INVALID_FLAGS = -6;
+pub const i32 ERR_CRC_MISMATCH = -7;
+pub const i32 ERR_SEQ_MISMATCH = -8;
+pub const i32 ERR_BAD_CONTINUATION = -9;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -10;
+pub const i32 ERR_INPUT_TOO_LARGE = -11;
+pub const i32 ERR_PACKET_TOO_LARGE = -12;
+pub const i32 ERR_INVALID_HEADER = -13;
+pub const i32 ERR_UNSUPPORTED_STREAM = -14;
+pub const i32 ERR_TOO_MANY_PAGES = -15;
+pub const i32 ERR_STREAM_NOT_FOUND = -16;
+pub const usize MAX_OGG_SIZE = 268_435_456; // 256 MiB
+pub const usize MAX_OGG_PAGE_SIZE = 65_307; // 27 + 255 + 255 * 255
+pub const usize MAX_OGG_PAGE_PAYLOAD = 65_025; // 255 * 255
+pub const u32 MAX_OGG_PAGES = 9_942_054u32; // MAX_OGG_SIZE / 27 + 1
+pub const u8 OGG_FLAG_CONTINUED = 0x01u8;
+pub const u8 OGG_FLAG_BOS = 0x02u8;
+pub const u8 OGG_FLAG_EOS = 0x04u8;
+pub const u64 OGG_GRANULE_UNSET = 0xffff_ffff_ffff_ffffu64;
+pub const u8 OGG_CODEC_UNKNOWN = 0u8;
+pub const u8 OGG_CODEC_VORBIS = 1u8;
+pub const u8 OGG_CODEC_OPUS = 2u8;
+pub const u8 OGG_CODEC_FLAC = 3u8;
+pub const u8 VORBIS_PKT_AUDIO = 0u8;
+pub const u8 VORBIS_PKT_IDENT = 1u8;
+pub const u8 VORBIS_PKT_COMMENT = 3u8;
+pub const u8 VORBIS_PKT_SETUP = 5u8;
+const u32 OGG_CAPTURE_LE = 0x5367674fu32; // "OggS"
+const u32 OGG_DMX_MAGIC = 0x4f474744u32; // "OGGD"
+const u32 FLAC_MAGIC_BE = 0x664c6143u32; // "fLaC"
+const u32 MAX_FLAC_SAMPLE_RATE = 1_048_575u32;
+// RFC 3533 unreflected (MSB-first) CRC-32 table for polynomial 0x04c11db7.
+const u32[256] kOggCrcTable = {
+    0x00000000u32, 0x04c11db7u32, 0x09823b6eu32, 0x0d4326d9u32, 0x130476dcu32, 0x17c56b6bu32, 0x1a864db2u32,
+    0x1e475005u32, 0x2608edb8u32, 0x22c9f00fu32, 0x2f8ad6d6u32, 0x2b4bcb61u32, 0x350c9b64u32, 0x31cd86d3u32,
+    0x3c8ea00au32, 0x384fbdbdu32, 0x4c11db70u32, 0x48d0c6c7u32, 0x4593e01eu32, 0x4152fda9u32, 0x5f15adacu32,
+    0x5bd4b01bu32, 0x569796c2u32, 0x52568b75u32, 0x6a1936c8u32, 0x6ed82b7fu32, 0x639b0da6u32, 0x675a1011u32,
+    0x791d4014u32, 0x7ddc5da3u32, 0x709f7b7au32, 0x745e66cdu32, 0x9823b6e0u32, 0x9ce2ab57u32, 0x91a18d8eu32,
+    0x95609039u32, 0x8b27c03cu32, 0x8fe6dd8bu32, 0x82a5fb52u32, 0x8664e6e5u32, 0xbe2b5b58u32, 0xbaea46efu32,
+    0xb7a96036u32, 0xb3687d81u32, 0xad2f2d84u32, 0xa9ee3033u32, 0xa4ad16eau32, 0xa06c0b5du32, 0xd4326d90u32,
+    0xd0f37027u32, 0xddb056feu32, 0xd9714b49u32, 0xc7361b4cu32, 0xc3f706fbu32, 0xceb42022u32, 0xca753d95u32,
+    0xf23a8028u32, 0xf6fb9d9fu32, 0xfbb8bb46u32, 0xff79a6f1u32, 0xe13ef6f4u32, 0xe5ffeb43u32, 0xe8bccd9au32,
+    0xec7dd02du32, 0x34867077u32, 0x30476dc0u32, 0x3d044b19u32, 0x39c556aeu32, 0x278206abu32, 0x23431b1cu32,
+    0x2e003dc5u32, 0x2ac12072u32, 0x128e9dcfu32, 0x164f8078u32, 0x1b0ca6a1u32, 0x1fcdbb16u32, 0x018aeb13u32,
+    0x054bf6a4u32, 0x0808d07du32, 0x0cc9cdcau32, 0x7897ab07u32, 0x7c56b6b0u32, 0x71159069u32, 0x75d48ddeu32,
+    0x6b93dddbu32, 0x6f52c06cu32, 0x6211e6b5u32, 0x66d0fb02u32, 0x5e9f46bfu32, 0x5a5e5b08u32, 0x571d7dd1u32,
+    0x53dc6066u32, 0x4d9b3063u32, 0x495a2dd4u32, 0x44190b0du32, 0x40d816bau32, 0xaca5c697u32, 0xa864db20u32,
+    0xa527fdf9u32, 0xa1e6e04eu32, 0xbfa1b04bu32, 0xbb60adfcu32, 0xb6238b25u32, 0xb2e29692u32, 0x8aad2b2fu32,
+    0x8e6c3698u32, 0x832f1041u32, 0x87ee0df6u32, 0x99a95df3u32, 0x9d684044u32, 0x902b669du32, 0x94ea7b2au32,
+    0xe0b41de7u32, 0xe4750050u32, 0xe9362689u32, 0xedf73b3eu32, 0xf3b06b3bu32, 0xf771768cu32, 0xfa325055u32,
+    0xfef34de2u32, 0xc6bcf05fu32, 0xc27dede8u32, 0xcf3ecb31u32, 0xcbffd686u32, 0xd5b88683u32, 0xd1799b34u32,
+    0xdc3abdedu32, 0xd8fba05au32, 0x690ce0eeu32, 0x6dcdfd59u32, 0x608edb80u32, 0x644fc637u32, 0x7a089632u32,
+    0x7ec98b85u32, 0x738aad5cu32, 0x774bb0ebu32, 0x4f040d56u32, 0x4bc510e1u32, 0x46863638u32, 0x42472b8fu32,
+    0x5c007b8au32, 0x58c1663du32, 0x558240e4u32, 0x51435d53u32, 0x251d3b9eu32, 0x21dc2629u32, 0x2c9f00f0u32,
+    0x285e1d47u32, 0x36194d42u32, 0x32d850f5u32, 0x3f9b762cu32, 0x3b5a6b9bu32, 0x0315d626u32, 0x07d4cb91u32,
+    0x0a97ed48u32, 0x0e56f0ffu32, 0x1011a0fau32, 0x14d0bd4du32, 0x19939b94u32, 0x1d528623u32, 0xf12f560eu32,
+    0xf5ee4bb9u32, 0xf8ad6d60u32, 0xfc6c70d7u32, 0xe22b20d2u32, 0xe6ea3d65u32, 0xeba91bbcu32, 0xef68060bu32,
+    0xd727bbb6u32, 0xd3e6a601u32, 0xdea580d8u32, 0xda649d6fu32, 0xc423cd6au32, 0xc0e2d0ddu32, 0xcda1f604u32,
+    0xc960ebb3u32, 0xbd3e8d7eu32, 0xb9ff90c9u32, 0xb4bcb610u32, 0xb07daba7u32, 0xae3afba2u32, 0xaafbe615u32,
+    0xa7b8c0ccu32, 0xa379dd7bu32, 0x9b3660c6u32, 0x9ff77d71u32, 0x92b45ba8u32, 0x9675461fu32, 0x8832161au32,
+    0x8cf30badu32, 0x81b02d74u32, 0x857130c3u32, 0x5d8a9099u32, 0x594b8d2eu32, 0x5408abf7u32, 0x50c9b640u32,
+    0x4e8ee645u32, 0x4a4ffbf2u32, 0x470cdd2bu32, 0x43cdc09cu32, 0x7b827d21u32, 0x7f436096u32, 0x7200464fu32,
+    0x76c15bf8u32, 0x68860bfdu32, 0x6c47164au32, 0x61043093u32, 0x65c52d24u32, 0x119b4be9u32, 0x155a565eu32,
+    0x18197087u32, 0x1cd86d30u32, 0x029f3d35u32, 0x065e2082u32, 0x0b1d065bu32, 0x0fdc1becu32, 0x3793a651u32,
+    0x3352bbe6u32, 0x3e119d3fu32, 0x3ad08088u32, 0x2497d08du32, 0x2056cd3au32, 0x2d15ebe3u32, 0x29d4f654u32,
+    0xc5a92679u32, 0xc1683bceu32, 0xcc2b1d17u32, 0xc8ea00a0u32, 0xd6ad50a5u32, 0xd26c4d12u32, 0xdf2f6bcbu32,
+    0xdbee767cu32, 0xe3a1cbc1u32, 0xe760d676u32, 0xea23f0afu32, 0xeee2ed18u32, 0xf0a5bd1du32, 0xf464a0aau32,
+    0xf9278673u32, 0xfde69bc4u32, 0x89b8fd09u32, 0x8d79e0beu32, 0x803ac667u32, 0x84fbdbd0u32, 0x9abc8bd5u32,
+    0x9e7d9662u32, 0x933eb0bbu32, 0x97ffad0cu32, 0xafb010b1u32, 0xab710d06u32, 0xa6322bdfu32, 0xa2f33668u32,
+    0xbcb4666du32, 0xb8757bdau32, 0xb5365d03u32, 0xb1f740b4u32,
+};
+/// Parsed and CRC-32-verified RFC 3533 Ogg page header and sizes.
+pub struct OggPageHeader {
+    u64 granule_pos;
+    u32 serial;
+    u32 sequence;
+    u32 crc32;
+    u32 header_len;
+    u32 payload_len;
+    u32 total_len;
+    u8 version;
+    u8 flags;
+    u8 num_segments;
+    u8 reserved;
+}
+
+/// Streaming zero-allocation Ogg logical-bitstream packet demuxer state.
+pub struct OggDemuxer {
+    usize page_offset;
+    usize stream_len;
+    usize cur_seg_table_off;
+    usize cur_hdr_end;
+    usize cur_page_end;
+    usize cur_payload_pos;
+    u64 cur_page_granule;
+    u64 last_granule;
+    u32 magic;
+    u32 locked_serial;
+    u32 expected_seq;
+    u32 cur_page_seq;
+    u32 page_count;
+    u32 packet_count;
+    i32 sticky_err;
+    u16 cur_seg_idx;
+    u16 cur_num_segs;
+    u8 filter_serial;
+    u8 has_locked_serial;
+    u8 has_active_page;
+    u8 cur_page_flags;
+    u8 in_packet;
+    u8 seen_eos;
+    u16 reserved;
+}
+
+/// Metadata describing one complete packet reassembled by `ogg_demux_next_packet`.
+pub struct OggPacketInfo {
+    usize len;
+    u64 granule_pos;
+    u64 page_granule_pos;
+    u32 serial;
+    u32 packet_index;
+    u32 start_page_seq;
+    u32 end_page_seq;
+    u8 is_bos;
+    u8 is_eos;
+    u8 spanned_pages;
+    u8 reserved;
+}
+
+/// Parsed RFC 7845 §5.1 `OpusHead` identification packet.
+pub struct OggOpusHead {
+    u32 input_sample_rate;
+    i16 output_gain;
+    u16 pre_skip;
+    u8 version;
+    u8 channels;
+    u8 mapping_family;
+    u8 stream_count;
+    u8 coupled_count;
+    u8 reserved0;
+    u16 reserved1;
+}
+
+/// Validated Vorbis-style comment header (`OpusTags` or `\x03vorbis`).
+pub struct OggCommentHeader {
+    usize vendor_offset;
+    usize comments_offset;
+    usize end_offset;
+    u32 vendor_len;
+    u32 comment_count;
+}
+
+/// Parsed Xiph Vorbis I §4.2.2 `\x01vorbis` identification header.
+pub struct OggVorbisIdent {
+    u32 version;
+    u32 sample_rate;
+    i32 bitrate_max;
+    i32 bitrate_nominal;
+    i32 bitrate_min;
+    u16 blocksize_0;
+    u16 blocksize_1;
+    u8 channels;
+    u8 bs0_exp;
+    u8 bs1_exp;
+    u8 reserved;
+}
+
+/// Parsed Xiph Ogg FLAC 1.0 mapping header (`\x7fFLAC` + embedded STREAMINFO).
+pub struct OggFlacHeader {
+    u64 total_samples;
+    u32 sample_rate;
+    u16 num_header_packets;
+    u16 min_block_size;
+    u16 max_block_size;
+    u8 major_version;
+    u8 minor_version;
+    u8 channels;
+    u8 bits_per_sample;
+    u16 reserved;
+}
+
+// ============================================================================
+// Freestanding Helpers (zero external `memcpy`/`memset`)
+// ============================================================================
+inline u8 opaque_zero_u8() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u8, 0u8));
+}
+
+inline void copy_bytes_freestanding(
+    noalias const u8[] src,
+    usize src_off,
+    noalias u8[] dst,
+    usize dst_off,
+    usize n
+)
+requires src_off <= src.len && n <= src.len - src_off
+requires dst_off <= dst.len && n <= dst.len - dst_off
+modifies dst
+{
+    const u8 z = opaque_zero_u8();
+    const u64 z64 = u64(z);
+    usize rem = n;
+    while (rem >= 16)
+    invariant rem <= n
+    decreases rem {
+        rem -= 16;
+        assert src_off + rem + 16 <= src.len;
+        assert dst_off + rem + 16 <= dst.len;
+        const u64 w0 = load_le64(src, src_off + rem) ^ z64;
+        const u64 w1 = load_le64(src, src_off + rem + 8) ^ z64;
+        store_le64(dst, dst_off + rem, w0);
+        store_le64(dst, dst_off + rem + 8, w1);
+    }
+    while (rem >= 8)
+    invariant rem <= n
+    decreases rem {
+        rem -= 8;
+        assert src_off + rem + 8 <= src.len;
+        assert dst_off + rem + 8 <= dst.len;
+        const u64 w = load_le64(src, src_off + rem) ^ z64;
+        store_le64(dst, dst_off + rem, w);
+    }
+    while (rem > 0)
+    invariant rem <= n
+    decreases rem {
+        rem -= 1;
+        assert src_off + rem < src.len;
+        assert dst_off + rem < dst.len;
+        dst[dst_off + rem] = src[src_off + rem] ^ z;
+    }
+}
+
+inline i32 u32_to_i32_bits(u32 v) {
+    if (v >= 0x8000_0000u32) {
+        return i32(i64(v) - 4_294_967_296i64);
+    }
+    return i32(v);
+}
+
+inline i16 u16_to_i16_bits(u16 v) {
+    if (v >= 32768u16) {
+        return i16(i32(v) - 65536i32);
+    }
+    return i16(v);
+}
+
+inline void zero_page_header(out OggPageHeader h)
+ensures h.header_len == 0u32 && h.payload_len == 0u32 && h.total_len == 0u32
+modifies h
+{
+    h.granule_pos = 0u64;
+    h.serial = 0u32;
+    h.sequence = 0u32;
+    h.crc32 = 0u32;
+    h.header_len = 0u32;
+    h.payload_len = 0u32;
+    h.total_len = 0u32;
+    h.version = 0u8;
+    h.flags = 0u8;
+    h.num_segments = 0u8;
+    h.reserved = 0u8;
+}
+
+inline void zero_packet_info(out OggPacketInfo p)
+ensures p.len == 0
+modifies p
+{
+    p.len = 0;
+    p.granule_pos = OGG_GRANULE_UNSET;
+    p.page_granule_pos = OGG_GRANULE_UNSET;
+    p.serial = 0u32;
+    p.packet_index = 0u32;
+    p.start_page_seq = 0u32;
+    p.end_page_seq = 0u32;
+    p.is_bos = 0u8;
+    p.is_eos = 0u8;
+    p.spanned_pages = 0u8;
+    p.reserved = 0u8;
+}
+
+inline void zero_opus_head(out OggOpusHead h)
+modifies h
+{
+    h.input_sample_rate = 0u32;
+    h.output_gain = 0i16;
+    h.pre_skip = 0u16;
+    h.version = 0u8;
+    h.channels = 0u8;
+    h.mapping_family = 0u8;
+    h.stream_count = 0u8;
+    h.coupled_count = 0u8;
+    h.reserved0 = 0u8;
+    h.reserved1 = 0u16;
+}
+
+inline void zero_comment_header(out OggCommentHeader c)
+modifies c
+{
+    c.vendor_offset = 0;
+    c.comments_offset = 0;
+    c.end_offset = 0;
+    c.vendor_len = 0u32;
+    c.comment_count = 0u32;
+}
+
+inline void zero_vorbis_ident(out OggVorbisIdent v)
+modifies v
+{
+    v.version = 0u32;
+    v.sample_rate = 0u32;
+    v.bitrate_max = 0i32;
+    v.bitrate_nominal = 0i32;
+    v.bitrate_min = 0i32;
+    v.blocksize_0 = 0u16;
+    v.blocksize_1 = 0u16;
+    v.channels = 0u8;
+    v.bs0_exp = 0u8;
+    v.bs1_exp = 0u8;
+    v.reserved = 0u8;
+}
+
+inline void zero_flac_header(out OggFlacHeader f)
+modifies f
+{
+    f.total_samples = 0u64;
+    f.sample_rate = 0u32;
+    f.num_header_packets = 0u16;
+    f.min_block_size = 0u16;
+    f.max_block_size = 0u16;
+    f.major_version = 0u8;
+    f.minor_version = 0u8;
+    f.channels = 0u8;
+    f.bits_per_sample = 0u8;
+    f.reserved = 0u16;
+}
+
+// ============================================================================
+// RFC 3533 Unreflected CRC-32 (`0x04c11db7`)
+// ============================================================================
+/// Incremental RFC 3533 Ogg CRC-32 update (polynomial `0x04c11db7`, unreflected,
+/// init `0`, no final XOR). Total over any slice length.
+pub u32 ogg_crc32_update(u32 crc, const u8[] data) {
+    u32 acc = crc;
+    for (usize i = 0; i < data.len; i++)
+    invariant i <= data.len
+    decreases data.len - i {
+        const u32 idx = ((acc >> 24u32) ^ u32(data[i])) & 0xffu32;
+        wrapping {
+            acc = (acc << 8u32) ^ kOggCrcTable[usize(idx)];
+        }
+    }
+    return acc;
+}
+
+/// Computes RFC 3533 Ogg CRC-32 over `data`. Total over any slice length.
+pub u32 ogg_crc32(const u8[] data) {
+    return ogg_crc32_update(0u32, data);
+}
+
+inline u32 ogg_crc32_four_zeros(u32 crc) {
+    u32 acc = crc;
+    for (u32 i = 0u32; i < 4u32; i++)
+    invariant i <= 4u32
+    decreases 4u32 - i {
+        const u32 idx = (acc >> 24u32) & 0xffu32;
+        wrapping {
+            acc = (acc << 8u32) ^ kOggCrcTable[usize(idx)];
+        }
+    }
+    return acc;
+}
+
+// ============================================================================
+// Ogg Page Parser & Atomic Page Writers
+// ============================================================================
+/// Parses and validates a single RFC 3533 Ogg page starting at `src[0]`,
+/// including magic, version, reserved flags, lacing table, and CRC-32 checksum.
+pub i32 ogg_read_page(const u8[] src, out OggPageHeader out_hdr)
+ensures out_hdr.header_len <= 282u32
+ensures out_hdr.payload_len <= 65_025u32
+ensures out_hdr.total_len == out_hdr.header_len + out_hdr.payload_len
+ensures usize(out_hdr.total_len) <= src.len
+modifies out_hdr
+{
+    zero_page_header(out_hdr);
+    if (src.len > MAX_OGG_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (src.len < 27) {
+        return ERR_TRUNCATED;
+    }
+    if (load_le32(src, 0) != OGG_CAPTURE_LE) {
+        return ERR_INVALID_MAGIC;
+    }
+    const u8 ver = src[4];
+    if (ver != 0u8) {
+        return ERR_INVALID_VERSION;
+    }
+    const u8 flags = src[5];
+    if ((flags & 0xf8u8) != 0u8) {
+        return ERR_INVALID_FLAGS;
+    }
+    const u64 granule = load_le64(src, 6);
+    const u32 serial = load_le32(src, 14);
+    const u32 seq = load_le32(src, 18);
+    const u32 stored_crc = load_le32(src, 22);
+    const u8 nsegs = src[26];
+    const u32 hdr_len = 27u32 + u32(nsegs);
+    if (src.len < usize(hdr_len)) {
+        return ERR_TRUNCATED;
+    }
+    u32 plen = 0u32;
+    for (u32 i = 0u32; i < u32(nsegs); i++)
+    invariant i <= u32(nsegs)
+    invariant plen <= i * 255u32
+    decreases u32(nsegs) - i {
+        plen += u32(src[27 + usize(i)]);
+    }
+    const u32 total_len = hdr_len + plen;
+    if (src.len < usize(total_len)) {
+        return ERR_TRUNCATED;
+    }
+    // Verify RFC 3533 CRC-32 with bytes 22..26 zeroed.
+    u32 calc = ogg_crc32_update(0u32, src[0..22]);
+    calc = ogg_crc32_four_zeros(calc);
+    calc = ogg_crc32_update(calc, src[26..usize(total_len)]);
+    if (calc != stored_crc) {
+        return ERR_CRC_MISMATCH;
+    }
+    out_hdr.granule_pos = granule;
+    out_hdr.serial = serial;
+    out_hdr.sequence = seq;
+    out_hdr.crc32 = stored_crc;
+    out_hdr.header_len = hdr_len;
+    out_hdr.payload_len = plen;
+    out_hdr.total_len = total_len;
+    out_hdr.version = ver;
+    out_hdr.flags = flags;
+    out_hdr.num_segments = nsegs;
+    out_hdr.reserved = 0u8;
+    return ERR_OK;
+}
+
+/// Computes the exact encoded byte size of a single-packet (or spanning-fragment)
+/// Ogg page for `payload_len` bytes.
+/// - When `terminate_packet != 0`, appends the terminating `< 255` lacing byte
+///   (including a trailing `0` if `payload_len % 255 == 0`).
+/// - When `terminate_packet == 0`, leaves the packet open for continuation (or
+///   encodes a 0-segment nil page when `payload_len == 0`); `payload_len` MUST be
+///   a multiple of `255`, otherwise returns `0`.
+/// Returns `0` if `payload_len` cannot fit in one Ogg page (`> 255` segments).
+pub usize ogg_calc_page_size(usize payload_len, u8 terminate_packet) {
+    if (payload_len > MAX_OGG_PAGE_PAYLOAD) {
+        return 0;
+    }
+    const usize full_segs = payload_len / 255;
+    const usize rem = payload_len % 255;
+    if (terminate_packet == 0u8 && rem > 0) {
+        return 0;
+    }
+    usize nsegs = full_segs;
+    if (terminate_packet != 0u8) {
+        nsegs += 1;
+    }
+    if (nsegs > 255) {
+        return 0;
+    }
+    return 27 + nsegs + payload_len;
+}
+
+/// Atomically writes an RFC 3533 Ogg page with an explicit lacing table and payload,
+/// computing and embedding the RFC 3533 CRC-32 checksum.
+pub i32 ogg_write_page_segments(
+    u64 granule_pos,
+    u32 serial,
+    u32 sequence,
+    u8 flags,
+    noalias const u8[] lacing,
+    noalias const u8[] payload,
+    noalias u8[] dst,
+    out usize out_written
+)
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    if ((flags & 0xf8u8) != 0u8 || ((flags & OGG_FLAG_BOS) != 0u8 && (flags & OGG_FLAG_CONTINUED) != 0u8)) {
+        return ERR_INVALID_FLAGS;
+    }
+    if (lacing.len > 255) {
+        return ERR_INVALID_ARG;
+    }
+    if (payload.len > MAX_OGG_PAGE_PAYLOAD) {
+        return ERR_PACKET_TOO_LARGE;
+    }
+    usize expected_payload = 0;
+    for (usize i = 0; i < lacing.len; i++)
+    invariant i <= lacing.len
+    invariant expected_payload <= i * 255
+    decreases lacing.len - i {
+        expected_payload += usize(lacing[i]);
+    }
+    if (expected_payload != payload.len) {
+        return ERR_INVALID_ARG;
+    }
+    const usize hdr_len = 27 + lacing.len;
+    const usize total_len = hdr_len + payload.len;
+    if (dst.len < total_len) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    store_le32(dst, 0, OGG_CAPTURE_LE);
+    dst[4] = 0u8;
+    dst[5] = flags;
+    store_le64(dst, 6, granule_pos);
+    store_le32(dst, 14, serial);
+    store_le32(dst, 18, sequence);
+    store_le32(dst, 22, 0u32);
+    dst[26] = u8(lacing.len);
+    if (lacing.len > 0) {
+        copy_bytes_freestanding(lacing, 0, dst, 27, lacing.len);
+    }
+    if (payload.len > 0) {
+        copy_bytes_freestanding(payload, 0, dst, hdr_len, payload.len);
+    }
+    const u32 crc = ogg_crc32(dst[0..total_len]);
+    store_le32(dst, 22, crc);
+    out_written = total_len;
+    return ERR_OK;
+}
+
+/// Atomically writes an RFC 3533 Ogg page containing a single packet (or spanning
+/// fragment when `terminate_packet == 0`) with verified CRC-32.
+pub i32 ogg_write_page(
+    u64 granule_pos,
+    u32 serial,
+    u32 sequence,
+    u8 flags,
+    u8 terminate_packet,
+    noalias const u8[] payload,
+    noalias u8[] dst,
+    out usize out_written
+)
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    if ((flags & 0xf8u8) != 0u8 || ((flags & OGG_FLAG_BOS) != 0u8 && (flags & OGG_FLAG_CONTINUED) != 0u8)) {
+        return ERR_INVALID_FLAGS;
+    }
+    if (payload.len > MAX_OGG_PAGE_PAYLOAD) {
+        return ERR_PACKET_TOO_LARGE;
+    }
+    const usize full_segs = payload.len / 255;
+    const usize rem = payload.len % 255;
+    if (terminate_packet == 0u8 && rem > 0) {
+        return ERR_INVALID_ARG;
+    }
+    usize nsegs = full_segs;
+    if (terminate_packet != 0u8) {
+        nsegs += 1;
+    }
+    if (nsegs > 255) {
+        return ERR_PACKET_TOO_LARGE;
+    }
+    const usize hdr_len = 27 + nsegs;
+    const usize total_len = hdr_len + payload.len;
+    if (dst.len < total_len) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    store_le32(dst, 0, OGG_CAPTURE_LE);
+    dst[4] = 0u8;
+    dst[5] = flags;
+    store_le64(dst, 6, granule_pos);
+    store_le32(dst, 14, serial);
+    store_le32(dst, 18, sequence);
+    store_le32(dst, 22, 0u32);
+    dst[26] = u8(nsegs);
+    const u8 z = opaque_zero_u8();
+    for (usize i = 0; i < full_segs; i++)
+    invariant i <= full_segs
+    decreases full_segs - i {
+        dst[27 + i] = 255u8 ^ (z & u8(i & 1));
+    }
+    if (full_segs < nsegs) {
+        dst[27 + full_segs] = u8(rem);
+    }
+    if (payload.len > 0) {
+        copy_bytes_freestanding(payload, 0, dst, hdr_len, payload.len);
+    }
+    const u32 crc = ogg_crc32(dst[0..total_len]);
+    store_le32(dst, 22, crc);
+    out_written = total_len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Streaming Page & Packet Reassembler (`OggDemuxer`)
+// ============================================================================
+inline void init_demuxer_common(out OggDemuxer dm, usize len, u8 filter, u32 serial)
+modifies dm
+{
+    dm.page_offset = 0;
+    dm.stream_len = len;
+    dm.cur_seg_table_off = 0;
+    dm.cur_hdr_end = 0;
+    dm.cur_page_end = 0;
+    dm.cur_payload_pos = 0;
+    dm.cur_page_granule = OGG_GRANULE_UNSET;
+    dm.last_granule = OGG_GRANULE_UNSET;
+    dm.magic = OGG_DMX_MAGIC;
+    dm.locked_serial = serial;
+    dm.expected_seq = 0u32;
+    dm.cur_page_seq = 0u32;
+    dm.page_count = 0u32;
+    dm.packet_count = 0u32;
+    dm.sticky_err = ERR_OK;
+    dm.cur_seg_idx = 0u16;
+    dm.cur_num_segs = 0u16;
+    dm.filter_serial = filter;
+    dm.has_locked_serial = filter;
+    dm.has_active_page = 0u8;
+    dm.cur_page_flags = 0u8;
+    dm.in_packet = 0u8;
+    dm.seen_eos = 0u8;
+    dm.reserved = 0u16;
+}
+
+/// Initializes a streaming Ogg demuxer over `src`, automatically locking onto
+/// the logical bitstream serial number of the first BOS page.
+pub i32 ogg_demux_init(out OggDemuxer dm, const u8[] src)
+modifies dm
+{
+    init_demuxer_common(dm, 0, 0u8, 0u32);
+    dm.magic = 0u32;
+    dm.sticky_err = ERR_INVALID_STATE;
+    if (src.len > MAX_OGG_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    init_demuxer_common(dm, src.len, 0u8, 0u32);
+    return ERR_OK;
+}
+
+/// Initializes a streaming Ogg demuxer over `src` restricted to pages matching `target_serial`.
+pub i32 ogg_demux_init_serial(out OggDemuxer dm, const u8[] src, u32 target_serial)
+modifies dm
+{
+    init_demuxer_common(dm, 0, 1u8, target_serial);
+    dm.magic = 0u32;
+    dm.sticky_err = ERR_INVALID_STATE;
+    if (src.len > MAX_OGG_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    init_demuxer_common(dm, src.len, 1u8, target_serial);
+    return ERR_OK;
+}
+
+// Returns true iff another packet finishes AFTER segment `done_seg` on the same page.
+inline bool page_has_later_completed_packet(const u8[] src, usize seg_table_off, u16 done_seg, u16 num_segs)
+requires num_segs <= 255u16
+requires done_seg < num_segs
+requires seg_table_off <= src.len
+requires usize(num_segs) <= src.len - seg_table_off
+{
+    for (u16 k = done_seg + 1u16; k < num_segs; k++)
+    invariant k >= done_seg + 1u16 && k <= num_segs
+    decreases u32(num_segs) - u32(k) {
+        if (src[seg_table_off + usize(k)] < 255u8) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Drains segments from the currently active page in `dm`, appending into `pkt_buf[accum..]`.
+// Returns:
+//   `1`  if a complete packet terminated on this page (`out_done_seg` set)
+//   `0`  if the active page was exhausted without terminating the packet
+//   `<0` on error (also recorded into `dm.sticky_err`)
+i32 drain_active_page_segments(
+    out OggDemuxer dm,
+    noalias const u8[] src,
+    noalias u8[] pkt_buf,
+    out usize accum,
+    out u8 spanned,
+    out u32 start_seq,
+    out u8 started,
+    out u8 start_bos,
+    out u16 out_done_seg
+)
+requires src.len <= MAX_OGG_SIZE
+requires dm.cur_num_segs <= 255u16
+requires dm.cur_seg_idx <= dm.cur_num_segs
+requires dm.cur_seg_table_off <= src.len
+requires usize(dm.cur_num_segs) <= src.len - dm.cur_seg_table_off
+requires dm.cur_hdr_end <= dm.cur_page_end
+requires dm.cur_page_end <= src.len
+requires dm.cur_payload_pos >= dm.cur_hdr_end && dm.cur_payload_pos <= dm.cur_page_end
+requires dm.in_packet <= 1u8 && dm.seen_eos <= 1u8 && dm.has_locked_serial <= 1u8
+requires accum <= pkt_buf.len
+ensures accum <= pkt_buf.len
+ensures dm.page_offset == old(dm.page_offset)
+ensures dm.page_count == old(dm.page_count)
+ensures dm.cur_num_segs == old(dm.cur_num_segs)
+ensures dm.has_locked_serial == old(dm.has_locked_serial)
+ensures dm.in_packet <= 1u8 && dm.seen_eos <= 1u8 && dm.has_locked_serial <= 1u8
+ensures out_done_seg <= dm.cur_num_segs
+modifies dm, pkt_buf, accum, spanned, start_seq, started, start_bos, out_done_seg
+{
+    out_done_seg = 0u16;
+    const u16 nsegs = dm.cur_num_segs;
+    const usize seg_off = dm.cur_seg_table_off;
+    const usize page_end = dm.cur_page_end;
+    u16 idx = dm.cur_seg_idx;
+    usize ppos = dm.cur_payload_pos;
+    while (idx < nsegs)
+    invariant idx <= nsegs
+    invariant ppos >= dm.cur_hdr_end && ppos <= page_end
+    invariant accum <= pkt_buf.len
+    decreases u32(nsegs) - u32(idx) {
+        const u8 lv = src[seg_off + usize(idx)];
+        const usize lv_sz = usize(lv);
+        if (lv_sz > page_end - ppos) {
+            dm.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+        if (started == 0u8) {
+            start_seq = dm.cur_page_seq;
+            start_bos = ((dm.cur_page_flags & OGG_FLAG_BOS) != 0u8) ? 1u8 : 0u8;
+            started = 1u8;
+        } else if (dm.cur_page_seq != start_seq) {
+            spanned = 1u8;
+        }
+        if (lv_sz > pkt_buf.len - accum) {
+            dm.sticky_err = ERR_OUTPUT_TOO_SMALL;
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        if (lv_sz > 0) {
+            copy_bytes_freestanding(src, ppos, pkt_buf, accum, lv_sz);
+            accum += lv_sz;
+            ppos += lv_sz;
+        }
+        const u16 this_seg = idx;
+        idx += 1u16;
+        if (lv < 255u8) {
+            dm.cur_seg_idx = idx;
+            dm.cur_payload_pos = ppos;
+            dm.in_packet = 0u8;
+            if (idx == nsegs) {
+                dm.has_active_page = 0u8;
+                if ((dm.cur_page_flags & OGG_FLAG_EOS) != 0u8) {
+                    dm.seen_eos = 1u8;
+                }
+            }
+            out_done_seg = this_seg;
+            return 1i32;
+        }
+        dm.in_packet = 1u8;
+    }
+    // Reached end of active page segments while packet is either still spanning or page was empty.
+    dm.cur_seg_idx = idx;
+    dm.cur_payload_pos = ppos;
+    dm.has_active_page = 0u8;
+    if ((dm.cur_page_flags & OGG_FLAG_EOS) != 0u8) {
+        dm.seen_eos = 1u8;
+        if (dm.in_packet == 1u8) {
+            dm.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+    }
+    return 0i32;
+}
+
+/// Reassembles the next complete packet from the locked logical bitstream in `src`
+/// into caller-supplied `pkt_buf`. Handles multi-packet pages and arbitrary multi-page
+/// spanning packets (`255`-byte continuation segments).
+///
+/// Returns `ERR_OK` (`0`) with `out_pkt` populated, `ERR_END_OF_STREAM` (`1`) when
+/// the stream finishes cleanly, or a negative sticky error code on corruption/truncation.
+pub i32 ogg_demux_next_packet(
+    out OggDemuxer dm,
+    noalias const u8[] src,
+    noalias u8[] pkt_buf,
+    out OggPacketInfo out_pkt
+)
+ensures out_pkt.len <= pkt_buf.len
+modifies dm, pkt_buf, out_pkt
+{
+    zero_packet_info(out_pkt);
+    if (
+        dm.magic != OGG_DMX_MAGIC || dm.stream_len != src.len || src.len > MAX_OGG_SIZE || dm.page_offset > src.len || dm.cur_num_segs > 255u16 || dm.cur_seg_idx > dm.cur_num_segs || dm.page_count > MAX_OGG_PAGES || dm.filter_serial > 1u8 || dm.has_locked_serial > 1u8 || dm.has_active_page > 1u8 || dm.in_packet > 1u8 || dm.seen_eos > 1u8 || dm.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (dm.sticky_err != ERR_OK) {
+        return dm.sticky_err;
+    }
+    if (dm.seen_eos == 1u8 && dm.has_active_page == 0u8) {
+        return ERR_END_OF_STREAM;
+    }
+    usize accum = 0;
+    u8 spanned = 0u8;
+    u32 start_seq = 0u32;
+    u8 started = 0u8;
+    u8 start_bos = 0u8;
+    // 1. First drain any remaining segments on the currently active page.
+    if (dm.has_active_page == 1u8) {
+        if (
+            dm.cur_seg_table_off > src.len || usize(dm.cur_num_segs) > src.len - dm.cur_seg_table_off || dm.cur_hdr_end > dm.cur_page_end || dm.cur_page_end > src.len || dm.cur_payload_pos < dm.cur_hdr_end || dm.cur_payload_pos > dm.cur_page_end
+        ) {
+            return ERR_INVALID_STATE;
+        }
+        u16 done_seg = 0u16;
+        const usize saved_seg_off = dm.cur_seg_table_off;
+        const u16 saved_num_segs = dm.cur_num_segs;
+        const u8 saved_flags = dm.cur_page_flags;
+        const u64 saved_granule = dm.cur_page_granule;
+        const u32 saved_seq = dm.cur_page_seq;
+        const i32 drc = drain_active_page_segments(
+            dm,
+            src,
+            pkt_buf,
+            accum,
+            spanned,
+            start_seq,
+            started,
+            start_bos,
+            done_seg
+        );
+        if (drc < 0i32) {
+            return drc;
+        }
+        if (drc == 1i32) {
+            if (done_seg >= saved_num_segs) {
+                dm.sticky_err = ERR_INVALID_STATE;
+                return ERR_INVALID_STATE;
+            }
+            const bool more_done = page_has_later_completed_packet(src, saved_seg_off, done_seg, saved_num_segs);
+            const u32 pidx = dm.packet_count;
+            if (dm.packet_count < 0xffff_ffffu32) {
+                dm.packet_count += 1u32;
+            }
+            out_pkt.len = accum;
+            out_pkt.granule_pos = more_done ? OGG_GRANULE_UNSET : saved_granule;
+            out_pkt.page_granule_pos = saved_granule;
+            out_pkt.serial = dm.locked_serial;
+            out_pkt.packet_index = pidx;
+            out_pkt.start_page_seq = start_seq;
+            out_pkt.end_page_seq = saved_seq;
+            out_pkt.is_bos = (pidx == 0u32 && start_bos != 0u8) ? 1u8 : 0u8;
+            out_pkt.is_eos = (!more_done && (saved_flags & OGG_FLAG_EOS) != 0u8) ? 1u8 : 0u8;
+            out_pkt.spanned_pages = spanned;
+            return ERR_OK;
+        }
+        if (dm.seen_eos == 1u8) {
+            return ERR_END_OF_STREAM;
+        }
+    }
+    // 2. Advance page by page until a packet completes, EOS is reached, or input ends.
+    usize page_off = dm.page_offset;
+    u32 pages_iter = dm.page_count;
+    while (page_off < src.len)
+    invariant page_off <= src.len
+    invariant dm.page_offset == page_off
+    invariant pages_iter <= MAX_OGG_PAGES
+    invariant dm.page_count == pages_iter
+    invariant dm.in_packet <= 1u8
+    invariant dm.seen_eos <= 1u8
+    invariant dm.has_locked_serial <= 1u8
+    invariant accum <= pkt_buf.len
+    decreases MAX_OGG_PAGES - pages_iter {
+        if (dm.seen_eos == 1u8) {
+            return ERR_END_OF_STREAM;
+        }
+        if (pages_iter >= MAX_OGG_PAGES) {
+            dm.sticky_err = ERR_TOO_MANY_PAGES;
+            return ERR_TOO_MANY_PAGES;
+        }
+        const usize p_off = page_off;
+        OggPageHeader hdr;
+        const i32 prc = ogg_read_page(src[p_off..src.len], hdr);
+        if (prc != ERR_OK) {
+            dm.sticky_err = prc;
+            return prc;
+        }
+        const usize hdr_len_sz = usize(hdr.header_len);
+        const usize total_len_sz = usize(hdr.total_len);
+        const u16 nsegs_u16 = u16(hdr.num_segments);
+        if (total_len_sz < 27 || hdr_len_sz < 27 || hdr_len_sz > total_len_sz || total_len_sz > src.len - p_off) {
+            dm.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        const usize p_end = p_off + total_len_sz;
+        const usize seg_off = p_off + 27;
+        const usize hdr_end = p_off + hdr_len_sz;
+        if (seg_off > src.len || usize(nsegs_u16) > src.len - seg_off || hdr_end > p_end) {
+            dm.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        page_off = p_end;
+        dm.page_offset = p_end;
+        pages_iter += 1u32;
+        dm.page_count = pages_iter;
+        // Logical stream selection & serial filtering.
+        if (dm.has_locked_serial == 0u8) {
+            if ((hdr.flags & OGG_FLAG_BOS) == 0u8) {
+                dm.sticky_err = ERR_INVALID_FLAGS;
+                return ERR_INVALID_FLAGS;
+            }
+            if ((hdr.flags & OGG_FLAG_CONTINUED) != 0u8) {
+                dm.sticky_err = ERR_BAD_CONTINUATION;
+                return ERR_BAD_CONTINUATION;
+            }
+            dm.locked_serial = hdr.serial;
+            dm.has_locked_serial = 1u8;
+            dm.expected_seq = hdr.sequence;
+        } else if (hdr.serial != dm.locked_serial) {
+            // Validated page belongs to another multiplexed logical stream; skip it.
+            continue;
+        } else if (dm.cur_page_end == 0) {
+            // First page ever matched for an explicit target_serial filter.
+            if ((hdr.flags & OGG_FLAG_BOS) == 0u8) {
+                dm.sticky_err = ERR_INVALID_FLAGS;
+                return ERR_INVALID_FLAGS;
+            }
+            if ((hdr.flags & OGG_FLAG_CONTINUED) != 0u8) {
+                dm.sticky_err = ERR_BAD_CONTINUATION;
+                return ERR_BAD_CONTINUATION;
+            }
+            dm.expected_seq = hdr.sequence;
+        } else {
+            // Subsequent page of locked logical bitstream: enforce BOS=0, exact sequence, and continuation flag.
+            if ((hdr.flags & OGG_FLAG_BOS) != 0u8) {
+                dm.sticky_err = ERR_INVALID_FLAGS;
+                return ERR_INVALID_FLAGS;
+            }
+            if (hdr.sequence != dm.expected_seq) {
+                dm.sticky_err = ERR_SEQ_MISMATCH;
+                return ERR_SEQ_MISMATCH;
+            }
+            const bool is_cont = (hdr.flags & OGG_FLAG_CONTINUED) != 0u8;
+            if (dm.in_packet == 1u8 && !is_cont) {
+                dm.sticky_err = ERR_BAD_CONTINUATION;
+                return ERR_BAD_CONTINUATION;
+            }
+            if (dm.in_packet == 0u8 && is_cont) {
+                dm.sticky_err = ERR_BAD_CONTINUATION;
+                return ERR_BAD_CONTINUATION;
+            }
+        }
+        wrapping {
+            dm.expected_seq += 1u32;
+        }
+        if (hdr.granule_pos != OGG_GRANULE_UNSET) {
+            dm.last_granule = hdr.granule_pos;
+        }
+        dm.cur_seg_table_off = seg_off;
+        dm.cur_hdr_end = hdr_end;
+        dm.cur_page_end = p_end;
+        dm.cur_payload_pos = hdr_end;
+        dm.cur_page_granule = hdr.granule_pos;
+        dm.cur_page_seq = hdr.sequence;
+        dm.cur_page_flags = hdr.flags;
+        dm.cur_seg_idx = 0u16;
+        dm.cur_num_segs = nsegs_u16;
+        dm.has_active_page = 1u8;
+        u16 done_seg = 0u16;
+        const i32 drc = drain_active_page_segments(
+            dm,
+            src,
+            pkt_buf,
+            accum,
+            spanned,
+            start_seq,
+            started,
+            start_bos,
+            done_seg
+        );
+        if (drc < 0i32) {
+            return drc;
+        }
+        if (drc == 1i32) {
+            if (done_seg >= nsegs_u16) {
+                dm.sticky_err = ERR_INVALID_STATE;
+                return ERR_INVALID_STATE;
+            }
+            const bool more_done = page_has_later_completed_packet(src, seg_off, done_seg, nsegs_u16);
+            const u32 pidx = dm.packet_count;
+            if (dm.packet_count < 0xffff_ffffu32) {
+                dm.packet_count += 1u32;
+            }
+            out_pkt.len = accum;
+            out_pkt.granule_pos = more_done ? OGG_GRANULE_UNSET : hdr.granule_pos;
+            out_pkt.page_granule_pos = hdr.granule_pos;
+            out_pkt.serial = dm.locked_serial;
+            out_pkt.packet_index = pidx;
+            out_pkt.start_page_seq = start_seq;
+            out_pkt.end_page_seq = hdr.sequence;
+            out_pkt.is_bos = (pidx == 0u32 && start_bos != 0u8) ? 1u8 : 0u8;
+            out_pkt.is_eos = (!more_done && (hdr.flags & OGG_FLAG_EOS) != 0u8) ? 1u8 : 0u8;
+            out_pkt.spanned_pages = spanned;
+            return ERR_OK;
+        }
+        if (dm.seen_eos == 1u8) {
+            return ERR_END_OF_STREAM;
+        }
+    }
+    if (dm.seen_eos == 1u8) {
+        return ERR_END_OF_STREAM;
+    }
+    if (dm.in_packet == 1u8) {
+        dm.sticky_err = ERR_TRUNCATED;
+        return ERR_TRUNCATED;
+    }
+    if (dm.filter_serial == 1u8 && dm.cur_page_end == 0 && dm.page_count > 0u32) {
+        dm.sticky_err = ERR_STREAM_NOT_FOUND;
+        return ERR_STREAM_NOT_FOUND;
+    }
+    dm.sticky_err = ERR_TRUNCATED;
+    return ERR_TRUNCATED;
+}
+
+// ============================================================================
+// Stream Header Inspectors (OpusHead, OpusTags, Vorbis, FLAC-in-Ogg)
+// ============================================================================
+inline bool match_vorbis_magic(const u8[] pkt, usize off)
+requires off <= pkt.len && 6 <= pkt.len - off
+{
+    return pkt[off] == 0x76u8 && pkt[off + 1] == 0x6fu8 && pkt[off + 2] == 0x72u8 && pkt[off + 3] == 0x62u8 && pkt[off + 4] == 0x69u8 && pkt[off + 5] == 0x73u8;
+}
+
+/// Identifies the codec of a BOS header packet (`OGG_CODEC_VORBIS`, `OGG_CODEC_OPUS`,
+/// `OGG_CODEC_FLAC`, or `OGG_CODEC_UNKNOWN`).
+pub u8 ogg_identify_packet(const u8[] pkt) {
+    if (pkt.len >= 8) {
+        // "OpusHead"
+        if (
+            pkt[0] == 0x4fu8 && pkt[1] == 0x70u8 && pkt[2] == 0x75u8 && pkt[3] == 0x73u8 && pkt[4] == 0x48u8 && pkt[5] == 0x65u8 && pkt[6] == 0x61u8 && pkt[7] == 0x64u8
+        ) {
+            return OGG_CODEC_OPUS;
+        }
+    }
+    if (pkt.len >= 7) {
+        // "\x01vorbis"
+        if (pkt[0] == 0x01u8 && match_vorbis_magic(pkt, 1)) {
+            return OGG_CODEC_VORBIS;
+        }
+    }
+    if (pkt.len >= 5) {
+        // "\x7fFLAC"
+        if (
+            pkt[0] == 0x7fu8 && pkt[1] == 0x46u8 && pkt[2] == 0x4cu8 && pkt[3] == 0x41u8 && pkt[4] == 0x43u8
+        ) {
+            return OGG_CODEC_FLAC;
+        }
+    }
+    return OGG_CODEC_UNKNOWN;
+}
+
+/// Parses and validates an RFC 7845 §5.1 `OpusHead` BOS identification packet.
+pub i32 ogg_parse_opus_head(const u8[] pkt, out OggOpusHead out_head)
+modifies out_head
+{
+    zero_opus_head(out_head);
+    if (pkt.len > MAX_OGG_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (pkt.len < 19) {
+        return ERR_TRUNCATED;
+    }
+    if (ogg_identify_packet(pkt) != OGG_CODEC_OPUS) {
+        return ERR_INVALID_MAGIC;
+    }
+    const u8 ver = pkt[8];
+    if (ver == 0u8 || (ver & 0xf0u8) != 0u8) {
+        return ERR_INVALID_VERSION;
+    }
+    const u8 ch = pkt[9];
+    if (ch == 0u8) {
+        return ERR_INVALID_HEADER;
+    }
+    const u16 pre_skip = load_le16(pkt, 10);
+    const u32 in_sr = load_le32(pkt, 12);
+    const i16 gain = u16_to_i16_bits(load_le16(pkt, 16));
+    const u8 mfam = pkt[18];
+    u8 scount = 1u8;
+    u8 ccount = 0u8;
+    if (mfam == 0u8) {
+        if (ch > 2u8) {
+            return ERR_INVALID_HEADER;
+        }
+        if (ver == 1u8 && pkt.len != 19) {
+            return ERR_INVALID_HEADER;
+        }
+        scount = 1u8;
+        ccount = (ch == 2u8) ? 1u8 : 0u8;
+    } else if (mfam == 1u8 || mfam == 2u8 || mfam == 255u8) {
+        const usize need = 21 + usize(ch);
+        if (pkt.len < need) {
+            return ERR_TRUNCATED;
+        }
+        if (ver == 1u8 && pkt.len != need) {
+            return ERR_INVALID_HEADER;
+        }
+        if (mfam == 1u8 && ch > 8u8) {
+            return ERR_INVALID_HEADER;
+        }
+        scount = pkt[19];
+        ccount = pkt[20];
+        if (scount == 0u8 || ccount > scount) {
+            return ERR_INVALID_HEADER;
+        }
+        const u32 total_dec = u32(scount) + u32(ccount);
+        if (total_dec > 255u32) {
+            return ERR_INVALID_HEADER;
+        }
+        for (usize i = 0; i < usize(ch); i++)
+        invariant i <= usize(ch)
+        decreases usize(ch) - i {
+            const u8 m = pkt[21 + i];
+            if (m != 255u8 && u32(m) >= total_dec) {
+                return ERR_INVALID_HEADER;
+            }
+        }
+    } else {
+        // RFC 8486 mapping family 3 (demixing matrix) and reserved families 4..254.
+        return ERR_UNSUPPORTED_STREAM;
+    }
+    out_head.input_sample_rate = in_sr;
+    out_head.output_gain = gain;
+    out_head.pre_skip = pre_skip;
+    out_head.version = ver;
+    out_head.channels = ch;
+    out_head.mapping_family = mfam;
+    out_head.stream_count = scount;
+    out_head.coupled_count = ccount;
+    return ERR_OK;
+}
+
+// Shared bounds-checked Vorbis-style comment list validator.
+i32 parse_comment_body(const u8[] pkt, usize body_off, bool require_framing_bit, out OggCommentHeader out_vc)
+requires pkt.len <= MAX_OGG_SIZE
+requires body_off <= pkt.len
+modifies out_vc
+{
+    zero_comment_header(out_vc);
+    if (pkt.len - body_off < 8) {
+        return ERR_TRUNCATED;
+    }
+    const u32 vlen_u32 = load_le32(pkt, body_off);
+    const usize vlen = usize(vlen_u32);
+    const usize vendor_off = body_off + 4;
+    if (vlen > pkt.len - vendor_off - 4) {
+        return ERR_TRUNCATED;
+    }
+    const usize count_off = vendor_off + vlen;
+    const u32 ncomments_u32 = load_le32(pkt, count_off);
+    const usize comments_start = count_off + 4;
+    const usize max_possible = (pkt.len - comments_start) / 4;
+    if (usize(ncomments_u32) > max_possible) {
+        return ERR_TRUNCATED;
+    }
+    usize pos = comments_start;
+    for (u32 i = 0u32; i < ncomments_u32; i++)
+    invariant i <= ncomments_u32
+    invariant pos <= pkt.len
+    decreases ncomments_u32 - i {
+        if (pkt.len - pos < 4) {
+            return ERR_TRUNCATED;
+        }
+        const u32 clen_u32 = load_le32(pkt, pos);
+        const usize entry_len = usize(clen_u32) + 4;
+        const usize next_pos = pos + entry_len;
+        if (next_pos > pkt.len) {
+            return ERR_TRUNCATED;
+        }
+        pos = next_pos;
+    }
+    if (require_framing_bit) {
+        if (pos >= pkt.len) {
+            return ERR_TRUNCATED;
+        }
+        if ((pkt[pos] & 1u8) == 0u8) {
+            return ERR_INVALID_HEADER;
+        }
+        pos += 1;
+    }
+    out_vc.vendor_offset = vendor_off;
+    out_vc.comments_offset = comments_start;
+    out_vc.end_offset = pos;
+    out_vc.vendor_len = vlen_u32;
+    out_vc.comment_count = ncomments_u32;
+    return ERR_OK;
+}
+
+/// Parses and validates an RFC 7845 §5.2 `OpusTags` comment header packet.
+pub i32 ogg_parse_opus_tags(const u8[] pkt, out OggCommentHeader out_tags)
+modifies out_tags
+{
+    zero_comment_header(out_tags);
+    if (pkt.len > MAX_OGG_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (pkt.len < 16) {
+        return ERR_TRUNCATED;
+    }
+    if (
+        pkt[0] != 0x4fu8 || pkt[1] != 0x70u8 || pkt[2] != 0x75u8 || pkt[3] != 0x73u8 || pkt[4] != 0x54u8 || pkt[5] != 0x61u8 || pkt[6] != 0x67u8 || pkt[7] != 0x73u8
+    ) {
+        return ERR_INVALID_MAGIC;
+    }
+    return parse_comment_body(pkt, 8, false, out_tags);
+}
+
+/// Classifies a Vorbis I packet (`VORBIS_PKT_AUDIO`, `VORBIS_PKT_IDENT`,
+/// `VORBIS_PKT_COMMENT`, or `VORBIS_PKT_SETUP`).
+pub i32 ogg_parse_vorbis_packet_type(const u8[] pkt, out u8 out_type)
+modifies out_type
+{
+    out_type = 0u8;
+    if (pkt.len > MAX_OGG_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (pkt.len == 0) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b0 = pkt[0];
+    if ((b0 & 1u8) == 0u8) {
+        out_type = VORBIS_PKT_AUDIO;
+        return ERR_OK;
+    }
+    if (pkt.len < 7) {
+        return ERR_TRUNCATED;
+    }
+    if (!match_vorbis_magic(pkt, 1)) {
+        return ERR_INVALID_MAGIC;
+    }
+    if (b0 == VORBIS_PKT_IDENT || b0 == VORBIS_PKT_COMMENT || b0 == VORBIS_PKT_SETUP) {
+        out_type = b0;
+        return ERR_OK;
+    }
+    return ERR_INVALID_HEADER;
+}
+
+const u16[14] kVorbisBlocksize = {
+    1u16, 2u16, 4u16, 8u16, 16u16, 32u16, 64u16, 128u16, 256u16, 512u16, 1024u16, 2048u16, 4096u16, 8192u16,
+};
+/// Parses and validates a 30-byte Vorbis I §4.2.2 `\x01vorbis` identification header.
+pub i32 ogg_parse_vorbis_ident(const u8[] pkt, out OggVorbisIdent out_id)
+modifies out_id
+{
+    zero_vorbis_ident(out_id);
+    if (pkt.len > MAX_OGG_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (pkt.len < 30) {
+        return ERR_TRUNCATED;
+    }
+    if (pkt[0] != VORBIS_PKT_IDENT || !match_vorbis_magic(pkt, 1)) {
+        return ERR_INVALID_MAGIC;
+    }
+    if (pkt.len != 30) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 ver = load_le32(pkt, 7);
+    if (ver != 0u32) {
+        return ERR_INVALID_VERSION;
+    }
+    const u8 ch = pkt[11];
+    if (ch == 0u8) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 sr = load_le32(pkt, 12);
+    if (sr == 0u32) {
+        return ERR_INVALID_HEADER;
+    }
+    const i32 bmax = u32_to_i32_bits(load_le32(pkt, 16));
+    const i32 bnom = u32_to_i32_bits(load_le32(pkt, 20));
+    const i32 bmin = u32_to_i32_bits(load_le32(pkt, 24));
+    const u8 bs_byte = pkt[28];
+    const u8 bs0_e = bs_byte & 0x0fu8;
+    const u8 bs1_e = (bs_byte >> 4u8) & 0x0fu8;
+    if (bs0_e < 6u8 || bs0_e > 13u8 || bs1_e < 6u8 || bs1_e > 13u8 || bs0_e > bs1_e) {
+        return ERR_INVALID_HEADER;
+    }
+    if ((pkt[29] & 1u8) == 0u8) {
+        return ERR_INVALID_HEADER;
+    }
+    const u16 bs0 = kVorbisBlocksize[usize(bs0_e)];
+    const u16 bs1 = kVorbisBlocksize[usize(bs1_e)];
+    if (bs0 < 64u16 || bs0 > 8192u16 || bs1 < bs0 || bs1 > 8192u16) {
+        return ERR_INVALID_HEADER;
+    }
+    out_id.version = ver;
+    out_id.sample_rate = sr;
+    out_id.bitrate_max = bmax;
+    out_id.bitrate_nominal = bnom;
+    out_id.bitrate_min = bmin;
+    out_id.blocksize_0 = bs0;
+    out_id.blocksize_1 = bs1;
+    out_id.channels = ch;
+    out_id.bs0_exp = bs0_e;
+    out_id.bs1_exp = bs1_e;
+    return ERR_OK;
+}
+
+/// Parses and validates a Vorbis I §4.2.3 `\x03vorbis` comment header packet,
+/// enforcing the mandatory trailing framing bit.
+pub i32 ogg_parse_vorbis_comment(const u8[] pkt, out OggCommentHeader out_vc)
+modifies out_vc
+{
+    zero_comment_header(out_vc);
+    if (pkt.len > MAX_OGG_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (pkt.len < 16) {
+        return ERR_TRUNCATED;
+    }
+    if (pkt[0] != VORBIS_PKT_COMMENT || !match_vorbis_magic(pkt, 1)) {
+        return ERR_INVALID_MAGIC;
+    }
+    return parse_comment_body(pkt, 7, true, out_vc);
+}
+
+/// Parses and validates a Xiph Ogg FLAC 1.0 mapping BOS header packet
+/// (`\x7fFLAC` + version 1.0 + `fLaC` + 34-byte `STREAMINFO`).
+pub i32 ogg_parse_flac_mapping_header(const u8[] pkt, out OggFlacHeader out_flac)
+modifies out_flac
+{
+    zero_flac_header(out_flac);
+    if (pkt.len > MAX_OGG_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (pkt.len < 51) {
+        return ERR_TRUNCATED;
+    }
+    if (ogg_identify_packet(pkt) != OGG_CODEC_FLAC) {
+        return ERR_INVALID_MAGIC;
+    }
+    if (pkt.len != 51) {
+        return ERR_INVALID_HEADER;
+    }
+    const u8 maj = pkt[5];
+    const u8 min = pkt[6];
+    if (maj != 1u8 || min != 0u8) {
+        return ERR_INVALID_VERSION;
+    }
+    const u16 nhdr = load_be16(pkt, 7);
+    if (load_be32(pkt, 9) != FLAC_MAGIC_BE) {
+        return ERR_INVALID_MAGIC;
+    }
+    const u8 blk_type = pkt[13] & 0x7fu8;
+    const u32 blk_len = (u32(pkt[14]) << 16u32) | (u32(pkt[15]) << 8u32) | u32(pkt[16]);
+    if (blk_type != 0u8 || blk_len != 34u32) {
+        return ERR_INVALID_HEADER;
+    }
+    const u16 min_bs = load_be16(pkt, 17);
+    const u16 max_bs = load_be16(pkt, 19);
+    if (min_bs < 16u16 || max_bs < min_bs) {
+        return ERR_INVALID_HEADER;
+    }
+    const u64 packed = load_be64(pkt, 27);
+    const u32 sr = u32((packed >> 44u64) & 0x000f_ffffu64);
+    const u8 ch = u8(((packed >> 41u64) & 0x7u64) + 1u64);
+    const u8 bps = u8(((packed >> 36u64) & 0x1fu64) + 1u64);
+    const u64 total_samples = packed & 0x0000_000f_ffff_ffffu64;
+    if (sr == 0u32 || sr > MAX_FLAC_SAMPLE_RATE || bps < 4u8 || bps > 32u8) {
+        return ERR_INVALID_HEADER;
+    }
+    out_flac.total_samples = total_samples;
+    out_flac.sample_rate = sr;
+    out_flac.num_header_packets = nhdr;
+    out_flac.min_block_size = min_bs;
+    out_flac.max_block_size = max_bs;
+    out_flac.major_version = maj;
+    out_flac.minor_version = min;
+    out_flac.channels = ch;
+    out_flac.bits_per_sample = bps;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`--checked-exports`)
+// ============================================================================
+export c u32 rhn_ogg_crc32_update(u32 crc, const u8[] data) {
+    return ogg_crc32_update(crc, data);
+}
+
+export c u32 rhn_ogg_crc32(const u8[] data) {
+    return ogg_crc32(data);
+}
+
+export c i32 rhn_ogg_read_page(const u8[] src, out OggPageHeader out_hdr)
+modifies out_hdr
+{
+    return ogg_read_page(src, out_hdr);
+}
+
+export c usize rhn_ogg_calc_page_size(usize payload_len, u8 terminate_packet) {
+    return ogg_calc_page_size(payload_len, terminate_packet);
+}
+
+export c i32 rhn_ogg_write_page_segments(
+    u64 granule_pos,
+    u32 serial,
+    u32 sequence,
+    u8 flags,
+    noalias const u8[] lacing,
+    noalias const u8[] payload,
+    noalias u8[] dst,
+    out usize out_written
+)
+modifies dst, out_written
+{
+    return ogg_write_page_segments(granule_pos, serial, sequence, flags, lacing, payload, dst, out_written);
+}
+
+export c i32 rhn_ogg_write_page(
+    u64 granule_pos,
+    u32 serial,
+    u32 sequence,
+    u8 flags,
+    u8 terminate_packet,
+    noalias const u8[] payload,
+    noalias u8[] dst,
+    out usize out_written
+)
+modifies dst, out_written
+{
+    return ogg_write_page(granule_pos, serial, sequence, flags, terminate_packet, payload, dst, out_written);
+}
+
+export c i32 rhn_ogg_demux_init(out OggDemuxer dm, const u8[] src)
+modifies dm
+{
+    return ogg_demux_init(dm, src);
+}
+
+export c i32 rhn_ogg_demux_init_serial(out OggDemuxer dm, const u8[] src, u32 target_serial)
+modifies dm
+{
+    return ogg_demux_init_serial(dm, src, target_serial);
+}
+
+export c i32 rhn_ogg_demux_next_packet(
+    out OggDemuxer dm,
+    noalias const u8[] src,
+    noalias u8[] pkt_buf,
+    out OggPacketInfo out_pkt
+)
+modifies dm, pkt_buf, out_pkt
+{
+    return ogg_demux_next_packet(dm, src, pkt_buf, out_pkt);
+}
+
+export c u8 rhn_ogg_identify_packet(const u8[] pkt) {
+    return ogg_identify_packet(pkt);
+}
+
+export c i32 rhn_ogg_parse_opus_head(const u8[] pkt, out OggOpusHead out_head)
+modifies out_head
+{
+    return ogg_parse_opus_head(pkt, out_head);
+}
+
+export c i32 rhn_ogg_parse_opus_tags(const u8[] pkt, out OggCommentHeader out_tags)
+modifies out_tags
+{
+    return ogg_parse_opus_tags(pkt, out_tags);
+}
+
+export c i32 rhn_ogg_parse_vorbis_packet_type(const u8[] pkt, out u8 out_type)
+modifies out_type
+{
+    return ogg_parse_vorbis_packet_type(pkt, out_type);
+}
+
+export c i32 rhn_ogg_parse_vorbis_ident(const u8[] pkt, out OggVorbisIdent out_id)
+modifies out_id
+{
+    return ogg_parse_vorbis_ident(pkt, out_id);
+}
+
+export c i32 rhn_ogg_parse_vorbis_comment(const u8[] pkt, out OggCommentHeader out_vc)
+modifies out_vc
+{
+    return ogg_parse_vorbis_comment(pkt, out_vc);
+}
+
+export c i32 rhn_ogg_parse_flac_mapping_header(const u8[] pkt, out OggFlacHeader out_flac)
+modifies out_flac
+{
+    return ogg_parse_flac_mapping_header(pkt, out_flac);
+}

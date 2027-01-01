@@ -1,0 +1,2315 @@
+//! Clean-room RFC 6386 VP8 Keyframe (Intra) Lossy WebP Decoder in verified Rhenium.
+//!
+//! Full RFC 6386 keyframe specification support:
+//!   - 10-byte uncompressed keyframe header (`frame_type == 0`, `0x9D 0x01 0x2A`,
+//!     14-bit width/height up to `16383 x 16383`, version `0..3`, `show_frame == 1`)
+//!   - Exact RFC 6386 Section 7.3 Boolean Arithmetic Decoder with multi-partition
+//!     token streams (`1`, `2`, `4`, or `8` DCT partitions)
+//!   - Segment-based absolute/delta quantization and loop-filter level adjustments,
+//!     mode/reference loop-filter deltas, and 6-table RFC 6386 dequantization
+//!   - Full macroblock intra prediction: 16x16 luma (`DC`, `V`, `H`, `TM`), 8x8 chroma
+//!     (`DC`, `V`, `H`, `TM`), and all 10 4x4 luma subblock modes (`B_DC`..`B_HU`) with
+//!     exact RFC 6386 Section 12.3 top-right border rules
+//!   - Full DCT/WHT residual token decoding with dynamic probability updates, exact
+//!     RFC 6386 inverse 4x4 Walsh-Hadamard Transform (`WHT`) and integer 4x4 IDCT
+//!   - Complete RFC 6386 Section 15 Normal and Simple in-loop deblocking filters
+//!   - BT.601 YUV420 to RGBA8888 reconstruction with fancy 9:3:3:1 bilinear chroma upsampling
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module webp.vp8;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_TRUNCATED = -2;
+pub const i32 ERR_INVALID_HEADER = -3;
+pub const i32 ERR_IMAGE_TOO_LARGE = -4;
+pub const i32 ERR_UNSUPPORTED = -5;
+pub const i32 ERR_CORRUPT_DATA = -7;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -8;
+pub const i32 ERR_SCRATCH_TOO_SMALL = -9;
+
+pub const u32 MAX_DIM = 16_383u32;
+pub const usize MAX_PIXELS = 16_777_216;         // 64 MiB RGBA
+pub const usize MAX_RGBA_BYTES = 67_108_864;     // 64 MiB
+pub const usize MAX_STREAM_SIZE = 134_217_728;   // 128 MiB
+pub const usize MAX_SCRATCH_U32 = 33_554_432;    // 128 MiB of u32 scratch
+
+const u32 DC_PRED = 0u32;
+const u32 V_PRED = 1u32;
+const u32 H_PRED = 2u32;
+const u32 TM_PRED = 3u32;
+const u32 B_PRED = 4u32;
+
+const u32 B_DC_PRED = 0u32;
+const u32 B_TM_PRED = 1u32;
+const u32 B_VE_PRED = 2u32;
+const u32 B_HE_PRED = 3u32;
+const u32 B_LD_PRED = 4u32;
+const u32 B_RD_PRED = 5u32;
+const u32 B_VR_PRED = 6u32;
+const u32 B_VL_PRED = 7u32;
+const u32 B_HD_PRED = 8u32;
+const u32 B_HU_PRED = 9u32;
+
+const usize[16] kZigzag = { 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 };
+const usize[16] kCoeffBands = { 0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7 };
+
+const u8[4] kKfYModeProbs = { 145, 156, 163, 128 };
+const u8[3] kKfUvModeProbs = { 142, 114, 183 };
+const u8[1] kPcat1 = { 159 };
+const u8[2] kPcat2 = { 165, 145 };
+const u8[3] kPcat3 = { 173, 148, 140 };
+const u8[4] kPcat4 = { 176, 155, 140, 135 };
+const u8[5] kPcat5 = { 180, 157, 141, 134, 130 };
+const u8[11] kPcat6 = { 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129 };
+
+const i32[128] kDcQLookup = {
+       4,    5,    6,    7,    8,    9,   10,   10,   11,   12,   13,   14,   15,   16,   17,   17,
+      18,   19,   20,   20,   21,   21,   22,   22,   23,   23,   24,   25,   25,   26,   27,   28,
+      29,   30,   31,   32,   33,   34,   35,   36,   37,   37,   38,   39,   40,   41,   42,   43,
+      44,   45,   46,   46,   47,   48,   49,   50,   51,   52,   53,   54,   55,   56,   57,   58,
+      59,   60,   61,   62,   63,   64,   65,   66,   67,   68,   69,   70,   71,   72,   73,   74,
+      75,   76,   76,   77,   78,   79,   80,   81,   82,   83,   84,   85,   86,   87,   88,   89,
+      91,   93,   95,   96,   98,  100,  101,  102,  104,  106,  108,  110,  112,  114,  116,  118,
+     122,  124,  126,  128,  130,  132,  134,  136,  138,  140,  143,  145,  148,  151,  154,  157,
+};
+
+const i32[128] kAcQLookup = {
+       4,    5,    6,    7,    8,    9,   10,   11,   12,   13,   14,   15,   16,   17,   18,   19,
+      20,   21,   22,   23,   24,   25,   26,   27,   28,   29,   30,   31,   32,   33,   34,   35,
+      36,   37,   38,   39,   40,   41,   42,   43,   44,   45,   46,   47,   48,   49,   50,   51,
+      52,   53,   54,   55,   56,   57,   58,   60,   62,   64,   66,   68,   70,   72,   74,   76,
+      78,   80,   82,   84,   86,   88,   90,   92,   94,   96,   98,  100,  102,  104,  106,  108,
+     110,  112,  114,  116,  119,  122,  125,  128,  131,  134,  137,  140,  143,  146,  149,  152,
+     155,  158,  161,  164,  167,  170,  173,  177,  181,  185,  189,  193,  197,  201,  205,  209,
+     213,  217,  221,  225,  229,  234,  239,  245,  249,  254,  259,  264,  269,  274,  279,  284,
+};
+
+const u8[900] kKfBModeProbs = {
+    231, 120,  48,  89, 115, 113, 120, 152, 112, 152, 179,  64, 126, 170, 118,  46,  70,  95,
+    175,  69, 143,  80,  85,  82,  72, 155, 103,  56,  58,  10, 171, 218, 189,  17,  13, 152,
+    144,  71,  10,  38, 171, 213, 144,  34,  26, 114,  26,  17, 163,  44, 195,  21,  10, 173,
+    121,  24,  80, 195,  26,  62,  44,  64,  85, 170,  46,  55,  19, 136, 160,  33, 206,  71,
+     63,  20,   8, 114, 114, 208,  12,   9, 226,  81,  40,  11,  96, 182,  84,  29,  16,  36,
+    134, 183,  89, 137,  98, 101, 106, 165, 148,  72, 187, 100, 130, 157, 111,  32,  75,  80,
+     66, 102, 167,  99,  74,  62,  40, 234, 128,  41,  53,   9, 178, 241, 141,  26,   8, 107,
+    104,  79,  12,  27, 217, 255,  87,  17,   7,  74,  43,  26, 146,  73, 166,  49,  23, 157,
+     65,  38, 105, 160,  51,  52,  31, 115, 128,  87,  68,  71,  44, 114,  51,  15, 186,  23,
+     47,  41,  14, 110, 182, 183,  21,  17, 194,  66,  45,  25, 102, 197, 189,  23,  18,  22,
+     88,  88, 147, 150,  42,  46,  45, 196, 205,  43,  97, 183, 117,  85,  38,  35, 179,  61,
+     39,  53, 200,  87,  26,  21,  43, 232, 171,  56,  34,  51, 104, 114, 102,  29,  93,  77,
+    107,  54,  32,  26,  51,   1,  81,  43,  31,  39,  28,  85, 171,  58, 165,  90,  98,  64,
+     34,  22, 116, 206,  23,  34,  43, 166,  73,  68,  25, 106,  22,  64, 171,  36, 225, 114,
+     34,  19,  21, 102, 132, 188,  16,  76, 124,  62,  18,  78,  95,  85,  57,  50,  48,  51,
+    193, 101,  35, 159, 215, 111,  89,  46, 111,  60, 148,  31, 172, 219, 228,  21,  18, 111,
+    112, 113,  77,  85, 179, 255,  38, 120, 114,  40,  42,   1, 196, 245, 209,  10,  25, 109,
+    100,  80,   8,  43, 154,   1,  51,  26,  71,  88,  43,  29, 140, 166, 213,  37,  43, 154,
+     61,  63,  30, 155,  67,  45,  68,   1, 209, 142,  78,  78,  16, 255, 128,  34, 197, 171,
+     41,  40,   5, 102, 211, 183,   4,   1, 221,  51,  50,  17, 168, 209, 192,  23,  25,  82,
+    125,  98,  42,  88, 104,  85, 117, 175,  82,  95,  84,  53,  89, 128, 100, 113, 101,  45,
+     75,  79, 123,  47,  51, 128,  81, 171,   1,  57,  17,   5,  71, 102,  57,  53,  41,  49,
+    115,  21,   2,  10, 102, 255, 166,  23,   6,  38,  33,  13, 121,  57,  73,  26,   1,  85,
+     41,  10,  67, 138,  77, 110,  90,  47, 114, 101,  29,  16,  10,  85, 128, 101, 196,  26,
+     57,  18,  10, 102, 102, 213,  34,  20,  43, 117,  20,  15,  36, 163, 128,  68,   1,  26,
+    138,  31,  36, 171,  27, 166,  38,  44, 229,  67,  87,  58, 169,  82, 115,  26,  59, 179,
+     63,  59,  90, 180,  59, 166,  93,  73, 154,  40,  40,  21, 116, 143, 209,  34,  39, 175,
+     57,  46,  22,  24, 128,   1,  54,  17,  37,  47,  15,  16, 183,  34, 223,  49,  45, 183,
+     46,  17,  33, 183,   6,  98,  15,  32, 183,  65,  32,  73, 115,  28, 128,  23, 128, 205,
+     40,   3,   9, 115,  51, 192,  18,   6, 223,  87,  37,   9, 115,  59,  77,  64,  21,  47,
+    104,  55,  44, 218,   9,  54,  53, 130, 226,  64,  90,  70, 205,  40,  41,  23,  26,  57,
+     54,  57, 112, 184,   5,  41,  38, 166, 213,  30,  34,  26, 133, 152, 116,  10,  32, 134,
+     75,  32,  12,  51, 192, 255, 160,  43,  51,  39,  19,  53, 221,  26, 114,  32,  73, 255,
+     31,   9,  65, 234,   2,  15,   1, 118,  73,  88,  31,  35,  67, 102,  85,  55, 186,  85,
+     56,  21,  23, 111,  59, 205,  45,  37, 192,  55,  38,  70, 124,  73, 102,   1,  34,  98,
+    102,  61,  71,  37,  34,  53,  31, 243, 192,  69,  60,  71,  38,  73, 119,  28, 222,  37,
+     68,  45, 128,  34,   1,  47,  11, 245, 171,  62,  17,  19,  70, 146,  85,  55,  62,  70,
+     75,  15,   9,   9,  64, 255, 184, 119,  16,  37,  43,  37, 154, 100, 163,  85, 160,   1,
+     63,   9,  92, 136,  28,  64,  32, 201,  85,  86,   6,  28,   5,  64, 255,  25, 248,   1,
+     56,   8,  17, 132, 137, 255,  55, 116, 128,  58,  15,  20,  82, 135,  57,  26, 121,  40,
+    164,  50,  31, 137, 154, 133,  25,  35, 218,  51, 103,  44, 131, 131, 123,  31,   6, 158,
+     86,  40,  64, 135, 148, 224,  45, 183, 128,  22,  26,  17, 131, 240, 154,  14,   1, 209,
+     83,  12,  13,  54, 192, 255,  68,  47,  28,  45,  16,  21,  91,  64, 222,   7,   1, 197,
+     56,  21,  39, 155,  60, 138,  23, 102, 213,  85,  26,  85,  85, 128, 128,  32, 146, 171,
+     18,  11,   7,  63, 144, 171,   4,   4, 246,  35,  27,  10, 146, 174, 171,  12,  26, 128,
+    190,  80,  35,  99, 180,  80, 126,  54,  45,  85, 126,  47,  87, 176,  51,  41,  20,  32,
+    101,  75, 128, 139, 118, 146, 116, 128,  85,  56,  41,  15, 176, 236,  85,  37,   9,  62,
+    146,  36,  19,  30, 171, 255,  97,  27,  20,  71,  30,  17, 119, 118, 255,  17,  18, 138,
+    101,  38,  60, 138,  55,  70,  43,  26, 142, 138,  45,  61,  62, 219,   1,  81, 188,  64,
+     32,  41,  20, 117, 151, 142,  20,  21, 163, 112,  19,  12,  61, 195, 128,  48,   4,  24,
+};
+
+const u8[1056] kCoeffUpdateProbs = {
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 176, 246, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    223, 241, 252, 255, 255, 255, 255, 255, 255, 255, 255, 249, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 244, 252, 255, 255, 255, 255, 255, 255, 255, 255, 234, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 246, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    239, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 253, 255, 254, 255, 255, 255, 255, 255, 255, 250, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    217, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 225, 252, 241, 253, 255, 255, 254, 255, 255, 255, 255,
+    234, 250, 241, 250, 253, 255, 253, 254, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    223, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 238, 253, 254, 254, 255, 255, 255, 255, 255, 255, 255,
+    255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255, 249, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    247, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    186, 251, 250, 255, 255, 255, 255, 255, 255, 255, 255, 234, 251, 244, 254, 255, 255, 255, 255, 255, 255, 255,
+    251, 251, 243, 253, 254, 255, 254, 255, 255, 255, 255, 255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    236, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 253, 253, 254, 254, 255, 255, 255, 255, 255, 255,
+    255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    248, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 250, 254, 252, 254, 255, 255, 255, 255, 255, 255, 255,
+    248, 254, 249, 253, 255, 255, 255, 255, 255, 255, 255, 255, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    246, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252, 254, 251, 254, 254, 255, 255, 255, 255, 255, 255,
+    255, 254, 252, 255, 255, 255, 255, 255, 255, 255, 255, 248, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    245, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255, 253, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 251, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    249, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+};
+
+const u8[1056] kDefaultCoeffProbs = {
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 253, 136, 254, 255, 228, 219, 128, 128, 128, 128, 128,
+    189, 129, 242, 255, 227, 213, 255, 219, 128, 128, 128, 106, 126, 227, 252, 214, 209, 255, 255, 128, 128, 128,
+      1,  98, 248, 255, 236, 226, 255, 255, 128, 128, 128, 181, 133, 238, 254, 221, 234, 255, 154, 128, 128, 128,
+     78, 134, 202, 247, 198, 180, 255, 219, 128, 128, 128,   1, 185, 249, 255, 243, 255, 128, 128, 128, 128, 128,
+    184, 150, 247, 255, 236, 224, 128, 128, 128, 128, 128,  77, 110, 216, 255, 236, 230, 128, 128, 128, 128, 128,
+      1, 101, 251, 255, 241, 255, 128, 128, 128, 128, 128, 170, 139, 241, 252, 236, 209, 255, 255, 128, 128, 128,
+     37, 116, 196, 243, 228, 255, 255, 255, 128, 128, 128,   1, 204, 254, 255, 245, 255, 128, 128, 128, 128, 128,
+    207, 160, 250, 255, 238, 128, 128, 128, 128, 128, 128, 102, 103, 231, 255, 211, 171, 128, 128, 128, 128, 128,
+      1, 152, 252, 255, 240, 255, 128, 128, 128, 128, 128, 177, 135, 243, 255, 234, 225, 128, 128, 128, 128, 128,
+     80, 129, 211, 255, 194, 224, 128, 128, 128, 128, 128,   1,   1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    246,   1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    198,  35, 237, 223, 193, 187, 162, 160, 145, 155,  62, 131,  45, 198, 221, 172, 176, 220, 157, 252, 221,   1,
+     68,  47, 146, 208, 149, 167, 221, 162, 255, 223, 128,   1, 149, 241, 255, 221, 224, 255, 255, 128, 128, 128,
+    184, 141, 234, 253, 222, 220, 255, 199, 128, 128, 128,  81,  99, 181, 242, 176, 190, 249, 202, 255, 255, 128,
+      1, 129, 232, 253, 214, 197, 242, 196, 255, 255, 128,  99, 121, 210, 250, 201, 198, 255, 202, 128, 128, 128,
+     23,  91, 163, 242, 170, 187, 247, 210, 255, 255, 128,   1, 200, 246, 255, 234, 255, 128, 128, 128, 128, 128,
+    109, 178, 241, 255, 231, 245, 255, 255, 128, 128, 128,  44, 130, 201, 253, 205, 192, 255, 255, 128, 128, 128,
+      1, 132, 239, 251, 219, 209, 255, 165, 128, 128, 128,  94, 136, 225, 251, 218, 190, 255, 255, 128, 128, 128,
+     22, 100, 174, 245, 186, 161, 255, 199, 128, 128, 128,   1, 182, 249, 255, 232, 235, 128, 128, 128, 128, 128,
+    124, 143, 241, 255, 227, 234, 128, 128, 128, 128, 128,  35,  77, 181, 251, 193, 211, 255, 205, 128, 128, 128,
+      1, 157, 247, 255, 236, 231, 255, 255, 128, 128, 128, 121, 141, 235, 255, 225, 227, 255, 255, 128, 128, 128,
+     45,  99, 188, 251, 195, 217, 255, 224, 128, 128, 128,   1,   1, 251, 255, 213, 255, 128, 128, 128, 128, 128,
+    203,   1, 248, 255, 255, 128, 128, 128, 128, 128, 128, 137,   1, 177, 255, 224, 255, 128, 128, 128, 128, 128,
+    253,   9, 248, 251, 207, 208, 255, 192, 128, 128, 128, 175,  13, 224, 243, 193, 185, 249, 198, 255, 255, 128,
+     73,  17, 171, 221, 161, 179, 236, 167, 255, 234, 128,   1,  95, 247, 253, 212, 183, 255, 255, 128, 128, 128,
+    239,  90, 244, 250, 211, 209, 255, 255, 128, 128, 128, 155,  77, 195, 248, 188, 195, 255, 255, 128, 128, 128,
+      1,  24, 239, 251, 218, 219, 255, 205, 128, 128, 128, 201,  51, 219, 255, 196, 186, 128, 128, 128, 128, 128,
+     69,  46, 190, 239, 201, 218, 255, 228, 128, 128, 128,   1, 191, 251, 255, 255, 128, 128, 128, 128, 128, 128,
+    223, 165, 249, 255, 213, 255, 128, 128, 128, 128, 128, 141, 124, 248, 255, 255, 128, 128, 128, 128, 128, 128,
+      1,  16, 248, 255, 255, 128, 128, 128, 128, 128, 128, 190,  36, 230, 255, 236, 255, 128, 128, 128, 128, 128,
+    149,   1, 255, 128, 128, 128, 128, 128, 128, 128, 128,   1, 226, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    247, 192, 255, 128, 128, 128, 128, 128, 128, 128, 128, 240, 128, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+      1, 134, 252, 255, 255, 128, 128, 128, 128, 128, 128, 213,  62, 250, 255, 255, 128, 128, 128, 128, 128, 128,
+     55,  93, 255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    202,  24, 213, 235, 186, 191, 220, 160, 240, 175, 255, 126,  38, 182, 232, 169, 184, 228, 174, 255, 187, 128,
+     61,  46, 138, 219, 151, 178, 240, 170, 255, 216, 128,   1, 112, 230, 250, 199, 191, 247, 159, 255, 255, 128,
+    166, 109, 228, 252, 211, 215, 255, 174, 128, 128, 128,  39,  77, 162, 232, 172, 180, 245, 178, 255, 255, 128,
+      1,  52, 220, 246, 198, 199, 249, 220, 255, 255, 128, 124,  74, 191, 243, 183, 193, 250, 221, 255, 255, 128,
+     24,  71, 130, 219, 154, 170, 243, 182, 255, 255, 128,   1, 182, 225, 249, 219, 240, 255, 224, 128, 128, 128,
+    149, 150, 226, 252, 216, 205, 255, 171, 128, 128, 128,  28, 108, 170, 242, 183, 194, 254, 223, 255, 255, 128,
+      1,  81, 230, 252, 204, 203, 255, 192, 128, 128, 128, 123, 102, 209, 247, 188, 196, 255, 233, 128, 128, 128,
+     20,  95, 153, 243, 164, 173, 255, 203, 128, 128, 128,   1, 222, 248, 255, 216, 213, 128, 128, 128, 128, 128,
+    168, 175, 246, 252, 235, 205, 255, 255, 128, 128, 128,  47, 116, 215, 255, 211, 212, 255, 255, 128, 128, 128,
+      1, 121, 236, 253, 212, 214, 255, 255, 128, 128, 128, 141,  84, 213, 252, 201, 202, 255, 219, 128, 128, 128,
+     42,  80, 160, 240, 162, 185, 255, 205, 128, 128, 128,   1,   1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    244,   1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 238,   1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+};
+
+/// Decoded VP8 keyframe header metadata (zero struct padding).
+pub struct Vp8Info {
+    u32 width;
+    u32 height;
+    u8 version;
+    u8 show_frame;
+    u8 filter_type;
+    u8 loop_filter_level;
+}
+
+struct BoolDec {
+    usize pos;
+    usize end;
+    u32 range;
+    u32 value;
+    u32 bit_count;
+    u32 eof_pad;
+    invariant range >= 128u32 && range <= 255u32;
+    invariant bit_count <= 8u32;
+}
+
+struct FrameParams {
+    u32 width;
+    u32 height;
+    usize mb_w;
+    usize mb_h;
+    u32 filter_type;
+    u32 loop_filter_level;
+    u32 sharpness_level;
+    u32 num_parts;
+    u32 seg_enabled;
+    u32 seg_update_map;
+    u32 seg_abs;
+    u32 lf_delta_enabled;
+    u32 mb_no_skip_coeff;
+    u32 prob_skip_false;
+    u32[3] seg_probs;
+    i32[4] seg_q;
+    i32[4] seg_lf;
+    i32[4] ref_lf_delta;
+    i32[4] mode_lf_delta;
+    i32[4] dq_y1_dc;
+    i32[4] dq_y1_ac;
+    i32[4] dq_y2_dc;
+    i32[4] dq_y2_ac;
+    i32[4] dq_uv_dc;
+    i32[4] dq_uv_ac;
+    usize[8] part_start;
+    usize[8] part_end;
+}
+
+inline void reset_info(out Vp8Info info)
+ensures info.width == 0u32 && info.height == 0u32
+modifies info
+{
+    info.width = 0u32;
+    info.height = 0u32;
+    info.version = 0u8;
+    info.show_frame = 0u8;
+    info.filter_type = 0u8;
+    info.loop_filter_level = 0u8;
+}
+
+u32 clamp_u8(i32 v)
+ensures result <= 255u32
+{
+    if (v < 0) { return 0u32; }
+    if (v > 255) { return 255u32; }
+    return u32(v);
+}
+
+i32 clamp_i8(i32 v)
+ensures result >= -128 && result <= 127
+{
+    if (v < -128) { return -128; }
+    if (v > 127) { return 127; }
+    return v;
+}
+
+i32 clamp_range(i32 v, i32 lo, i32 hi)
+requires lo <= hi
+ensures result >= lo && result <= hi
+{
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+i32 abs_val(i32 v)
+requires v >= -1024 && v <= 1024
+ensures result >= 0 && result <= 1024
+{
+    return v < 0 ? -v : v;
+}
+
+// Exact arithmetic right shift by `sh` in 1..16 (100% elementary kernel-verified).
+i32 asr_i32(i32 v, u32 sh)
+requires v >= -1_000_000_000 && v <= 1_000_000_000
+requires sh >= 1u32 && sh <= 16u32
+ensures result >= -500_000_000 && result <= 500_000_000
+{
+    if (v >= 0) {
+        const u32 q = u32(v) >> sh;
+        return i32(q);
+    }
+    const u32 mag = u32(-v);
+    const u32 bias = (1u32 << sh) - 1u32;
+    const u32 q = (mag + bias) >> sh;
+    if (q > 500_000_000u32) { return -500_000_000; }
+    return -i32(q);
+}
+
+/// Recommended caller-owned `u32` scratch buffer length for decoding a `width x height` VP8 frame.
+pub usize vp8_scratch_u32_len(u32 width, u32 height) {
+    if (width == 0u32 || height == 0u32 || width > MAX_DIM || height > MAX_DIM) {
+        return 0;
+    }
+    if (u64(width) * u64(height) > u64(MAX_PIXELS)) {
+        return 0;
+    }
+    const u64 mb_w = (u64(width) + 15u64) >> 4u64;
+    const u64 mb_h = (u64(height) + 15u64) >> 4u64;
+    const u64 y_sz = (mb_w * 16u64) * (mb_h * 16u64);
+    const u64 uv_sz = (mb_w * 8u64) * (mb_h * 8u64);
+    const u64 meta_sz = mb_w * 13u64 + mb_w * mb_h + 16u64;
+    const u64 total = y_sz + uv_sz * 2u64 + meta_sz;
+    if (total > u64(MAX_SCRATCH_U32)) {
+        return 0;
+    }
+    return usize(total);
+}
+
+/// Parse and strictly validate the 10-byte uncompressed RFC 6386 VP8 keyframe header.
+pub i32 vp8_parse_header(const u8[] payload, out Vp8Info info)
+requires payload.len <= MAX_STREAM_SIZE
+ensures info.width <= MAX_DIM && info.height <= MAX_DIM
+modifies info
+{
+    reset_info(info);
+    if (payload.len < 10) {
+        return ERR_TRUNCATED;
+    }
+    const u32 tag = u32(payload[0]) | (u32(payload[1]) << 8u32) | (u32(payload[2]) << 16u32);
+    const u32 frame_type = tag & 1u32;
+    const u32 ver = (tag >> 1u32) & 7u32;
+    const u32 show_frame = (tag >> 4u32) & 1u32;
+    const usize first_part_size = usize(tag >> 5u32);
+
+    if (frame_type != 0u32 || ver > 3u32) {
+        return ERR_UNSUPPORTED;
+    }
+    if (show_frame == 0u32) {
+        return ERR_INVALID_HEADER;
+    }
+    if (payload[3] != 0x9Du8 || payload[4] != 0x01u8 || payload[5] != 0x2Au8) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 w_raw = u32(payload[6]) | (u32(payload[7]) << 8u32);
+    const u32 h_raw = u32(payload[8]) | (u32(payload[9]) << 8u32);
+    const u32 w = w_raw & 0x3FFFu32;
+    const u32 h = h_raw & 0x3FFFu32;
+    if (w == 0u32 || h == 0u32 || w > MAX_DIM || h > MAX_DIM) {
+        return ERR_INVALID_HEADER;
+    }
+    if (u64(w) * u64(h) > u64(MAX_PIXELS)) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    if (first_part_size == 0 || 10 + first_part_size > payload.len) {
+        return ERR_TRUNCATED;
+    }
+
+    info.width = w;
+    info.height = h;
+    info.version = u8(ver);
+    info.show_frame = u8(show_frame);
+    return ERR_OK;
+}
+
+// ============================================================================
+// RFC 6386 Section 7.3 Boolean Arithmetic Decoder
+// ============================================================================
+
+void bd_init(const u8[] src, usize start, usize end, out BoolDec bd)
+requires src.len <= MAX_STREAM_SIZE
+requires start <= end && end <= src.len
+ensures bd.pos <= bd.end && bd.end <= src.len
+modifies bd
+{
+    usize p = start;
+    u32 b0 = 0u32;
+    u32 b1 = 0u32;
+    u32 pad = 0u32;
+    if (p < end) {
+        b0 = u32(src[p]);
+        p += 1;
+    } else {
+        pad += 1u32;
+    }
+    if (p < end) {
+        b1 = u32(src[p]);
+        p += 1;
+    } else {
+        pad += 1u32;
+    }
+    bd.pos = p;
+    bd.end = end;
+    bd.range = 255u32;
+    bd.value = (b0 << 8u32) | b1;
+    bd.bit_count = 0u32;
+    bd.eof_pad = pad;
+}
+
+u32 bd_read_bool(const u8[] src, out BoolDec bd, u32 prob)
+requires src.len <= MAX_STREAM_SIZE
+requires bd.pos <= bd.end && bd.end <= src.len
+ensures bd.pos <= bd.end && bd.end <= src.len
+ensures result <= 1u32
+modifies bd
+{
+    const u32 p = prob & 255u32;
+    const u32 split = 1u32 + (((bd.range - 1u32) * p) >> 8u32);
+    const u32 bigsplit = split << 8u32;
+    u32 bit = 0u32;
+    u32 rng = bd.range;
+    u32 val = bd.value & 0xFFFFu32;
+    if (val >= bigsplit) {
+        bit = 1u32;
+        if (rng > split) {
+            rng -= split;
+        } else {
+            rng = 1u32;
+        }
+        val -= bigsplit;
+    } else {
+        bit = 0u32;
+        rng = split;
+    }
+
+    u32 bc = bd.bit_count;
+    usize pos = bd.pos;
+    u32 pad = bd.eof_pad;
+    for (u32 step = 0u32; step < 8u32; step++)
+    invariant step <= 8u32
+    invariant rng >= 1u32 && rng <= 255u32
+    invariant val <= 65535u32
+    invariant bc <= 8u32
+    invariant pos <= bd.end
+    decreases 8u32 - step {
+        if (rng >= 128u32) {
+            break;
+        }
+        rng <<= 1u32;
+        val = (val << 1u32) & 0xFFFFu32;
+        if (bc < 8u32) {
+            bc += 1u32;
+        }
+        if (bc == 8u32) {
+            bc = 0u32;
+            if (pos < bd.end) {
+                val |= u32(src[pos]);
+                pos += 1;
+            } else if (pad < 16u32) {
+                pad += 1u32;
+            }
+        }
+    }
+    if (rng < 128u32) {
+        rng = 128u32;
+    }
+    bd.range = rng;
+    bd.value = val;
+    bd.bit_count = bc;
+    bd.pos = pos;
+    bd.eof_pad = pad;
+    return bit;
+}
+
+u32 bd_read_lit(const u8[] src, out BoolDec bd, u32 nbits)
+requires src.len <= MAX_STREAM_SIZE
+requires bd.pos <= bd.end && bd.end <= src.len
+requires nbits >= 1u32 && nbits <= 8u32
+ensures bd.pos <= bd.end && bd.end <= src.len
+ensures result <= 255u32
+modifies bd
+{
+    u32 v = 0u32;
+    for (u32 i = 0u32; i < nbits; i++)
+    invariant i <= nbits
+    invariant v <= 255u32
+    invariant bd.pos <= bd.end && bd.end <= src.len
+    decreases nbits - i {
+        const u32 b = bd_read_bool(src, bd, 128u32);
+        v = ((v << 1u32) | b) & 255u32;
+    }
+    return v;
+}
+
+i32 bd_read_signed(const u8[] src, out BoolDec bd, u32 nbits)
+requires src.len <= MAX_STREAM_SIZE
+requires bd.pos <= bd.end && bd.end <= src.len
+requires nbits >= 1u32 && nbits <= 7u32
+ensures bd.pos <= bd.end && bd.end <= src.len
+ensures result >= -127 && result <= 127
+modifies bd
+{
+    const u32 mag = bd_read_lit(src, bd, nbits) & 127u32;
+    const u32 sign = bd_read_bool(src, bd, 128u32);
+    return (sign == 1u32) ? -i32(mag) : i32(mag);
+}
+
+// ============================================================================
+// Frame Header Parsing (Partition 0: Segmentation, LF, Partitions, Quant, Probs)
+// ============================================================================
+
+void init_frame_params(out FrameParams fp)
+modifies fp
+{
+    fp.width = 0u32; fp.height = 0u32; fp.mb_w = 0; fp.mb_h = 0;
+    fp.filter_type = 0u32; fp.loop_filter_level = 0u32; fp.sharpness_level = 0u32;
+    fp.num_parts = 1u32; fp.seg_enabled = 0u32; fp.seg_update_map = 0u32; fp.seg_abs = 0u32;
+    fp.lf_delta_enabled = 0u32; fp.mb_no_skip_coeff = 0u32; fp.prob_skip_false = 0u32;
+    for (usize i = 0; i < 3; i++) invariant i <= 3 decreases 3 - i { fp.seg_probs[i] = 255u32; }
+    for (usize i = 0; i < 4; i++) invariant i <= 4 decreases 4 - i {
+        fp.seg_q[i] = 0; fp.seg_lf[i] = 0; fp.ref_lf_delta[i] = 0; fp.mode_lf_delta[i] = 0;
+        fp.dq_y1_dc[i] = 4; fp.dq_y1_ac[i] = 4; fp.dq_y2_dc[i] = 8; fp.dq_y2_ac[i] = 8;
+        fp.dq_uv_dc[i] = 4; fp.dq_uv_ac[i] = 4;
+    }
+    for (usize i = 0; i < 8; i++) invariant i <= 8 decreases 8 - i {
+        fp.part_start[i] = 0; fp.part_end[i] = 0;
+    }
+}
+
+void setup_dequant_tables(
+    out FrameParams fp,
+    i32 y_ac_qi,
+    i32 y_dc_delta,
+    i32 y2_dc_delta,
+    i32 y2_ac_delta,
+    i32 uv_dc_delta,
+    i32 uv_ac_delta
+)
+requires y_ac_qi >= 0 && y_ac_qi <= 127
+requires y_dc_delta >= -15 && y_dc_delta <= 15
+requires y2_dc_delta >= -15 && y2_dc_delta <= 15
+requires y2_ac_delta >= -15 && y2_ac_delta <= 15
+requires uv_dc_delta >= -15 && uv_dc_delta <= 15
+requires uv_ac_delta >= -15 && uv_ac_delta <= 15
+modifies fp
+{
+    for (usize s = 0; s < 4; s++)
+    invariant s <= 4
+    decreases 4 - s {
+        i32 base_q = y_ac_qi;
+        if (fp.seg_enabled == 1u32) {
+            const i32 sq = clamp_range(fp.seg_q[s], -127, 127);
+            if (fp.seg_abs == 1u32) {
+                base_q = sq;
+            } else {
+                base_q = y_ac_qi + sq;
+            }
+        }
+        const usize q_y1_dc = usize(clamp_range(base_q + y_dc_delta, 0, 127));
+        const usize q_y1_ac = usize(clamp_range(base_q, 0, 127));
+        const usize q_y2_dc = usize(clamp_range(base_q + y2_dc_delta, 0, 127));
+        const usize q_y2_ac = usize(clamp_range(base_q + y2_ac_delta, 0, 127));
+        const usize q_uv_dc = usize(clamp_range(base_q + uv_dc_delta, 0, 127));
+        const usize q_uv_ac = usize(clamp_range(base_q + uv_ac_delta, 0, 127));
+
+        fp.dq_y1_dc[s] = kDcQLookup[q_y1_dc];
+        fp.dq_y1_ac[s] = kAcQLookup[q_y1_ac];
+        const i32 y2dc = kDcQLookup[q_y2_dc];
+        fp.dq_y2_dc[s] = (y2dc <= 1000 && y2dc >= 0) ? (y2dc * 2) : 2000;
+        const i32 raw_y2ac = kAcQLookup[q_y2_ac];
+        const i32 scaled_y2ac = (raw_y2ac >= 0 && raw_y2ac <= 2000) ? ((raw_y2ac * 155) / 100) : 2000;
+        fp.dq_y2_ac[s] = (scaled_y2ac < 8) ? 8 : scaled_y2ac;
+        const i32 raw_uvdc = kDcQLookup[q_uv_dc];
+        fp.dq_uv_dc[s] = (raw_uvdc > 132) ? 132 : raw_uvdc;
+        fp.dq_uv_ac[s] = kAcQLookup[q_uv_ac];
+    }
+}
+
+i32 parse_partition_offsets(const u8[] payload, usize part1_off, u32 log2_parts, out FrameParams fp)
+requires payload.len <= MAX_STREAM_SIZE
+requires part1_off <= payload.len
+requires log2_parts <= 3u32
+modifies fp
+{
+    const u32 num_parts = 1u32 << log2_parts;
+    assert num_parts >= 1u32 && num_parts <= 8u32;
+    fp.num_parts = num_parts;
+    const usize header_bytes = usize(num_parts - 1u32) * 3;
+    if (part1_off + header_bytes > payload.len) {
+        return ERR_TRUNCATED;
+    }
+    usize data_pos = part1_off + header_bytes;
+    usize sz_off = part1_off;
+    for (usize i = 0; i < usize(num_parts - 1u32); i++)
+    invariant i <= usize(num_parts - 1u32)
+    invariant data_pos <= payload.len
+    invariant sz_off <= payload.len
+    decreases usize(num_parts - 1u32) - i {
+        if (sz_off + 3 > payload.len) {
+            return ERR_TRUNCATED;
+        }
+        const usize psz = usize(payload[sz_off]) | (usize(payload[sz_off + 1]) << 8) | (usize(payload[sz_off + 2]) << 16);
+        sz_off = sz_off + 3;
+        if (data_pos + psz > payload.len) {
+            return ERR_TRUNCATED;
+        }
+        fp.part_start[i] = data_pos;
+        fp.part_end[i] = data_pos + psz;
+        data_pos = data_pos + psz;
+    }
+    const usize last_i = usize(num_parts - 1u32);
+    fp.part_start[last_i] = data_pos;
+    fp.part_end[last_i] = payload.len;
+    return ERR_OK;
+}
+
+void parse_coeff_prob_updates(const u8[] payload, out BoolDec bd, u8[] probs)
+requires payload.len <= MAX_STREAM_SIZE
+requires bd.pos <= bd.end && bd.end <= payload.len
+requires probs.len == 1056
+ensures bd.pos <= bd.end && bd.end <= payload.len
+modifies bd, probs
+{
+    for (usize i = 0; i < 1056; i++)
+    invariant i <= 1056
+    invariant bd.pos <= bd.end && bd.end <= payload.len
+    decreases 1056 - i {
+        probs[i] = kDefaultCoeffProbs[i];
+        if (bd_read_bool(payload, bd, u32(kCoeffUpdateProbs[i])) == 1u32) {
+            probs[i] = u8(bd_read_lit(payload, bd, 8u32));
+        }
+    }
+}
+
+i32 parse_frame_header(const u8[] payload, usize part1_off, out BoolDec bd, out FrameParams fp, u8[] probs)
+requires payload.len <= MAX_STREAM_SIZE
+requires part1_off <= payload.len
+requires bd.pos <= bd.end && bd.end <= payload.len
+requires probs.len == 1056
+ensures bd.pos <= bd.end && bd.end <= payload.len
+modifies bd, fp, probs
+{
+    const u32 color_space = bd_read_bool(payload, bd, 128u32);
+    const u32 _clamping = bd_read_bool(payload, bd, 128u32);
+    if (color_space != 0u32) {
+        return ERR_UNSUPPORTED;
+    }
+
+    // Segmentation (RFC 6386 Section 9.3).
+    const u32 seg_en = bd_read_bool(payload, bd, 128u32);
+    fp.seg_enabled = seg_en;
+    if (seg_en == 1u32) {
+        fp.seg_update_map = bd_read_bool(payload, bd, 128u32);
+        const u32 upd_data = bd_read_bool(payload, bd, 128u32);
+        if (upd_data == 1u32) {
+            fp.seg_abs = bd_read_bool(payload, bd, 128u32);
+            for (usize i = 0; i < 4; i++)
+            invariant i <= 4
+            invariant bd.pos <= bd.end && bd.end <= payload.len
+            decreases 4 - i {
+                if (bd_read_bool(payload, bd, 128u32) == 1u32) {
+                    fp.seg_q[i] = bd_read_signed(payload, bd, 7u32);
+                }
+            }
+            for (usize i = 0; i < 4; i++)
+            invariant i <= 4
+            invariant bd.pos <= bd.end && bd.end <= payload.len
+            decreases 4 - i {
+                if (bd_read_bool(payload, bd, 128u32) == 1u32) {
+                    fp.seg_lf[i] = bd_read_signed(payload, bd, 6u32);
+                }
+            }
+        }
+        if (fp.seg_update_map == 1u32) {
+            for (usize i = 0; i < 3; i++)
+            invariant i <= 3
+            invariant bd.pos <= bd.end && bd.end <= payload.len
+            decreases 3 - i {
+                if (bd_read_bool(payload, bd, 128u32) == 1u32) {
+                    fp.seg_probs[i] = bd_read_lit(payload, bd, 8u32);
+                } else {
+                    fp.seg_probs[i] = 255u32;
+                }
+            }
+        }
+    }
+
+    // Loop filter header (RFC 6386 Section 9.4).
+    fp.filter_type = bd_read_bool(payload, bd, 128u32);
+    fp.loop_filter_level = bd_read_lit(payload, bd, 6u32) & 63u32;
+    fp.sharpness_level = bd_read_lit(payload, bd, 3u32) & 7u32;
+    fp.lf_delta_enabled = bd_read_bool(payload, bd, 128u32);
+    if (fp.lf_delta_enabled == 1u32) {
+        if (bd_read_bool(payload, bd, 128u32) == 1u32) {
+            for (usize i = 0; i < 4; i++)
+            invariant i <= 4
+            invariant bd.pos <= bd.end && bd.end <= payload.len
+            decreases 4 - i {
+                if (bd_read_bool(payload, bd, 128u32) == 1u32) {
+                    fp.ref_lf_delta[i] = bd_read_signed(payload, bd, 6u32);
+                }
+            }
+            for (usize i = 0; i < 4; i++)
+            invariant i <= 4
+            invariant bd.pos <= bd.end && bd.end <= payload.len
+            decreases 4 - i {
+                if (bd_read_bool(payload, bd, 128u32) == 1u32) {
+                    fp.mode_lf_delta[i] = bd_read_signed(payload, bd, 6u32);
+                }
+            }
+        }
+    }
+
+    // Token partitions (RFC 6386 Section 9.5).
+    const u32 log2_parts = bd_read_lit(payload, bd, 2u32) & 3u32;
+    const i32 prc = parse_partition_offsets(payload, part1_off, log2_parts, fp);
+    if (prc != ERR_OK) {
+        return prc;
+    }
+
+    // Quantizer indices (RFC 6386 Section 9.6).
+    const i32 y_ac_qi = i32(bd_read_lit(payload, bd, 7u32) & 127u32);
+    i32 y_dc_d = 0; if (bd_read_bool(payload, bd, 128u32) == 1u32) { y_dc_d = clamp_range(bd_read_signed(payload, bd, 4u32), -15, 15); }
+    i32 y2_dc_d = 0; if (bd_read_bool(payload, bd, 128u32) == 1u32) { y2_dc_d = clamp_range(bd_read_signed(payload, bd, 4u32), -15, 15); }
+    i32 y2_ac_d = 0; if (bd_read_bool(payload, bd, 128u32) == 1u32) { y2_ac_d = clamp_range(bd_read_signed(payload, bd, 4u32), -15, 15); }
+    i32 uv_dc_d = 0; if (bd_read_bool(payload, bd, 128u32) == 1u32) { uv_dc_d = clamp_range(bd_read_signed(payload, bd, 4u32), -15, 15); }
+    i32 uv_ac_d = 0; if (bd_read_bool(payload, bd, 128u32) == 1u32) { uv_ac_d = clamp_range(bd_read_signed(payload, bd, 4u32), -15, 15); }
+    setup_dequant_tables(fp, y_ac_qi, y_dc_d, y2_dc_d, y2_ac_d, uv_dc_d, uv_ac_d);
+
+    // Refresh entropy probs (1 bit, ignored for single keyframe).
+    const u32 _refresh = bd_read_bool(payload, bd, 128u32);
+
+    // Coefficient probability updates (RFC 6386 Section 13.4).
+    parse_coeff_prob_updates(payload, bd, probs);
+
+    // MB skip coeff flag (RFC 6386 Section 9.11).
+    fp.mb_no_skip_coeff = bd_read_bool(payload, bd, 128u32);
+    if (fp.mb_no_skip_coeff == 1u32) {
+        fp.prob_skip_false = bd_read_lit(payload, bd, 8u32);
+    }
+
+    if (bd.eof_pad > 2u32) {
+        return ERR_TRUNCATED;
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Macroblock Mode Tree Decoders (RFC 6386 Section 11)
+// ============================================================================
+
+u32 decode_kf_ymode(const u8[] src, out BoolDec bd)
+requires src.len <= MAX_STREAM_SIZE
+requires bd.pos <= bd.end && bd.end <= src.len
+ensures bd.pos <= bd.end && bd.end <= src.len
+ensures result <= 4u32
+modifies bd
+{
+    if (bd_read_bool(src, bd, u32(kKfYModeProbs[0])) == 0u32) { return B_PRED; }
+    if (bd_read_bool(src, bd, u32(kKfYModeProbs[1])) == 0u32) {
+        return (bd_read_bool(src, bd, u32(kKfYModeProbs[2])) == 0u32) ? DC_PRED : V_PRED;
+    }
+    return (bd_read_bool(src, bd, u32(kKfYModeProbs[3])) == 0u32) ? H_PRED : TM_PRED;
+}
+
+u32 decode_kf_uv_mode(const u8[] src, out BoolDec bd)
+requires src.len <= MAX_STREAM_SIZE
+requires bd.pos <= bd.end && bd.end <= src.len
+ensures bd.pos <= bd.end && bd.end <= src.len
+ensures result <= 3u32
+modifies bd
+{
+    if (bd_read_bool(src, bd, u32(kKfUvModeProbs[0])) == 0u32) { return DC_PRED; }
+    if (bd_read_bool(src, bd, u32(kKfUvModeProbs[1])) == 0u32) { return V_PRED; }
+    return (bd_read_bool(src, bd, u32(kKfUvModeProbs[2])) == 0u32) ? H_PRED : TM_PRED;
+}
+
+u32 decode_kf_bmode(const u8[] src, out BoolDec bd, u32 above, u32 left)
+requires src.len <= MAX_STREAM_SIZE
+requires bd.pos <= bd.end && bd.end <= src.len
+requires above < 10u32 && left < 10u32
+ensures bd.pos <= bd.end && bd.end <= src.len
+ensures result < 10u32
+modifies bd
+{
+    const usize p0 = (usize(above) * 10 + usize(left)) * 9;
+    assert p0 + 9 <= 900;
+    if (bd_read_bool(src, bd, u32(kKfBModeProbs[p0 + 0])) == 0u32) { return B_DC_PRED; }
+    if (bd_read_bool(src, bd, u32(kKfBModeProbs[p0 + 1])) == 0u32) { return B_TM_PRED; }
+    if (bd_read_bool(src, bd, u32(kKfBModeProbs[p0 + 2])) == 0u32) { return B_VE_PRED; }
+    if (bd_read_bool(src, bd, u32(kKfBModeProbs[p0 + 3])) == 0u32) {
+        if (bd_read_bool(src, bd, u32(kKfBModeProbs[p0 + 4])) == 0u32) { return B_HE_PRED; }
+        if (bd_read_bool(src, bd, u32(kKfBModeProbs[p0 + 5])) == 0u32) { return B_RD_PRED; }
+        return B_VR_PRED;
+    }
+    if (bd_read_bool(src, bd, u32(kKfBModeProbs[p0 + 6])) == 0u32) { return B_LD_PRED; }
+    if (bd_read_bool(src, bd, u32(kKfBModeProbs[p0 + 7])) == 0u32) { return B_VL_PRED; }
+    if (bd_read_bool(src, bd, u32(kKfBModeProbs[p0 + 8])) == 0u32) { return B_HD_PRED; }
+    return B_HU_PRED;
+}
+
+// ============================================================================
+// DCT/WHT Residual Token Decoder (RFC 6386 Section 13.2-13.3)
+// ============================================================================
+
+u32 read_dct_cat(const u8[] src, out BoolDec bd, const u8[] cat_probs)
+requires src.len <= MAX_STREAM_SIZE
+requires bd.pos <= bd.end && bd.end <= src.len
+requires cat_probs.len >= 1 && cat_probs.len <= 11
+ensures bd.pos <= bd.end && bd.end <= src.len
+ensures result <= 2047u32
+modifies bd
+{
+    u32 v = 0u32;
+    for (usize i = 0; i < cat_probs.len; i++)
+    invariant i <= cat_probs.len
+    invariant v <= 2047u32
+    invariant bd.pos <= bd.end && bd.end <= src.len
+    decreases cat_probs.len - i {
+        const u32 b = bd_read_bool(src, bd, u32(cat_probs[i]));
+        v = ((v << 1u32) | b) & 2047u32;
+    }
+    return v;
+}
+
+u32 decode_nonzero_mag(const u8[] src, out BoolDec bd, const u8[] probs, usize pbase)
+requires src.len <= MAX_STREAM_SIZE
+requires bd.pos <= bd.end && bd.end <= src.len
+requires probs.len == 1056 && pbase <= 1045
+ensures bd.pos <= bd.end && bd.end <= src.len
+ensures result >= 1u32 && result <= 2114u32
+modifies bd
+{
+    if (bd_read_bool(src, bd, u32(probs[pbase + 2])) == 0u32) {
+        return 1u32;
+    }
+    if (bd_read_bool(src, bd, u32(probs[pbase + 3])) == 0u32) {
+        if (bd_read_bool(src, bd, u32(probs[pbase + 4])) == 0u32) {
+            return 2u32;
+        }
+        return 3u32 + bd_read_bool(src, bd, u32(probs[pbase + 5]));
+    }
+    if (bd_read_bool(src, bd, u32(probs[pbase + 6])) == 0u32) {
+        if (bd_read_bool(src, bd, u32(probs[pbase + 7])) == 0u32) {
+            return 5u32 + read_dct_cat(src, bd, kPcat1);
+        }
+        return 7u32 + read_dct_cat(src, bd, kPcat2);
+    }
+    if (bd_read_bool(src, bd, u32(probs[pbase + 8])) == 0u32) {
+        if (bd_read_bool(src, bd, u32(probs[pbase + 9])) == 0u32) {
+            return 11u32 + read_dct_cat(src, bd, kPcat3);
+        }
+        return 19u32 + read_dct_cat(src, bd, kPcat4);
+    }
+    if (bd_read_bool(src, bd, u32(probs[pbase + 10])) == 0u32) {
+        return 35u32 + read_dct_cat(src, bd, kPcat5);
+    }
+    return 67u32 + read_dct_cat(src, bd, kPcat6);
+}
+
+bool decode_coeff_block(
+    const u8[] src,
+    out BoolDec bd,
+    const u8[] probs,
+    usize plane,
+    usize first_coeff,
+    usize init_ctx,
+    i32 dc_q,
+    i32 ac_q,
+    i32[] block
+)
+requires src.len <= MAX_STREAM_SIZE
+requires bd.pos <= bd.end && bd.end <= src.len
+requires probs.len == 1056
+requires plane < 4 && first_coeff <= 1 && init_ctx <= 2
+requires dc_q >= 0 && dc_q <= 3000 && ac_q >= 0 && ac_q <= 3000
+requires block.len == 16
+ensures bd.pos <= bd.end && bd.end <= src.len
+modifies bd, block
+{
+    for (usize i = first_coeff; i < 16; i++)
+    invariant i >= first_coeff && i <= 16
+    decreases 16 - i {
+        block[kZigzag[i]] = 0;
+    }
+
+    usize ctx3 = init_ctx;
+    bool prev_zero = false;
+    usize end_pos = first_coeff;
+
+    for (usize i = first_coeff; i < 16; i++)
+    invariant i >= first_coeff && i <= 16
+    invariant ctx3 <= 2
+    invariant bd.pos <= bd.end && bd.end <= src.len
+    decreases 16 - i {
+        const usize band = kCoeffBands[i];
+        assert band < 8;
+        const usize pbase = ((plane * 8 + band) * 3 + ctx3) * 11;
+        assert pbase + 11 <= 1056;
+
+        if (!prev_zero) {
+            if (bd_read_bool(src, bd, u32(probs[pbase])) == 0u32) {
+                break;
+            }
+        }
+        end_pos = i + 1;
+        if (bd_read_bool(src, bd, u32(probs[pbase + 1])) == 0u32) {
+            ctx3 = 0;
+            prev_zero = true;
+            continue;
+        }
+
+        prev_zero = false;
+        const u32 mag = decode_nonzero_mag(src, bd, probs, pbase);
+        const u32 sign = bd_read_bool(src, bd, 128u32);
+        const i32 q = (i == 0) ? dc_q : ac_q;
+        const i32 coeff = i32(mag) * q;
+        block[kZigzag[i]] = (sign == 1u32) ? -coeff : coeff;
+        ctx3 = (mag == 1u32) ? 1 : 2;
+    }
+    return end_pos > first_coeff;
+}
+
+// ============================================================================
+// Exact RFC 6386 Section 14 Inverse 4x4 WHT and 4x4 IDCT
+// ============================================================================
+
+void inv_wht4x4(const i32[] inp, i32[] outp)
+requires inp.len == 16 && outp.len == 16
+modifies outp
+{
+    i32[16] tmp;
+    for (usize i = 0; i < 16; i++) invariant i <= 16 decreases 16 - i { tmp[i] = 0; }
+
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        const i32 x0 = clamp_range(inp[i], -10_000_000, 10_000_000);
+        const i32 x4 = clamp_range(inp[i + 4], -10_000_000, 10_000_000);
+        const i32 x8 = clamp_range(inp[i + 8], -10_000_000, 10_000_000);
+        const i32 x12 = clamp_range(inp[i + 12], -10_000_000, 10_000_000);
+        const i32 a1 = x0 + x12;
+        const i32 b1 = x4 + x8;
+        const i32 c1 = x4 - x8;
+        const i32 d1 = x0 - x12;
+        tmp[i] = a1 + b1;
+        tmp[i + 4] = c1 + d1;
+        tmp[i + 8] = a1 - b1;
+        tmp[i + 12] = d1 - c1;
+    }
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        const usize r = i * 4;
+        const i32 t0 = clamp_range(tmp[r], -50_000_000, 50_000_000);
+        const i32 t1 = clamp_range(tmp[r + 1], -50_000_000, 50_000_000);
+        const i32 t2 = clamp_range(tmp[r + 2], -50_000_000, 50_000_000);
+        const i32 t3 = clamp_range(tmp[r + 3], -50_000_000, 50_000_000);
+        const i32 a1 = t0 + t3;
+        const i32 b1 = t1 + t2;
+        const i32 c1 = t1 - t2;
+        const i32 d1 = t0 - t3;
+        outp[r] = asr_i32(a1 + b1 + 3, 3u32);
+        outp[r + 1] = asr_i32(c1 + d1 + 3, 3u32);
+        outp[r + 2] = asr_i32(a1 - b1 + 3, 3u32);
+        outp[r + 3] = asr_i32(d1 - c1 + 3, 3u32);
+    }
+}
+
+void inv_dct_row_add(const i32[] tmp, usize r, u32[] scratch, usize dst_r)
+requires tmp.len == 16 && r <= 12
+requires scratch.len <= MAX_SCRATCH_U32
+requires dst_r <= scratch.len && dst_r + 4 <= scratch.len
+modifies scratch
+{
+    const i32 kCos = 20091;
+    const i32 kSin = 35468;
+    const i32 y0 = clamp_range(tmp[r], -20_000, 20_000);
+    const i32 y1 = clamp_range(tmp[r + 1], -20_000, 20_000);
+    const i32 y2 = clamp_range(tmp[r + 2], -20_000, 20_000);
+    const i32 y3 = clamp_range(tmp[r + 3], -20_000, 20_000);
+    const i32 a1 = y0 + y2;
+    const i32 b1 = y0 - y2;
+    const i32 t1 = asr_i32(y1 * kSin, 16u32);
+    const i32 t2 = y3 + asr_i32(y3 * kCos, 16u32);
+    const i32 c1 = t1 - t2;
+    const i32 t3 = y1 + asr_i32(y1 * kCos, 16u32);
+    const i32 t4 = asr_i32(y3 * kSin, 16u32);
+    const i32 d1 = t3 + t4;
+
+    const i32 r0 = asr_i32(clamp_range(a1 + d1 + 4, -500_000_000, 500_000_000), 3u32);
+    const i32 r1 = asr_i32(clamp_range(b1 + c1 + 4, -500_000_000, 500_000_000), 3u32);
+    const i32 r2 = asr_i32(clamp_range(b1 - c1 + 4, -500_000_000, 500_000_000), 3u32);
+    const i32 r3 = asr_i32(clamp_range(a1 - d1 + 4, -500_000_000, 500_000_000), 3u32);
+    scratch[dst_r] = clamp_u8(i32(scratch[dst_r] & 255u32) + r0);
+    scratch[dst_r + 1] = clamp_u8(i32(scratch[dst_r + 1] & 255u32) + r1);
+    scratch[dst_r + 2] = clamp_u8(i32(scratch[dst_r + 2] & 255u32) + r2);
+    scratch[dst_r + 3] = clamp_u8(i32(scratch[dst_r + 3] & 255u32) + r3);
+}
+
+void inv_dct4x4_add(const i32[] inp, u32[] scratch, usize off, usize stride)
+requires inp.len == 16
+requires scratch.len <= MAX_SCRATCH_U32
+requires stride >= 4 && stride <= 16_384
+requires off <= MAX_SCRATCH_U32
+modifies scratch
+{
+    const usize r0 = off;
+    const usize r1 = r0 + stride;
+    const usize r2 = r1 + stride;
+    const usize r3 = r2 + stride;
+    if (r3 + 4 > scratch.len) {
+        return;
+    }
+
+    const i32 kCos = 20091;
+    const i32 kSin = 35468;
+    i32[16] tmp;
+    for (usize i = 0; i < 16; i++) invariant i <= 16 decreases 16 - i { tmp[i] = 0; }
+
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        const i32 x0 = clamp_range(inp[i], -20_000, 20_000);
+        const i32 x4 = clamp_range(inp[i + 4], -20_000, 20_000);
+        const i32 x8 = clamp_range(inp[i + 8], -20_000, 20_000);
+        const i32 x12 = clamp_range(inp[i + 12], -20_000, 20_000);
+        const i32 a1 = x0 + x8;
+        const i32 b1 = x0 - x8;
+        const i32 t1 = asr_i32(x4 * kSin, 16u32);
+        const i32 t2 = x12 + asr_i32(x12 * kCos, 16u32);
+        const i32 c1 = t1 - t2;
+        const i32 t3 = x4 + asr_i32(x4 * kCos, 16u32);
+        const i32 t4 = asr_i32(x12 * kSin, 16u32);
+        const i32 d1 = t3 + t4;
+        tmp[i] = clamp_range(a1 + d1, -20_000, 20_000);
+        tmp[i + 4] = clamp_range(b1 + c1, -20_000, 20_000);
+        tmp[i + 8] = clamp_range(b1 - c1, -20_000, 20_000);
+        tmp[i + 12] = clamp_range(a1 - d1, -20_000, 20_000);
+    }
+
+    inv_dct_row_add(tmp, 0, scratch, r0);
+    inv_dct_row_add(tmp, 4, scratch, r1);
+    inv_dct_row_add(tmp, 8, scratch, r2);
+    inv_dct_row_add(tmp, 12, scratch, r3);
+}
+
+// ============================================================================
+// Intra Prediction: 16x16 Luma, 8x8 Chroma, and All 10 4x4 Luma Modes
+// ============================================================================
+
+inline u32 avg2(u32 x, u32 y)
+requires x <= 255u32 && y <= 255u32
+ensures result <= 255u32
+{
+    return (x + y + 1u32) >> 1u32;
+}
+
+inline u32 avg3(u32 x, u32 y, u32 z)
+requires x <= 255u32 && y <= 255u32 && z <= 255u32
+ensures result <= 255u32
+{
+    return (x + y + y + z + 2u32) >> 2u32;
+}
+
+void pred_block_nxn(
+    u32[] scratch,
+    usize plane_off,
+    usize stride,
+    usize bx,
+    usize by,
+    usize n,
+    u32 mode
+)
+requires scratch.len <= MAX_SCRATCH_U32
+requires n == 8 || n == 16
+requires stride >= n && stride <= 16_384
+requires bx <= stride && bx + n <= stride
+requires plane_off <= MAX_SCRATCH_U32
+requires by <= 16_384
+modifies scratch
+{
+    u32[16] top;
+    u32[16] left;
+    u32 top_left = 127u32;
+    for (usize i = 0; i < 16; i++) invariant i <= 16 decreases 16 - i {
+        top[i] = 127u32;
+        left[i] = 129u32;
+    }
+    if (by > 0) {
+        const usize top_row = plane_off + (by - 1) * stride + bx;
+        for (usize i = 0; i < n; i++)
+        invariant i <= n
+        decreases n - i {
+            if (top_row + i < scratch.len) {
+                top[i] = scratch[top_row + i] & 255u32;
+            }
+        }
+        if (bx > 0 && top_row >= 1 && top_row - 1 < scratch.len) {
+            top_left = scratch[top_row - 1] & 255u32;
+        } else {
+            top_left = 129u32;
+        }
+    }
+    if (bx > 0) {
+        for (usize i = 0; i < n; i++)
+        invariant i <= n
+        decreases n - i {
+            const usize lidx = plane_off + (by + i) * stride + (bx - 1);
+            if (lidx < scratch.len) {
+                left[i] = scratch[lidx] & 255u32;
+            }
+        }
+    }
+
+    if (mode == DC_PRED) {
+        u32 dc = 128u32;
+        if (by > 0 && bx > 0) {
+            u32 sum = (n == 16) ? 16u32 : 8u32;
+            for (usize i = 0; i < n; i++) invariant i <= n invariant sum <= 16u32 + u32(i) * 510u32 decreases n - i {
+                sum += (top[i] & 255u32) + (left[i] & 255u32);
+            }
+            dc = (n == 16) ? (sum >> 5u32) : (sum >> 4u32);
+        } else if (by > 0) {
+            u32 sum = (n == 16) ? 8u32 : 4u32;
+            for (usize i = 0; i < n; i++) invariant i <= n invariant sum <= 8u32 + u32(i) * 255u32 decreases n - i {
+                sum += (top[i] & 255u32);
+            }
+            dc = (n == 16) ? (sum >> 4u32) : (sum >> 3u32);
+        } else if (bx > 0) {
+            u32 sum = (n == 16) ? 8u32 : 4u32;
+            for (usize i = 0; i < n; i++) invariant i <= n invariant sum <= 8u32 + u32(i) * 255u32 decreases n - i {
+                sum += (left[i] & 255u32);
+            }
+            dc = (n == 16) ? (sum >> 4u32) : (sum >> 3u32);
+        }
+        for (usize r = 0; r < n; r++)
+        invariant r <= n
+        decreases n - r {
+            const usize row_off = plane_off + (by + r) * stride + bx;
+            if (row_off + n <= scratch.len) {
+                for (usize c = 0; c < n; c++) invariant c <= n decreases n - c {
+                    scratch[row_off + c] = dc & 255u32;
+                }
+            }
+        }
+        return;
+    }
+
+    if (mode == V_PRED) {
+        for (usize r = 0; r < n; r++)
+        invariant r <= n
+        decreases n - r {
+            const usize row_off = plane_off + (by + r) * stride + bx;
+            if (row_off + n <= scratch.len) {
+                for (usize c = 0; c < n; c++) invariant c <= n decreases n - c {
+                    scratch[row_off + c] = top[c] & 255u32;
+                }
+            }
+        }
+        return;
+    }
+
+    if (mode == H_PRED) {
+        for (usize r = 0; r < n; r++)
+        invariant r <= n
+        decreases n - r {
+            const usize row_off = plane_off + (by + r) * stride + bx;
+            const u32 lv = left[r] & 255u32;
+            if (row_off + n <= scratch.len) {
+                for (usize c = 0; c < n; c++) invariant c <= n decreases n - c {
+                    scratch[row_off + c] = lv;
+                }
+            }
+        }
+        return;
+    }
+
+    // TM_PRED
+    for (usize r = 0; r < n; r++)
+    invariant r <= n
+    decreases n - r {
+        const usize row_off = plane_off + (by + r) * stride + bx;
+        const i32 lv = i32(left[r] & 255u32);
+        if (row_off + n <= scratch.len) {
+            for (usize c = 0; c < n; c++) invariant c <= n decreases n - c {
+                scratch[row_off + c] = clamp_u8(lv + i32(top[c] & 255u32) - i32(top_left & 255u32));
+            }
+        }
+    }
+}
+
+void write_row4(u32[] scratch, usize ro, const u32[] b, usize bi)
+requires scratch.len <= MAX_SCRATCH_U32 && b.len == 16 && bi <= 12
+requires ro <= scratch.len && ro + 4 <= scratch.len
+modifies scratch
+{
+    scratch[ro] = b[bi] & 255u32;
+    scratch[ro + 1] = b[bi + 1] & 255u32;
+    scratch[ro + 2] = b[bi + 2] & 255u32;
+    scratch[ro + 3] = b[bi + 3] & 255u32;
+}
+
+void write_4x4(u32[] scratch, usize off, usize stride, const u32[] b)
+requires scratch.len <= MAX_SCRATCH_U32
+requires b.len == 16
+requires stride >= 4 && stride <= 16_384
+requires off <= MAX_SCRATCH_U32
+modifies scratch
+{
+    const usize r0 = off;
+    const usize r1 = r0 + stride;
+    const usize r2 = r1 + stride;
+    const usize r3 = r2 + stride;
+    if (r3 + 4 > scratch.len) {
+        return;
+    }
+    write_row4(scratch, r0, b, 0);
+    write_row4(scratch, r1, b, 4);
+    write_row4(scratch, r2, b, 8);
+    write_row4(scratch, r3, b, 12);
+}
+
+void eval_bmode_4x4(const u32[] A, const u32[] L, u32 P, u32 mode, u32[] B)
+requires A.len == 8 && L.len == 4 && B.len == 16
+modifies B
+{
+    const u32 a0 = A[0] & 255u32; const u32 a1 = A[1] & 255u32; const u32 a2 = A[2] & 255u32; const u32 a3 = A[3] & 255u32;
+    const u32 a4 = A[4] & 255u32; const u32 a5 = A[5] & 255u32; const u32 a6 = A[6] & 255u32; const u32 a7 = A[7] & 255u32;
+    const u32 l0 = L[0] & 255u32; const u32 l1 = L[1] & 255u32; const u32 l2 = L[2] & 255u32; const u32 l3 = L[3] & 255u32;
+    const u32 p = P & 255u32;
+
+    if (mode == B_DC_PRED) {
+        const u32 dc = (a0 + a1 + a2 + a3 + l0 + l1 + l2 + l3 + 4u32) >> 3u32;
+        for (usize i = 0; i < 16; i++) invariant i <= 16 decreases 16 - i { B[i] = dc; }
+        return;
+    }
+    if (mode == B_TM_PRED) {
+        for (usize r = 0; r < 4; r++) invariant r <= 4 decreases 4 - r {
+            const i32 lr = i32(L[r] & 255u32);
+            B[r * 4] = clamp_u8(lr + i32(a0) - i32(p));
+            B[r * 4 + 1] = clamp_u8(lr + i32(a1) - i32(p));
+            B[r * 4 + 2] = clamp_u8(lr + i32(a2) - i32(p));
+            B[r * 4 + 3] = clamp_u8(lr + i32(a3) - i32(p));
+        }
+        return;
+    }
+    if (mode == B_VE_PRED) {
+        const u32 v0 = avg3(p, a0, a1);
+        const u32 v1 = avg3(a0, a1, a2);
+        const u32 v2 = avg3(a1, a2, a3);
+        const u32 v3 = avg3(a2, a3, a4);
+        for (usize r = 0; r < 4; r++) invariant r <= 4 decreases 4 - r {
+            B[r * 4] = v0; B[r * 4 + 1] = v1; B[r * 4 + 2] = v2; B[r * 4 + 3] = v3;
+        }
+        return;
+    }
+    if (mode == B_HE_PRED) {
+        const u32 h0 = avg3(p, l0, l1);
+        const u32 h1 = avg3(l0, l1, l2);
+        const u32 h2 = avg3(l1, l2, l3);
+        const u32 h3 = avg3(l2, l3, l3);
+        B[0] = h0; B[1] = h0; B[2] = h0; B[3] = h0;
+        B[4] = h1; B[5] = h1; B[6] = h1; B[7] = h1;
+        B[8] = h2; B[9] = h2; B[10] = h2; B[11] = h2;
+        B[12] = h3; B[13] = h3; B[14] = h3; B[15] = h3;
+        return;
+    }
+    if (mode == B_LD_PRED) {
+        B[0] = avg3(a0, a1, a2);
+        B[1] = avg3(a1, a2, a3); B[4] = B[1];
+        B[2] = avg3(a2, a3, a4); B[5] = B[2]; B[8] = B[2];
+        B[3] = avg3(a3, a4, a5); B[6] = B[3]; B[9] = B[3]; B[12] = B[3];
+        B[7] = avg3(a4, a5, a6); B[10] = B[7]; B[13] = B[7];
+        B[11] = avg3(a5, a6, a7); B[14] = B[11];
+        B[15] = avg3(a6, a7, a7);
+        return;
+    }
+    if (mode == B_RD_PRED) {
+        B[12] = avg3(l3, l2, l1);
+        B[13] = avg3(l2, l1, l0); B[8] = B[13];
+        B[14] = avg3(l1, l0, p);  B[9] = B[14]; B[4] = B[14];
+        B[15] = avg3(l0, p, a0);  B[10] = B[15]; B[5] = B[15]; B[0] = B[15];
+        B[11] = avg3(p, a0, a1);  B[6] = B[11]; B[1] = B[11];
+        B[7] = avg3(a0, a1, a2);  B[2] = B[7];
+        B[3] = avg3(a1, a2, a3);
+        return;
+    }
+    if (mode == B_VR_PRED) {
+        B[12] = avg3(l2, l1, l0);
+        B[8] = avg3(l1, l0, p);
+        B[13] = avg3(l0, p, a0); B[4] = B[13];
+        B[9] = avg2(p, a0);      B[0] = B[9];
+        B[14] = avg3(p, a0, a1); B[5] = B[14];
+        B[10] = avg2(a0, a1);    B[1] = B[10];
+        B[15] = avg3(a0, a1, a2); B[6] = B[15];
+        B[11] = avg2(a1, a2);    B[2] = B[11];
+        B[7] = avg3(a1, a2, a3);
+        B[3] = avg2(a2, a3);
+        return;
+    }
+    if (mode == B_VL_PRED) {
+        B[0] = avg2(a0, a1);
+        B[4] = avg3(a0, a1, a2);
+        B[8] = avg2(a1, a2);     B[1] = B[8];
+        B[5] = avg3(a1, a2, a3); B[12] = B[5];
+        B[9] = avg2(a2, a3);     B[2] = B[9];
+        B[13] = avg3(a2, a3, a4); B[6] = B[13];
+        B[10] = avg2(a3, a4);    B[3] = B[10];
+        B[14] = avg3(a3, a4, a5); B[7] = B[14];
+        B[11] = avg3(a4, a5, a6);
+        B[15] = avg3(a5, a6, a7);
+        return;
+    }
+    if (mode == B_HD_PRED) {
+        B[12] = avg2(l3, l2);
+        B[13] = avg3(l3, l2, l1);
+        B[8] = avg2(l2, l1);     B[14] = B[8];
+        B[9] = avg3(l2, l1, l0); B[15] = B[9];
+        B[10] = avg2(l1, l0);    B[4] = B[10];
+        B[11] = avg3(l1, l0, p); B[5] = B[11];
+        B[6] = avg2(l0, p);      B[0] = B[6];
+        B[7] = avg3(l0, p, a0);  B[1] = B[7];
+        B[2] = avg3(p, a0, a1);
+        B[3] = avg3(a0, a1, a2);
+        return;
+    }
+    // B_HU_PRED
+    B[0] = avg2(l0, l1);
+    B[1] = avg3(l0, l1, l2);
+    B[2] = avg2(l1, l2); B[4] = B[2];
+    B[3] = avg3(l1, l2, l3); B[5] = B[3];
+    B[6] = avg2(l2, l3); B[8] = B[6];
+    B[7] = avg3(l2, l3, l3); B[9] = B[7];
+    B[10] = l3; B[11] = l3; B[12] = l3; B[13] = l3; B[14] = l3; B[15] = l3;
+}
+
+void pred_luma_4x4(
+    u32[] scratch,
+    usize y_off,
+    usize y_stride,
+    usize mbx,
+    usize mby,
+    usize mb_w,
+    usize sbx,
+    usize sby,
+    u32 mode
+)
+requires scratch.len <= MAX_SCRATCH_U32
+requires y_stride >= 16 && y_stride <= 16_384
+requires mb_w >= 1 && mb_w <= 1024 && mbx < mb_w
+requires mby <= 1024 && sbx < 4 && sby < 4
+requires y_off <= MAX_SCRATCH_U32
+modifies scratch
+{
+    const usize x = mbx * 16 + sbx * 4;
+    const usize y = mby * 16 + sby * 4;
+    u32[8] A;
+    u32[4] L;
+    u32 P = 127u32;
+    for (usize i = 0; i < 8; i++) invariant i <= 8 decreases 8 - i { A[i] = 127u32; }
+    for (usize i = 0; i < 4; i++) invariant i <= 4 decreases 4 - i { L[i] = 129u32; }
+
+    if (y > 0) {
+        const usize top_row = y_off + (y - 1) * y_stride + x;
+        for (usize i = 0; i < 4; i++) invariant i <= 4 decreases 4 - i {
+            if (top_row + i < scratch.len) { A[i] = scratch[top_row + i] & 255u32; }
+        }
+        if (x > 0 && top_row >= 1 && top_row - 1 < scratch.len) {
+            P = scratch[top_row - 1] & 255u32;
+        } else {
+            P = 129u32;
+        }
+    }
+    if (x > 0) {
+        for (usize i = 0; i < 4; i++) invariant i <= 4 decreases 4 - i {
+            const usize lidx = y_off + (y + i) * y_stride + (x - 1);
+            if (lidx < scratch.len) { L[i] = scratch[lidx] & 255u32; }
+        }
+    }
+
+    // RFC 6386 Section 12.3 exact A[4..7] extra top-right pixels.
+    if (sbx < 3) {
+        if (y > 0) {
+            const usize tr_row = y_off + (y - 1) * y_stride + x + 4;
+            for (usize i = 0; i < 4; i++) invariant i <= 4 decreases 4 - i {
+                if (tr_row + i < scratch.len) { A[4 + i] = scratch[tr_row + i] & 255u32; }
+            }
+        }
+    } else {
+        // Rightmost column of macroblock (subblocks 3, 7, 11, 15): always from row (mby*16 - 1).
+        if (mby > 0) {
+            const usize mb_top_row = y_off + (mby * 16 - 1) * y_stride + mbx * 16;
+            if (mbx + 1 < mb_w) {
+                for (usize i = 0; i < 4; i++) invariant i <= 4 decreases 4 - i {
+                    if (mb_top_row + 16 + i < scratch.len) { A[4 + i] = scratch[mb_top_row + 16 + i] & 255u32; }
+                }
+            } else {
+                const u32 rep = (mb_top_row + 15 < scratch.len) ? (scratch[mb_top_row + 15] & 255u32) : 127u32;
+                A[4] = rep; A[5] = rep; A[6] = rep; A[7] = rep;
+            }
+        }
+    }
+
+    u32[16] B;
+    for (usize i = 0; i < 16; i++) invariant i <= 16 decreases 16 - i { B[i] = 128u32; }
+    eval_bmode_4x4(A, L, P, mode, B);
+    const usize dst_off = y_off + y * y_stride + x;
+    if (dst_off <= MAX_SCRATCH_U32) {
+        write_4x4(scratch, dst_off, y_stride, B);
+    }
+}
+
+// ============================================================================
+// Complete RFC 6386 Section 15 Loop Filters (Simple & Normal)
+// ============================================================================
+
+inline i32 u2s(u32 v)
+ensures result >= -128 && result <= 127
+{
+    return i32(v & 255u32) - 128;
+}
+
+inline u32 s2u(i32 v)
+ensures result <= 255u32
+{
+    return u32(clamp_i8(v) + 128);
+}
+
+i32 lf_common_adjust(bool use_outer, u32[] scratch, usize ip1, usize ip0, usize iq0, usize iq1)
+requires scratch.len <= MAX_SCRATCH_U32
+requires ip1 < scratch.len && ip0 < scratch.len && iq0 < scratch.len && iq1 < scratch.len
+ensures result >= -16 && result <= 15
+modifies scratch
+{
+    const i32 p1 = u2s(scratch[ip1]);
+    const i32 p0 = u2s(scratch[ip0]);
+    const i32 q0 = u2s(scratch[iq0]);
+    const i32 q1 = u2s(scratch[iq1]);
+    const i32 outer = use_outer ? clamp_i8(p1 - q1) : 0;
+    const i32 a0 = clamp_i8(outer + 3 * (q0 - p0));
+    const i32 b = asr_i32(clamp_i8(a0 + 3), 3u32);
+    const i32 a = asr_i32(clamp_i8(a0 + 4), 3u32);
+    scratch[iq0] = s2u(q0 - a);
+    scratch[ip0] = s2u(p0 + b);
+    return clamp_range(a, -16, 15);
+}
+
+void lf_simple_seg(i32 edge_lim, u32[] scratch, usize ip1, usize ip0, usize iq0, usize iq1)
+requires scratch.len <= MAX_SCRATCH_U32
+requires ip1 < scratch.len && ip0 < scratch.len && iq0 < scratch.len && iq1 < scratch.len
+modifies scratch
+{
+    const i32 p1 = i32(scratch[ip1] & 255u32);
+    const i32 p0 = i32(scratch[ip0] & 255u32);
+    const i32 q0 = i32(scratch[iq0] & 255u32);
+    const i32 q1 = i32(scratch[iq1] & 255u32);
+    const i32 diff = abs_val(p0 - q0) * 2 + (abs_val(p1 - q1) >> 1u32);
+    if (diff <= edge_lim) {
+        const i32 _a = lf_common_adjust(true, scratch, ip1, ip0, iq0, iq1);
+    }
+}
+
+bool lf_filter_yes(i32 ilim, i32 elim, i32 p3, i32 p2, i32 p1, i32 p0, i32 q0, i32 q1, i32 q2, i32 q3)
+requires p3 >= -128 && p3 <= 127 && p2 >= -128 && p2 <= 127 && p1 >= -128 && p1 <= 127 && p0 >= -128 && p0 <= 127
+requires q0 >= -128 && q0 <= 127 && q1 >= -128 && q1 <= 127 && q2 >= -128 && q2 <= 127 && q3 >= -128 && q3 <= 127
+{
+    if (abs_val(p0 - q0) * 2 + (abs_val(p1 - q1) >> 1u32) > elim) { return false; }
+    if (abs_val(p3 - p2) > ilim || abs_val(p2 - p1) > ilim || abs_val(p1 - p0) > ilim) { return false; }
+    if (abs_val(q3 - q2) > ilim || abs_val(q2 - q1) > ilim || abs_val(q1 - q0) > ilim) { return false; }
+    return true;
+}
+
+void lf_normal_sub_seg(
+    i32 hev_thr,
+    i32 ilim,
+    i32 elim,
+    u32[] scratch,
+    usize ip3, usize ip2, usize ip1, usize ip0,
+    usize iq0, usize iq1, usize iq2, usize iq3
+)
+requires scratch.len <= MAX_SCRATCH_U32
+requires ip3 < scratch.len && ip2 < scratch.len && ip1 < scratch.len && ip0 < scratch.len
+requires iq0 < scratch.len && iq1 < scratch.len && iq2 < scratch.len && iq3 < scratch.len
+modifies scratch
+{
+    const i32 p3 = u2s(scratch[ip3]); const i32 p2 = u2s(scratch[ip2]);
+    const i32 p1 = u2s(scratch[ip1]); const i32 p0 = u2s(scratch[ip0]);
+    const i32 q0 = u2s(scratch[iq0]); const i32 q1 = u2s(scratch[iq1]);
+    const i32 q2 = u2s(scratch[iq2]); const i32 q3 = u2s(scratch[iq3]);
+
+    if (!lf_filter_yes(ilim, elim, p3, p2, p1, p0, q0, q1, q2, q3)) {
+        return;
+    }
+    const bool hv = (abs_val(p1 - p0) > hev_thr) || (abs_val(q1 - q0) > hev_thr);
+    const i32 a_raw = lf_common_adjust(hv, scratch, ip1, ip0, iq0, iq1);
+    if (!hv) {
+        const i32 a = asr_i32(a_raw + 1, 1u32);
+        scratch[iq1] = s2u(q1 - a);
+        scratch[ip1] = s2u(p1 + a);
+    }
+}
+
+void lf_normal_mb_seg(
+    i32 hev_thr,
+    i32 ilim,
+    i32 elim,
+    u32[] scratch,
+    usize ip3, usize ip2, usize ip1, usize ip0,
+    usize iq0, usize iq1, usize iq2, usize iq3
+)
+requires scratch.len <= MAX_SCRATCH_U32
+requires ip3 < scratch.len && ip2 < scratch.len && ip1 < scratch.len && ip0 < scratch.len
+requires iq0 < scratch.len && iq1 < scratch.len && iq2 < scratch.len && iq3 < scratch.len
+modifies scratch
+{
+    const i32 p3 = u2s(scratch[ip3]); const i32 p2 = u2s(scratch[ip2]);
+    const i32 p1 = u2s(scratch[ip1]); const i32 p0 = u2s(scratch[ip0]);
+    const i32 q0 = u2s(scratch[iq0]); const i32 q1 = u2s(scratch[iq1]);
+    const i32 q2 = u2s(scratch[iq2]); const i32 q3 = u2s(scratch[iq3]);
+
+    if (!lf_filter_yes(ilim, elim, p3, p2, p1, p0, q0, q1, q2, q3)) {
+        return;
+    }
+    const bool hv = (abs_val(p1 - p0) > hev_thr) || (abs_val(q1 - q0) > hev_thr);
+    if (hv) {
+        const i32 _a = lf_common_adjust(true, scratch, ip1, ip0, iq0, iq1);
+        return;
+    }
+    const i32 w = clamp_i8(clamp_i8(p1 - q1) + 3 * (q0 - p0));
+    const i32 a0 = clamp_i8(asr_i32(27 * w + 63, 7u32));
+    scratch[iq0] = s2u(q0 - a0);
+    scratch[ip0] = s2u(p0 + a0);
+    const i32 a1 = clamp_i8(asr_i32(18 * w + 63, 7u32));
+    scratch[iq1] = s2u(q1 - a1);
+    scratch[ip1] = s2u(p1 + a1);
+    const i32 a2 = clamp_i8(asr_i32(9 * w + 63, 7u32));
+    scratch[iq2] = s2u(q2 - a2);
+    scratch[ip2] = s2u(p2 + a2);
+}
+
+void lf_apply_edge(
+    u32[] scratch,
+    usize start,
+    usize count,
+    usize along_step,
+    usize across_step,
+    bool is_simple,
+    bool is_mb_edge,
+    i32 hev_thr,
+    i32 ilim,
+    i32 elim
+)
+requires scratch.len <= MAX_SCRATCH_U32
+requires start <= 40_000_000
+requires count <= 16
+requires across_step >= 1 && across_step <= 16_384
+requires along_step >= 1 && along_step <= 16_384
+modifies scratch
+{
+    for (usize i = 0; i < count; i++)
+    invariant i <= count
+    decreases count - i {
+        const usize base = start + i * along_step;
+        if (is_simple) {
+            if (base >= across_step * 2) {
+                const usize ip1 = base - across_step * 2;
+                const usize ip0 = ip1 + across_step;
+                const usize iq0 = ip0 + across_step;
+                const usize iq1 = iq0 + across_step;
+                if (iq1 < scratch.len) {
+                    lf_simple_seg(elim, scratch, ip1, ip0, iq0, iq1);
+                }
+            }
+        } else {
+            if (base >= across_step * 4) {
+                const usize ip3 = base - across_step * 4;
+                const usize ip2 = ip3 + across_step;
+                const usize ip1 = ip2 + across_step;
+                const usize ip0 = ip1 + across_step;
+                const usize iq0 = ip0 + across_step;
+                const usize iq1 = iq0 + across_step;
+                const usize iq2 = iq1 + across_step;
+                const usize iq3 = iq2 + across_step;
+                if (iq3 < scratch.len) {
+                    if (is_mb_edge) {
+                        lf_normal_mb_seg(hev_thr, ilim, elim, scratch, ip3, ip2, ip1, ip0, iq0, iq1, iq2, iq3);
+                    } else {
+                        lf_normal_sub_seg(hev_thr, ilim, elim, scratch, ip3, ip2, ip1, ip0, iq0, iq1, iq2, iq3);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void run_loop_filter(
+    u32[] scratch,
+    usize y_off, usize u_off, usize v_off, usize mb_lf_off,
+    usize y_stride, usize uv_stride,
+    usize mb_w, usize mb_h,
+    u32 filter_type, u32 sharpness
+)
+requires scratch.len <= MAX_SCRATCH_U32
+requires y_off <= MAX_SCRATCH_U32 && u_off <= MAX_SCRATCH_U32 && v_off <= MAX_SCRATCH_U32 && mb_lf_off <= MAX_SCRATCH_U32
+requires mb_w >= 1 && mb_w <= 1024 && mb_h >= 1 && mb_h <= 1024
+requires y_stride >= 16 && y_stride <= 16_384 && uv_stride >= 8 && uv_stride <= 8_192
+requires sharpness <= 7u32
+modifies scratch
+{
+    const bool is_simple = (filter_type == 1u32);
+    for (usize mby = 0; mby < mb_h; mby++)
+    invariant mby <= mb_h
+    decreases mb_h - mby {
+        for (usize mbx = 0; mbx < mb_w; mbx++)
+        invariant mbx <= mb_w
+        decreases mb_w - mbx {
+            const usize lf_idx = mb_lf_off + mby * mb_w + mbx;
+            if (lf_idx >= scratch.len) { continue; }
+            const u32 info = scratch[lf_idx];
+            const i32 lvl = i32((info >> 8u32) & 63u32);
+            if (lvl == 0) { continue; }
+            const bool do_sub = ((info & 3u32) != 0u32);
+
+            i32 ilim = lvl;
+            if (sharpness > 0u32) {
+                ilim = i32(u32(ilim) >> (sharpness > 4u32 ? 2u32 : 1u32));
+                const i32 cap = 9 - i32(sharpness);
+                if (ilim > cap) { ilim = cap; }
+            }
+            if (ilim < 1) { ilim = 1; }
+            const i32 mb_lim = (lvl + 2) * 2 + ilim;
+            const i32 sub_lim = lvl * 2 + ilim;
+            i32 hev_thr = 0;
+            if (lvl >= 40) { hev_thr = 2; }
+            else if (lvl >= 15) { hev_thr = 1; }
+
+            const usize y_mb = y_off + mby * 16 * y_stride + mbx * 16;
+            const usize u_mb = u_off + mby * 8 * uv_stride + mbx * 8;
+            const usize v_mb = v_off + mby * 8 * uv_stride + mbx * 8;
+            if (y_mb > scratch.len || u_mb > scratch.len || v_mb > scratch.len) { continue; }
+
+            // Vertical edges (left MB edge, then 3 Y + 1 UV internal subblock edges).
+            if (mbx > 0) {
+                lf_apply_edge(scratch, y_mb, 16, y_stride, 1, is_simple, true, hev_thr, ilim, mb_lim);
+                if (!is_simple) {
+                    lf_apply_edge(scratch, u_mb, 8, uv_stride, 1, false, true, hev_thr, ilim, mb_lim);
+                    lf_apply_edge(scratch, v_mb, 8, uv_stride, 1, false, true, hev_thr, ilim, mb_lim);
+                }
+            }
+            if (do_sub) {
+                lf_apply_edge(scratch, y_mb + 4, 16, y_stride, 1, is_simple, false, hev_thr, ilim, sub_lim);
+                lf_apply_edge(scratch, y_mb + 8, 16, y_stride, 1, is_simple, false, hev_thr, ilim, sub_lim);
+                lf_apply_edge(scratch, y_mb + 12, 16, y_stride, 1, is_simple, false, hev_thr, ilim, sub_lim);
+                if (!is_simple) {
+                    lf_apply_edge(scratch, u_mb + 4, 8, uv_stride, 1, false, false, hev_thr, ilim, sub_lim);
+                    lf_apply_edge(scratch, v_mb + 4, 8, uv_stride, 1, false, false, hev_thr, ilim, sub_lim);
+                }
+            }
+            // Horizontal edges (top MB edge, then 3 Y + 1 UV internal subblock edges).
+            if (mby > 0) {
+                lf_apply_edge(scratch, y_mb, 16, 1, y_stride, is_simple, true, hev_thr, ilim, mb_lim);
+                if (!is_simple) {
+                    lf_apply_edge(scratch, u_mb, 8, 1, uv_stride, false, true, hev_thr, ilim, mb_lim);
+                    lf_apply_edge(scratch, v_mb, 8, 1, uv_stride, false, true, hev_thr, ilim, mb_lim);
+                }
+            }
+            if (do_sub) {
+                lf_apply_edge(scratch, y_mb + 4 * y_stride, 16, 1, y_stride, is_simple, false, hev_thr, ilim, sub_lim);
+                lf_apply_edge(scratch, y_mb + 8 * y_stride, 16, 1, y_stride, is_simple, false, hev_thr, ilim, sub_lim);
+                lf_apply_edge(scratch, y_mb + 12 * y_stride, 16, 1, y_stride, is_simple, false, hev_thr, ilim, sub_lim);
+                if (!is_simple) {
+                    lf_apply_edge(scratch, u_mb + 4 * uv_stride, 8, 1, uv_stride, false, false, hev_thr, ilim, sub_lim);
+                    lf_apply_edge(scratch, v_mb + 4 * uv_stride, 8, 1, uv_stride, false, false, hev_thr, ilim, sub_lim);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Macroblock Decode & Reconstruction
+// ============================================================================
+
+u32 map_ymode_to_bmode(u32 ymode)
+ensures result < 10u32
+{
+    if (ymode == DC_PRED) { return B_DC_PRED; }
+    if (ymode == V_PRED) { return B_VE_PRED; }
+    if (ymode == H_PRED) { return B_HE_PRED; }
+    return B_TM_PRED;
+}
+
+void decode_one_mb(
+    const u8[] payload,
+    out BoolDec bd0,
+    out BoolDec bdt,
+    const FrameParams fp,
+    const u8[] probs,
+    usize mbx,
+    usize mby,
+    usize mb_w,
+    usize mb_h,
+    usize y_off, usize u_off, usize v_off,
+    usize top_bm_off, usize top_nzy_off, usize top_nzu_off, usize top_nzv_off, usize top_nzy2_off,
+    usize mb_lf_off,
+    u32[] left_bm, u32[] left_nzy, u32[] left_nzu, u32[] left_nzv,
+    out u32 left_nzy2,
+    u32[] scratch
+)
+requires payload.len <= MAX_STREAM_SIZE
+requires bd0.pos <= bd0.end && bd0.end <= payload.len
+requires bdt.pos <= bdt.end && bdt.end <= payload.len
+requires probs.len == 1056
+requires mb_w >= 1 && mb_w <= 1024 && mb_h >= 1 && mb_h <= 1024
+requires mbx < mb_w && mby < mb_h
+requires left_bm.len == 4 && left_nzy.len == 4 && left_nzu.len == 2 && left_nzv.len == 2
+requires scratch.len <= MAX_SCRATCH_U32
+requires top_bm_off <= MAX_SCRATCH_U32 && top_nzy_off <= MAX_SCRATCH_U32
+requires top_nzu_off <= MAX_SCRATCH_U32 && top_nzv_off <= MAX_SCRATCH_U32
+requires top_nzy2_off <= MAX_SCRATCH_U32 && mb_lf_off <= MAX_SCRATCH_U32
+requires y_off <= MAX_SCRATCH_U32 && u_off <= MAX_SCRATCH_U32 && v_off <= MAX_SCRATCH_U32
+ensures bd0.pos <= bd0.end && bd0.end <= payload.len
+ensures bdt.pos <= bdt.end && bdt.end <= payload.len
+modifies bd0, bdt, left_bm, left_nzy, left_nzu, left_nzv, left_nzy2, scratch
+{
+    const usize y_stride = mb_w * 16;
+    const usize uv_stride = mb_w * 8;
+    // 1. Segment ID & skip flag.
+    usize seg = 0;
+    if (fp.seg_enabled == 1u32 && fp.seg_update_map == 1u32) {
+        const u32 b0 = bd_read_bool(payload, bd0, fp.seg_probs[0]);
+        const u32 b1 = bd_read_bool(payload, bd0, fp.seg_probs[1 + usize(b0)]);
+        seg = usize((b0 << 1u32) | b1);
+    }
+    assert seg < 4;
+
+    bool skip = false;
+    if (fp.mb_no_skip_coeff == 1u32) {
+        skip = (bd_read_bool(payload, bd0, fp.prob_skip_false) == 1u32);
+    }
+
+    // 2. Luma intra mode (+ 16 4x4 subblock modes for B_PRED).
+    const u32 ymode = decode_kf_ymode(payload, bd0);
+    u32[16] bmodes;
+    for (usize i = 0; i < 16; i++) invariant i <= 16 decreases 16 - i { bmodes[i] = B_DC_PRED; }
+
+    if (ymode == B_PRED) {
+        for (usize sby = 0; sby < 4; sby++)
+        invariant sby <= 4
+        invariant bd0.pos <= bd0.end && bd0.end <= payload.len
+        decreases 4 - sby {
+            for (usize sbx = 0; sbx < 4; sbx++)
+            invariant sbx <= 4
+            invariant bd0.pos <= bd0.end && bd0.end <= payload.len
+            decreases 4 - sbx {
+                const usize t_idx = top_bm_off + mbx * 4 + sbx;
+                const u32 above = (t_idx < scratch.len) ? (scratch[t_idx] & 15u32) : B_DC_PRED;
+                const u32 left = left_bm[sby] & 15u32;
+                const u32 am = (above < 10u32) ? above : B_DC_PRED;
+                const u32 lm = (left < 10u32) ? left : B_DC_PRED;
+                const u32 bm = decode_kf_bmode(payload, bd0, am, lm);
+                bmodes[sby * 4 + sbx] = bm;
+                if (t_idx < scratch.len) { scratch[t_idx] = bm; }
+                left_bm[sby] = bm;
+            }
+        }
+    } else {
+        const u32 mapped = map_ymode_to_bmode(ymode);
+        for (usize k = 0; k < 4; k++) invariant k <= 4 decreases 4 - k {
+            const usize t_idx = top_bm_off + mbx * 4 + k;
+            if (t_idx < scratch.len) { scratch[t_idx] = mapped; }
+            left_bm[k] = mapped;
+        }
+    }
+
+    // 3. Chroma intra mode.
+    const u32 uv_mode = decode_kf_uv_mode(payload, bd0);
+
+    // 4. Decode residuals & reconstruct Y, U, V.
+    bool mb_has_nz = false;
+    const i32 dq_y1_dc = clamp_range(fp.dq_y1_dc[seg], 0, 3000);
+    const i32 dq_y1_ac = clamp_range(fp.dq_y1_ac[seg], 0, 3000);
+    const i32 dq_y2_dc = clamp_range(fp.dq_y2_dc[seg], 0, 3000);
+    const i32 dq_y2_ac = clamp_range(fp.dq_y2_ac[seg], 0, 3000);
+    const i32 dq_uv_dc = clamp_range(fp.dq_uv_dc[seg], 0, 3000);
+    const i32 dq_uv_ac = clamp_range(fp.dq_uv_ac[seg], 0, 3000);
+
+    i32[16] y2_dc;
+    for (usize i = 0; i < 16; i++) invariant i <= 16 decreases 16 - i { y2_dc[i] = 0; }
+    i32[16] blk;
+    for (usize i = 0; i < 16; i++) invariant i <= 16 decreases 16 - i { blk[i] = 0; }
+
+    if (ymode != B_PRED) {
+        // 16x16 luma prediction first, then Y2 WHT + 16 Y1 AC blocks.
+        pred_block_nxn(scratch, y_off, y_stride, mbx * 16, mby * 16, 16, ymode);
+        const usize t_y2_idx = top_nzy2_off + mbx;
+        if (skip) {
+            if (t_y2_idx < scratch.len) { scratch[t_y2_idx] = 0u32; }
+            left_nzy2 = 0u32;
+            for (usize k = 0; k < 4; k++) invariant k <= 4 decreases 4 - k {
+                const usize tyi = top_nzy_off + mbx * 4 + k;
+                if (tyi < scratch.len) { scratch[tyi] = 0u32; }
+                left_nzy[k] = 0u32;
+            }
+        } else {
+            const usize c_top = (t_y2_idx < scratch.len && scratch[t_y2_idx] != 0u32) ? 1 : 0;
+            const usize c_left = (left_nzy2 != 0u32) ? 1 : 0;
+            const bool y2_nz = decode_coeff_block(payload, bdt, probs, 1, 0, c_top + c_left, dq_y2_dc, dq_y2_ac, blk);
+            if (t_y2_idx < scratch.len) { scratch[t_y2_idx] = y2_nz ? 1u32 : 0u32; }
+            left_nzy2 = y2_nz ? 1u32 : 0u32;
+            if (y2_nz) {
+                inv_wht4x4(blk, y2_dc);
+                mb_has_nz = true;
+            }
+            for (usize sby = 0; sby < 4; sby++)
+            invariant sby <= 4
+            invariant bdt.pos <= bdt.end && bdt.end <= payload.len
+            decreases 4 - sby {
+                for (usize sbx = 0; sbx < 4; sbx++)
+                invariant sbx <= 4
+                invariant bdt.pos <= bdt.end && bdt.end <= payload.len
+                decreases 4 - sbx {
+                    const usize tyi = top_nzy_off + mbx * 4 + sbx;
+                    const usize ct = (tyi < scratch.len && scratch[tyi] != 0u32) ? 1 : 0;
+                    const usize cl = (left_nzy[sby] != 0u32) ? 1 : 0;
+                    blk[0] = y2_dc[sby * 4 + sbx];
+                    const bool nz = decode_coeff_block(payload, bdt, probs, 0, 1, ct + cl, dq_y1_dc, dq_y1_ac, blk);
+                    if (tyi < scratch.len) { scratch[tyi] = nz ? 1u32 : 0u32; }
+                    left_nzy[sby] = nz ? 1u32 : 0u32;
+                    if (nz || blk[0] != 0) {
+                        if (nz) { mb_has_nz = true; }
+                        const usize sub_off = y_off + (mby * 16 + sby * 4) * y_stride + mbx * 16 + sbx * 4;
+                        if (sub_off <= MAX_SCRATCH_U32) {
+                            inv_dct4x4_add(blk, scratch, sub_off, y_stride);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // B_PRED: predict + reconstruct each 4x4 subblock sequentially (so neighbors are available!).
+        for (usize sby = 0; sby < 4; sby++)
+        invariant sby <= 4
+        invariant bdt.pos <= bdt.end && bdt.end <= payload.len
+        decreases 4 - sby {
+            for (usize sbx = 0; sbx < 4; sbx++)
+            invariant sbx <= 4
+            invariant bdt.pos <= bdt.end && bdt.end <= payload.len
+            decreases 4 - sbx {
+                pred_luma_4x4(scratch, y_off, y_stride, mbx, mby, mb_w, sbx, sby, bmodes[sby * 4 + sbx]);
+                const usize tyi = top_nzy_off + mbx * 4 + sbx;
+                if (skip) {
+                    if (tyi < scratch.len) { scratch[tyi] = 0u32; }
+                    left_nzy[sby] = 0u32;
+                } else {
+                    const usize ct = (tyi < scratch.len && scratch[tyi] != 0u32) ? 1 : 0;
+                    const usize cl = (left_nzy[sby] != 0u32) ? 1 : 0;
+                    const bool nz = decode_coeff_block(payload, bdt, probs, 3, 0, ct + cl, dq_y1_dc, dq_y1_ac, blk);
+                    if (tyi < scratch.len) { scratch[tyi] = nz ? 1u32 : 0u32; }
+                    left_nzy[sby] = nz ? 1u32 : 0u32;
+                    if (nz) {
+                        mb_has_nz = true;
+                        const usize sub_off = y_off + (mby * 16 + sby * 4) * y_stride + mbx * 16 + sbx * 4;
+                        if (sub_off <= MAX_SCRATCH_U32) {
+                            inv_dct4x4_add(blk, scratch, sub_off, y_stride);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Chroma U & V 8x8 prediction + 4+4 4x4 residual blocks.
+    pred_block_nxn(scratch, u_off, uv_stride, mbx * 8, mby * 8, 8, uv_mode);
+    pred_block_nxn(scratch, v_off, uv_stride, mbx * 8, mby * 8, 8, uv_mode);
+
+    if (skip) {
+        for (usize k = 0; k < 2; k++) invariant k <= 2 decreases 2 - k {
+            const usize tui = top_nzu_off + mbx * 2 + k;
+            const usize tvi = top_nzv_off + mbx * 2 + k;
+            if (tui < scratch.len) { scratch[tui] = 0u32; }
+            if (tvi < scratch.len) { scratch[tvi] = 0u32; }
+            left_nzu[k] = 0u32;
+            left_nzv[k] = 0u32;
+        }
+    } else {
+        for (usize sby = 0; sby < 2; sby++)
+        invariant sby <= 2
+        invariant bdt.pos <= bdt.end && bdt.end <= payload.len
+        decreases 2 - sby {
+            for (usize sbx = 0; sbx < 2; sbx++)
+            invariant sbx <= 2
+            invariant bdt.pos <= bdt.end && bdt.end <= payload.len
+            decreases 2 - sbx {
+                const usize tui = top_nzu_off + mbx * 2 + sbx;
+                const usize ct = (tui < scratch.len && scratch[tui] != 0u32) ? 1 : 0;
+                const usize cl = (left_nzu[sby] != 0u32) ? 1 : 0;
+                const bool nz = decode_coeff_block(payload, bdt, probs, 2, 0, ct + cl, dq_uv_dc, dq_uv_ac, blk);
+                if (tui < scratch.len) { scratch[tui] = nz ? 1u32 : 0u32; }
+                left_nzu[sby] = nz ? 1u32 : 0u32;
+                if (nz) {
+                    mb_has_nz = true;
+                    const usize sub_off = u_off + (mby * 8 + sby * 4) * uv_stride + mbx * 8 + sbx * 4;
+                    if (sub_off <= MAX_SCRATCH_U32) {
+                        inv_dct4x4_add(blk, scratch, sub_off, uv_stride);
+                    }
+                }
+            }
+        }
+        for (usize sby = 0; sby < 2; sby++)
+        invariant sby <= 2
+        invariant bdt.pos <= bdt.end && bdt.end <= payload.len
+        decreases 2 - sby {
+            for (usize sbx = 0; sbx < 2; sbx++)
+            invariant sbx <= 2
+            invariant bdt.pos <= bdt.end && bdt.end <= payload.len
+            decreases 2 - sbx {
+                const usize tvi = top_nzv_off + mbx * 2 + sbx;
+                const usize ct = (tvi < scratch.len && scratch[tvi] != 0u32) ? 1 : 0;
+                const usize cl = (left_nzv[sby] != 0u32) ? 1 : 0;
+                const bool nz = decode_coeff_block(payload, bdt, probs, 2, 0, ct + cl, dq_uv_dc, dq_uv_ac, blk);
+                if (tvi < scratch.len) { scratch[tvi] = nz ? 1u32 : 0u32; }
+                left_nzv[sby] = nz ? 1u32 : 0u32;
+                if (nz) {
+                    mb_has_nz = true;
+                    const usize sub_off = v_off + (mby * 8 + sby * 4) * uv_stride + mbx * 8 + sbx * 4;
+                    if (sub_off <= MAX_SCRATCH_U32) {
+                        inv_dct4x4_add(blk, scratch, sub_off, uv_stride);
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Compute per-MB loop-filter level & metadata.
+    i32 lf_lvl = i32(fp.loop_filter_level & 63u32);
+    if (fp.seg_enabled == 1u32) {
+        const i32 slf = clamp_range(fp.seg_lf[seg], -63, 63);
+        lf_lvl = (fp.seg_abs == 1u32) ? clamp_range(slf, 0, 63) : clamp_range(lf_lvl + slf, 0, 63);
+    }
+    if (fp.lf_delta_enabled == 1u32) {
+        lf_lvl += clamp_range(fp.ref_lf_delta[0], -63, 63);
+        if (ymode == B_PRED) {
+            lf_lvl += clamp_range(fp.mode_lf_delta[0], -63, 63);
+        }
+        lf_lvl = clamp_range(lf_lvl, 0, 63);
+    }
+    const usize lf_idx = mb_lf_off + mby * mb_w + mbx;
+    if (lf_idx < scratch.len) {
+        const u32 flags = (mb_has_nz ? 2u32 : 0u32) | ((ymode == B_PRED) ? 1u32 : 0u32);
+        scratch[lf_idx] = (u32(lf_lvl) << 8u32) | flags;
+    }
+}
+
+// ============================================================================
+// BT.601 YUV420 -> RGBA8888 Conversion (Fancy 9:3:3:1 Bilinear Chroma Upsampling)
+// ============================================================================
+
+u32 sample_plane_u32(const u32[] scratch, usize off, usize stride, usize x, usize y)
+requires scratch.len <= MAX_SCRATCH_U32
+requires off <= MAX_SCRATCH_U32
+requires stride <= 16_384 && x <= 16_384 && y <= 16_384
+ensures result <= 255u32
+{
+    const usize idx = off + y * stride + x;
+    if (idx < scratch.len) {
+        return scratch[idx] & 255u32;
+    }
+    return 128u32;
+}
+
+void yuv420_to_rgba(
+    const u32[] scratch,
+    usize y_off, usize u_off, usize v_off,
+    usize y_stride, usize uv_stride,
+    u32 width, u32 height,
+    u8[] dst_rgba
+)
+requires scratch.len <= MAX_SCRATCH_U32
+requires y_off <= MAX_SCRATCH_U32 && u_off <= MAX_SCRATCH_U32 && v_off <= MAX_SCRATCH_U32
+requires width >= 1u32 && width <= MAX_DIM && height >= 1u32 && height <= MAX_DIM
+requires y_stride <= 16_384 && uv_stride <= 16_384
+requires dst_rgba.len <= MAX_RGBA_BYTES
+modifies dst_rgba
+{
+    const usize w = usize(width);
+    const usize h = usize(height);
+    const usize uv_w_vis = (w + 1) >> 1;
+    const usize uv_h_vis = (h + 1) >> 1;
+
+    usize out_row = 0;
+    for (usize y = 0; y < h; y++)
+    invariant y <= h
+    invariant out_row <= dst_rgba.len
+    decreases h - y {
+        if (out_row + w * 4 > dst_rgba.len) {
+            return;
+        }
+        const usize ny = y >> 1;
+        usize fy = ny;
+        if ((y & 1) == 0) {
+            if (ny > 0) { fy = ny - 1; }
+        } else {
+            if (ny + 1 < uv_h_vis) { fy = ny + 1; }
+        }
+
+        for (usize x = 0; x < w; x++)
+        invariant x <= w
+        invariant out_row + w * 4 <= dst_rgba.len
+        decreases w - x {
+            const usize nx = x >> 1;
+            usize fx = nx;
+            if ((x & 1) == 0) {
+                if (nx > 0) { fx = nx - 1; }
+            } else {
+                if (nx + 1 < uv_w_vis) { fx = nx + 1; }
+            }
+
+            const i32 yv = i32(sample_plane_u32(scratch, y_off, y_stride, x, y));
+            const u32 u00 = sample_plane_u32(scratch, u_off, uv_stride, nx, ny);
+            const u32 u01 = sample_plane_u32(scratch, u_off, uv_stride, fx, ny);
+            const u32 u10 = sample_plane_u32(scratch, u_off, uv_stride, nx, fy);
+            const u32 u11 = sample_plane_u32(scratch, u_off, uv_stride, fx, fy);
+            const i32 uv = i32((9u32 * u00 + 3u32 * u01 + 3u32 * u10 + u11 + 8u32) >> 4u32);
+
+            const u32 v00 = sample_plane_u32(scratch, v_off, uv_stride, nx, ny);
+            const u32 v01 = sample_plane_u32(scratch, v_off, uv_stride, fx, ny);
+            const u32 v10 = sample_plane_u32(scratch, v_off, uv_stride, nx, fy);
+            const u32 v11 = sample_plane_u32(scratch, v_off, uv_stride, fx, fy);
+            const i32 vv = i32((9u32 * v00 + 3u32 * v01 + 3u32 * v10 + v11 + 8u32) >> 4u32);
+
+            // BT.601 fixed-point YUV420-to-RGBA conversion (<= 1 LSB vs libwebp).
+            const i32 y_s = 19077 * yv;
+            const u32 r = clamp_u8(asr_i32(y_s + 26149 * vv - 3_643_904, 14u32));
+            const u32 g = clamp_u8(asr_i32(y_s - 6419 * uv - 13320 * vv + 2_229_504, 14u32));
+            const u32 b = clamp_u8(asr_i32(y_s + 33050 * uv - 4_527_360, 14u32));
+
+            const usize o = out_row + x * 4;
+            dst_rgba[o] = u8(r);
+            dst_rgba[o + 1] = u8(g);
+            dst_rgba[o + 2] = u8(b);
+            dst_rgba[o + 3] = 255u8;
+        }
+        out_row = out_row + w * 4;
+    }
+}
+
+// ============================================================================
+// Top-Level VP8 Keyframe Decoder
+// ============================================================================
+
+/// Decode an RFC 6386 VP8 keyframe chunk payload into caller-owned RGBA8888 buffer (A=255).
+pub i32 vp8_decode_rgba(
+    const u8[] payload,
+    noalias u8[] dst_rgba,
+    noalias u32[] scratch,
+    out Vp8Info info,
+    out usize out_written
+)
+requires payload.len <= MAX_STREAM_SIZE
+requires dst_rgba.len <= MAX_RGBA_BYTES
+requires scratch.len <= MAX_SCRATCH_U32
+modifies dst_rgba, scratch, info, out_written
+{
+    out_written = 0;
+    const i32 hrc = vp8_parse_header(payload, info);
+    if (hrc != ERR_OK) {
+        return hrc;
+    }
+    if (payload.len < 10 || info.width == 0u32 || info.height == 0u32) {
+        return ERR_INVALID_HEADER;
+    }
+    const usize total_px = usize(u64(info.width) * u64(info.height));
+    const usize out_bytes = total_px * 4;
+    if (dst_rgba.len < out_bytes) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    const usize mb_w = usize((info.width + 15u32) >> 4u32);
+    const usize mb_h = usize((info.height + 15u32) >> 4u32);
+    assert mb_w >= 1 && mb_w <= 1024 && mb_h >= 1 && mb_h <= 1024;
+    const usize y_stride = mb_w * 16;
+    const usize uv_stride = mb_w * 8;
+    const u64 y_sz_u64 = u64(y_stride) * u64(mb_h * 16);
+    const u64 uv_sz_u64 = u64(uv_stride) * u64(mb_h * 8);
+    const u64 meta_u64 = u64(mb_w) * 13u64 + u64(mb_w) * u64(mb_h) + 16u64;
+    const u64 need_u64 = y_sz_u64 + uv_sz_u64 * 2u64 + meta_u64;
+    if (need_u64 > u64(MAX_SCRATCH_U32) || usize(need_u64) > scratch.len) {
+        return ERR_SCRATCH_TOO_SMALL;
+    }
+
+    const usize y_off = 0;
+    const usize u_off = usize(y_sz_u64);
+    const usize v_off = u_off + usize(uv_sz_u64);
+    const usize top_bm_off = v_off + usize(uv_sz_u64);
+    const usize top_nzy_off = top_bm_off + mb_w * 4;
+    const usize top_nzu_off = top_nzy_off + mb_w * 4;
+    const usize top_nzv_off = top_nzu_off + mb_w * 2;
+    const usize top_nzy2_off = top_nzv_off + mb_w * 2;
+    const usize mb_lf_off = top_nzy2_off + mb_w;
+
+    const usize top_clear_end = mb_lf_off + mb_w * mb_h;
+    if (top_clear_end > scratch.len) {
+        return ERR_SCRATCH_TOO_SMALL;
+    }
+    for (usize i = top_bm_off; i < top_clear_end; i++)
+    invariant i >= top_bm_off && i <= top_clear_end
+    decreases top_clear_end - i {
+        scratch[i] = 0u32;
+    }
+
+    const u32 tag = u32(payload[0]) | (u32(payload[1]) << 8u32) | (u32(payload[2]) << 16u32);
+    const usize part1_off = 10 + usize(tag >> 5u32);
+    if (part1_off > payload.len) {
+        return ERR_TRUNCATED;
+    }
+
+    BoolDec bd0 = { .pos = 10, .end = part1_off, .range = 255u32, .value = 0u32, .bit_count = 0u32, .eof_pad = 0u32 };
+    bd_init(payload, 10, part1_off, bd0);
+
+    FrameParams fp;
+    init_frame_params(fp);
+    fp.width = info.width;
+    fp.height = info.height;
+    fp.mb_w = mb_w;
+    fp.mb_h = mb_h;
+
+    u8[1056] probs;
+    for (usize i = 0; i < 1056; i++) invariant i <= 1056 decreases 1056 - i { probs[i] = 128u8; }
+    const i32 frc = parse_frame_header(payload, part1_off, bd0, fp, probs);
+    if (frc != ERR_OK) {
+        return frc;
+    }
+    info.filter_type = u8(fp.filter_type & 1u32);
+    info.loop_filter_level = u8(fp.loop_filter_level & 63u32);
+
+    // Initialize token partition boolean decoders (1..8) using plain arrays.
+    usize[8] tok_pos;
+    usize[8] tok_end;
+    u32[8] tok_range;
+    u32[8] tok_value;
+    u32[8] tok_bcount;
+    u32[8] tok_eof;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        tok_pos[i] = 0;
+        tok_end[i] = 0;
+        tok_range[i] = 255u32;
+        tok_value[i] = 0u32;
+        tok_bcount[i] = 0u32;
+        tok_eof[i] = 0u32;
+        if (i < usize(fp.num_parts)) {
+            const usize ps = fp.part_start[i];
+            const usize pe = fp.part_end[i];
+            if (ps <= pe && pe <= payload.len) {
+                BoolDec tmp = { .pos = ps, .end = pe, .range = 255u32, .value = 0u32, .bit_count = 0u32, .eof_pad = 0u32 };
+                bd_init(payload, ps, pe, tmp);
+                tok_pos[i] = tmp.pos;
+                tok_end[i] = tmp.end;
+                tok_range[i] = tmp.range;
+                tok_value[i] = tmp.value;
+                tok_bcount[i] = tmp.bit_count;
+                tok_eof[i] = tmp.eof_pad;
+            }
+        }
+    }
+
+    const usize part_mask = (fp.num_parts >= 1u32 && fp.num_parts <= 8u32) ? usize(fp.num_parts - 1u32) : 0;
+
+    u32[4] left_bm;
+    u32[4] left_nzy;
+    u32[2] left_nzu;
+    u32[2] left_nzv;
+    for (usize mby = 0; mby < mb_h; mby++)
+    invariant mby <= mb_h
+    invariant bd0.pos <= bd0.end && bd0.end <= payload.len
+    decreases mb_h - mby {
+        for (usize k = 0; k < 4; k++) invariant k <= 4 decreases 4 - k { left_bm[k] = 0u32; left_nzy[k] = 0u32; }
+        left_nzu[0] = 0u32; left_nzu[1] = 0u32;
+        left_nzv[0] = 0u32; left_nzv[1] = 0u32;
+        u32 left_nzy2 = 0u32;
+
+        const usize p_idx = mby & part_mask;
+        assert p_idx < 8;
+        const usize tp = tok_pos[p_idx];
+        const usize te = tok_end[p_idx];
+        const u32 tr = tok_range[p_idx];
+        const u32 tv = tok_value[p_idx];
+        const u32 tbc = tok_bcount[p_idx];
+        const u32 teof = tok_eof[p_idx];
+        if (tp > te || te > payload.len || tr < 128u32 || tr > 255u32 || tbc > 8u32) {
+            return ERR_CORRUPT_DATA;
+        }
+        BoolDec bdt = { .pos = tp, .end = te, .range = tr, .value = tv, .bit_count = tbc, .eof_pad = teof };
+
+        for (usize mbx = 0; mbx < mb_w; mbx++)
+        invariant mbx <= mb_w
+        invariant bd0.pos <= bd0.end && bd0.end <= payload.len
+        invariant bdt.pos <= bdt.end && bdt.end <= payload.len
+        decreases mb_w - mbx {
+            decode_one_mb(
+                payload, bd0, bdt, fp, probs, mbx, mby, mb_w, mb_h,
+                y_off, u_off, v_off,
+                top_bm_off, top_nzy_off, top_nzu_off, top_nzv_off, top_nzy2_off, mb_lf_off,
+                left_bm, left_nzy, left_nzu, left_nzv, left_nzy2, scratch
+            );
+            if (bd0.eof_pad > 2u32 || bdt.eof_pad > 2u32) {
+                return ERR_TRUNCATED;
+            }
+        }
+        tok_pos[p_idx] = bdt.pos;
+        tok_end[p_idx] = bdt.end;
+        tok_range[p_idx] = bdt.range;
+        tok_value[p_idx] = bdt.value;
+        tok_bcount[p_idx] = bdt.bit_count;
+        tok_eof[p_idx] = bdt.eof_pad;
+    }
+
+    // Apply in-loop deblocking filter (RFC 6386 Section 9.1 & Section 15):
+    // frame header `filter_type` and `loop_filter_level` govern filtering for all versions.
+    if (fp.loop_filter_level > 0u32) {
+        run_loop_filter(
+            scratch, y_off, u_off, v_off, mb_lf_off,
+            y_stride, uv_stride, mb_w, mb_h,
+            fp.filter_type & 1u32, fp.sharpness_level & 7u32
+        );
+    }
+
+    // Convert YUV420 planes to RGBA8888.
+    yuv420_to_rgba(scratch, y_off, u_off, v_off, y_stride, uv_stride, info.width, info.height, dst_rgba);
+    out_written = out_bytes;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c usize rhn_vp8_scratch_u32_len(u32 width, u32 height) {
+    return vp8_scratch_u32_len(width, height);
+}
+
+export c i32 rhn_vp8_parse_header(noalias const u8[] payload, out Vp8Info info) {
+    reset_info(info);
+    if (payload.len > MAX_STREAM_SIZE) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return vp8_parse_header(payload, info);
+}
+
+export c i32 rhn_vp8_decode_rgba(
+    noalias const u8[] payload,
+    noalias u8[] dst_rgba,
+    noalias u32[] scratch,
+    out Vp8Info info,
+    out usize out_written
+)
+{
+    out_written = 0;
+    reset_info(info);
+    if (payload.len > MAX_STREAM_SIZE || dst_rgba.len > MAX_RGBA_BYTES || scratch.len > MAX_SCRATCH_U32) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return vp8_decode_rgba(payload, dst_rgba, scratch, info, out_written);
+}

@@ -1,0 +1,3479 @@
+//! Clean-room RFC 9649 WebP Lossless (`VP8L`) decoder & encoder in verified Rhenium.
+//!
+//! Full RFC 9649 VP8L specification support:
+//!   - 5-byte VP8L header (`0x2F`, 14-bit width/height up to `16384 x 16384`, alpha flag,
+//!     version 0) plus headerless raw sub-image decoding for `ALPH` lossless alpha planes.
+//!   - All 4 spatial transforms in exact reverse order:
+//!       0. Predictor Transform (all 14 modes `0..13`, exact RFC 9649 border/TR rules)
+//!       1. Cross-Color Transform (`green_to_red`, `green_to_blue`, `red_to_blue`)
+//!       2. Subtract-Green Transform
+//!       3. Color-Indexing Transform (delta-coded palette up to 256 entries + 1/2/4-bit
+//!          pixel-bundle unpacking for palettes `<= 16`, in-place O(1) extra memory)
+//!   - Full entropy decoder: Meta-Prefix Huffman images (`use_meta_huffman`), color cache
+//!     (`1..11` bits, hash `(0x1e35a7bd * argb) >> (32 - bits)`), LZ77 length/distance
+//!     prefix codes, and the full 120-entry 2D plane-code distance mapping.
+//!   - **Statically proved immunity to CVE-2023-4863:** Strict canonical Kraft-sum
+//!     validation (`count[len] <= left << 1` and exact completeness for `>= 2` symbols)
+//!     executes *before* any 1st- or 2nd-level lookup table allocation in
+//!     `build_huffman_table`, and every write into the caller-owned `scratch` arena is
+//!     statically proved in-bounds under `--minimal-tcb` (`domain_step=0`).
+//!   - Clean-room RFC 9649 VP8L lossless encoder (`vp8l_encode_rgba`) with Subtract-Green,
+//!     deterministic LZ77 + 2D plane distance codes, and length-limited `<= 15`-bit
+//!     canonical Huffman coding.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module webp.vp8l;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_TRUNCATED = -2;
+pub const i32 ERR_INVALID_HEADER = -3;
+pub const i32 ERR_IMAGE_TOO_LARGE = -4;
+pub const i32 ERR_UNSUPPORTED = -5;
+pub const i32 ERR_INVALID_HUFFMAN = -6;
+pub const i32 ERR_CORRUPT_DATA = -7;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -8;
+pub const i32 ERR_SCRATCH_TOO_SMALL = -9;
+
+pub const u32 MAX_DIM = 16_384u32;
+pub const usize MAX_PIXELS = 16_777_216;         // 64 MiB RGBA (e.g. 4096 x 4096)
+pub const usize MAX_RGBA_BYTES = 67_108_864;     // 64 MiB
+pub const usize MAX_STREAM_SIZE = 134_217_728;   // 128 MiB
+pub const usize MAX_SCRATCH_U32 = 33_554_432;    // 128 MiB of u32 scratch
+
+const u32 TRANSFORM_PREDICTOR = 0u32;
+const u32 TRANSFORM_COLOR = 1u32;
+const u32 TRANSFORM_SUBTRACT_GREEN = 2u32;
+const u32 TRANSFORM_COLOR_INDEXING = 3u32;
+
+const usize NUM_LITERAL_CODES = 256;
+const usize NUM_LENGTH_CODES = 24;
+const usize NUM_DIST_CODES = 40;
+const usize MAX_GREEN_ALPHABET = 2328;           // 256 + 24 + 2048
+const u32 HUFF_ROOT_MAX_BITS = 8u32;
+const usize HUFF_ROOT_MAX_SIZE = 256;
+const u32 HUFF_SUB_FLAG = 0x8000_0000u32;
+
+const u32 TREE_KIND_TABLE = 0u32;
+const u32 TREE_KIND_SIMPLE1 = 1u32;
+const u32 TREE_KIND_SIMPLE2 = 2u32;
+
+const u8[19] kCodeLengthCodeOrder = {
+    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+};
+
+const u8[256] kRev8 = {
+    0x00, 0x80, 0x40, 0xc0, 0x20, 0xa0, 0x60, 0xe0, 0x10, 0x90, 0x50, 0xd0, 0x30, 0xb0, 0x70, 0xf0,
+    0x08, 0x88, 0x48, 0xc8, 0x28, 0xa8, 0x68, 0xe8, 0x18, 0x98, 0x58, 0xd8, 0x38, 0xb8, 0x78, 0xf8,
+    0x04, 0x84, 0x44, 0xc4, 0x24, 0xa4, 0x64, 0xe4, 0x14, 0x94, 0x54, 0xd4, 0x34, 0xb4, 0x74, 0xf4,
+    0x0c, 0x8c, 0x4c, 0xcc, 0x2c, 0xac, 0x6c, 0xec, 0x1c, 0x9c, 0x5c, 0xdc, 0x3c, 0xbc, 0x7c, 0xfc,
+    0x02, 0x82, 0x42, 0xc2, 0x22, 0xa2, 0x62, 0xe2, 0x12, 0x92, 0x52, 0xd2, 0x32, 0xb2, 0x72, 0xf2,
+    0x0a, 0x8a, 0x4a, 0xca, 0x2a, 0xaa, 0x6a, 0xea, 0x1a, 0x9a, 0x5a, 0xda, 0x3a, 0xba, 0x7a, 0xfa,
+    0x06, 0x86, 0x46, 0xc6, 0x26, 0xa6, 0x66, 0xe6, 0x16, 0x96, 0x56, 0xd6, 0x36, 0xb6, 0x76, 0xf6,
+    0x0e, 0x8e, 0x4e, 0xce, 0x2e, 0xae, 0x6e, 0xee, 0x1e, 0x9e, 0x5e, 0xde, 0x3e, 0xbe, 0x7e, 0xfe,
+    0x01, 0x81, 0x41, 0xc1, 0x21, 0xa1, 0x61, 0xe1, 0x11, 0x91, 0x51, 0xd1, 0x31, 0xb1, 0x71, 0xf1,
+    0x09, 0x89, 0x49, 0xc9, 0x29, 0xa9, 0x69, 0xe9, 0x19, 0x99, 0x59, 0xd9, 0x39, 0xb9, 0x79, 0xf9,
+    0x05, 0x85, 0x45, 0xc5, 0x25, 0xa5, 0x65, 0xe5, 0x15, 0x95, 0x55, 0xd5, 0x35, 0xb5, 0x75, 0xf5,
+    0x0d, 0x8d, 0x4d, 0xcd, 0x2d, 0xad, 0x6d, 0xed, 0x1d, 0x9d, 0x5d, 0xdd, 0x3d, 0xbd, 0x7d, 0xfd,
+    0x03, 0x83, 0x43, 0xc3, 0x23, 0xa3, 0x63, 0xe3, 0x13, 0x93, 0x53, 0xd3, 0x33, 0xb3, 0x73, 0xf3,
+    0x0b, 0x8b, 0x4b, 0xcb, 0x2b, 0xab, 0x6b, 0xeb, 0x1b, 0x9b, 0x5b, 0xdb, 0x3b, 0xbb, 0x7b, 0xfb,
+    0x07, 0x87, 0x47, 0xc7, 0x27, 0xa7, 0x67, 0xe7, 0x17, 0x97, 0x57, 0xd7, 0x37, 0xb7, 0x77, 0xf7,
+    0x0f, 0x8f, 0x4f, 0xcf, 0x2f, 0xaf, 0x6f, 0xef, 0x1f, 0x9f, 0x5f, 0xdf, 0x3f, 0xbf, 0x7f, 0xff,
+};
+
+// RFC 9649 Section 3.4.1: 120-entry 2D distance map (dx, dy) packed as i8 arrays.
+const i8[120] kDistMapX = {
+    0,  1,  1, -1,  0,  2,  1, -1,  2, -2,  2, -2,  0,  3,  1, -1,
+    3, -3,  2, -2,  3, -3,  0,  4,  1, -1,  4, -4,  3, -3,  2, -2,
+    4, -4,  0,  3, -3,  4, -4,  5,  1, -1,  5, -5,  2, -2,  5, -5,
+    4, -4,  3, -3,  5, -5,  0,  6,  1, -1,  6, -6,  2, -2,  6, -6,
+    4, -4,  5, -5,  3, -3,  6, -6,  0,  7,  1, -1,  5, -5,  7, -7,
+    4, -4,  6, -6,  2, -2,  7, -7,  3, -3,  7, -7,  5, -5,  6, -6,
+    8,  4, -4,  7, -7,  8,  8,  6, -6,  8,  5, -5,  7, -7,  8,  6,
+   -6,  7, -7,  8,  7, -7,  8,  8,
+};
+
+const i8[120] kDistMapY = {
+    1,  0,  1,  1,  2,  0,  2,  2,  1,  1,  2,  2,  3,  0,  3,  3,
+    1,  1,  3,  3,  2,  2,  4,  0,  4,  4,  1,  1,  3,  3,  4,  4,
+    2,  2,  5,  4,  4,  3,  3,  0,  5,  5,  1,  1,  5,  5,  2,  2,
+    4,  4,  5,  5,  3,  3,  6,  0,  6,  6,  1,  1,  6,  6,  2,  2,
+    5,  5,  4,  4,  6,  6,  3,  3,  7,  0,  7,  7,  5,  5,  1,  1,
+    6,  6,  4,  4,  7,  7,  2,  2,  7,  7,  3,  3,  6,  6,  5,  5,
+    0,  7,  7,  4,  4,  1,  2,  6,  6,  3,  7,  7,  5,  5,  4,  7,
+    7,  6,  6,  5,  7,  7,  6,  7,
+};
+
+/// Decoded VP8L stream header metadata (zero struct padding).
+pub struct Vp8lInfo {
+    u32 width;
+    u32 height;
+    u8 has_alpha;
+    u8 version;
+    u16 reserved;
+}
+
+struct BitReader {
+    usize pos;
+    u64 buf;
+    u32 bits;
+    invariant bits <= 64u32;
+}
+
+struct BitWriter {
+    usize pos;
+    u64 buf;
+    u32 bits;
+    invariant bits <= 64u32;
+}
+
+inline void reset_info(out Vp8lInfo info)
+ensures info.width == 0u32 && info.height == 0u32
+ensures info.has_alpha == 0u8 && info.version == 0u8
+modifies info
+{
+    info.width = 0u32;
+    info.height = 0u32;
+    info.has_alpha = 0u8;
+    info.version = 0u8;
+    info.reserved = 0u16;
+}
+
+u32 sub_sample_size(u32 size, u32 bits)
+requires size >= 1u32 && size <= MAX_DIM
+requires bits <= 9u32
+ensures result >= 1u32 && result <= size
+{
+    const u32 add = (1u32 << bits) - 1u32;
+    const u32 r = (size + add) >> bits;
+    if (r < 1u32) {
+        return 1u32;
+    }
+    if (r > size) {
+        return size;
+    }
+    return r;
+}
+
+inline u32 reverse_bits(u32 code, u32 len)
+requires len >= 1u32 && len <= 15u32
+{
+    const u32 r16 = (u32(kRev8[usize(code & 255u32)]) << 8u32)
+        | u32(kRev8[usize((code >> 8u32) & 255u32)]);
+    return r16 >> (16u32 - len);
+}
+
+void br_refill(const u8[] src, out BitReader br)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+modifies br
+{
+    if (br.bits <= 55u32 && src.len - br.pos >= 8) {
+        const u64 w = load_le64(src, br.pos);
+        const u32 sh = br.bits;
+        const usize step = usize((63u32 - sh) >> 3u32);
+        assert step >= 1 && step <= 7;
+        const u32 new_bits = sh | 56u32;
+        assert new_bits <= 63u32;
+        u64 keep_mask = 0u64;
+        wrapping {
+            br.buf |= w << u64(sh);
+            keep_mask = (1u64 << u64(new_bits)) - 1u64;
+            br.buf &= keep_mask;
+        }
+        const usize next_pos = br.pos + step;
+        assert next_pos <= src.len;
+        br.pos = next_pos;
+        br.bits = new_bits;
+        return;
+    }
+    while (br.bits <= 56u32 && br.pos < src.len)
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    decreases src.len - br.pos {
+        const u64 b = u64(src[br.pos]);
+        const u32 sh = br.bits;
+        wrapping {
+            br.buf |= b << u64(sh);
+        }
+        br.pos += 1;
+        br.bits = sh + 8u32;
+    }
+}
+
+bool br_read_bits(const u8[] src, out BitReader br, u32 n, out u32 out_val)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires n <= 24u32
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+ensures out_val <= 16_777_215u32
+modifies br, out_val
+{
+    out_val = 0u32;
+    if (n == 0u32) {
+        return true;
+    }
+    if (br.bits < n) {
+        br_refill(src, br);
+        if (br.bits < n) {
+            return false;
+        }
+    }
+    const u32 mask32 = (1u32 << n) - 1u32;
+    u32 low32 = 0u32;
+    wrapping {
+        low32 = u32(br.buf);
+    }
+    out_val = (low32 & mask32) & 0x00FF_FFFFu32;
+    br.buf >>= u64(n);
+    br.bits -= n;
+    return true;
+}
+
+/// Recommended caller-owned `u32` scratch buffer length for decoding a `width x height` VP8L image.
+/// Returns `0` if dimensions are invalid or exceed the 64 MiB RGBA pixel limit.
+pub usize vp8l_scratch_u32_len(u32 width, u32 height) {
+    if (width == 0u32 || height == 0u32 || width > MAX_DIM || height > MAX_DIM) {
+        return 0;
+    }
+    const u64 px = u64(width) * u64(height);
+    if (px > u64(MAX_PIXELS)) {
+        return 0;
+    }
+    const u64 sub_w = (u64(width) + 3u64) >> 2u64;
+    const u64 sub_h = (u64(height) + 3u64) >> 2u64;
+    const u64 sub_max = sub_w * sub_h;
+    u64 total = px + sub_max * 3u64 + 65_536u64 + sub_max * 16u64;
+    if (total > u64(MAX_SCRATCH_U32)) {
+        total = u64(MAX_SCRATCH_U32);
+    }
+    return usize(total);
+}
+
+/// Parse and strictly validate a 5-byte RFC 9649 VP8L bitstream header.
+pub i32 vp8l_parse_header(const u8[] payload, out Vp8lInfo info)
+requires payload.len <= MAX_STREAM_SIZE
+ensures info.width <= MAX_DIM && info.height <= MAX_DIM
+modifies info
+{
+    reset_info(info);
+    if (payload.len < 5) {
+        return ERR_TRUNCATED;
+    }
+    if (payload[0] != 0x2Fu8) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 bits = load_le32(payload, 1);
+    const u32 w = (bits & 0x3FFFu32) + 1u32;
+    const u32 h = ((bits >> 14u32) & 0x3FFFu32) + 1u32;
+    const u8 alpha = u8((bits >> 28u32) & 1u32);
+    const u8 ver = u8((bits >> 29u32) & 7u32);
+    if (ver != 0u8) {
+        return ERR_UNSUPPORTED;
+    }
+    if (u64(w) * u64(h) > u64(MAX_PIXELS)) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    info.width = w;
+    info.height = h;
+    info.has_alpha = alpha;
+    info.version = ver;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Canonical Huffman Builder — Statically Proved Immune to CVE-2023-4863
+// ============================================================================
+
+i32 build_cl_huff_table(const u8[] cl_lens, u16[] cl_lut)
+requires cl_lens.len == 19
+requires cl_lut.len == 128
+modifies cl_lut
+{
+    for (usize i = 0; i < 128; i++)
+    invariant i <= 128
+    decreases 128 - i {
+        cl_lut[i] = 0u16;
+    }
+    u32[8] count;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        count[i] = 0u32;
+    }
+
+    usize num_nonzero = 0;
+    usize single_sym = 0;
+    for (usize i = 0; i < 19; i++)
+    invariant i <= 19
+    invariant num_nonzero <= 19
+    invariant single_sym < 19
+    decreases 19 - i {
+        const u8 l = cl_lens[i];
+        if (l > 7u8) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        if (l > 0u8) {
+            if (count[usize(l)] >= 19u32) {
+                return ERR_INVALID_HUFFMAN;
+            }
+            count[usize(l)] += 1u32;
+            single_sym = i;
+            if (num_nonzero < 19) {
+                num_nonzero += 1;
+            }
+        }
+    }
+
+    if (num_nonzero == 0) {
+        return ERR_INVALID_HUFFMAN;
+    }
+    if (num_nonzero == 1) {
+        const u16 entry = u16(single_sym);
+        for (usize i = 0; i < 128; i++)
+        invariant i <= 128
+        decreases 128 - i {
+            cl_lut[i] = entry;
+        }
+        return ERR_OK;
+    }
+
+    u32 left = 1u32;
+    u32 code = 0u32;
+    u32[8] next_code;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        next_code[i] = 0u32;
+    }
+    for (u32 len = 1u32; len <= 7u32; len++)
+    invariant len >= 1u32 && len <= 8u32
+    invariant left <= 128u32
+    invariant code <= 128u32
+    decreases 8u32 - len {
+        const u32 c = count[usize(len)];
+        if (c > 19u32 || left > 64u32) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        const u32 shifted = left << 1u32;
+        if (c > shifted) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        left = shifted - c;
+        next_code[usize(len)] = code;
+        if (code + c > 128u32) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        if (len < 7u32) {
+            if (code + c > 64u32) {
+                return ERR_INVALID_HUFFMAN;
+            }
+            code = (code + c) << 1u32;
+        }
+    }
+    if (left != 0u32) {
+        return ERR_INVALID_HUFFMAN;
+    }
+
+    for (usize sym = 0; sym < 19; sym++)
+    invariant sym <= 19
+    decreases 19 - sym {
+        const u32 l = u32(cl_lens[sym]);
+        if (l >= 1u32 && l <= 7u32) {
+            const u32 c = next_code[usize(l)];
+            if (c >= 128u32) {
+                return ERR_INVALID_HUFFMAN;
+            }
+            next_code[usize(l)] = c + 1u32;
+            const u32 rev = reverse_bits(c, l) & 127u32;
+            const u32 step = 1u32 << l;
+            const u16 entry = u16((l << 8u32) | u32(sym));
+            u32 slot = rev;
+            while (slot < 128u32)
+            invariant slot <= 256u32
+            decreases 256u32 - slot {
+                cl_lut[usize(slot)] = entry;
+                slot += step;
+            }
+        }
+    }
+    return ERR_OK;
+}
+
+// Stage 1 of CVE-2023-4863-proof Huffman builder: strict Kraft-sum completeness validation.
+i32 huff_validate_kraft(
+    const u8[] lengths,
+    usize alphabet_size,
+    u32[] next_code,
+    out usize out_num_nonzero,
+    out usize out_single_sym,
+    out u32 out_max_len
+)
+requires alphabet_size >= 1 && alphabet_size <= MAX_GREEN_ALPHABET
+requires lengths.len >= alphabet_size
+requires next_code.len == 16
+ensures out_single_sym < alphabet_size
+ensures out_max_len <= 15u32
+modifies next_code, out_num_nonzero, out_single_sym, out_max_len
+{
+    out_num_nonzero = 0;
+    out_single_sym = 0;
+    out_max_len = 0u32;
+
+    u32[16] count;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        count[i] = 0u32;
+        next_code[i] = 0u32;
+    }
+
+    usize num_nz = 0;
+    usize s_sym = 0;
+    u32 m_len = 0u32;
+    for (usize i = 0; i < alphabet_size; i++)
+    invariant i <= alphabet_size
+    invariant num_nz <= MAX_GREEN_ALPHABET
+    invariant s_sym < alphabet_size
+    invariant m_len <= 15u32
+    decreases alphabet_size - i {
+        const u8 l = lengths[i];
+        if (l > 15u8) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        if (l > 0u8) {
+            if (count[usize(l)] >= u32(MAX_GREEN_ALPHABET)) {
+                return ERR_INVALID_HUFFMAN;
+            }
+            count[usize(l)] += 1u32;
+            if (u32(l) > m_len) {
+                m_len = u32(l);
+            }
+            s_sym = i;
+            if (num_nz < MAX_GREEN_ALPHABET) {
+                num_nz += 1;
+            }
+        }
+    }
+
+    out_num_nonzero = num_nz;
+    out_single_sym = s_sym;
+    out_max_len = m_len;
+
+    if (num_nz == 0) {
+        return ERR_INVALID_HUFFMAN;
+    }
+    if (num_nz == 1) {
+        return ERR_OK;
+    }
+
+    // Strict Kraft-sum completeness validation (blocks CVE-2023-4863 over-subscribed bombs!).
+    u32 left = 1u32;
+    u32 code = 0u32;
+    for (u32 len = 1u32; len <= 15u32; len++)
+    invariant len >= 1u32 && len <= 16u32
+    invariant left <= 65536u32
+    invariant code <= 65536u32
+    decreases 16u32 - len {
+        const u32 c = count[usize(len)];
+        if (c > u32(MAX_GREEN_ALPHABET) || left > 32768u32) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        const u32 shifted = left << 1u32;
+        if (c > shifted) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        left = shifted - c;
+        next_code[usize(len)] = code;
+        if (code + c > 32768u32) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        if (len < 15u32) {
+            if (code + c > 16384u32) {
+                return ERR_INVALID_HUFFMAN;
+            }
+            code = (code + c) << 1u32;
+        }
+    }
+    if (left != 0u32) {
+        return ERR_INVALID_HUFFMAN;
+    }
+    return ERR_OK;
+}
+
+// Stage 2: compute exact 2nd-level subtable widths and total required words before any write.
+i32 huff_measure_subtables(
+    const u8[] lengths,
+    usize alphabet_size,
+    u32 root_bits,
+    usize root_size,
+    const u32[] next_code,
+    u8[] sub_bits_req,
+    out usize out_total_needed
+)
+requires alphabet_size >= 1 && alphabet_size <= MAX_GREEN_ALPHABET
+requires lengths.len >= alphabet_size
+requires root_bits >= 1u32 && root_bits <= 8u32
+requires root_size >= 2 && root_size <= HUFF_ROOT_MAX_SIZE
+requires next_code.len == 16
+requires sub_bits_req.len == 256
+ensures out_total_needed <= 33_024
+modifies sub_bits_req, out_total_needed
+{
+    out_total_needed = 0;
+    u32[16] cur_code;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        cur_code[i] = next_code[i];
+    }
+    for (usize i = 0; i < 256; i++)
+    invariant i <= 256
+    decreases 256 - i {
+        sub_bits_req[i] = 0u8;
+    }
+    const u32 root_mask = u32(root_size - 1);
+
+    for (usize sym = 0; sym < alphabet_size; sym++)
+    invariant sym <= alphabet_size
+    decreases alphabet_size - sym {
+        const u32 l = u32(lengths[sym]);
+        if (l >= 1u32 && l <= 15u32) {
+            const u32 c = cur_code[usize(l)];
+            if (c >= 65536u32) {
+                return ERR_INVALID_HUFFMAN;
+            }
+            cur_code[usize(l)] = c + 1u32;
+            if (l > root_bits) {
+                const u32 extra = l - root_bits;
+                const u32 prefix = c >> extra;
+                const usize r_idx = usize(reverse_bits(prefix, root_bits) & root_mask);
+                assert r_idx < 256;
+                if (u8(extra) > sub_bits_req[r_idx]) {
+                    sub_bits_req[r_idx] = u8(extra);
+                }
+            }
+        }
+    }
+
+    usize total_needed = root_size;
+    for (usize r = 0; r < root_size; r++)
+    invariant r <= root_size
+    invariant total_needed >= root_size && total_needed <= 33_024
+    decreases root_size - r {
+        const u32 sb = u32(sub_bits_req[r]);
+        if (sb >= 1u32 && sb <= 7u32) {
+            const usize add = usize(1u32 << sb);
+            if (add <= 128 && total_needed + add <= 33_024) {
+                total_needed = total_needed + add;
+            }
+        }
+    }
+    out_total_needed = total_needed;
+    return ERR_OK;
+}
+
+// Stage 3: fill verified 1st- and 2nd-level slots inside `scratch[tbl_base .. tbl_base + total_needed]`.
+i32 huff_fill_table(
+    const u8[] lengths,
+    usize alphabet_size,
+    u32 root_bits,
+    usize root_size,
+    u32[] next_code,
+    const u8[] sub_bits_req,
+    usize total_needed,
+    usize tbl_base,
+    u32[] scratch
+)
+requires alphabet_size >= 1 && alphabet_size <= MAX_GREEN_ALPHABET
+requires lengths.len >= alphabet_size
+requires root_bits >= 1u32 && root_bits <= 8u32
+requires root_size >= 2 && root_size <= HUFF_ROOT_MAX_SIZE
+requires next_code.len == 16
+requires sub_bits_req.len == 256
+requires total_needed >= root_size && total_needed <= 33_024
+requires scratch.len <= MAX_SCRATCH_U32
+requires tbl_base <= scratch.len && total_needed <= scratch.len - tbl_base
+modifies next_code, scratch
+{
+    const u32 root_mask = u32(root_size - 1);
+
+    for (usize i = 0; i < total_needed; i++)
+    invariant i <= total_needed
+    decreases total_needed - i {
+        scratch[tbl_base + i] = 0u32;
+    }
+
+    usize sub_cursor = root_size;
+    for (usize r = 0; r < root_size; r++)
+    invariant r <= root_size
+    invariant sub_cursor >= root_size && sub_cursor <= total_needed
+    decreases root_size - r {
+        const u32 sb = u32(sub_bits_req[r]);
+        if (sb >= 1u32 && sb <= 7u32) {
+            const usize sub_sz = usize(1u32 << sb);
+            if (sub_sz > total_needed - sub_cursor) {
+                return ERR_INVALID_HUFFMAN;
+            }
+            scratch[tbl_base + r] = HUFF_SUB_FLAG | (sb << 24u32) | u32(sub_cursor);
+            const usize next_sc = sub_cursor + sub_sz;
+            assert next_sc >= root_size && next_sc <= total_needed;
+            sub_cursor = next_sc;
+        }
+    }
+
+    for (usize sym = 0; sym < alphabet_size; sym++)
+    invariant sym <= alphabet_size
+    decreases alphabet_size - sym {
+        const u32 l = u32(lengths[sym]);
+        if (l >= 1u32 && l <= 15u32) {
+            const u32 c = next_code[usize(l)];
+            if (c >= 65536u32) {
+                return ERR_INVALID_HUFFMAN;
+            }
+            next_code[usize(l)] = c + 1u32;
+
+            if (l <= root_bits) {
+                const u32 rev = reverse_bits(c, l) & root_mask;
+                const u32 step = 1u32 << l;
+                const u32 entry = (l << 16u32) | u32(sym);
+                u32 slot = rev;
+                while (slot < u32(root_size))
+                invariant slot <= u32(root_size) + 256u32
+                decreases u32(root_size) + 256u32 - slot {
+                    scratch[tbl_base + usize(slot)] = entry;
+                    slot += step;
+                }
+            } else {
+                const u32 sub_len = l - root_bits;
+                const u32 prefix = c >> sub_len;
+                const usize r_idx = usize(reverse_bits(prefix, root_bits) & root_mask);
+                if (r_idx >= root_size) {
+                    return ERR_INVALID_HUFFMAN;
+                }
+                const u32 ptr = scratch[tbl_base + r_idx];
+                if ((ptr & HUFF_SUB_FLAG) == 0u32) {
+                    return ERR_INVALID_HUFFMAN;
+                }
+                const u32 sb = (ptr >> 24u32) & 15u32;
+                const usize rel_off = usize(ptr & 0x00FF_FFFFu32);
+                if (sb == 0u32 || sb > 7u32 || sub_len > sb) {
+                    return ERR_INVALID_HUFFMAN;
+                }
+                const usize sub_sz = usize(1u32 << sb);
+                if (rel_off > total_needed || sub_sz > total_needed - rel_off) {
+                    return ERR_INVALID_HUFFMAN;
+                }
+                const u32 suf_mask = (1u32 << sub_len) - 1u32;
+                const u32 suffix = c & suf_mask;
+                const u32 sub_rev = reverse_bits(suffix, sub_len) & 127u32;
+                const u32 step = 1u32 << sub_len;
+                const u32 entry = (sub_len << 16u32) | u32(sym);
+                u32 slot = sub_rev;
+                while (slot < u32(sub_sz))
+                invariant slot <= 256u32
+                decreases 256u32 - slot {
+                    scratch[tbl_base + rel_off + usize(slot)] = entry;
+                    slot += step;
+                }
+            }
+        }
+    }
+    return ERR_OK;
+}
+
+// Build a verified 2-level (<=8-bit root + exact subtables) canonical Huffman table into
+// `scratch[pool_pos .. scratch.len]`, storing 2-word tree metadata in `(out_w0, out_w1)`.
+//
+// CVE-2023-4863 Immunity Proof:
+//   1. `huff_validate_kraft` proves Kraft-sum completeness BEFORE any table allocation.
+//   2. `huff_measure_subtables` computes exact `total_needed` and checks it against
+//      `scratch.len - pool_pos` BEFORE `huff_fill_table` writes any 1st- or 2nd-level slot.
+i32 build_huffman_table(
+    const u8[] lengths,
+    usize alphabet_size,
+    u32[] scratch,
+    out usize pool_pos,
+    out u32 out_w0,
+    out u32 out_w1
+)
+requires alphabet_size >= 1 && alphabet_size <= MAX_GREEN_ALPHABET
+requires lengths.len >= alphabet_size
+requires scratch.len <= MAX_SCRATCH_U32
+requires pool_pos <= scratch.len
+ensures pool_pos <= scratch.len
+modifies scratch, pool_pos, out_w0, out_w1
+{
+    out_w0 = 0u32;
+    out_w1 = 0u32;
+
+    u32[16] next_code;
+    usize num_nonzero = 0;
+    usize single_sym = 0;
+    u32 max_len = 0u32;
+    const i32 krc = huff_validate_kraft(lengths, alphabet_size, next_code, num_nonzero, single_sym, max_len);
+    if (krc != ERR_OK) {
+        return krc;
+    }
+    if (num_nonzero == 1) {
+        out_w0 = (TREE_KIND_SIMPLE1 << 30u32) | u32(single_sym);
+        out_w1 = 0u32;
+        return ERR_OK;
+    }
+    if (max_len == 0u32 || max_len > 15u32) {
+        return ERR_INVALID_HUFFMAN;
+    }
+
+    const u32 root_bits = (max_len < HUFF_ROOT_MAX_BITS) ? max_len : HUFF_ROOT_MAX_BITS;
+    const usize root_size = usize(1u32 << root_bits);
+    assert root_size >= 2 && root_size <= HUFF_ROOT_MAX_SIZE;
+
+    u8[256] sub_bits_req;
+    usize total_needed = 0;
+    const i32 mrc = huff_measure_subtables(
+        lengths, alphabet_size, root_bits, root_size, next_code, sub_bits_req, total_needed
+    );
+    if (mrc != ERR_OK) {
+        return mrc;
+    }
+    if (total_needed < root_size || total_needed > scratch.len - pool_pos) {
+        return ERR_SCRATCH_TOO_SMALL;
+    }
+
+    const usize tbl_base = pool_pos;
+    const i32 frc = huff_fill_table(
+        lengths, alphabet_size, root_bits, root_size, next_code, sub_bits_req, total_needed, tbl_base, scratch
+    );
+    if (frc != ERR_OK) {
+        return frc;
+    }
+
+    pool_pos = tbl_base + total_needed;
+    out_w0 = (TREE_KIND_TABLE << 30u32) | (root_bits << 24u32);
+    out_w1 = u32(tbl_base);
+    return ERR_OK;
+}
+
+i32 read_huffman_code(
+    const u8[] src,
+    out BitReader br,
+    usize alphabet_size,
+    u32[] scratch,
+    out usize pool_pos,
+    out u32 out_w0,
+    out u32 out_w1
+)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires alphabet_size >= 1 && alphabet_size <= MAX_GREEN_ALPHABET
+requires scratch.len <= MAX_SCRATCH_U32
+requires pool_pos <= scratch.len
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+ensures pool_pos <= scratch.len
+modifies br, scratch, pool_pos, out_w0, out_w1
+{
+    out_w0 = 0u32;
+    out_w1 = 0u32;
+
+    u32 simple_code = 0u32;
+    if (!br_read_bits(src, br, 1u32, simple_code)) {
+        return ERR_TRUNCATED;
+    }
+
+    if (simple_code == 1u32) {
+        u32 num_syms_m1 = 0u32;
+        u32 is_first_8bits = 0u32;
+        if (!br_read_bits(src, br, 1u32, num_syms_m1) || !br_read_bits(src, br, 1u32, is_first_8bits)) {
+            return ERR_TRUNCATED;
+        }
+        u32 sym0 = 0u32;
+        const u32 sym0_bits = (is_first_8bits == 1u32) ? 8u32 : 1u32;
+        if (!br_read_bits(src, br, sym0_bits, sym0)) {
+            return ERR_TRUNCATED;
+        }
+        if (usize(sym0) >= alphabet_size) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        if (num_syms_m1 == 0u32) {
+            out_w0 = (TREE_KIND_SIMPLE1 << 30u32) | sym0;
+            out_w1 = 0u32;
+            return ERR_OK;
+        }
+        u32 sym1 = 0u32;
+        if (!br_read_bits(src, br, 8u32, sym1)) {
+            return ERR_TRUNCATED;
+        }
+        if (usize(sym1) >= alphabet_size) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        if (sym0 == sym1) {
+            out_w0 = (TREE_KIND_SIMPLE1 << 30u32) | sym0;
+            out_w1 = 0u32;
+            return ERR_OK;
+        }
+        const u32 lo = (sym0 < sym1) ? sym0 : sym1;
+        const u32 hi = (sym0 < sym1) ? sym1 : sym0;
+        out_w0 = (TREE_KIND_SIMPLE2 << 30u32) | lo;
+        out_w1 = hi;
+        return ERR_OK;
+    }
+
+    u32 ncl_m4 = 0u32;
+    if (!br_read_bits(src, br, 4u32, ncl_m4)) {
+        return ERR_TRUNCATED;
+    }
+    const usize num_code_lengths = usize(ncl_m4 & 15u32) + 4;
+    assert num_code_lengths <= 19;
+
+    u8[19] cl_lens;
+    for (usize i = 0; i < 19; i++)
+    invariant i <= 19
+    decreases 19 - i {
+        cl_lens[i] = 0u8;
+    }
+    for (usize i = 0; i < num_code_lengths; i++)
+    invariant i <= num_code_lengths
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    decreases num_code_lengths - i {
+        u32 v = 0u32;
+        if (!br_read_bits(src, br, 3u32, v)) {
+            return ERR_TRUNCATED;
+        }
+        const usize idx = usize(kCodeLengthCodeOrder[i]);
+        assert idx < 19;
+        cl_lens[idx] = u8(v & 7u32);
+    }
+
+    u16[128] cl_lut;
+    const i32 cl_rc = build_cl_huff_table(cl_lens, cl_lut);
+    if (cl_rc != ERR_OK) {
+        return cl_rc;
+    }
+
+    u8[2328] code_lengths;
+    for (usize i = 0; i < alphabet_size; i++)
+    invariant i <= alphabet_size
+    decreases alphabet_size - i {
+        code_lengths[i] = 0u8;
+    }
+
+    u32 use_max_sym = 0u32;
+    if (!br_read_bits(src, br, 1u32, use_max_sym)) {
+        return ERR_TRUNCATED;
+    }
+    usize max_symbol = alphabet_size;
+    if (use_max_sym == 1u32) {
+        u32 ln_code = 0u32;
+        if (!br_read_bits(src, br, 3u32, ln_code)) {
+            return ERR_TRUNCATED;
+        }
+        const u32 length_nbits = 2u32 + 2u32 * (ln_code & 7u32);
+        assert length_nbits <= 16u32;
+        u32 ms_m2 = 0u32;
+        if (!br_read_bits(src, br, length_nbits, ms_m2)) {
+            return ERR_TRUNCATED;
+        }
+        const usize ms = usize(ms_m2 & 0xFFFFu32) + 2;
+        if (ms > alphabet_size) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        max_symbol = ms;
+    }
+
+    u8 prev_code_len = 8u8;
+    usize sym = 0;
+    usize remaining = max_symbol;
+    while (sym < alphabet_size && remaining > 0)
+    invariant sym <= alphabet_size
+    invariant remaining <= MAX_GREEN_ALPHABET
+    invariant prev_code_len <= 15u8
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    decreases remaining {
+        remaining -= 1;
+        if (br.bits < 7u32) {
+            br_refill(src, br);
+        }
+        const u16 entry = cl_lut[usize(br.buf & 127u64)];
+        const u32 cl_bits = u32(entry >> 8u16);
+        const u32 cl_sym = u32(entry & 0xFFu16);
+        if (cl_bits > 7u32 || cl_bits > br.bits) {
+            return ERR_TRUNCATED;
+        }
+        if (cl_bits > 0u32) {
+            br.buf >>= u64(cl_bits);
+            br.bits -= cl_bits;
+        }
+
+        if (cl_sym < 16u32) {
+            code_lengths[sym] = u8(cl_sym);
+            sym += 1;
+            if (cl_sym != 0u32) {
+                prev_code_len = u8(cl_sym);
+            }
+        } else if (cl_sym == 16u32) {
+            u32 ex = 0u32;
+            if (!br_read_bits(src, br, 2u32, ex)) {
+                return ERR_TRUNCATED;
+            }
+            const usize rep = usize(ex) + 3;
+            if (rep > alphabet_size - sym) {
+                return ERR_INVALID_HUFFMAN;
+            }
+            for (usize k = 0; k < rep; k++)
+            invariant k <= rep
+            decreases rep - k {
+                code_lengths[sym + k] = prev_code_len;
+            }
+            const usize ns = sym + rep;
+            assert ns <= alphabet_size;
+            sym = ns;
+        } else if (cl_sym == 17u32) {
+            u32 ex = 0u32;
+            if (!br_read_bits(src, br, 3u32, ex)) {
+                return ERR_TRUNCATED;
+            }
+            const usize rep = usize(ex) + 3;
+            if (rep > alphabet_size - sym) {
+                return ERR_INVALID_HUFFMAN;
+            }
+            const usize ns = sym + rep;
+            assert ns <= alphabet_size;
+            sym = ns;
+        } else if (cl_sym == 18u32) {
+            u32 ex = 0u32;
+            if (!br_read_bits(src, br, 7u32, ex)) {
+                return ERR_TRUNCATED;
+            }
+            const usize rep = usize(ex) + 11;
+            if (rep > alphabet_size - sym) {
+                return ERR_INVALID_HUFFMAN;
+            }
+            const usize ns = sym + rep;
+            assert ns <= alphabet_size;
+            sym = ns;
+        } else {
+            return ERR_INVALID_HUFFMAN;
+        }
+    }
+
+    return build_huffman_table(code_lengths, alphabet_size, scratch, pool_pos, out_w0, out_w1);
+}
+
+i32 decode_huff_sym(
+    const u8[] src,
+    out BitReader br,
+    const u32[] scratch,
+    u32 w0,
+    u32 w1,
+    out u32 out_sym
+)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires scratch.len <= MAX_SCRATCH_U32
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+modifies br, out_sym
+{
+    out_sym = 0u32;
+    const u32 kind = w0 >> 30u32;
+    if (kind == TREE_KIND_SIMPLE1) {
+        out_sym = w0 & 0xFFFFu32;
+        return ERR_OK;
+    }
+    if (kind == TREE_KIND_SIMPLE2) {
+        if (br.bits < 1u32) {
+            br_refill(src, br);
+            if (br.bits < 1u32) {
+                return ERR_TRUNCATED;
+            }
+        }
+        const u32 bit = u32(br.buf & 1u64);
+        br.buf >>= 1u64;
+        br.bits -= 1u32;
+        out_sym = (bit == 0u32) ? (w0 & 0xFFFFu32) : (w1 & 0xFFFFu32);
+        return ERR_OK;
+    }
+
+    const u32 root_bits = (w0 >> 24u32) & 15u32;
+    if (root_bits < 1u32 || root_bits > 8u32) {
+        return ERR_INVALID_HUFFMAN;
+    }
+    const usize tbl_base = usize(w1);
+    const usize root_size = usize(1u32 << root_bits);
+    if (tbl_base > scratch.len || root_size > scratch.len - tbl_base) {
+        return ERR_INVALID_HUFFMAN;
+    }
+
+    if (br.bits < 15u32) {
+        br_refill(src, br);
+    }
+    const u64 root_mask = (1u64 << u64(root_bits)) - 1u64;
+    const usize r_idx = usize(br.buf & root_mask);
+    if (r_idx >= root_size) {
+        return ERR_INVALID_HUFFMAN;
+    }
+    const u32 entry = scratch[tbl_base + r_idx];
+    if ((entry & HUFF_SUB_FLAG) == 0u32) {
+        const u32 bits = (entry >> 16u32) & 15u32;
+        if (bits == 0u32 || bits > root_bits) {
+            return ERR_INVALID_HUFFMAN;
+        }
+        if (bits > br.bits) {
+            return ERR_TRUNCATED;
+        }
+        br.buf >>= u64(bits);
+        br.bits -= bits;
+        out_sym = entry & 0xFFFFu32;
+        return ERR_OK;
+    }
+
+    if (root_bits > br.bits) {
+        return ERR_TRUNCATED;
+    }
+    const u32 sb = (entry >> 24u32) & 15u32;
+    const usize rel_off = usize(entry & 0x00FF_FFFFu32);
+    if (sb == 0u32 || sb > 7u32) {
+        return ERR_INVALID_HUFFMAN;
+    }
+    const usize sub_sz = usize(1u32 << sb);
+    if (rel_off > scratch.len - tbl_base || sub_sz > scratch.len - tbl_base - rel_off) {
+        return ERR_INVALID_HUFFMAN;
+    }
+    const u64 sub_mask = (1u64 << u64(sb)) - 1u64;
+    const usize s_idx = usize((br.buf >> u64(root_bits)) & sub_mask);
+    if (s_idx >= sub_sz) {
+        return ERR_INVALID_HUFFMAN;
+    }
+    const u32 sub_entry = scratch[tbl_base + rel_off + s_idx];
+    const u32 sub_len = (sub_entry >> 16u32) & 15u32;
+    if (sub_len == 0u32 || sub_len > sb) {
+        return ERR_INVALID_HUFFMAN;
+    }
+    const u32 tot_bits = root_bits + sub_len;
+    if (tot_bits > br.bits) {
+        return ERR_TRUNCATED;
+    }
+    br.buf >>= u64(tot_bits);
+    br.bits -= tot_bits;
+    out_sym = sub_entry & 0xFFFFu32;
+    return ERR_OK;
+}
+
+bool read_prefix_extra(const u8[] src, out BitReader br, u32 prefix_code, out u32 out_val)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires prefix_code < 40u32
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+modifies br, out_val
+{
+    if (prefix_code < 4u32) {
+        out_val = prefix_code + 1u32;
+        return true;
+    }
+    const u32 extra_bits = (prefix_code - 2u32) >> 1u32;
+    assert extra_bits >= 1u32 && extra_bits <= 18u32;
+    const u32 offset = (2u32 + (prefix_code & 1u32)) << extra_bits;
+    u32 ex = 0u32;
+    if (!br_read_bits(src, br, extra_bits, ex)) {
+        out_val = 0u32;
+        return false;
+    }
+    const u32 ex_m = ex & 0x3_FFFFu32;
+    out_val = offset + ex_m + 1u32;
+    return true;
+}
+
+usize map_plane_distance(u32 xsize, u32 dist_code)
+requires xsize >= 1u32 && xsize <= MAX_DIM
+requires dist_code >= 1u32 && dist_code <= 1_048_576u32
+ensures result >= 1
+{
+    if (dist_code > 120u32) {
+        return usize(dist_code - 120u32);
+    }
+    const usize idx = usize(dist_code - 1u32);
+    assert idx < 120;
+    const i64 dx = i64(kDistMapX[idx]);
+    const i64 dy = i64(kDistMapY[idx]);
+    const i64 d = dy * i64(xsize) + dx;
+    if (d < 1i64) {
+        return 1;
+    }
+    return usize(d);
+}
+
+inline usize color_cache_hash(u32 argb, u32 cache_bits)
+requires cache_bits >= 1u32 && cache_bits <= 11u32
+ensures result < 2048
+{
+    u32 prod = 0u32;
+    wrapping {
+        prod = 0x1e35_a7bdu32 * argb;
+    }
+    const u32 idx = prod >> (32u32 - cache_bits);
+    const u32 mask = (1u32 << cache_bits) - 1u32;
+    return usize(idx & mask);
+}
+
+i32 read_huffman_groups(
+    const u8[] src,
+    out BitReader br,
+    usize num_groups,
+    usize green_alpha_sz,
+    const u8[] used_grp,
+    usize groups_off,
+    u32[] scratch,
+    out usize pool_pos
+)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires num_groups >= 1 && num_groups <= 65536
+requires green_alpha_sz >= 280 && green_alpha_sz <= MAX_GREEN_ALPHABET
+requires used_grp.len == 8192
+requires scratch.len <= MAX_SCRATCH_U32
+requires groups_off <= scratch.len && num_groups * 10 <= scratch.len - groups_off
+requires pool_pos <= scratch.len
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+ensures pool_pos <= scratch.len
+modifies br, scratch, pool_pos
+{
+    for (usize g = 0; g < num_groups; g++)
+    invariant g <= num_groups
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    invariant pool_pos <= scratch.len
+    decreases num_groups - g {
+        const usize g_base = groups_off + g * 10;
+        assert g_base + 10 <= groups_off + num_groups * 10;
+        assert g_base + 10 <= scratch.len;
+        const usize saved_pool = pool_pos;
+
+        u32 w0 = 0u32;
+        u32 w1 = 0u32;
+        i32 rc = read_huffman_code(src, br, green_alpha_sz, scratch, pool_pos, w0, w1);
+        if (rc != ERR_OK) { return rc; }
+        scratch[g_base] = w0;
+        scratch[g_base + 1] = w1;
+
+        rc = read_huffman_code(src, br, NUM_LITERAL_CODES, scratch, pool_pos, w0, w1);
+        if (rc != ERR_OK) { return rc; }
+        scratch[g_base + 2] = w0;
+        scratch[g_base + 3] = w1;
+
+        rc = read_huffman_code(src, br, NUM_LITERAL_CODES, scratch, pool_pos, w0, w1);
+        if (rc != ERR_OK) { return rc; }
+        scratch[g_base + 4] = w0;
+        scratch[g_base + 5] = w1;
+
+        rc = read_huffman_code(src, br, NUM_LITERAL_CODES, scratch, pool_pos, w0, w1);
+        if (rc != ERR_OK) { return rc; }
+        scratch[g_base + 6] = w0;
+        scratch[g_base + 7] = w1;
+
+        rc = read_huffman_code(src, br, NUM_DIST_CODES, scratch, pool_pos, w0, w1);
+        if (rc != ERR_OK) { return rc; }
+        scratch[g_base + 8] = w0;
+        scratch[g_base + 9] = w1;
+
+        // Reclaim table pool space for unreferenced meta-Huffman groups after validating them.
+        const usize gb_idx = g >> 3;
+        assert gb_idx < 8192;
+        const bool is_used = ((u32(used_grp[gb_idx]) >> u32(g & 7)) & 1u32) != 0u32;
+        if (!is_used) {
+            pool_pos = saved_pool;
+            for (usize k = 0; k < 10; k++) invariant k <= 10 decreases 10 - k {
+                scratch[g_base + k] = 0u32;
+            }
+        }
+    }
+    return ERR_OK;
+}
+
+i32 decode_literal_pixel(
+    const u8[] src,
+    out BitReader br,
+    const u32[] scratch,
+    usize g_base,
+    u32 g_sym,
+    out u32 out_argb
+)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires scratch.len <= MAX_SCRATCH_U32
+requires g_base <= scratch.len && 10 <= scratch.len - g_base
+requires g_sym < 256u32
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+modifies br, out_argb
+{
+    out_argb = 0u32;
+    u32 r_sym = 0u32;
+    u32 b_sym = 0u32;
+    u32 a_sym = 0u32;
+    i32 rc = decode_huff_sym(src, br, scratch, scratch[g_base + 2], scratch[g_base + 3], r_sym);
+    if (rc != ERR_OK) { return rc; }
+    rc = decode_huff_sym(src, br, scratch, scratch[g_base + 4], scratch[g_base + 5], b_sym);
+    if (rc != ERR_OK) { return rc; }
+    rc = decode_huff_sym(src, br, scratch, scratch[g_base + 6], scratch[g_base + 7], a_sym);
+    if (rc != ERR_OK) { return rc; }
+    if (r_sym >= 256u32 || b_sym >= 256u32 || a_sym >= 256u32) {
+        return ERR_CORRUPT_DATA;
+    }
+    out_argb = (a_sym << 24u32) | (r_sym << 16u32) | (g_sym << 8u32) | b_sym;
+    return ERR_OK;
+}
+
+i32 decode_lz77_copy(
+    const u8[] src,
+    out BitReader br,
+    u32 width,
+    usize total_px,
+    usize px,
+    usize dst_off,
+    usize g_base,
+    u32 len_prefix,
+    u32 cache_bits,
+    usize cache_off,
+    usize cache_size,
+    u32[] scratch,
+    out usize out_copy_len
+)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires width >= 1u32 && width <= MAX_DIM
+requires total_px <= MAX_PIXELS && px < total_px
+requires scratch.len <= MAX_SCRATCH_U32
+requires dst_off <= scratch.len && total_px <= scratch.len - dst_off
+requires g_base <= scratch.len && 10 <= scratch.len - g_base
+requires len_prefix < 24u32
+requires cache_bits <= 11u32
+requires cache_size <= 2048
+requires cache_off <= scratch.len && cache_off + cache_size <= scratch.len
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+ensures px + out_copy_len <= total_px
+modifies br, scratch, out_copy_len
+{
+    out_copy_len = 0;
+    u32 copy_len_u32 = 0u32;
+    if (!read_prefix_extra(src, br, len_prefix, copy_len_u32)) {
+        return ERR_TRUNCATED;
+    }
+    const usize copy_len = usize(copy_len_u32);
+    if (copy_len == 0 || copy_len > 4096 || px + copy_len > total_px) {
+        return ERR_CORRUPT_DATA;
+    }
+    u32 dist_prefix = 0u32;
+    const i32 drc = decode_huff_sym(src, br, scratch, scratch[g_base + 8], scratch[g_base + 9], dist_prefix);
+    if (drc != ERR_OK) {
+        return drc;
+    }
+    if (dist_prefix >= 40u32) {
+        return ERR_CORRUPT_DATA;
+    }
+    u32 dist_code = 0u32;
+    if (!read_prefix_extra(src, br, dist_prefix, dist_code)) {
+        return ERR_TRUNCATED;
+    }
+    if (dist_code < 1u32 || dist_code > 1_048_576u32) {
+        return ERR_CORRUPT_DATA;
+    }
+    const usize dist = map_plane_distance(width, dist_code);
+    if (dist > px) {
+        return ERR_CORRUPT_DATA;
+    }
+
+    for (usize k = 0; k < copy_len; k++)
+    invariant k <= copy_len
+    invariant px + k <= total_px
+    decreases copy_len - k {
+        const usize cur_p = px + k;
+        const usize src_p = cur_p - dist;
+        assert src_p < cur_p && cur_p < total_px;
+        const u32 argb = scratch[dst_off + src_p];
+        scratch[dst_off + cur_p] = argb;
+        if (cache_bits > 0u32) {
+            const usize ci = color_cache_hash(argb, cache_bits);
+            if (ci < cache_size) {
+                scratch[cache_off + ci] = argb;
+            }
+        }
+    }
+    out_copy_len = copy_len;
+    return ERR_OK;
+}
+
+i32 lookup_group_base(
+    const u32[] scratch,
+    bool has_meta,
+    usize meta_off,
+    u32 meta_w,
+    u32 meta_h,
+    u32 huffman_bits,
+    usize num_groups,
+    usize groups_off,
+    u32 width,
+    usize px,
+    out usize out_g_base
+)
+requires scratch.len <= MAX_SCRATCH_U32
+requires num_groups >= 1 && num_groups <= 65536
+requires groups_off <= scratch.len && groups_off + num_groups * 10 <= scratch.len
+requires meta_off <= scratch.len
+requires huffman_bits <= 9u32
+requires width >= 1u32 && width <= MAX_DIM
+requires px < MAX_PIXELS
+ensures out_g_base + 10 <= scratch.len
+modifies out_g_base
+{
+    out_g_base = groups_off;
+    if (!has_meta) {
+        return ERR_OK;
+    }
+    const u32 cur_y = u32(px / usize(width));
+    const u32 cur_x = u32(px % usize(width));
+    const u32 mx = cur_x >> huffman_bits;
+    const u32 my = cur_y >> huffman_bits;
+    if (mx >= meta_w || my >= meta_h || meta_w > MAX_DIM || meta_h > MAX_DIM) {
+        return ERR_CORRUPT_DATA;
+    }
+    const usize m_idx = usize(u64(my) * u64(meta_w) + u64(mx));
+    if (m_idx >= scratch.len - meta_off) {
+        return ERR_CORRUPT_DATA;
+    }
+    const usize grp = usize((scratch[meta_off + m_idx] >> 8u32) & 0xFFFFu32);
+    if (grp >= num_groups) {
+        return ERR_CORRUPT_DATA;
+    }
+    out_g_base = groups_off + grp * 10;
+    return ERR_OK;
+}
+
+i32 decode_one_entropy_token(
+    const u8[] src,
+    out BitReader br,
+    u32 width,
+    usize total_px,
+    usize px,
+    usize dst_off,
+    usize g_base,
+    u32 cache_bits,
+    usize cache_off,
+    usize cache_size,
+    u32[] scratch,
+    out usize out_advance
+)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires width >= 1u32 && width <= MAX_DIM
+requires total_px <= MAX_PIXELS && px < total_px
+requires scratch.len <= MAX_SCRATCH_U32
+requires dst_off <= scratch.len && dst_off + total_px <= scratch.len
+requires g_base <= scratch.len && g_base + 10 <= scratch.len
+requires cache_bits <= 11u32
+requires cache_size <= 2048
+requires cache_off <= scratch.len && cache_off + cache_size <= scratch.len
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+ensures px + out_advance <= total_px
+modifies br, scratch, out_advance
+{
+    out_advance = 0;
+    u32 g_sym = 0u32;
+    const i32 grc = decode_huff_sym(src, br, scratch, scratch[g_base], scratch[g_base + 1], g_sym);
+    if (grc != ERR_OK) {
+        return grc;
+    }
+
+    if (g_sym < 256u32) {
+        u32 argb = 0u32;
+        const i32 lrc = decode_literal_pixel(src, br, scratch, g_base, g_sym, argb);
+        if (lrc != ERR_OK) {
+            return lrc;
+        }
+        scratch[dst_off + px] = argb;
+        if (cache_bits > 0u32) {
+            const usize ci = color_cache_hash(argb, cache_bits);
+            if (ci < cache_size) {
+                scratch[cache_off + ci] = argb;
+            }
+        }
+        out_advance = 1;
+        return ERR_OK;
+    }
+    if (g_sym < 280u32) {
+        usize copy_len = 0;
+        const i32 crc = decode_lz77_copy(
+            src, br, width, total_px, px, dst_off, g_base,
+            g_sym - 256u32, cache_bits, cache_off, cache_size,
+            scratch, copy_len
+        );
+        if (crc != ERR_OK) {
+            return crc;
+        }
+        if (copy_len == 0) {
+            return ERR_CORRUPT_DATA;
+        }
+        out_advance = copy_len;
+        return ERR_OK;
+    }
+
+    const usize ci = usize(g_sym - 280u32);
+    if (cache_bits == 0u32 || ci >= cache_size) {
+        return ERR_CORRUPT_DATA;
+    }
+    const u32 argb = scratch[cache_off + ci];
+    scratch[dst_off + px] = argb;
+    const usize ins_idx = color_cache_hash(argb, cache_bits);
+    if (ins_idx < cache_size) {
+        scratch[cache_off + ins_idx] = argb;
+    }
+    out_advance = 1;
+    return ERR_OK;
+}
+
+i32 decode_entropy_image_body(
+    const u8[] src,
+    out BitReader br,
+    u32 width,
+    usize total_px,
+    bool has_meta,
+    usize meta_off,
+    u32 meta_w,
+    u32 meta_h,
+    u32 huffman_bits,
+    usize num_groups,
+    u32 cache_bits,
+    usize dst_off,
+    usize pool_start,
+    u32[] scratch
+)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires width >= 1u32 && width <= MAX_DIM
+requires total_px >= 1 && total_px <= MAX_PIXELS
+requires scratch.len <= MAX_SCRATCH_U32
+requires dst_off <= scratch.len && dst_off + total_px <= scratch.len
+requires pool_start <= scratch.len
+requires cache_bits <= 11u32
+requires num_groups >= 1 && num_groups <= 65536
+requires meta_off <= scratch.len && huffman_bits <= 9u32
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+modifies br, scratch
+{
+    usize pool_pos = pool_start;
+
+    const usize cache_size = (cache_bits > 0u32) ? usize(1u32 << cache_bits) : 0;
+    const usize cache_off = pool_pos;
+    if (cache_size > 0) {
+        if (cache_off + cache_size > scratch.len) {
+            return ERR_SCRATCH_TOO_SMALL;
+        }
+        for (usize i = 0; i < cache_size; i++)
+        invariant i <= cache_size
+        invariant cache_off + cache_size <= scratch.len
+        decreases cache_size - i {
+            scratch[cache_off + i] = 0u32;
+        }
+        pool_pos += cache_size;
+    }
+
+    const usize groups_words = num_groups * 10;
+    const usize groups_off = pool_pos;
+    if (groups_off + groups_words > scratch.len) {
+        return ERR_SCRATCH_TOO_SMALL;
+    }
+    pool_pos += groups_words;
+
+    const usize green_alpha_sz = NUM_LITERAL_CODES + NUM_LENGTH_CODES + cache_size;
+    assert green_alpha_sz <= MAX_GREEN_ALPHABET;
+
+    u8[8192] used_grp;
+    for (usize i = 0; i < 8192; i++) invariant i <= 8192 decreases 8192 - i {
+        used_grp[i] = 0u8;
+    }
+    if (has_meta) {
+        const u64 mlen_u64 = u64(meta_w) * u64(meta_h);
+        if (mlen_u64 > u64(MAX_PIXELS) || meta_off + usize(mlen_u64) > scratch.len) {
+            return ERR_CORRUPT_DATA;
+        }
+        const usize mlen = usize(mlen_u64);
+        for (usize i = 0; i < mlen; i++)
+        invariant i <= mlen
+        decreases mlen - i {
+            const usize grp = usize((scratch[meta_off + i] >> 8u32) & 0xFFFFu32);
+            const usize bi = grp >> 3;
+            assert bi < 8192;
+            used_grp[bi] = used_grp[bi] | u8(1u32 << u32(grp & 7));
+        }
+    } else {
+        used_grp[0] = 1u8;
+    }
+
+    const i32 grps_rc = read_huffman_groups(src, br, num_groups, green_alpha_sz, used_grp, groups_off, scratch, pool_pos);
+    if (grps_rc != ERR_OK) {
+        return grps_rc;
+    }
+    if (cache_off + cache_size > scratch.len || groups_off + groups_words > scratch.len) {
+        return ERR_SCRATCH_TOO_SMALL;
+    }
+
+    usize px = 0;
+    while (px < total_px)
+    invariant px <= total_px
+    invariant cache_off + cache_size <= scratch.len
+    invariant groups_off + groups_words <= scratch.len
+    invariant br.pos <= src.len
+    invariant br.bits <= 64u32
+    decreases total_px - px {
+        usize g_base = groups_off;
+        const i32 lrc = lookup_group_base(
+            scratch, has_meta, meta_off, meta_w, meta_h, huffman_bits, num_groups, groups_off,
+            width, px, g_base
+        );
+        if (lrc != ERR_OK) {
+            return lrc;
+        }
+        usize adv = 0;
+        const i32 trc = decode_one_entropy_token(
+            src, br, width, total_px, px, dst_off, g_base,
+            cache_bits, cache_off, cache_size, scratch, adv
+        );
+        if (trc != ERR_OK) {
+            return trc;
+        }
+        if (adv == 0) {
+            return ERR_CORRUPT_DATA;
+        }
+        px = px + adv;
+    }
+
+    return ERR_OK;
+}
+
+i32 decode_sub_image(
+    const u8[] src,
+    out BitReader br,
+    u32 width,
+    usize sub_px,
+    usize dst_off,
+    usize pool_start,
+    u32[] scratch
+)
+requires src.len <= MAX_STREAM_SIZE
+requires br.pos <= src.len
+requires width >= 1u32 && width <= MAX_DIM
+requires sub_px >= 1 && sub_px <= MAX_PIXELS
+requires scratch.len <= MAX_SCRATCH_U32
+requires dst_off <= scratch.len && dst_off + sub_px <= scratch.len
+requires pool_start <= scratch.len
+ensures br.pos <= src.len
+ensures br.bits <= 64u32
+modifies br, scratch
+{
+    u32 use_cc = 0u32;
+    if (!br_read_bits(src, br, 1u32, use_cc)) {
+        return ERR_TRUNCATED;
+    }
+    u32 cache_bits = 0u32;
+    if (use_cc == 1u32) {
+        if (!br_read_bits(src, br, 4u32, cache_bits)) {
+            return ERR_TRUNCATED;
+        }
+        if (cache_bits < 1u32 || cache_bits > 11u32) {
+            return ERR_CORRUPT_DATA;
+        }
+    }
+    return decode_entropy_image_body(
+        src, br, width, sub_px,
+        false, 0, 0u32, 0u32, 0u32, 1,
+        cache_bits, dst_off, pool_start, scratch
+    );
+}
+
+// ============================================================================
+// All 4 RFC 9649 VP8L Inverse Spatial Transforms
+// ============================================================================
+
+inline u32 add_pixels(u32 a, u32 b) {
+    u32 a0 = 0u32;
+    u32 r0 = 0u32;
+    u32 g0 = 0u32;
+    u32 b0 = 0u32;
+    wrapping {
+        b0 = ((a & 0xFFu32) + (b & 0xFFu32)) & 0xFFu32;
+        g0 = (((a >> 8u32) & 0xFFu32) + ((b >> 8u32) & 0xFFu32)) & 0xFFu32;
+        r0 = (((a >> 16u32) & 0xFFu32) + ((b >> 16u32) & 0xFFu32)) & 0xFFu32;
+        a0 = (((a >> 24u32) & 0xFFu32) + ((b >> 24u32) & 0xFFu32)) & 0xFFu32;
+    }
+    return (a0 << 24u32) | (r0 << 16u32) | (g0 << 8u32) | b0;
+}
+
+inline u32 avg2_pixels(u32 a, u32 b) {
+    u32 res = 0u32;
+    wrapping {
+        res = (a & b) + (((a ^ b) & 0xFEFE_FEFEu32) >> 1u32);
+    }
+    return res;
+}
+
+u32 clamp_byte(i32 v)
+ensures result <= 255u32
+{
+    if (v < 0) {
+        return 0u32;
+    }
+    if (v > 255) {
+        return 255u32;
+    }
+    return u32(v);
+}
+
+i32 abs_i32(i32 v)
+requires v >= -1024 && v <= 1024
+ensures result >= 0 && result <= 1024
+{
+    return v < 0 ? -v : v;
+}
+
+u32 pred_select(u32 left, u32 top, u32 top_left) {
+    const i32 la = i32((left >> 24u32) & 0xFFu32);
+    const i32 lr = i32((left >> 16u32) & 0xFFu32);
+    const i32 lg = i32((left >> 8u32) & 0xFFu32);
+    const i32 lb = i32(left & 0xFFu32);
+
+    const i32 ta = i32((top >> 24u32) & 0xFFu32);
+    const i32 tr = i32((top >> 16u32) & 0xFFu32);
+    const i32 tg = i32((top >> 8u32) & 0xFFu32);
+    const i32 tb = i32(top & 0xFFu32);
+
+    const i32 tla = i32((top_left >> 24u32) & 0xFFu32);
+    const i32 tlr = i32((top_left >> 16u32) & 0xFFu32);
+    const i32 tlg = i32((top_left >> 8u32) & 0xFFu32);
+    const i32 tlb = i32(top_left & 0xFFu32);
+
+    const i32 pa = la + ta - tla;
+    const i32 pr = lr + tr - tlr;
+    const i32 pg = lg + tg - tlg;
+    const i32 pb = lb + tb - tlb;
+
+    const i32 pl = abs_i32(pa - la) + abs_i32(pr - lr) + abs_i32(pg - lg) + abs_i32(pb - lb);
+    const i32 pt = abs_i32(pa - ta) + abs_i32(pr - tr) + abs_i32(pg - tg) + abs_i32(pb - tb);
+    return (pl < pt) ? left : top;
+}
+
+u32 pred_clamp_add_sub_full(u32 a, u32 b, u32 c) {
+    const u32 ch_a = clamp_byte(i32((a >> 24u32) & 0xFFu32) + i32((b >> 24u32) & 0xFFu32) - i32((c >> 24u32) & 0xFFu32));
+    const u32 ch_r = clamp_byte(i32((a >> 16u32) & 0xFFu32) + i32((b >> 16u32) & 0xFFu32) - i32((c >> 16u32) & 0xFFu32));
+    const u32 ch_g = clamp_byte(i32((a >> 8u32) & 0xFFu32) + i32((b >> 8u32) & 0xFFu32) - i32((c >> 8u32) & 0xFFu32));
+    const u32 ch_b = clamp_byte(i32(a & 0xFFu32) + i32(b & 0xFFu32) - i32(c & 0xFFu32));
+    return (ch_a << 24u32) | (ch_r << 16u32) | (ch_g << 8u32) | ch_b;
+}
+
+i32 div2_trunc_zero(i32 d)
+requires d >= -255 && d <= 255
+ensures result >= -128 && result <= 128
+{
+    if (d >= 0) {
+        const i32 r = i32((u32(d) >> 1u32) & 127u32);
+        return r;
+    }
+    const i32 neg = -d;
+    const i32 r = i32((u32(neg) >> 1u32) & 127u32);
+    return -r;
+}
+
+u32 pred_clamp_add_sub_half(u32 a, u32 b) {
+    const i32 aa = i32((a >> 24u32) & 0xFFu32);
+    const i32 ar = i32((a >> 16u32) & 0xFFu32);
+    const i32 ag = i32((a >> 8u32) & 0xFFu32);
+    const i32 ab = i32(a & 0xFFu32);
+    const i32 ba = i32((b >> 24u32) & 0xFFu32);
+    const i32 br = i32((b >> 16u32) & 0xFFu32);
+    const i32 bg = i32((b >> 8u32) & 0xFFu32);
+    const i32 bb = i32(b & 0xFFu32);
+
+    const u32 ch_a = clamp_byte(aa + div2_trunc_zero(aa - ba));
+    const u32 ch_r = clamp_byte(ar + div2_trunc_zero(ar - br));
+    const u32 ch_g = clamp_byte(ag + div2_trunc_zero(ag - bg));
+    const u32 ch_b = clamp_byte(ab + div2_trunc_zero(ab - bb));
+    return (ch_a << 24u32) | (ch_r << 16u32) | (ch_g << 8u32) | ch_b;
+}
+
+u32 eval_predictor(u32 mode, u32 left, u32 top, u32 top_left, u32 top_right) {
+    if (mode == 0u32) { return 0xFF00_0000u32; }
+    if (mode == 1u32) { return left; }
+    if (mode == 2u32) { return top; }
+    if (mode == 3u32) { return top_right; }
+    if (mode == 4u32) { return top_left; }
+    if (mode == 5u32) { return avg2_pixels(avg2_pixels(left, top_right), top); }
+    if (mode == 6u32) { return avg2_pixels(left, top_left); }
+    if (mode == 7u32) { return avg2_pixels(left, top); }
+    if (mode == 8u32) { return avg2_pixels(top_left, top); }
+    if (mode == 9u32) { return avg2_pixels(top, top_right); }
+    if (mode == 10u32) { return avg2_pixels(avg2_pixels(left, top_left), avg2_pixels(top, top_right)); }
+    if (mode == 11u32) { return pred_select(left, top, top_left); }
+    if (mode == 12u32) { return pred_clamp_add_sub_full(left, top, top_left); }
+    return pred_clamp_add_sub_half(avg2_pixels(left, top), top_left);
+}
+
+i32 inverse_predictor_transform(
+    u32[] scratch,
+    u32 width,
+    u32 height,
+    usize pred_off,
+    u32 pred_w,
+    u32 pred_h,
+    usize pred_len,
+    u32 size_bits
+)
+requires width >= 1u32 && width <= MAX_DIM
+requires height >= 1u32 && height <= MAX_DIM
+requires scratch.len <= MAX_SCRATCH_U32
+requires size_bits >= 2u32 && size_bits <= 9u32
+requires pred_w >= 1u32 && pred_w <= MAX_DIM
+requires pred_h >= 1u32 && pred_h <= MAX_DIM
+requires pred_off <= scratch.len && pred_len <= MAX_PIXELS && pred_off + pred_len <= scratch.len
+modifies scratch
+{
+    const usize w = usize(width);
+    const usize h = usize(height);
+    const u64 tpx_u64 = u64(width) * u64(height);
+    if (tpx_u64 > u64(MAX_PIXELS) || usize(tpx_u64) > scratch.len) {
+        return ERR_CORRUPT_DATA;
+    }
+    const usize total_px = usize(tpx_u64);
+    if (w > total_px) {
+        return ERR_CORRUPT_DATA;
+    }
+
+    for (usize i = 0; i < pred_len; i++)
+    invariant i <= pred_len
+    decreases pred_len - i {
+        const u32 mode = (scratch[pred_off + i] >> 8u32) & 0xFFu32;
+        if (mode > 13u32) {
+            return ERR_CORRUPT_DATA;
+        }
+    }
+
+    scratch[0] = add_pixels(scratch[0], 0xFF00_0000u32);
+    for (usize x = 1; x < w; x++)
+    invariant x >= 1 && x <= w
+    decreases w - x {
+        scratch[x] = add_pixels(scratch[x], scratch[x - 1]);
+    }
+
+    usize prev_off = 0;
+    usize row_off = w;
+    for (usize y = 1; y < h; y++)
+    invariant y >= 1 && y <= h
+    invariant prev_off <= total_px
+    invariant row_off <= total_px
+    decreases h - y {
+        if (row_off + w > total_px || prev_off + w > total_px || prev_off + w > row_off) {
+            return ERR_CORRUPT_DATA;
+        }
+        scratch[row_off] = add_pixels(scratch[row_off], scratch[prev_off]);
+
+        const u32 by = u32(y) >> size_bits;
+        if (by >= pred_h) {
+            return ERR_CORRUPT_DATA;
+        }
+        const usize pred_row = usize(u64(by) * u64(pred_w));
+
+        for (usize x = 1; x < w; x++)
+        invariant x >= 1 && x <= w
+        invariant row_off + w <= total_px
+        decreases w - x {
+            const u32 bx = u32(x) >> size_bits;
+            if (bx >= pred_w) {
+                return ERR_CORRUPT_DATA;
+            }
+            const usize p_idx = pred_row + usize(bx);
+            if (p_idx >= pred_len || p_idx >= scratch.len - pred_off) {
+                return ERR_CORRUPT_DATA;
+            }
+            const u32 mode = (scratch[pred_off + p_idx] >> 8u32) & 0xFFu32;
+            const usize cur_pos = row_off + x;
+            const usize top_pos = prev_off + x;
+            if (cur_pos >= total_px || top_pos + 1 >= total_px) {
+                return ERR_CORRUPT_DATA;
+            }
+            const u32 left = scratch[cur_pos - 1];
+            const u32 top = scratch[top_pos];
+            const u32 top_left = scratch[top_pos - 1];
+            const u32 top_right = scratch[top_pos + 1];
+            const u32 pred = eval_predictor(mode, left, top, top_left, top_right);
+            scratch[cur_pos] = add_pixels(scratch[cur_pos], pred);
+        }
+        prev_off = row_off;
+        row_off = row_off + w;
+    }
+    return ERR_OK;
+}
+
+i32 sign_extend_u8(u32 byte_val)
+ensures result >= -128 && result <= 127
+{
+    const u32 b = byte_val & 0xFFu32;
+    return (b >= 128u32) ? (i32(b) - 256) : i32(b);
+}
+
+i32 color_transform_delta(u32 t, u32 c)
+ensures result >= -512 && result <= 512
+{
+    const i32 p = sign_extend_u8(t) * sign_extend_u8(c);
+    if (p >= 0) {
+        return i32((u32(p) >> 5u32) & 511u32);
+    }
+    // Arithmetic right shift by 5 on negative p in [-16384..-1] == -(((-p) + 31) >> 5).
+    const u32 mag = u32(-p);
+    const u32 q = ((mag + 31u32) >> 5u32) & 511u32;
+    return -i32(q);
+}
+
+i32 inverse_color_transform(
+    u32[] scratch,
+    u32 width,
+    u32 height,
+    usize ct_off,
+    u32 ct_w,
+    u32 ct_h,
+    usize ct_len,
+    u32 size_bits
+)
+requires width >= 1u32 && width <= MAX_DIM
+requires height >= 1u32 && height <= MAX_DIM
+requires scratch.len <= MAX_SCRATCH_U32
+requires size_bits >= 2u32 && size_bits <= 9u32
+requires ct_w >= 1u32 && ct_w <= MAX_DIM
+requires ct_h >= 1u32 && ct_h <= MAX_DIM
+requires ct_off <= scratch.len && ct_len <= MAX_PIXELS && ct_off + ct_len <= scratch.len
+modifies scratch
+{
+    const usize w = usize(width);
+    const usize h = usize(height);
+    const u64 tpx_u64 = u64(width) * u64(height);
+    if (tpx_u64 > u64(MAX_PIXELS) || usize(tpx_u64) > scratch.len) {
+        return ERR_CORRUPT_DATA;
+    }
+    const usize total_px = usize(tpx_u64);
+
+    usize row_off = 0;
+    for (usize y = 0; y < h; y++)
+    invariant y <= h
+    invariant row_off <= total_px
+    decreases h - y {
+        if (row_off + w > total_px) {
+            return ERR_CORRUPT_DATA;
+        }
+        const u32 by = u32(y) >> size_bits;
+        if (by >= ct_h) {
+            return ERR_CORRUPT_DATA;
+        }
+        const usize ct_row = usize(u64(by) * u64(ct_w));
+        for (usize x = 0; x < w; x++)
+        invariant x <= w
+        invariant row_off + w <= total_px
+        decreases w - x {
+            const u32 bx = u32(x) >> size_bits;
+            if (bx >= ct_w) {
+                return ERR_CORRUPT_DATA;
+            }
+            const usize c_idx = ct_row + usize(bx);
+            if (c_idx >= ct_len || c_idx >= scratch.len - ct_off) {
+                return ERR_CORRUPT_DATA;
+            }
+            const u32 cte = scratch[ct_off + c_idx];
+            const u32 g2r = cte & 0xFFu32;
+            const u32 g2b = (cte >> 8u32) & 0xFFu32;
+            const u32 r2b = (cte >> 16u32) & 0xFFu32;
+
+            const u32 argb = scratch[row_off + x];
+            const u32 a = (argb >> 24u32) & 0xFFu32;
+            const u32 r = (argb >> 16u32) & 0xFFu32;
+            const u32 g = (argb >> 8u32) & 0xFFu32;
+            const u32 b = argb & 0xFFu32;
+
+            const i32 d_g2r = color_transform_delta(g2r, g);
+            const i32 d_g2b = color_transform_delta(g2b, g);
+            const i32 tmp_r = i32(r) + d_g2r;
+            const u32 nr = u32((tmp_r + 1024) & 255);
+            const i32 d_r2b = color_transform_delta(r2b, nr);
+            const i32 tmp_b = i32(b) + d_g2b + d_r2b;
+            const u32 nb = u32((tmp_b + 2048) & 255);
+            scratch[row_off + x] = (a << 24u32) | (nr << 16u32) | (g << 8u32) | nb;
+        }
+        row_off = row_off + w;
+    }
+    return ERR_OK;
+}
+
+void inverse_subtract_green_transform(u32[] scratch, usize total_px)
+requires total_px <= scratch.len
+modifies scratch
+{
+    for (usize i = 0; i < total_px; i++)
+    invariant i <= total_px
+    decreases total_px - i {
+        const u32 argb = scratch[i];
+        const u32 a = (argb >> 24u32) & 0xFFu32;
+        const u32 r = (argb >> 16u32) & 0xFFu32;
+        const u32 g = (argb >> 8u32) & 0xFFu32;
+        const u32 b = argb & 0xFFu32;
+        const u32 nr = (r + g) & 0xFFu32;
+        const u32 nb = (b + g) & 0xFFu32;
+        scratch[i] = (a << 24u32) | (nr << 16u32) | (g << 8u32) | nb;
+    }
+}
+
+i32 inverse_color_indexing_transform(
+    u32[] scratch,
+    const u32[] palette,
+    u32 orig_width,
+    u32 packed_width,
+    u32 height,
+    u32 width_bits
+)
+requires palette.len == 256
+requires orig_width >= 1u32 && orig_width <= MAX_DIM
+requires packed_width >= 1u32 && packed_width <= orig_width
+requires height >= 1u32 && height <= MAX_DIM
+requires width_bits <= 3u32
+requires scratch.len <= MAX_SCRATCH_U32
+modifies scratch
+{
+    const usize ow = usize(orig_width);
+    const usize pw = usize(packed_width);
+    const usize h = usize(height);
+    const u64 opx_u64 = u64(orig_width) * u64(height);
+    if (opx_u64 > u64(MAX_PIXELS) || usize(opx_u64) > scratch.len) {
+        return ERR_CORRUPT_DATA;
+    }
+    const usize total_out = usize(opx_u64);
+    const u32 bits_per_px = 8u32 >> width_bits;
+    const u32 mask = (1u32 << bits_per_px) - 1u32;
+    const u32 x_sub_mask = (1u32 << width_bits) - 1u32;
+
+    usize y = h;
+    while (y > 0)
+    invariant y <= h
+    decreases y {
+        y -= 1;
+        const usize dst_row = y * ow;
+        const usize src_row = y * pw;
+        if (dst_row + ow > scratch.len || src_row + pw > scratch.len) {
+            return ERR_CORRUPT_DATA;
+        }
+        usize x = ow;
+        while (x > 0)
+        invariant x <= ow
+        invariant dst_row + ow <= scratch.len && src_row + pw <= scratch.len
+        decreases x {
+            x -= 1;
+            const usize sx = x >> usize(width_bits);
+            const usize sx_c = sx < pw ? sx : (pw - 1);
+            const usize src_idx = src_row + sx_c;
+            if (src_idx >= scratch.len) {
+                return ERR_CORRUPT_DATA;
+            }
+            const u32 g = (scratch[src_idx] >> 8u32) & 0xFFu32;
+            const u32 shift = ((u32(x) & x_sub_mask) * bits_per_px) & 7u32;
+            const usize pal_idx = usize((g >> shift) & mask);
+            assert pal_idx < 256;
+            scratch[dst_row + x] = palette[pal_idx];
+        }
+    }
+    return ERR_OK;
+}
+
+i32 apply_inverse_transforms(
+    u32[] scratch,
+    u32 width,
+    u32 height,
+    usize num_transforms,
+    const u32[] tf_type,
+    const u32[] tf_width,
+    usize pred_off, u32 pred_w, u32 pred_h, usize pred_len, u32 pred_bits,
+    usize ct_off, u32 ct_w, u32 ct_h, usize ct_len, u32 ct_bits,
+    const u32[] palette, u32 ci_orig_width, u32 ci_packed_width, u32 ci_width_bits
+)
+requires scratch.len <= MAX_SCRATCH_U32
+requires tf_type.len == 4 && tf_width.len == 4 && palette.len == 256
+modifies scratch
+{
+    if (width == 0u32 || width > MAX_DIM || height == 0u32 || height > MAX_DIM || num_transforms > 4) {
+        return ERR_CORRUPT_DATA;
+    }
+    usize t = num_transforms;
+    while (t > 0)
+    invariant t <= num_transforms
+    decreases t {
+        t -= 1;
+        const u32 ttype = tf_type[t];
+        const u32 tw = tf_width[t];
+        if (tw == 0u32 || tw > width) {
+            return ERR_CORRUPT_DATA;
+        }
+        if (ttype == TRANSFORM_PREDICTOR) {
+            if (pred_w == 0u32 || pred_w > MAX_DIM || pred_h == 0u32 || pred_h > MAX_DIM ||
+                pred_bits < 2u32 || pred_bits > 9u32 ||
+                pred_off > scratch.len || pred_len > MAX_PIXELS || pred_off + pred_len > scratch.len) {
+                return ERR_CORRUPT_DATA;
+            }
+            const i32 prc = inverse_predictor_transform(scratch, tw, height, pred_off, pred_w, pred_h, pred_len, pred_bits);
+            if (prc != ERR_OK) { return prc; }
+        } else if (ttype == TRANSFORM_COLOR) {
+            if (ct_w == 0u32 || ct_w > MAX_DIM || ct_h == 0u32 || ct_h > MAX_DIM ||
+                ct_bits < 2u32 || ct_bits > 9u32 ||
+                ct_off > scratch.len || ct_len > MAX_PIXELS || ct_off + ct_len > scratch.len) {
+                return ERR_CORRUPT_DATA;
+            }
+            const i32 crc = inverse_color_transform(scratch, tw, height, ct_off, ct_w, ct_h, ct_len, ct_bits);
+            if (crc != ERR_OK) { return crc; }
+        } else if (ttype == TRANSFORM_SUBTRACT_GREEN) {
+            const u64 tpx_u64 = u64(tw) * u64(height);
+            if (tpx_u64 > u64(MAX_PIXELS) || usize(tpx_u64) > scratch.len) {
+                return ERR_CORRUPT_DATA;
+            }
+            inverse_subtract_green_transform(scratch, usize(tpx_u64));
+        } else {
+            if (ci_orig_width == 0u32 || ci_orig_width > width ||
+                ci_packed_width == 0u32 || ci_packed_width > ci_orig_width ||
+                ci_width_bits > 3u32) {
+                return ERR_CORRUPT_DATA;
+            }
+            const i32 circ = inverse_color_indexing_transform(
+                scratch, palette, ci_orig_width, ci_packed_width, height, ci_width_bits
+            );
+            if (circ != ERR_OK) { return circ; }
+        }
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Core VP8L ARGB Decoder (Full Header + Headerless `ALPH` Sub-Image Support)
+// ============================================================================
+
+void delta_decode_palette(const u32[] scratch, usize pal_tmp_off, u32 pal_sz, u32[] palette)
+requires pal_sz >= 1u32 && pal_sz <= 256u32
+requires palette.len == 256
+requires scratch.len <= MAX_SCRATCH_U32
+requires pal_tmp_off <= scratch.len && pal_tmp_off + usize(pal_sz) <= scratch.len
+modifies palette
+{
+    palette[0] = scratch[pal_tmp_off];
+    for (usize i = 1; i < usize(pal_sz); i++)
+    invariant i >= 1 && i <= usize(pal_sz)
+    decreases usize(pal_sz) - i {
+        palette[i] = add_pixels(scratch[pal_tmp_off + i], palette[i - 1]);
+    }
+}
+
+/// Decode a VP8L bitstream (with 5-byte `0x2F` header when `has_header == true`, or
+/// headerless `ALPH` VP8L stream when `has_header == false`) into `scratch[0 .. width * height]`
+/// as packed `ARGB` `u32` words (`(A << 24) | (R << 16) | (G << 8) | B`).
+pub i32 vp8l_decode_argb_raw(
+    const u8[] payload,
+    u32 width,
+    u32 height,
+    bool has_header,
+    u32[] scratch,
+    out usize out_pixels
+)
+requires payload.len <= MAX_STREAM_SIZE
+requires scratch.len <= MAX_SCRATCH_U32
+ensures out_pixels <= MAX_PIXELS
+modifies scratch, out_pixels
+{
+    out_pixels = 0;
+    if (width == 0u32 || height == 0u32 || width > MAX_DIM || height > MAX_DIM) {
+        return ERR_INVALID_ARG;
+    }
+    const u64 px_u64 = u64(width) * u64(height);
+    if (px_u64 > u64(MAX_PIXELS)) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    const usize total_px = usize(px_u64);
+    if (total_px > scratch.len) {
+        return ERR_SCRATCH_TOO_SMALL;
+    }
+
+    if (has_header) {
+        if (payload.len < 5) {
+            return ERR_TRUNCATED;
+        }
+        Vp8lInfo hdr;
+        const i32 hrc = vp8l_parse_header(payload, hdr);
+        if (hrc != ERR_OK) {
+            return hrc;
+        }
+        if (hdr.width != width || hdr.height != height) {
+            return ERR_INVALID_HEADER;
+        }
+    }
+    const usize start_pos = has_header ? 5 : 0;
+    if (start_pos > payload.len) {
+        return ERR_TRUNCATED;
+    }
+
+    BitReader br = { .pos = start_pos, .buf = 0u64, .bits = 0u32 };
+    usize pool_pos = total_px;
+    u32 cur_xsize = width;
+
+    u32[4] tf_type;
+    u32[4] tf_width;
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        tf_type[i] = 0u32;
+        tf_width[i] = width;
+    }
+    usize num_transforms = 0;
+    u32 seen_mask = 0u32;
+
+    usize pred_off = 0; u32 pred_w = 0u32; u32 pred_h = 0u32; usize pred_len = 0; u32 pred_bits = 2u32;
+    usize ct_off = 0;   u32 ct_w = 0u32;   u32 ct_h = 0u32;   usize ct_len = 0;   u32 ct_bits = 2u32;
+
+    u32[256] palette;
+    for (usize i = 0; i < 256; i++)
+    invariant i <= 256
+    decreases 256 - i {
+        palette[i] = 0u32;
+    }
+    u32 ci_orig_width = width;
+    u32 ci_packed_width = width;
+    u32 ci_width_bits = 0u32;
+
+    for (usize t_iter = 0; t_iter < 5; t_iter++)
+    invariant t_iter <= 5
+    invariant num_transforms <= 4
+    invariant cur_xsize >= 1u32 && cur_xsize <= width
+    invariant pool_pos <= scratch.len
+    invariant br.pos <= payload.len
+    invariant br.bits <= 64u32
+    invariant pred_bits >= 2u32 && pred_bits <= 9u32
+    invariant ct_bits >= 2u32 && ct_bits <= 9u32
+    invariant ci_width_bits <= 3u32
+    invariant ci_orig_width >= 1u32 && ci_orig_width <= width
+    invariant ci_packed_width >= 1u32 && ci_packed_width <= ci_orig_width
+    invariant pred_off <= MAX_SCRATCH_U32 && pred_len <= MAX_PIXELS
+    invariant pred_w <= MAX_DIM && pred_h <= MAX_DIM
+    invariant ct_off <= MAX_SCRATCH_U32 && ct_len <= MAX_PIXELS
+    invariant ct_w <= MAX_DIM && ct_h <= MAX_DIM
+    decreases 5 - t_iter {
+        u32 has_tf = 0u32;
+        if (!br_read_bits(payload, br, 1u32, has_tf)) {
+            return ERR_TRUNCATED;
+        }
+        if (has_tf == 0u32) {
+            break;
+        }
+        if (num_transforms >= 4) {
+            return ERR_CORRUPT_DATA;
+        }
+        u32 ttype_raw = 0u32;
+        if (!br_read_bits(payload, br, 2u32, ttype_raw)) {
+            return ERR_TRUNCATED;
+        }
+        const u32 ttype = ttype_raw & 3u32;
+        const u32 tbit = 1u32 << ttype;
+        if ((seen_mask & tbit) != 0u32) {
+            return ERR_CORRUPT_DATA;
+        }
+        seen_mask |= tbit;
+        tf_type[num_transforms] = ttype;
+        tf_width[num_transforms] = cur_xsize;
+        num_transforms += 1;
+
+        if (ttype == TRANSFORM_PREDICTOR) {
+            u32 sb_m2 = 0u32;
+            if (!br_read_bits(payload, br, 3u32, sb_m2)) { return ERR_TRUNCATED; }
+            const u32 pb = (sb_m2 & 7u32) + 2u32;
+            const u32 pw = sub_sample_size(cur_xsize, pb);
+            const u32 ph = sub_sample_size(height, pb);
+            const u64 sub_u64 = u64(pw) * u64(ph);
+            if (sub_u64 > u64(MAX_PIXELS)) { return ERR_SCRATCH_TOO_SMALL; }
+            const usize sub_len = usize(sub_u64);
+            const usize p_off = pool_pos;
+            if (p_off + sub_len > scratch.len) { return ERR_SCRATCH_TOO_SMALL; }
+            pool_pos = p_off + sub_len;
+            const i32 rc = decode_sub_image(payload, br, pw, sub_len, p_off, pool_pos, scratch);
+            if (rc != ERR_OK) { return rc; }
+            pred_bits = pb;
+            pred_w = pw;
+            pred_h = ph;
+            pred_off = p_off;
+            pred_len = sub_len;
+        } else if (ttype == TRANSFORM_COLOR) {
+            u32 sb_m2 = 0u32;
+            if (!br_read_bits(payload, br, 3u32, sb_m2)) { return ERR_TRUNCATED; }
+            const u32 cb = (sb_m2 & 7u32) + 2u32;
+            const u32 cw = sub_sample_size(cur_xsize, cb);
+            const u32 ch = sub_sample_size(height, cb);
+            const u64 sub_u64 = u64(cw) * u64(ch);
+            if (sub_u64 > u64(MAX_PIXELS)) { return ERR_SCRATCH_TOO_SMALL; }
+            const usize sub_len = usize(sub_u64);
+            const usize c_off = pool_pos;
+            if (c_off + sub_len > scratch.len) { return ERR_SCRATCH_TOO_SMALL; }
+            pool_pos = c_off + sub_len;
+            const i32 rc = decode_sub_image(payload, br, cw, sub_len, c_off, pool_pos, scratch);
+            if (rc != ERR_OK) { return rc; }
+            ct_bits = cb;
+            ct_w = cw;
+            ct_h = ch;
+            ct_off = c_off;
+            ct_len = sub_len;
+        } else if (ttype == TRANSFORM_SUBTRACT_GREEN) {
+            // No parameters.
+        } else {
+            u32 cts_m1 = 0u32;
+            if (!br_read_bits(payload, br, 8u32, cts_m1)) { return ERR_TRUNCATED; }
+            const u32 pal_sz = (cts_m1 & 255u32) + 1u32;
+            assert pal_sz >= 1u32 && pal_sz <= 256u32;
+            if (pool_pos + usize(pal_sz) > scratch.len) { return ERR_SCRATCH_TOO_SMALL; }
+            const usize pal_tmp_off = pool_pos;
+            const i32 rc = decode_sub_image(
+                payload, br, pal_sz, usize(pal_sz), pal_tmp_off, pal_tmp_off + usize(pal_sz), scratch
+            );
+            if (rc != ERR_OK) { return rc; }
+            delta_decode_palette(scratch, pal_tmp_off, pal_sz, palette);
+            u32 wb = 0u32;
+            if (pal_sz <= 2u32) { wb = 3u32; }
+            else if (pal_sz <= 4u32) { wb = 2u32; }
+            else if (pal_sz <= 16u32) { wb = 1u32; }
+            const u32 orig_w = cur_xsize;
+            const u32 next_w = sub_sample_size(orig_w, wb);
+            ci_orig_width = orig_w;
+            ci_packed_width = next_w;
+            ci_width_bits = wb;
+            cur_xsize = next_w;
+        }
+    }
+
+    u32 use_cc = 0u32;
+    if (!br_read_bits(payload, br, 1u32, use_cc)) { return ERR_TRUNCATED; }
+    u32 cache_bits = 0u32;
+    if (use_cc == 1u32) {
+        if (!br_read_bits(payload, br, 4u32, cache_bits)) { return ERR_TRUNCATED; }
+        if (cache_bits < 1u32 || cache_bits > 11u32) { return ERR_CORRUPT_DATA; }
+    }
+
+    u32 use_meta = 0u32;
+    if (!br_read_bits(payload, br, 1u32, use_meta)) { return ERR_TRUNCATED; }
+    usize meta_off = 0; u32 meta_w = 0u32; u32 meta_h = 0u32; u32 huffman_bits = 2u32; usize num_groups = 1;
+
+    if (use_meta == 1u32) {
+        u32 hb_m2 = 0u32;
+        if (!br_read_bits(payload, br, 3u32, hb_m2)) { return ERR_TRUNCATED; }
+        const u32 hb = (hb_m2 & 7u32) + 2u32;
+        const u32 mw = sub_sample_size(cur_xsize, hb);
+        const u32 mh = sub_sample_size(height, hb);
+        const u64 meta_u64 = u64(mw) * u64(mh);
+        if (meta_u64 > u64(MAX_PIXELS)) { return ERR_SCRATCH_TOO_SMALL; }
+        const usize meta_len = usize(meta_u64);
+        const usize m_off = pool_pos;
+        if (m_off + meta_len > scratch.len) { return ERR_SCRATCH_TOO_SMALL; }
+        pool_pos = m_off + meta_len;
+        const i32 mrc = decode_sub_image(payload, br, mw, meta_len, m_off, pool_pos, scratch);
+        if (mrc != ERR_OK) { return mrc; }
+        u32 max_grp = 0u32;
+        for (usize i = 0; i < meta_len; i++)
+        invariant i <= meta_len
+        invariant max_grp <= 65535u32
+        decreases meta_len - i {
+            const u32 grp = (scratch[m_off + i] >> 8u32) & 0xFFFFu32;
+            if (grp > max_grp) { max_grp = grp; }
+        }
+        huffman_bits = hb;
+        meta_w = mw;
+        meta_h = mh;
+        meta_off = m_off;
+        num_groups = usize(max_grp) + 1;
+    }
+
+    const u64 cur_px_u64 = u64(cur_xsize) * u64(height);
+    if (cur_px_u64 > u64(MAX_PIXELS) || usize(cur_px_u64) > scratch.len) {
+        return ERR_CORRUPT_DATA;
+    }
+    const i32 main_rc = decode_entropy_image_body(
+        payload, br, cur_xsize, usize(cur_px_u64),
+        use_meta == 1u32, meta_off, meta_w, meta_h, huffman_bits, num_groups,
+        cache_bits, 0, pool_pos, scratch
+    );
+    if (main_rc != ERR_OK) {
+        return main_rc;
+    }
+
+    const i32 trc = apply_inverse_transforms(
+        scratch, width, height, num_transforms, tf_type, tf_width,
+        pred_off, pred_w, pred_h, pred_len, pred_bits,
+        ct_off, ct_w, ct_h, ct_len, ct_bits,
+        palette, ci_orig_width, ci_packed_width, ci_width_bits
+    );
+    if (trc != ERR_OK) {
+        return trc;
+    }
+
+    out_pixels = total_px;
+    return ERR_OK;
+}
+
+/// Decode a complete RFC 9649 VP8L payload (starting with `0x2F`) into caller-owned RGBA8888 buffer.
+pub i32 vp8l_decode_rgba(
+    const u8[] payload,
+    noalias u8[] dst_rgba,
+    noalias u32[] scratch,
+    out Vp8lInfo info,
+    out usize out_written
+)
+requires payload.len <= MAX_STREAM_SIZE
+requires dst_rgba.len <= MAX_RGBA_BYTES
+requires scratch.len <= MAX_SCRATCH_U32
+modifies dst_rgba, scratch, out_written, info
+{
+    out_written = 0;
+    const i32 hrc = vp8l_parse_header(payload, info);
+    if (hrc != ERR_OK) {
+        return hrc;
+    }
+    const usize total_px = usize(u64(info.width) * u64(info.height));
+    const usize out_bytes = total_px * 4;
+    if (dst_rgba.len < out_bytes) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    usize decoded_px = 0;
+    const i32 drc = vp8l_decode_argb_raw(payload, info.width, info.height, true, scratch, decoded_px);
+    if (drc != ERR_OK) {
+        return drc;
+    }
+    if (decoded_px != total_px || total_px > scratch.len) {
+        return ERR_CORRUPT_DATA;
+    }
+    for (usize i = 0; i < total_px; i++)
+    invariant i <= total_px
+    decreases total_px - i {
+        const u32 argb = scratch[i];
+        const usize o = i * 4;
+        assert o + 4 <= out_bytes && out_bytes <= dst_rgba.len;
+        dst_rgba[o] = u8((argb >> 16u32) & 0xFFu32);
+        dst_rgba[o + 1] = u8((argb >> 8u32) & 0xFFu32);
+        dst_rgba[o + 2] = u8(argb & 0xFFu32);
+        dst_rgba[o + 3] = u8((argb >> 24u32) & 0xFFu32);
+    }
+    out_written = out_bytes;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Clean-Room RFC 9649 VP8L Lossless Encoder (Subtract-Green + LZ77 + Huffman)
+// ============================================================================
+
+bool bw_flush(u8[] dst, out BitWriter bw)
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64u32
+modifies dst, bw
+{
+    while (bw.bits >= 8u32)
+    invariant bw.pos <= dst.len
+    invariant bw.bits <= 64u32
+    decreases bw.bits {
+        if (bw.pos >= dst.len) {
+            return false;
+        }
+        dst[bw.pos] = u8(bw.buf & 255u64);
+        bw.pos += 1;
+        bw.buf >>= 8u64;
+        bw.bits -= 8u32;
+    }
+    return true;
+}
+
+bool bw_put_bits(u8[] dst, out BitWriter bw, u32 val, u32 count)
+requires bw.pos <= dst.len
+requires count <= 24u32
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64u32
+modifies dst, bw
+{
+    if (count == 0u32) {
+        return true;
+    }
+    if (bw.bits > 40u32) {
+        if (!bw_flush(dst, bw)) {
+            return false;
+        }
+    }
+    if (bw.bits > 40u32) {
+        return false;
+    }
+    const u32 sh = bw.bits;
+    wrapping {
+        bw.buf |= u64(val) << u64(sh);
+    }
+    bw.bits = sh + count;
+    return true;
+}
+
+bool bw_finish(u8[] dst, out BitWriter bw)
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64u32
+modifies dst, bw
+{
+    if (!bw_flush(dst, bw)) {
+        return false;
+    }
+    if (bw.bits > 0u32) {
+        if (bw.pos >= dst.len) {
+            return false;
+        }
+        dst[bw.pos] = u8(bw.buf & 255u64);
+        bw.pos += 1;
+        bw.buf = 0u64;
+        bw.bits = 0u32;
+    }
+    return true;
+}
+
+inline u32 load_sg_argb(const u8[] pixels, usize px_idx)
+requires px_idx < MAX_PIXELS
+requires px_idx * 4 + 4 <= pixels.len
+{
+    const usize o = px_idx * 4;
+    const u32 r = u32(pixels[o]);
+    const u32 g = u32(pixels[o + 1]);
+    const u32 b = u32(pixels[o + 2]);
+    const u32 a = u32(pixels[o + 3]);
+    const u32 sr = (r + 256u32 - g) & 0xFFu32;
+    const u32 sb = (b + 256u32 - g) & 0xFFu32;
+    return (a << 24u32) | (sr << 16u32) | (g << 8u32) | sb;
+}
+
+inline usize hash_px(u32 argb)
+ensures result < 512
+{
+    u32 h = 0u32;
+    wrapping {
+        h = (argb * 0x1e35_a7bdu32) >> 23u32;
+    }
+    return usize(h & 511u32);
+}
+
+void encode_prefix_val(u32 val, out u32 out_code, out u32 out_ebits, out u32 out_eval)
+requires val >= 1u32 && val <= 1_048_576u32
+ensures out_code < 40u32
+ensures out_ebits <= 18u32
+modifies out_code, out_ebits, out_eval
+{
+    if (val <= 4u32) {
+        out_code = val - 1u32;
+        out_ebits = 0u32;
+        out_eval = 0u32;
+        return;
+    }
+    const u32 v = val - 1u32;
+    const u32 msb = 31u32 - clz32(v);
+    if (msb < 2u32 || msb > 19u32) {
+        out_code = 0u32; out_ebits = 0u32; out_eval = 0u32;
+        return;
+    }
+    const u32 extra = msb - 1u32;
+    const u32 bit = (v >> extra) & 1u32;
+    out_code = 2u32 + 2u32 * extra + bit;
+    out_ebits = extra;
+    out_eval = v & ((1u32 << extra) - 1u32);
+}
+
+u32 dist_to_vp8l_code(usize dist, u32 width)
+requires dist >= 1 && dist <= 1_048_456
+requires width >= 1u32 && width <= MAX_DIM
+ensures result >= 1u32 && result <= 1_048_576u32
+{
+    if (dist == 1) { return 2u32; }
+    const usize w = usize(width);
+    if (dist == w) { return 1u32; }
+    if (dist == w + 1) { return 3u32; }
+    if (w > 1 && dist == w - 1) { return 4u32; }
+    return u32(dist) + 120u32;
+}
+
+bool enc_heap_less(const u32[] freq, const u16[] depth, usize a, usize b)
+requires a < freq.len && b < freq.len
+requires a < depth.len && b < depth.len
+{
+    if (freq[a] != freq[b]) {
+        return freq[a] < freq[b];
+    }
+    return depth[a] < depth[b];
+}
+
+void enc_heap_sift_down(
+    const u32[] node_freq,
+    const u16[] node_depth,
+    u16[] heap,
+    usize heap_len,
+    usize start_idx
+)
+requires node_freq.len == 576 && node_depth.len == 576
+requires heap.len == 576 && heap_len <= 280
+requires start_idx < heap_len
+modifies heap
+{
+    usize idx = start_idx;
+    const u16 val = heap[idx];
+    const usize vu = usize(val);
+    for (usize step = 0; step < 12; step++)
+    invariant step <= 12
+    invariant idx < heap_len
+    decreases 12 - step {
+        const usize left = idx * 2 + 1;
+        if (left >= heap_len) { break; }
+        const usize right = left + 1;
+        const usize cl = usize(heap[left]);
+        if (right < heap_len) {
+            const usize cr = usize(heap[right]);
+            if (cr < 576 && cl < 576 && enc_heap_less(node_freq, node_depth, cr, cl)) {
+                if (vu < 576 && enc_heap_less(node_freq, node_depth, cr, vu)) {
+                    heap[idx] = heap[right];
+                    idx = right;
+                    continue;
+                }
+                break;
+            }
+        }
+        if (cl < 576 && vu < 576 && enc_heap_less(node_freq, node_depth, cl, vu)) {
+            heap[idx] = heap[left];
+            idx = left;
+        } else {
+            break;
+        }
+    }
+    heap[idx] = val;
+}
+
+void assign_canonical_enc_codes(const u8[] lens, u16[] codes, usize nsyms)
+requires nsyms <= lens.len && nsyms <= codes.len && nsyms <= 280
+modifies codes
+{
+    u32[16] bl_count;
+    u32[16] next_code;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        bl_count[i] = 0u32;
+        next_code[i] = 0u32;
+    }
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    decreases nsyms - i {
+        const u8 l = lens[i];
+        if (l >= 1u8 && l <= 15u8) {
+            const u32 bc = bl_count[usize(l)];
+            if (bc < 280u32) {
+                bl_count[usize(l)] = bc + 1u32;
+            }
+        }
+    }
+    u32 code = 0u32;
+    for (usize bits = 1; bits <= 15; bits++)
+    invariant bits >= 1 && bits <= 16
+    invariant code <= 65536u32
+    decreases 16 - bits {
+        const u32 prev_cnt = bl_count[bits - 1];
+        if (code <= 32768u32 && prev_cnt <= 32768u32 && code + prev_cnt <= 32768u32) {
+            code = (code + prev_cnt) << 1u32;
+        }
+        next_code[bits] = code;
+    }
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    decreases nsyms - i {
+        const u32 l = u32(lens[i]);
+        if (l >= 1u32 && l <= 15u32) {
+            const u32 c = next_code[usize(l)];
+            if (c < 65536u32) { next_code[usize(l)] = c + 1u32; }
+            codes[i] = u16(reverse_bits(c, l) & 0xFFFFu32);
+        } else {
+            codes[i] = 0u16;
+        }
+    }
+}
+
+void enc_huff_merge_heap(
+    u32[] node_freq,
+    u16[] node_depth,
+    u16[] node_parent,
+    u16[] heap,
+    usize init_heap_len,
+    usize nsyms,
+    u16[] order,
+    out usize out_ord_cnt
+)
+requires node_freq.len == 576 && node_depth.len == 576 && node_parent.len == 576
+requires heap.len == 576 && order.len == 576
+requires nsyms >= 2 && nsyms <= 280
+requires init_heap_len >= 2 && init_heap_len <= nsyms
+ensures out_ord_cnt <= 575
+modifies node_freq, node_depth, node_parent, heap, order, out_ord_cnt
+{
+    usize heap_len = init_heap_len;
+    for (usize k = heap_len / 2; k > 0; k--)
+    invariant k <= heap_len
+    decreases k {
+        enc_heap_sift_down(node_freq, node_depth, heap, heap_len, k - 1);
+    }
+
+    usize next_node = nsyms;
+    usize ord_cnt = 0;
+    while (heap_len >= 2 && next_node < 575 && ord_cnt + 2 <= 575)
+    invariant heap_len <= 280
+    invariant next_node <= 575
+    invariant ord_cnt <= 575
+    decreases heap_len {
+        const u16 n1 = heap[0];
+        heap_len -= 1;
+        heap[0] = heap[heap_len];
+        enc_heap_sift_down(node_freq, node_depth, heap, heap_len, 0);
+
+        const u16 n2 = heap[0];
+        const usize u1 = usize(n1) < 576 ? usize(n1) : 0;
+        const usize u2 = usize(n2) < 576 ? usize(n2) : 0;
+        const u32 nf1 = node_freq[u1];
+        const u32 nf2 = node_freq[u2];
+        const u32 fsum = (nf1 <= 500_000_000u32 && nf2 <= 500_000_000u32)
+            ? (nf1 + nf2) : 1_000_000_000u32;
+        const u16 dmax = node_depth[u1] >= node_depth[u2] ? node_depth[u1] : node_depth[u2];
+        node_freq[next_node] = fsum;
+        node_depth[next_node] = dmax < 500u16 ? (dmax + 1u16) : 500u16;
+        node_parent[u1] = u16(next_node);
+        node_parent[u2] = u16(next_node);
+        order[ord_cnt] = n1;
+        order[ord_cnt + 1] = n2;
+        ord_cnt += 2;
+
+        heap[0] = u16(next_node);
+        next_node += 1;
+        enc_heap_sift_down(node_freq, node_depth, heap, heap_len, 0);
+    }
+    out_ord_cnt = ord_cnt;
+}
+
+void enc_huff_assign_clamped_lengths(
+    const u16[] node_parent,
+    const u16[] order,
+    usize ord_cnt,
+    usize nsyms,
+    u32 max_bits,
+    u8[] out_lens
+)
+requires node_parent.len == 576 && order.len == 576 && ord_cnt <= 575
+requires nsyms >= 2 && nsyms <= 280 && out_lens.len >= nsyms
+requires max_bits >= 7u32 && max_bits <= 15u32
+modifies out_lens
+{
+    u8[576] node_len;
+    for (usize i = 0; i < 576; i++)
+    invariant i <= 576
+    decreases 576 - i {
+        node_len[i] = 0u8;
+    }
+    u32[16] bl_count;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        bl_count[i] = 0u32;
+    }
+    const u8 max_b_u8 = u8(max_bits);
+
+    usize oi = ord_cnt;
+    while (oi > 0)
+    invariant oi <= ord_cnt
+    decreases oi {
+        oi -= 1;
+        const usize node = usize(order[oi]);
+        if (node < 576) {
+            const usize par = usize(node_parent[node]);
+            u8 l = 1u8;
+            if (par < 576) {
+                const u8 pl = node_len[par];
+                l = pl < 250u8 ? (pl + 1u8) : 250u8;
+            }
+            if (l > max_b_u8) {
+                l = max_b_u8;
+            }
+            node_len[node] = l;
+            if (node < nsyms && l >= 1u8 && l <= 15u8) {
+                const u32 bc = bl_count[usize(l)];
+                if (bc < 280u32) {
+                    bl_count[usize(l)] = bc + 1u32;
+                }
+            }
+        }
+    }
+
+    const u32 target_kraft = 1u32 << max_bits;
+    u32 kraft = 0u32;
+    for (usize bits = 1; bits <= usize(max_bits); bits++)
+    invariant bits >= 1 && bits <= usize(max_bits) + 1
+    invariant kraft <= 10_000_000u32
+    decreases usize(max_bits) + 1 - bits {
+        const u32 weight = 1u32 << u32(usize(max_bits) - bits);
+        const u32 bc = bl_count[bits];
+        if (bc <= 280u32) {
+            const u32 term = bc * weight;
+            if (term <= 10_000_000u32 && kraft <= 10_000_000u32 - term) {
+                const u32 nk = kraft + term;
+                if (nk <= 10_000_000u32) {
+                    kraft = nk;
+                }
+            }
+        }
+    }
+    while (kraft > target_kraft)
+    invariant kraft <= 10_000_000u32
+    decreases kraft {
+        usize bits = usize(max_bits) - 1;
+        while (bits > 0 && bl_count[bits] == 0u32)
+        invariant bits < usize(max_bits)
+        decreases bits {
+            bits -= 1;
+        }
+        const u32 cb = bl_count[bits];
+        const u32 cm = bl_count[usize(max_bits)];
+        if (bits == 0 || cb == 0u32 || cm == 0u32) {
+            break;
+        }
+        bl_count[usize(max_bits)] = cm - 1u32;
+        bl_count[bits] = cb - 1u32;
+        const u32 cnext = bl_count[bits + 1];
+        if (cnext <= 278u32) {
+            bl_count[bits + 1] = cnext + 2u32;
+        }
+        kraft -= 1u32;
+    }
+
+    usize assign_idx = 0;
+    for (usize bits = usize(max_bits); bits >= 1; bits--)
+    invariant bits <= usize(max_bits)
+    invariant assign_idx <= ord_cnt
+    decreases bits {
+        u32 n_at_bits = bl_count[bits];
+        if (n_at_bits > 280u32) {
+            n_at_bits = 280u32;
+        }
+        while (n_at_bits > 0u32 && assign_idx < ord_cnt)
+        invariant n_at_bits <= 280u32
+        invariant assign_idx <= ord_cnt
+        decreases ord_cnt - assign_idx {
+            const usize node = usize(order[assign_idx]);
+            assign_idx += 1;
+            if (node < nsyms) {
+                out_lens[node] = u8(bits);
+                n_at_bits -= 1u32;
+            }
+        }
+    }
+}
+
+void enc_huff_verify_or_balance(
+    const u32[] freqs,
+    usize nsyms,
+    u32 max_bits,
+    usize num_active,
+    u8[] out_lens
+)
+requires nsyms >= 2 && nsyms <= 280
+requires freqs.len >= nsyms && out_lens.len >= nsyms
+requires max_bits >= 7u32 && max_bits <= 15u32
+requires num_active >= 2 && num_active <= nsyms
+modifies out_lens
+{
+    bool valid = true;
+    const u32 target = 1u32 << max_bits;
+    u32 kraft = 0u32;
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    invariant kraft <= 10_000_000u32
+    decreases nsyms - i {
+        const u32 l = u32(out_lens[i]);
+        if (freqs[i] > 0u32) {
+            if (l < 1u32 || l > max_bits) {
+                valid = false;
+            } else {
+                const u32 w = 1u32 << (max_bits - l);
+                if (w <= 32768u32 && kraft <= 10_000_000u32 - w) {
+                    kraft += w;
+                } else {
+                    valid = false;
+                }
+            }
+        } else if (l != 0u32) {
+            valid = false;
+        }
+    }
+    if (valid && kraft == target) {
+        return;
+    }
+
+    // Defensive fallback: mathematically complete balanced tree (depth ceil(log2(num_active)) <= 9).
+    u32 k = 1u32;
+    u32 pow2 = 2u32;
+    while (pow2 < u32(num_active) && k < max_bits)
+    invariant k >= 1u32 && k <= max_bits
+    invariant pow2 <= 65536u32
+    decreases max_bits - k {
+        if (pow2 <= 32768u32) {
+            pow2 <<= 1u32;
+            k += 1u32;
+        } else {
+            break;
+        }
+    }
+    const usize short_cnt = (pow2 >= u32(num_active)) ? usize(pow2 - u32(num_active)) : 0;
+    usize seen = 0;
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    invariant seen <= nsyms
+    decreases nsyms - i {
+        if (freqs[i] > 0u32 && seen < nsyms) {
+            out_lens[i] = (seen < short_cnt && k > 1u32) ? u8(k - 1u32) : u8(k);
+            seen += 1;
+        } else {
+            out_lens[i] = 0u8;
+        }
+    }
+}
+
+void build_enc_huff_tree(
+    const u32[] freqs,
+    usize nsyms,
+    u32 max_bits,
+    u8[] out_lens,
+    u16[] out_codes,
+    out usize out_num_active,
+    out usize out_sym0,
+    out usize out_sym1
+)
+requires nsyms >= 2 && nsyms <= 280
+requires freqs.len >= nsyms
+requires out_lens.len >= nsyms
+requires out_codes.len >= nsyms
+requires max_bits >= 7u32 && max_bits <= 15u32
+requires nsyms <= usize(1u32 << max_bits)
+ensures out_sym0 < nsyms && out_sym1 < nsyms
+modifies out_lens, out_codes, out_num_active, out_sym0, out_sym1
+{
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    decreases nsyms - i {
+        out_lens[i] = 0u8;
+        out_codes[i] = 0u16;
+    }
+    out_num_active = 0;
+    out_sym0 = 0;
+    out_sym1 = 0;
+
+    u32[576] node_freq;
+    u16[576] node_depth;
+    u16[576] node_parent;
+    u16[576] heap;
+    u16[576] order;
+    for (usize i = 0; i < 576; i++)
+    invariant i <= 576
+    decreases 576 - i {
+        node_freq[i] = 0u32;
+        node_depth[i] = 0u16;
+        node_parent[i] = 0u16;
+        heap[i] = 0u16;
+        order[i] = 0u16;
+    }
+
+    usize heap_len = 0;
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    invariant heap_len <= nsyms
+    invariant out_sym0 < nsyms && out_sym1 < nsyms
+    decreases nsyms - i {
+        if (freqs[i] > 0u32 && heap_len < nsyms) {
+            if (heap_len == 0) { out_sym0 = i; }
+            else if (heap_len == 1) { out_sym1 = i; }
+            node_freq[i] = freqs[i] <= 1_000_000u32 ? freqs[i] : 1_000_000u32;
+            heap[heap_len] = u16(i);
+            heap_len += 1;
+        }
+    }
+    out_num_active = heap_len;
+
+    if (heap_len <= 1) {
+        return;
+    }
+    if (heap_len == 2) {
+        out_lens[out_sym0] = 1u8;
+        out_lens[out_sym1] = 1u8;
+        out_codes[out_sym0] = 0u16;
+        out_codes[out_sym1] = 1u16;
+        return;
+    }
+
+    usize ord_cnt = 0;
+    enc_huff_merge_heap(node_freq, node_depth, node_parent, heap, heap_len, nsyms, order, ord_cnt);
+    enc_huff_assign_clamped_lengths(node_parent, order, ord_cnt, nsyms, max_bits, out_lens);
+    enc_huff_verify_or_balance(freqs, nsyms, max_bits, heap_len, out_lens);
+    assign_canonical_enc_codes(out_lens, out_codes, nsyms);
+}
+
+bool write_enc_huff_tree(
+    u8[] dst,
+    out BitWriter bw,
+    const u8[] lens,
+    usize nsyms,
+    usize num_active,
+    usize sym0,
+    usize sym1
+)
+requires bw.pos <= dst.len
+requires nsyms >= 2 && nsyms <= 280
+requires lens.len >= nsyms
+requires sym0 < nsyms && sym1 < nsyms
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64u32
+modifies dst, bw
+{
+    if (num_active <= 1 && sym0 < 256) {
+        const u32 is8 = (sym0 >= 2) ? 1u32 : 0u32;
+        if (!bw_put_bits(dst, bw, 1u32, 1u32)) { return false; }
+        if (!bw_put_bits(dst, bw, 0u32, 1u32)) { return false; }
+        if (!bw_put_bits(dst, bw, is8, 1u32)) { return false; }
+        return bw_put_bits(dst, bw, u32(sym0), is8 == 1u32 ? 8u32 : 1u32);
+    }
+    if (num_active == 2 && sym0 < 256 && sym1 < 256) {
+        const u32 is8 = (sym0 >= 2) ? 1u32 : 0u32;
+        if (!bw_put_bits(dst, bw, 1u32, 1u32)) { return false; }
+        if (!bw_put_bits(dst, bw, 1u32, 1u32)) { return false; }
+        if (!bw_put_bits(dst, bw, is8, 1u32)) { return false; }
+        if (!bw_put_bits(dst, bw, u32(sym0), is8 == 1u32 ? 8u32 : 1u32)) { return false; }
+        return bw_put_bits(dst, bw, u32(sym1), 8u32);
+    }
+
+    if (!bw_put_bits(dst, bw, 0u32, 1u32)) { return false; }
+
+    u32[19] cl_freqs;
+    for (usize i = 0; i < 19; i++)
+    invariant i <= 19
+    decreases 19 - i {
+        cl_freqs[i] = 0u32;
+    }
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    decreases nsyms - i {
+        const usize l = usize(lens[i]);
+        if (l <= 15) {
+            const u32 cf = cl_freqs[l];
+            if (cf < 280u32) {
+                cl_freqs[l] = cf + 1u32;
+            }
+        }
+    }
+
+    u8[19] cl_lens;
+    u16[19] cl_codes;
+    usize cl_active = 0;
+    usize cl_s0 = 0;
+    usize cl_s1 = 0;
+    build_enc_huff_tree(cl_freqs, 19, 7u32, cl_lens, cl_codes, cl_active, cl_s0, cl_s1);
+    if (cl_active == 1) {
+        cl_lens[cl_s0] = 1u8;
+        cl_codes[cl_s0] = 0u16;
+    }
+
+    usize ncl = 4;
+    for (usize i = 4; i < 19; i++)
+    invariant i >= 4 && i <= 19
+    invariant ncl >= 4 && ncl <= 19
+    decreases 19 - i {
+        const usize ord = usize(kCodeLengthCodeOrder[i]);
+        assert ord < 19;
+        if (cl_lens[ord] > 0u8) {
+            ncl = i + 1;
+        }
+    }
+
+    if (!bw_put_bits(dst, bw, u32(ncl - 4), 4u32)) { return false; }
+    for (usize i = 0; i < ncl; i++)
+    invariant i <= ncl
+    invariant bw.pos <= dst.len
+    invariant bw.bits <= 64u32
+    decreases ncl - i {
+        const usize ord = usize(kCodeLengthCodeOrder[i]);
+        assert ord < 19;
+        if (!bw_put_bits(dst, bw, u32(cl_lens[ord]), 3u32)) { return false; }
+    }
+
+    if (!bw_put_bits(dst, bw, 0u32, 1u32)) { return false; }
+
+    if (cl_active > 1) {
+        for (usize i = 0; i < nsyms; i++)
+        invariant i <= nsyms
+        invariant bw.pos <= dst.len
+        invariant bw.bits <= 64u32
+        decreases nsyms - i {
+            const usize l = usize(lens[i]);
+            const usize sym = (l <= 15) ? l : 0;
+            const u32 c_bits = u32(cl_lens[sym]);
+            if (c_bits > 0u32 && c_bits <= 7u32) {
+                if (!bw_put_bits(dst, bw, u32(cl_codes[sym]), c_bits)) { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+// Shared deterministic LZ77 match finder used identically in Pass 1 and Pass 2.
+void vp8l_enc_find_match(
+    const u8[] pixels,
+    usize total_px,
+    usize p,
+    u32 cur,
+    u32[] hash_pos,
+    out usize out_len,
+    out usize out_dist
+)
+requires total_px <= MAX_PIXELS
+requires total_px * 4 <= pixels.len
+requires p < total_px
+requires hash_pos.len == 512
+ensures p + out_len <= total_px && out_len <= 4096
+ensures out_dist >= 1 && out_dist <= 1_048_456
+modifies hash_pos, out_len, out_dist
+{
+    out_len = 0;
+    out_dist = 1;
+    const usize h = hash_px(cur);
+    const u32 prev_u32 = hash_pos[h];
+    hash_pos[h] = u32(p);
+
+    const usize max_ml = (total_px - p < 4096) ? (total_px - p) : 4096;
+    if (p >= 1 && load_sg_argb(pixels, p - 1) == cur) {
+        usize ml = 1;
+        while (ml < max_ml && load_sg_argb(pixels, p + ml) == cur)
+        invariant ml <= max_ml
+        decreases max_ml - ml {
+            ml += 1;
+        }
+        if (ml >= 3 && ml <= 4096 && p + ml <= total_px) {
+            out_len = ml;
+            out_dist = 1;
+            return;
+        }
+    }
+    if (prev_u32 != 0xFFFF_FFFFu32) {
+        const usize prev = usize(prev_u32);
+        if (prev < p && p - prev <= 1_048_456) {
+            const usize dist = p - prev;
+            usize ml = 0;
+            while (ml < max_ml && load_sg_argb(pixels, prev + ml) == load_sg_argb(pixels, p + ml))
+            invariant ml <= max_ml
+            decreases max_ml - ml {
+                ml += 1;
+            }
+            if (ml >= 3 && ml <= 4096 && p + ml <= total_px) {
+                out_len = ml;
+                out_dist = dist;
+                return;
+            }
+        }
+    }
+    out_len = 0;
+    out_dist = 1;
+}
+
+void bump_freq(u32[] arr, usize idx)
+requires idx < arr.len
+modifies arr
+{
+    const u32 v = arr[idx];
+    if (v < 1_000_000u32) {
+        arr[idx] = v + 1u32;
+    }
+}
+
+void vp8l_enc_pass1_step(
+    const u8[] pixels,
+    u32 width,
+    usize total_px,
+    usize p,
+    u32[] hash_pos,
+    u32[] g_freq,
+    u32[] r_freq,
+    u32[] b_freq,
+    u32[] a_freq,
+    u32[] d_freq,
+    out usize out_adv
+)
+requires width >= 1u32 && width <= MAX_DIM
+requires total_px <= MAX_PIXELS && total_px * 4 <= pixels.len && p < total_px
+requires hash_pos.len == 512
+requires g_freq.len == 280 && r_freq.len == 256 && b_freq.len == 256 && a_freq.len == 256 && d_freq.len == 40
+ensures out_adv >= 1 && p + out_adv <= total_px
+modifies hash_pos, g_freq, r_freq, b_freq, a_freq, d_freq, out_adv
+{
+    const u32 cur = load_sg_argb(pixels, p);
+    usize best_len = 0;
+    usize best_dist = 1;
+    vp8l_enc_find_match(pixels, total_px, p, cur, hash_pos, best_len, best_dist);
+
+    if (best_len >= 3 && p + best_len <= total_px) {
+        u32 l_code = 0u32; u32 l_eb = 0u32; u32 l_ev = 0u32;
+        encode_prefix_val(u32(best_len), l_code, l_eb, l_ev);
+        if (l_code < 24u32) {
+            bump_freq(g_freq, 256 + usize(l_code));
+        }
+        const u32 d_val = dist_to_vp8l_code(best_dist, width);
+        u32 d_code = 0u32; u32 d_eb = 0u32; u32 d_ev = 0u32;
+        encode_prefix_val(d_val, d_code, d_eb, d_ev);
+        bump_freq(d_freq, usize(d_code));
+        out_adv = best_len;
+        return;
+    }
+    bump_freq(g_freq, usize((cur >> 8u32) & 0xFFu32));
+    bump_freq(r_freq, usize((cur >> 16u32) & 0xFFu32));
+    bump_freq(b_freq, usize(cur & 0xFFu32));
+    bump_freq(a_freq, usize((cur >> 24u32) & 0xFFu32));
+    out_adv = 1;
+}
+
+void vp8l_enc_pass1_freqs(
+    const u8[] pixels,
+    u32 width,
+    usize total_px,
+    u32[] g_freq,
+    u32[] r_freq,
+    u32[] b_freq,
+    u32[] a_freq,
+    u32[] d_freq
+)
+requires width >= 1u32 && width <= MAX_DIM
+requires total_px <= MAX_PIXELS && total_px * 4 <= pixels.len
+requires g_freq.len == 280 && r_freq.len == 256 && b_freq.len == 256 && a_freq.len == 256 && d_freq.len == 40
+modifies g_freq, r_freq, b_freq, a_freq, d_freq
+{
+    u32[512] hash_pos;
+    for (usize i = 0; i < 512; i++)
+    invariant i <= 512
+    decreases 512 - i {
+        hash_pos[i] = 0xFFFF_FFFFu32;
+    }
+
+    usize p = 0;
+    while (p < total_px)
+    invariant p <= total_px
+    decreases total_px - p {
+        usize adv = 1;
+        vp8l_enc_pass1_step(pixels, width, total_px, p, hash_pos, g_freq, r_freq, b_freq, a_freq, d_freq, adv);
+        p = p + adv;
+    }
+}
+
+bool emit_sym(u8[] dst, out BitWriter bw, const u8[] lens, const u16[] codes, usize sym, bool is_multi)
+requires bw.pos <= dst.len
+requires sym < lens.len && sym < codes.len
+ensures bw.pos <= dst.len
+ensures bw.bits <= 64u32
+modifies dst, bw
+{
+    const u32 l = u32(lens[sym]);
+    if (l > 0u32 && l <= 15u32) {
+        return bw_put_bits(dst, bw, u32(codes[sym]), l);
+    }
+    return !is_multi;
+}
+
+bool vp8l_enc_pass2_step(
+    const u8[] pixels,
+    u32 width,
+    usize total_px,
+    usize p,
+    u32[] hash_pos,
+    const u8[] g_lens, const u16[] g_codes, bool g_multi,
+    const u8[] r_lens, const u16[] r_codes, bool r_multi,
+    const u8[] b_lens, const u16[] b_codes, bool b_multi,
+    const u8[] a_lens, const u16[] a_codes, bool a_multi,
+    const u8[] d_lens, const u16[] d_codes, bool d_multi,
+    u8[] dst_payload,
+    out BitWriter bw,
+    out usize out_adv
+)
+requires width >= 1u32 && width <= MAX_DIM
+requires total_px <= MAX_PIXELS && total_px * 4 <= pixels.len && p < total_px
+requires hash_pos.len == 512
+requires g_lens.len == 280 && g_codes.len == 280
+requires r_lens.len == 256 && r_codes.len == 256
+requires b_lens.len == 256 && b_codes.len == 256
+requires a_lens.len == 256 && a_codes.len == 256
+requires d_lens.len == 40 && d_codes.len == 40
+requires bw.pos <= dst_payload.len
+ensures bw.pos <= dst_payload.len
+ensures bw.bits <= 64u32
+ensures out_adv >= 1 && p + out_adv <= total_px
+modifies hash_pos, dst_payload, bw, out_adv
+{
+    out_adv = 1;
+    const u32 cur = load_sg_argb(pixels, p);
+    usize best_len = 0;
+    usize best_dist = 1;
+    vp8l_enc_find_match(pixels, total_px, p, cur, hash_pos, best_len, best_dist);
+
+    if (best_len >= 3 && p + best_len <= total_px) {
+        u32 l_code = 0u32; u32 l_eb = 0u32; u32 l_ev = 0u32;
+        encode_prefix_val(u32(best_len), l_code, l_eb, l_ev);
+        const usize gs = 256 + (l_code < 24u32 ? usize(l_code) : 0);
+        if (!emit_sym(dst_payload, bw, g_lens, g_codes, gs, g_multi)) { return false; }
+        if (!bw_put_bits(dst_payload, bw, l_ev, l_eb)) { return false; }
+        const u32 d_val = dist_to_vp8l_code(best_dist, width);
+        u32 d_code = 0u32; u32 d_eb = 0u32; u32 d_ev = 0u32;
+        encode_prefix_val(d_val, d_code, d_eb, d_ev);
+        if (!emit_sym(dst_payload, bw, d_lens, d_codes, usize(d_code), d_multi)) { return false; }
+        if (!bw_put_bits(dst_payload, bw, d_ev, d_eb)) { return false; }
+        out_adv = best_len;
+        return true;
+    }
+    if (!emit_sym(dst_payload, bw, g_lens, g_codes, usize((cur >> 8u32) & 0xFFu32), g_multi)) { return false; }
+    if (!emit_sym(dst_payload, bw, r_lens, r_codes, usize((cur >> 16u32) & 0xFFu32), r_multi)) { return false; }
+    if (!emit_sym(dst_payload, bw, b_lens, b_codes, usize(cur & 0xFFu32), b_multi)) { return false; }
+    if (!emit_sym(dst_payload, bw, a_lens, a_codes, usize((cur >> 24u32) & 0xFFu32), a_multi)) { return false; }
+    return true;
+}
+
+bool vp8l_enc_pass2_emit(
+    const u8[] pixels,
+    u32 width,
+    usize total_px,
+    const u8[] g_lens, const u16[] g_codes, bool g_multi,
+    const u8[] r_lens, const u16[] r_codes, bool r_multi,
+    const u8[] b_lens, const u16[] b_codes, bool b_multi,
+    const u8[] a_lens, const u16[] a_codes, bool a_multi,
+    const u8[] d_lens, const u16[] d_codes, bool d_multi,
+    u8[] dst_payload,
+    out BitWriter bw
+)
+requires width >= 1u32 && width <= MAX_DIM
+requires total_px <= MAX_PIXELS && total_px * 4 <= pixels.len
+requires g_lens.len == 280 && g_codes.len == 280
+requires r_lens.len == 256 && r_codes.len == 256
+requires b_lens.len == 256 && b_codes.len == 256
+requires a_lens.len == 256 && a_codes.len == 256
+requires d_lens.len == 40 && d_codes.len == 40
+requires bw.pos <= dst_payload.len
+ensures bw.pos <= dst_payload.len
+ensures bw.bits <= 64u32
+modifies dst_payload, bw
+{
+    u32[512] hash_pos;
+    for (usize i = 0; i < 512; i++)
+    invariant i <= 512
+    decreases 512 - i {
+        hash_pos[i] = 0xFFFF_FFFFu32;
+    }
+
+    usize p = 0;
+    while (p < total_px)
+    invariant p <= total_px
+    invariant bw.pos <= dst_payload.len
+    invariant bw.bits <= 64u32
+    decreases total_px - p {
+        usize adv = 1;
+        if (!vp8l_enc_pass2_step(
+                pixels, width, total_px, p, hash_pos,
+                g_lens, g_codes, g_multi,
+                r_lens, r_codes, r_multi,
+                b_lens, b_codes, b_multi,
+                a_lens, a_codes, a_multi,
+                d_lens, d_codes, d_multi,
+                dst_payload, bw, adv
+            )) {
+            return false;
+        }
+        p = p + adv;
+    }
+    return true;
+}
+
+/// Conservative worst-case VP8L payload byte size (including 5-byte VP8L header), or `0` if invalid.
+pub usize vp8l_max_encoded_size(u32 width, u32 height) {
+    if (width == 0u32 || height == 0u32 || width > MAX_DIM || height > MAX_DIM) {
+        return 0;
+    }
+    const u64 px = u64(width) * u64(height);
+    if (px > u64(MAX_PIXELS)) {
+        return 0;
+    }
+    // 4 channels x max 15-bit Huffman code = 60 bits/px (7.5 bytes/px) + 5B header + 4 KiB tables.
+    const u64 worst = 5u64 + 4096u64 + px * 7u64 + ((px + 1u64) >> 1u64);
+    assert worst <= u64(MAX_STREAM_SIZE);
+    return usize(worst);
+}
+
+/// Encode RGBA8888 pixels into a valid RFC 9649 VP8L payload (starting with `0x2F`).
+pub i32 vp8l_encode_rgba(
+    noalias const u8[] pixels,
+    u32 width,
+    u32 height,
+    noalias u8[] dst_payload,
+    out usize out_written
+)
+requires pixels.len <= MAX_RGBA_BYTES
+requires dst_payload.len <= MAX_STREAM_SIZE
+ensures out_written <= dst_payload.len
+modifies dst_payload, out_written
+{
+    out_written = 0;
+    if (width == 0u32 || height == 0u32 || width > MAX_DIM || height > MAX_DIM) {
+        return ERR_INVALID_ARG;
+    }
+    const u64 px_u64 = u64(width) * u64(height);
+    if (px_u64 > u64(MAX_PIXELS)) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    const usize total_px = usize(px_u64);
+    if (pixels.len < total_px * 4) {
+        return ERR_INVALID_ARG;
+    }
+    if (dst_payload.len < 16) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    u32 has_alpha = 0u32;
+    for (usize i = 0; i < total_px; i++)
+    invariant i <= total_px
+    decreases total_px - i {
+        if (pixels[i * 4 + 3] != 255u8) {
+            has_alpha = 1u32;
+            break;
+        }
+    }
+
+    u32[280] g_freq;
+    u32[256] r_freq;
+    u32[256] b_freq;
+    u32[256] a_freq;
+    u32[40] d_freq;
+    for (usize i = 0; i < 280; i++) invariant i <= 280 decreases 280 - i { g_freq[i] = 0u32; }
+    for (usize i = 0; i < 256; i++) invariant i <= 256 decreases 256 - i {
+        r_freq[i] = 0u32; b_freq[i] = 0u32; a_freq[i] = 0u32;
+    }
+    for (usize i = 0; i < 40; i++) invariant i <= 40 decreases 40 - i { d_freq[i] = 0u32; }
+
+    vp8l_enc_pass1_freqs(pixels, width, total_px, g_freq, r_freq, b_freq, a_freq, d_freq);
+
+    u8[280] g_lens; u16[280] g_codes; usize g_act = 0; usize g_s0 = 0; usize g_s1 = 0;
+    u8[256] r_lens; u16[256] r_codes; usize r_act = 0; usize r_s0 = 0; usize r_s1 = 0;
+    u8[256] b_lens; u16[256] b_codes; usize b_act = 0; usize b_s0 = 0; usize b_s1 = 0;
+    u8[256] a_lens; u16[256] a_codes; usize a_act = 0; usize a_s0 = 0; usize a_s1 = 0;
+    u8[40]  d_lens; u16[40]  d_codes; usize d_act = 0; usize d_s0 = 0; usize d_s1 = 0;
+
+    build_enc_huff_tree(g_freq, 280, 15u32, g_lens, g_codes, g_act, g_s0, g_s1);
+    build_enc_huff_tree(r_freq, 256, 15u32, r_lens, r_codes, r_act, r_s0, r_s1);
+    build_enc_huff_tree(b_freq, 256, 15u32, b_lens, b_codes, b_act, b_s0, b_s1);
+    build_enc_huff_tree(a_freq, 256, 15u32, a_lens, a_codes, a_act, a_s0, a_s1);
+    build_enc_huff_tree(d_freq, 40,  15u32, d_lens, d_codes, d_act, d_s0, d_s1);
+
+    dst_payload[0] = 0x2Fu8;
+    const u32 hdr_word = (width - 1u32) | ((height - 1u32) << 14u32) | (has_alpha << 28u32);
+    store_le32(dst_payload, 1, hdr_word);
+
+    BitWriter bw = { .pos = 5, .buf = 0u64, .bits = 0u32 };
+
+    // Subtract-Green transform (1, 2, 0) + no color cache (0) + no meta-Huffman (0).
+    if (!bw_put_bits(dst_payload, bw, 1u32 | (TRANSFORM_SUBTRACT_GREEN << 1u32), 6u32)) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    if (!write_enc_huff_tree(dst_payload, bw, g_lens, 280, g_act, g_s0, g_s1)) { return ERR_OUTPUT_TOO_SMALL; }
+    if (!write_enc_huff_tree(dst_payload, bw, r_lens, 256, r_act, r_s0, r_s1)) { return ERR_OUTPUT_TOO_SMALL; }
+    if (!write_enc_huff_tree(dst_payload, bw, b_lens, 256, b_act, b_s0, b_s1)) { return ERR_OUTPUT_TOO_SMALL; }
+    if (!write_enc_huff_tree(dst_payload, bw, a_lens, 256, a_act, a_s0, a_s1)) { return ERR_OUTPUT_TOO_SMALL; }
+    if (!write_enc_huff_tree(dst_payload, bw, d_lens, 40,  d_act, d_s0, d_s1)) { return ERR_OUTPUT_TOO_SMALL; }
+
+    if (!vp8l_enc_pass2_emit(
+            pixels, width, total_px,
+            g_lens, g_codes, g_act > 1,
+            r_lens, r_codes, r_act > 1,
+            b_lens, b_codes, b_act > 1,
+            a_lens, a_codes, a_act > 1,
+            d_lens, d_codes, d_act > 1,
+            dst_payload, bw
+        )) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (!bw_finish(dst_payload, bw)) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    out_written = bw.pos;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c usize rhn_vp8l_scratch_u32_len(u32 width, u32 height) {
+    return vp8l_scratch_u32_len(width, height);
+}
+
+export c usize rhn_vp8l_max_encoded_size(u32 width, u32 height) {
+    return vp8l_max_encoded_size(width, height);
+}
+
+export c i32 rhn_vp8l_parse_header(noalias const u8[] payload, out Vp8lInfo info) {
+    reset_info(info);
+    if (payload.len > MAX_STREAM_SIZE) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return vp8l_parse_header(payload, info);
+}
+
+export c i32 rhn_vp8l_decode_rgba(
+    noalias const u8[] payload,
+    noalias u8[] dst_rgba,
+    noalias u32[] scratch,
+    out Vp8lInfo info,
+    out usize out_written
+)
+{
+    out_written = 0;
+    reset_info(info);
+    if (payload.len > MAX_STREAM_SIZE || dst_rgba.len > MAX_RGBA_BYTES || scratch.len > MAX_SCRATCH_U32) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return vp8l_decode_rgba(payload, dst_rgba, scratch, info, out_written);
+}
+
+export c i32 rhn_vp8l_encode_rgba(
+    noalias const u8[] pixels,
+    u32 width,
+    u32 height,
+    noalias u8[] dst_payload,
+    out usize out_written
+)
+{
+    out_written = 0;
+    if (pixels.len > MAX_RGBA_BYTES || dst_payload.len > MAX_STREAM_SIZE) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return vp8l_encode_rgba(pixels, width, height, dst_payload, out_written);
+}

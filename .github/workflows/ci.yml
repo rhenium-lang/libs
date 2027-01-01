@@ -34,13 +34,13 @@ jobs:
           repository: rhenium-lang/rhenium
           path: _rhenium
 
-      - name: Install toolchain, LLVM 20, zlib, libpng, and OpenSSL
+      - name: Install toolchain, LLVM 20, zlib, libpng, libjpeg, libwebp, ffmpeg, and OpenSSL
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ca-certificates make binutils pkg-config \
             llvm-20-dev libllvm20 clang-20 lld-20 \
-            zlib1g-dev libpng-dev libssl-dev openssl libsnappy1v5
+            zlib1g-dev libpng-dev libjpeg-dev libwebp7 ffmpeg libssl-dev openssl libsnappy1v5
           echo "LLVM_LIBDIR=$(llvm-config-20 --libdir)" >> "$GITHUB_ENV"
           echo "RHENIUM_CC=clang-20" >> "$GITHUB_ENV"
           echo "RHENIUM_AR=llvm-ar-20" >> "$GITHUB_ENV"
@@ -77,7 +77,7 @@ jobs:
             ENABLE_C_IMPORT=0 \
             build/bin/rheniumc build/bin/rhenium-verify-cert
 
-      - name: Verify all 35 libraries (60 --minimal-tcb certificates + differential and adversarial test suites)
+      - name: Verify all 40 libraries (68 --minimal-tcb certificates + differential and adversarial test suites)
         run: |
           mkdir -p "$PWD/.proof_cache"
           RHENIUM_PROOF_CACHE="$PWD/.proof_cache" make -j"$(nproc)" check \

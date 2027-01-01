@@ -1,0 +1,68 @@
+//! Native Rhenium client composition test for `ogg.stream`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module ogg.pos_ogg_client;
+import ogg.stream as ogg;
+pub i32 compose_ogg_roundtrip_and_inspect(
+    noalias const u8[] opus_head_pkt,
+    noalias u8[] page_buf,
+    noalias u8[] pkt_scratch,
+    out u8 out_channels,
+    out u32 out_sample_rate
+)
+modifies page_buf, pkt_scratch, out_channels, out_sample_rate
+{
+    out_channels = 0u8;
+    out_sample_rate = 0u32;
+    usize written = 0;
+    const i32 wrc = ogg.ogg_write_page(
+        0u64,
+        0x1234_5678u32,
+        0u32,
+        ogg.OGG_FLAG_BOS | ogg.OGG_FLAG_EOS,
+        1u8,
+        opus_head_pkt,
+        page_buf,
+        written
+    );
+    if (wrc != ogg.ERR_OK) {
+        return wrc;
+    }
+    ogg.OggPageHeader hdr;
+    const i32 rrc = ogg.ogg_read_page(page_buf[0..written], hdr);
+    if (rrc != ogg.ERR_OK) {
+        return rrc;
+    }
+    ogg.OggDemuxer dm;
+    const i32 irc = ogg.ogg_demux_init(dm, page_buf[0..written]);
+    if (irc != ogg.ERR_OK) {
+        return irc;
+    }
+    ogg.OggPacketInfo pkt;
+    const i32 nrc = ogg.ogg_demux_next_packet(dm, page_buf[0..written], pkt_scratch, pkt);
+    if (nrc != ogg.ERR_OK) {
+        return nrc;
+    }
+    const u8 codec = ogg.ogg_identify_packet(pkt_scratch[0..pkt.len]);
+    if (codec == ogg.OGG_CODEC_OPUS) {
+        ogg.OggOpusHead head;
+        const i32 hrc = ogg.ogg_parse_opus_head(pkt_scratch[0..pkt.len], head);
+        if (hrc != ogg.ERR_OK) {
+            return hrc;
+        }
+        out_channels = head.channels;
+        out_sample_rate = head.input_sample_rate;
+        return 0;
+    }
+    if (codec == ogg.OGG_CODEC_VORBIS) {
+        ogg.OggVorbisIdent vid;
+        const i32 vrc = ogg.ogg_parse_vorbis_ident(pkt_scratch[0..pkt.len], vid);
+        if (vrc != ogg.ERR_OK) {
+            return vrc;
+        }
+        out_channels = vid.channels;
+        out_sample_rate = vid.sample_rate;
+        return 0;
+    }
+    return ogg.ERR_UNSUPPORTED_STREAM;
+}

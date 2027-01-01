@@ -1,0 +1,785 @@
+//! Clean-room RFC 9649 WebP Container (`RIFF/WEBP`, `VP8X`, `ALPH`, `VP8L`, `VP8 `)
+//! Decoder & Lossless Encoder in verified Rhenium.
+//!
+//! Unified drop-in WebP codec composing:
+//!   - `webp.vp8l`: RFC 9649 lossless `VP8L` decoder & encoder (statically proved
+//!     immune to CVE-2023-4863 under `--minimal-tcb`, `domain_step=0`).
+//!   - `webp.vp8`: RFC 6386 lossy `VP8 ` keyframe/intra decoder.
+//!   - Full `RIFF/WEBP` container parser:
+//!       * Simple lossless (`VP8L`) and simple lossy (`VP8 `) files.
+//!       * Extended `VP8X` files: cleanly skips metadata (`ICCP`, `EXIF`, `XMP `,
+//!         and unknown ancillary chunks) with checked RIFF even-byte chunk advancement,
+//!         rejects animated `ANIM`/`ANMF` streams cleanly (`ERR_UNSUPPORTED_ANIM`),
+//!         and decodes `ALPH` alpha planes (both uncompressed raw and lossless `VP8L`,
+//!         with all 4 RFC 9649 §2.7.2 inverse filters: None, Horizontal, Vertical,
+//!         and Gradient) composited directly into RGBA8888 with zero extra buffers.
+//!   - Complete `RIFF/WEBP` lossless RGBA encoder (`webp_encode_lossless_rgba`).
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module webp.codec;
+
+import webp.vp8l;
+import webp.vp8;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_TRUNCATED = -2;
+pub const i32 ERR_INVALID_HEADER = -3;
+pub const i32 ERR_IMAGE_TOO_LARGE = -4;
+pub const i32 ERR_UNSUPPORTED = -5;
+pub const i32 ERR_INVALID_HUFFMAN = -6;
+pub const i32 ERR_CORRUPT_DATA = -7;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -8;
+pub const i32 ERR_SCRATCH_TOO_SMALL = -9;
+pub const i32 ERR_UNSUPPORTED_ANIM = -10;
+
+pub const u8 FORMAT_UNKNOWN = 0u8;
+pub const u8 FORMAT_VP8L = 1u8;
+pub const u8 FORMAT_VP8 = 2u8;
+
+pub const u32 MAX_DIM = 16_384u32;
+pub const usize MAX_PIXELS = 16_777_216;
+pub const usize MAX_RGBA_BYTES = 67_108_864;
+pub const usize MAX_STREAM_SIZE = 134_217_728;
+pub const usize MAX_SCRATCH_U32 = 33_554_432;
+
+// Little-endian FourCC constants.
+const u32 FOURCC_RIFF = 0x4646_4952u32; // "RIFF"
+const u32 FOURCC_WEBP = 0x5042_4557u32; // "WEBP"
+const u32 FOURCC_VP8L = 0x4C38_5056u32; // "VP8L"
+const u32 FOURCC_VP8  = 0x2038_5056u32; // "VP8 "
+const u32 FOURCC_VP8X = 0x5838_5056u32; // "VP8X"
+const u32 FOURCC_ALPH = 0x4850_4C41u32; // "ALPH"
+const u32 FOURCC_ICCP = 0x5043_4349u32; // "ICCP"
+const u32 FOURCC_EXIF = 0x4649_5845u32; // "EXIF"
+const u32 FOURCC_XMP  = 0x2050_4D58u32; // "XMP "
+const u32 FOURCC_ANIM = 0x4D49_4E41u32; // "ANIM"
+const u32 FOURCC_ANMF = 0x464D_4E41u32; // "ANMF"
+
+pub struct WebpInfo {
+    u32 width;
+    u32 height;
+    u8 format;
+    u8 has_alpha;
+    u8 is_extended;
+    u8 has_iccp;
+    u8 has_exif;
+    u8 has_xmp;
+    u8 has_animation;
+    u8 reserved;
+}
+
+struct WebpLayout {
+    usize image_start;
+    usize image_end;
+    usize alph_start;
+    usize alph_end;
+    bool has_alph;
+}
+
+void reset_webp_info(out WebpInfo info)
+ensures info.width == 0u32 && info.height == 0u32
+modifies info
+{
+    info.width = 0u32;
+    info.height = 0u32;
+    info.format = FORMAT_UNKNOWN;
+    info.has_alpha = 0u8;
+    info.is_extended = 0u8;
+    info.has_iccp = 0u8;
+    info.has_exif = 0u8;
+    info.has_xmp = 0u8;
+    info.has_animation = 0u8;
+    info.reserved = 0u8;
+}
+
+void reset_layout(out WebpLayout layout)
+ensures layout.image_start == 0 && layout.image_end == 0
+ensures layout.alph_start == 0 && layout.alph_end == 0 && !layout.has_alph
+modifies layout
+{
+    layout.image_start = 0;
+    layout.image_end = 0;
+    layout.alph_start = 0;
+    layout.alph_end = 0;
+    layout.has_alph = false;
+}
+
+inline u32 load_le32(const u8[] buf, usize off)
+requires buf.len <= MAX_STREAM_SIZE
+requires off <= buf.len && off + 4 <= buf.len
+{
+    return u32(buf[off])
+        | (u32(buf[off + 1]) << 8u32)
+        | (u32(buf[off + 2]) << 16u32)
+        | (u32(buf[off + 3]) << 24u32);
+}
+
+inline u32 load_le24(const u8[] buf, usize off)
+requires buf.len <= MAX_STREAM_SIZE
+requires off <= buf.len && off + 3 <= buf.len
+{
+    return u32(buf[off])
+        | (u32(buf[off + 1]) << 8u32)
+        | (u32(buf[off + 2]) << 16u32);
+}
+
+inline void store_le32(u8[] buf, usize off, u32 v)
+requires buf.len <= MAX_STREAM_SIZE
+requires off <= buf.len && off + 4 <= buf.len
+modifies buf
+{
+    buf[off] = u8(v & 0xFFu32);
+    buf[off + 1] = u8((v >> 8u32) & 0xFFu32);
+    buf[off + 2] = u8((v >> 16u32) & 0xFFu32);
+    buf[off + 3] = u8((v >> 24u32) & 0xFFu32);
+}
+
+u32 clamp_u8(i32 v)
+ensures result <= 255u32
+{
+    if (v < 0) { return 0u32; }
+    if (v > 255) { return 255u32; }
+    return u32(v);
+}
+
+/// Recommended caller-owned `u32` scratch length capable of decoding BOTH lossless
+/// (`VP8L`, including `ALPH`) and lossy (`VP8 `) images of dimension `width x height`.
+pub usize webp_scratch_u32_len(u32 width, u32 height) {
+    const usize s_vp8l = vp8l.vp8l_scratch_u32_len(width, height);
+    const usize s_vp8 = vp8.vp8_scratch_u32_len(width, height);
+    if (s_vp8l == 0 && s_vp8 == 0) {
+        return 0;
+    }
+    return s_vp8l >= s_vp8 ? s_vp8l : s_vp8;
+}
+
+/// Conservative worst-case `RIFF/WEBP` lossless output size in bytes, or `0` if invalid.
+pub usize webp_max_encoded_size(u32 width, u32 height) {
+    const usize payload_max = vp8l.vp8l_max_encoded_size(width, height);
+    if (payload_max == 0) {
+        return 0;
+    }
+    if (payload_max > MAX_STREAM_SIZE - 22) {
+        return 0;
+    }
+    return payload_max + 22;
+}
+
+// ============================================================================
+// RFC 9649 RIFF/WEBP Container Parser (`VP8L`, `VP8 `, `VP8X` + `ALPH`)
+// ============================================================================
+
+i32 parse_vp8x_subchunks(
+    const u8[] data,
+    usize start_pos,
+    usize riff_end,
+    u32 canvas_w,
+    u32 canvas_h,
+    u8 flags,
+    out WebpInfo info,
+    out WebpLayout layout
+)
+requires data.len <= MAX_STREAM_SIZE
+requires start_pos <= riff_end && riff_end <= data.len
+requires canvas_w >= 1u32 && canvas_w <= MAX_DIM
+requires canvas_h >= 1u32 && canvas_h <= MAX_DIM
+requires info.width <= MAX_DIM && info.height <= MAX_DIM
+ensures info.width <= MAX_DIM && info.height <= MAX_DIM
+ensures layout.image_start <= layout.image_end && layout.image_end <= data.len
+ensures layout.alph_start <= layout.alph_end && layout.alph_end <= data.len
+modifies info, layout
+{
+    reset_layout(layout);
+    usize pos = start_pos;
+    bool found_image = false;
+    usize img_start = 0;
+    usize img_end = 0;
+    usize a_start = 0;
+    usize a_end = 0;
+    bool has_a = false;
+
+    while (pos < riff_end)
+    invariant pos <= riff_end
+    invariant info.width <= MAX_DIM && info.height <= MAX_DIM
+    invariant img_start <= img_end
+    invariant img_end <= data.len
+    invariant a_start <= a_end
+    invariant a_end <= data.len
+    decreases riff_end - pos {
+        if (riff_end - pos < 8) {
+            return ERR_TRUNCATED;
+        }
+        const u32 ctag = load_le32(data, pos);
+        const u32 clen_u32 = load_le32(data, pos + 4);
+        const usize pay_off = pos + 8;
+        if (clen_u32 > u32(MAX_STREAM_SIZE)) {
+            return ERR_TRUNCATED;
+        }
+        const usize clen = usize(clen_u32);
+        if (pay_off + clen > riff_end) {
+            return ERR_TRUNCATED;
+        }
+        const usize pay_end = pay_off + clen;
+        assert pay_off <= pay_end && pay_end <= riff_end && riff_end <= data.len;
+        usize next_pos = pay_end;
+        if ((clen & 1) == 1 && pay_end < riff_end) {
+            next_pos = pay_end + 1;
+        }
+        assert next_pos > pos && next_pos <= riff_end;
+
+        if (ctag == FOURCC_ANIM || ctag == FOURCC_ANMF) {
+            info.has_animation = 1u8;
+            return ERR_UNSUPPORTED_ANIM;
+        } else if (ctag == FOURCC_ALPH) {
+            if (has_a || found_image) {
+                return ERR_INVALID_HEADER;
+            }
+            if (clen < 1) {
+                return ERR_TRUNCATED;
+            }
+            has_a = true;
+            a_start = pay_off;
+            a_end = pay_end;
+        } else if (ctag == FOURCC_VP8L) {
+            if (found_image) {
+                return ERR_INVALID_HEADER;
+            }
+            vp8l.Vp8lInfo vinfo;
+            const i32 rc = vp8l.vp8l_parse_header(data[pay_off..pay_end], vinfo);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+            if (vinfo.width != canvas_w || vinfo.height != canvas_h) {
+                return ERR_INVALID_HEADER;
+            }
+            // RFC 9649 Section 2.7: ALPH SHOULD NOT be used with VP8L; ignore if present.
+            has_a = false;
+            a_start = 0;
+            a_end = 0;
+            found_image = true;
+            info.format = FORMAT_VP8L;
+            info.has_alpha = (vinfo.has_alpha != 0u8 || ((flags & 0x10u8) != 0u8)) ? 1u8 : 0u8;
+            img_start = pay_off;
+            img_end = pay_end;
+        } else if (ctag == FOURCC_VP8) {
+            if (found_image) {
+                return ERR_INVALID_HEADER;
+            }
+            vp8.Vp8Info vinfo;
+            const i32 rc = vp8.vp8_parse_header(data[pay_off..pay_end], vinfo);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+            if (vinfo.width != canvas_w || vinfo.height != canvas_h) {
+                return ERR_INVALID_HEADER;
+            }
+            found_image = true;
+            info.format = FORMAT_VP8;
+            info.has_alpha = has_a ? 1u8 : 0u8;
+            img_start = pay_off;
+            img_end = pay_end;
+        } else if (ctag == FOURCC_ICCP) {
+            info.has_iccp = 1u8;
+        } else if (ctag == FOURCC_EXIF) {
+            info.has_exif = 1u8;
+        } else if (ctag == FOURCC_XMP) {
+            info.has_xmp = 1u8;
+        }
+        // RFC 9649 Section 2.7: unknown chunks MUST be skipped cleanly.
+        pos = next_pos;
+    }
+
+    if (!found_image) {
+        return ERR_INVALID_HEADER;
+    }
+    layout.image_start = img_start;
+    layout.image_end = img_end;
+    layout.alph_start = a_start;
+    layout.alph_end = a_end;
+    layout.has_alph = has_a;
+    return ERR_OK;
+}
+
+i32 parse_webp_container(const u8[] data, out WebpInfo info, out WebpLayout layout)
+requires data.len <= MAX_STREAM_SIZE
+ensures info.width <= MAX_DIM && info.height <= MAX_DIM
+ensures layout.image_start <= layout.image_end && layout.image_end <= data.len
+ensures layout.alph_start <= layout.alph_end && layout.alph_end <= data.len
+modifies info, layout
+{
+    reset_webp_info(info);
+    reset_layout(layout);
+
+    if (data.len < 20) {
+        return ERR_TRUNCATED;
+    }
+    if (load_le32(data, 0) != FOURCC_RIFF || load_le32(data, 8) != FOURCC_WEBP) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 riff_sz_u32 = load_le32(data, 4);
+    if (riff_sz_u32 < 12u32 || riff_sz_u32 > u32(MAX_STREAM_SIZE)) {
+        return ERR_INVALID_HEADER;
+    }
+    const usize riff_sz = usize(riff_sz_u32);
+    if (8 + riff_sz > data.len) {
+        return ERR_TRUNCATED;
+    }
+    const usize riff_end = 8 + riff_sz;
+
+    const u32 tag = load_le32(data, 12);
+    const u32 csz_u32 = load_le32(data, 16);
+    if (csz_u32 > u32(MAX_STREAM_SIZE)) {
+        return ERR_TRUNCATED;
+    }
+    const usize csz = usize(csz_u32);
+    if (csz > riff_end - 20) {
+        return ERR_TRUNCATED;
+    }
+    const usize pay_end = 20 + csz;
+    assert pay_end <= riff_end && riff_end <= data.len;
+
+    if (tag == FOURCC_VP8L) {
+        vp8l.Vp8lInfo vinfo;
+        const i32 rc = vp8l.vp8l_parse_header(data[20..pay_end], vinfo);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        info.width = vinfo.width;
+        info.height = vinfo.height;
+        info.format = FORMAT_VP8L;
+        info.has_alpha = vinfo.has_alpha;
+        layout.image_start = 20;
+        layout.image_end = pay_end;
+        return ERR_OK;
+    }
+
+    if (tag == FOURCC_VP8) {
+        vp8.Vp8Info vinfo;
+        const i32 rc = vp8.vp8_parse_header(data[20..pay_end], vinfo);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        info.width = vinfo.width;
+        info.height = vinfo.height;
+        info.format = FORMAT_VP8;
+        info.has_alpha = 0u8;
+        layout.image_start = 20;
+        layout.image_end = pay_end;
+        return ERR_OK;
+    }
+
+    if (tag == FOURCC_VP8X) {
+        if (csz != 10) {
+            return ERR_INVALID_HEADER;
+        }
+        const u8 flags = data[20];
+        // RFC 9649 Section 2.7: reserved bits in VP8X flags MUST be ignored by readers.
+        const u32 cw_m1 = load_le24(data, 24);
+        const u32 ch_m1 = load_le24(data, 27);
+        if (cw_m1 >= MAX_DIM || ch_m1 >= MAX_DIM) {
+            return ERR_IMAGE_TOO_LARGE;
+        }
+        const u32 cw = cw_m1 + 1u32;
+        const u32 ch = ch_m1 + 1u32;
+        if (u64(cw) * u64(ch) > u64(MAX_PIXELS)) {
+            return ERR_IMAGE_TOO_LARGE;
+        }
+
+        info.width = cw;
+        info.height = ch;
+        info.is_extended = 1u8;
+        info.has_iccp = (flags & 0x20u8) != 0u8 ? 1u8 : 0u8;
+        info.has_alpha = (flags & 0x10u8) != 0u8 ? 1u8 : 0u8;
+        info.has_exif = (flags & 0x08u8) != 0u8 ? 1u8 : 0u8;
+        info.has_xmp = (flags & 0x04u8) != 0u8 ? 1u8 : 0u8;
+        info.has_animation = (flags & 0x02u8) != 0u8 ? 1u8 : 0u8;
+
+        if ((flags & 0x02u8) != 0u8) {
+            return ERR_UNSUPPORTED_ANIM;
+        }
+        return parse_vp8x_subchunks(data, pay_end, riff_end, cw, ch, flags, info, layout);
+    }
+
+    return ERR_INVALID_HEADER;
+}
+
+// ============================================================================
+// RFC 9649 Section 2.7.2 `ALPH` Alpha Plane Decoding & Inverse Filtering
+// ============================================================================
+
+void apply_alph_filter_horiz(u8[] dst_rgba, usize w, usize h)
+requires w >= 1 && w <= usize(MAX_DIM)
+requires h >= 1 && h <= usize(MAX_DIM)
+requires dst_rgba.len <= MAX_RGBA_BYTES
+modifies dst_rgba
+{
+    const u64 px_u64 = u64(w) * u64(h);
+    if (px_u64 > u64(MAX_PIXELS) || usize(px_u64) * 4 > dst_rgba.len) {
+        return;
+    }
+    const usize row_bytes = w * 4;
+    if (row_bytes > dst_rgba.len) {
+        return;
+    }
+    for (usize x = 1; x < w; x++)
+    invariant x >= 1 && x <= w
+    decreases w - x {
+        const u32 left = u32(dst_rgba[(x - 1) * 4 + 3]);
+        const u32 cur = u32(dst_rgba[x * 4 + 3]);
+        dst_rgba[x * 4 + 3] = u8((cur + left) & 0xFFu32);
+    }
+    usize row_off = row_bytes;
+    for (usize y = 1; y < h; y++)
+    invariant y >= 1 && y <= h
+    invariant row_off >= row_bytes && row_off <= dst_rgba.len
+    decreases h - y {
+        if (row_off + row_bytes > dst_rgba.len) {
+            return;
+        }
+        const usize prev_row = row_off - row_bytes;
+        const u32 up = u32(dst_rgba[prev_row + 3]);
+        dst_rgba[row_off + 3] = u8((u32(dst_rgba[row_off + 3]) + up) & 0xFFu32);
+        for (usize x = 1; x < w; x++)
+        invariant x >= 1 && x <= w
+        invariant row_off + row_bytes <= dst_rgba.len
+        decreases w - x {
+            const u32 left = u32(dst_rgba[row_off + (x - 1) * 4 + 3]);
+            const u32 cur = u32(dst_rgba[row_off + x * 4 + 3]);
+            dst_rgba[row_off + x * 4 + 3] = u8((cur + left) & 0xFFu32);
+        }
+        row_off = row_off + row_bytes;
+    }
+}
+
+void apply_alph_filter_vert(u8[] dst_rgba, usize w, usize h)
+requires w >= 1 && w <= usize(MAX_DIM)
+requires h >= 1 && h <= usize(MAX_DIM)
+requires dst_rgba.len <= MAX_RGBA_BYTES
+modifies dst_rgba
+{
+    const u64 px_u64 = u64(w) * u64(h);
+    if (px_u64 > u64(MAX_PIXELS) || usize(px_u64) * 4 > dst_rgba.len) {
+        return;
+    }
+    const usize row_bytes = w * 4;
+    if (row_bytes > dst_rgba.len) {
+        return;
+    }
+    // Row 0 uses left neighbor as predictor.
+    for (usize x = 1; x < w; x++)
+    invariant x >= 1 && x <= w
+    decreases w - x {
+        const u32 left = u32(dst_rgba[(x - 1) * 4 + 3]);
+        const u32 cur = u32(dst_rgba[x * 4 + 3]);
+        dst_rgba[x * 4 + 3] = u8((cur + left) & 0xFFu32);
+    }
+    usize row_off = row_bytes;
+    for (usize y = 1; y < h; y++)
+    invariant y >= 1 && y <= h
+    invariant row_off >= row_bytes && row_off <= dst_rgba.len
+    decreases h - y {
+        if (row_off + row_bytes > dst_rgba.len) {
+            return;
+        }
+        const usize prev_row = row_off - row_bytes;
+        for (usize x = 0; x < w; x++)
+        invariant x <= w
+        invariant row_off + row_bytes <= dst_rgba.len
+        invariant prev_row + row_bytes <= dst_rgba.len
+        decreases w - x {
+            const u32 up = u32(dst_rgba[prev_row + x * 4 + 3]);
+            const u32 cur = u32(dst_rgba[row_off + x * 4 + 3]);
+            dst_rgba[row_off + x * 4 + 3] = u8((cur + up) & 0xFFu32);
+        }
+        row_off = row_off + row_bytes;
+    }
+}
+
+void apply_alph_filter_grad(u8[] dst_rgba, usize w, usize h)
+requires w >= 1 && w <= usize(MAX_DIM)
+requires h >= 1 && h <= usize(MAX_DIM)
+requires dst_rgba.len <= MAX_RGBA_BYTES
+modifies dst_rgba
+{
+    const u64 px_u64 = u64(w) * u64(h);
+    if (px_u64 > u64(MAX_PIXELS) || usize(px_u64) * 4 > dst_rgba.len) {
+        return;
+    }
+    const usize row_bytes = w * 4;
+    if (row_bytes > dst_rgba.len) {
+        return;
+    }
+    for (usize x = 1; x < w; x++)
+    invariant x >= 1 && x <= w
+    decreases w - x {
+        const u32 left = u32(dst_rgba[(x - 1) * 4 + 3]);
+        const u32 cur = u32(dst_rgba[x * 4 + 3]);
+        dst_rgba[x * 4 + 3] = u8((cur + left) & 0xFFu32);
+    }
+    usize row_off = row_bytes;
+    for (usize y = 1; y < h; y++)
+    invariant y >= 1 && y <= h
+    invariant row_off >= row_bytes && row_off <= dst_rgba.len
+    decreases h - y {
+        if (row_off + row_bytes > dst_rgba.len) {
+            return;
+        }
+        const usize prev_row = row_off - row_bytes;
+        const u32 up0 = u32(dst_rgba[prev_row + 3]);
+        dst_rgba[row_off + 3] = u8((u32(dst_rgba[row_off + 3]) + up0) & 0xFFu32);
+
+        for (usize x = 1; x < w; x++)
+        invariant x >= 1 && x <= w
+        invariant row_off + row_bytes <= dst_rgba.len
+        invariant prev_row + row_bytes <= dst_rgba.len
+        decreases w - x {
+            const i32 left = i32(dst_rgba[row_off + (x - 1) * 4 + 3]);
+            const i32 top = i32(dst_rgba[prev_row + x * 4 + 3]);
+            const i32 tl = i32(dst_rgba[prev_row + (x - 1) * 4 + 3]);
+            const u32 pred = clamp_u8(left + top - tl);
+            const u32 cur = u32(dst_rgba[row_off + x * 4 + 3]);
+            dst_rgba[row_off + x * 4 + 3] = u8((cur + pred) & 0xFFu32);
+        }
+        row_off = row_off + row_bytes;
+    }
+}
+
+i32 decode_and_apply_alph(
+    const u8[] alph_chunk,
+    u32 width,
+    u32 height,
+    noalias u8[] dst_rgba,
+    noalias u32[] scratch
+)
+requires alph_chunk.len <= MAX_STREAM_SIZE
+requires width >= 1u32 && width <= MAX_DIM
+requires height >= 1u32 && height <= MAX_DIM
+requires dst_rgba.len <= MAX_RGBA_BYTES
+requires scratch.len <= MAX_SCRATCH_U32
+modifies dst_rgba, scratch
+{
+    if (alph_chunk.len < 1) {
+        return ERR_TRUNCATED;
+    }
+    const u64 px_u64 = u64(width) * u64(height);
+    if (px_u64 > u64(MAX_PIXELS)) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    const usize total_px = usize(px_u64);
+    if (total_px * 4 > dst_rgba.len) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    const u8 hdr = alph_chunk[0];
+    // RFC 9649 Section 2.7.2: reserved bits (hdr >> 6) MUST be ignored by readers.
+    const u32 preproc = u32(hdr >> 4u8) & 3u32;
+    const u32 filter = u32(hdr >> 2u8) & 3u32;
+    const u32 comp = u32(hdr) & 3u32;
+    if (preproc > 1u32 || comp > 1u32) {
+        return ERR_CORRUPT_DATA;
+    }
+
+    const usize pay_len = alph_chunk.len - 1;
+    if (comp == 0u32) {
+        if (pay_len < total_px) {
+            return ERR_TRUNCATED;
+        }
+        for (usize i = 0; i < total_px; i++)
+        invariant i <= total_px
+        decreases total_px - i {
+            dst_rgba[i * 4 + 3] = alph_chunk[1 + i];
+        }
+    } else {
+        usize dec_px = 0;
+        const i32 rc = vp8l.vp8l_decode_argb_raw(
+            alph_chunk[1..alph_chunk.len], width, height, false, scratch, dec_px
+        );
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        if (dec_px != total_px || total_px > scratch.len) {
+            return ERR_CORRUPT_DATA;
+        }
+        for (usize i = 0; i < total_px; i++)
+        invariant i <= total_px
+        decreases total_px - i {
+            dst_rgba[i * 4 + 3] = u8((scratch[i] >> 8u32) & 0xFFu32);
+        }
+    }
+
+    if (filter == 1u32) {
+        apply_alph_filter_horiz(dst_rgba, usize(width), usize(height));
+    } else if (filter == 2u32) {
+        apply_alph_filter_vert(dst_rgba, usize(width), usize(height));
+    } else if (filter == 3u32) {
+        apply_alph_filter_grad(dst_rgba, usize(width), usize(height));
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Public Unified WebP API
+// ============================================================================
+
+/// Probe a `RIFF/WEBP` container without decoding pixel data.
+pub i32 webp_probe(const u8[] data, out WebpInfo info)
+requires data.len <= MAX_STREAM_SIZE
+ensures info.width <= MAX_DIM && info.height <= MAX_DIM
+modifies info
+{
+    WebpLayout layout;
+    return parse_webp_container(data, info, layout);
+}
+
+/// Decode any single-image WebP file (`VP8L`, `VP8 `, or `VP8X` + optional `ALPH`)
+/// into caller-owned `dst_rgba` (RGBA8888).
+pub i32 webp_decode_rgba(
+    noalias const u8[] data,
+    noalias u8[] dst_rgba,
+    noalias u32[] scratch,
+    out WebpInfo info,
+    out usize out_written
+)
+requires data.len <= MAX_STREAM_SIZE
+requires dst_rgba.len <= MAX_RGBA_BYTES
+requires scratch.len <= MAX_SCRATCH_U32
+modifies dst_rgba, scratch, info, out_written
+{
+    out_written = 0;
+    WebpLayout layout;
+    const i32 prc = parse_webp_container(data, info, layout);
+    if (prc != ERR_OK) {
+        return prc;
+    }
+
+    const usize img_start = layout.image_start;
+    const usize img_end = layout.image_end;
+    assert img_start <= img_end && img_end <= data.len;
+
+    if (info.format == FORMAT_VP8L) {
+        vp8l.Vp8lInfo vinfo;
+        return vp8l.vp8l_decode_rgba(data[img_start..img_end], dst_rgba, scratch, vinfo, out_written);
+    }
+
+    if (info.format == FORMAT_VP8) {
+        vp8.Vp8Info vinfo;
+        usize written = 0;
+        const i32 vrc = vp8.vp8_decode_rgba(data[img_start..img_end], dst_rgba, scratch, vinfo, written);
+        if (vrc != ERR_OK) {
+            return vrc;
+        }
+        if (layout.has_alph) {
+            if (info.width == 0u32 || info.height == 0u32) {
+                return ERR_INVALID_HEADER;
+            }
+            const usize a_start = layout.alph_start;
+            const usize a_end = layout.alph_end;
+            assert a_start <= a_end && a_end <= data.len;
+            const i32 arc = decode_and_apply_alph(
+                data[a_start..a_end], info.width, info.height, dst_rgba, scratch
+            );
+            if (arc != ERR_OK) {
+                return arc;
+            }
+        }
+        out_written = written;
+        return ERR_OK;
+    }
+
+    return ERR_INVALID_HEADER;
+}
+
+/// Encode RGBA8888 pixels into a complete, RFC 9649 compliant lossless `RIFF/WEBP` (`VP8L`) file.
+pub i32 webp_encode_lossless_rgba(
+    noalias const u8[] pixels,
+    u32 width,
+    u32 height,
+    noalias u8[] dst_webp,
+    out usize out_written
+)
+requires pixels.len <= MAX_RGBA_BYTES
+requires dst_webp.len <= MAX_STREAM_SIZE
+ensures out_written <= dst_webp.len
+modifies dst_webp, out_written
+{
+    out_written = 0;
+    if (dst_webp.len < 36) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    usize vp8l_len = 0;
+    const i32 rc = vp8l.vp8l_encode_rgba(pixels, width, height, dst_webp[20..dst_webp.len], vp8l_len);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    usize total_bytes = 20 + vp8l_len;
+    if ((vp8l_len & 1) == 1) {
+        if (total_bytes + 1 > dst_webp.len) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        dst_webp[total_bytes] = 0u8;
+        total_bytes = total_bytes + 1;
+    }
+    const u32 riff_sz = u32(total_bytes - 8);
+    store_le32(dst_webp, 0, FOURCC_RIFF);
+    store_le32(dst_webp, 4, riff_sz);
+    store_le32(dst_webp, 8, FOURCC_WEBP);
+    store_le32(dst_webp, 12, FOURCC_VP8L);
+    store_le32(dst_webp, 16, u32(vp8l_len));
+    out_written = total_bytes;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c usize rhn_webp_scratch_u32_len(u32 width, u32 height) {
+    return webp_scratch_u32_len(width, height);
+}
+
+export c usize rhn_webp_max_encoded_size(u32 width, u32 height) {
+    return webp_max_encoded_size(width, height);
+}
+
+export c i32 rhn_webp_probe(noalias const u8[] data, out WebpInfo info) {
+    reset_webp_info(info);
+    if (data.len > MAX_STREAM_SIZE) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return webp_probe(data, info);
+}
+
+export c i32 rhn_webp_decode_rgba(
+    noalias const u8[] data,
+    noalias u8[] dst_rgba,
+    noalias u32[] scratch,
+    out WebpInfo info,
+    out usize out_written
+)
+{
+    out_written = 0;
+    reset_webp_info(info);
+    if (data.len > MAX_STREAM_SIZE || dst_rgba.len > MAX_RGBA_BYTES || scratch.len > MAX_SCRATCH_U32) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return webp_decode_rgba(data, dst_rgba, scratch, info, out_written);
+}
+
+export c i32 rhn_webp_encode_lossless_rgba(
+    noalias const u8[] pixels,
+    u32 width,
+    u32 height,
+    noalias u8[] dst_webp,
+    out usize out_written
+)
+{
+    out_written = 0;
+    if (pixels.len > MAX_RGBA_BYTES || dst_webp.len > MAX_STREAM_SIZE) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return webp_encode_lossless_rgba(pixels, width, height, dst_webp, out_written);
+}

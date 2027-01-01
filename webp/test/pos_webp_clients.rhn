@@ -1,0 +1,80 @@
+//! Native Rhenium client composition test for webp.vp8l, webp.vp8, and webp.codec.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module webp.pos_webp_clients;
+
+import webp.vp8l as vp8l;
+import webp.vp8 as vp8;
+import webp.codec as webp;
+
+pub i32 test_webp_lossless_roundtrip(
+    noalias const u8[] pixels,
+    u32 w,
+    u32 h,
+    noalias u8[] enc_buf,
+    noalias u8[] dec_rgba,
+    noalias u32[] scratch,
+    out webp.WebpInfo info,
+    out usize out_n
+)
+requires pixels.len <= webp.MAX_RGBA_BYTES
+requires enc_buf.len <= webp.MAX_STREAM_SIZE
+requires dec_rgba.len <= webp.MAX_RGBA_BYTES
+requires scratch.len <= webp.MAX_SCRATCH_U32
+modifies enc_buf, dec_rgba, scratch, info, out_n
+{
+    out_n = 0;
+    usize enc_n = 0;
+    const i32 rc1 = webp.webp_encode_lossless_rgba(pixels, w, h, enc_buf, enc_n);
+    if (rc1 != webp.ERR_OK) {
+        info.width = 0u32;
+        info.height = 0u32;
+        info.format = webp.FORMAT_UNKNOWN;
+        info.has_alpha = 0u8;
+        info.is_extended = 0u8;
+        info.has_iccp = 0u8;
+        info.has_exif = 0u8;
+        info.has_xmp = 0u8;
+        info.has_animation = 0u8;
+        info.reserved = 0u8;
+        return rc1;
+    }
+    return webp.webp_decode_rgba(enc_buf[0..enc_n], dec_rgba, scratch, info, out_n);
+}
+
+pub i32 test_vp8l_direct_decode(
+    noalias const u8[] payload,
+    noalias u8[] dec_rgba,
+    noalias u32[] scratch,
+    out vp8l.Vp8lInfo info,
+    out usize out_n
+)
+requires payload.len <= vp8l.MAX_STREAM_SIZE
+requires dec_rgba.len <= vp8l.MAX_RGBA_BYTES
+requires scratch.len <= vp8l.MAX_SCRATCH_U32
+modifies dec_rgba, scratch, info, out_n
+{
+    return vp8l.vp8l_decode_rgba(payload, dec_rgba, scratch, info, out_n);
+}
+
+pub i32 test_vp8_direct_decode(
+    noalias const u8[] payload,
+    noalias u8[] dec_rgba,
+    noalias u32[] scratch,
+    out vp8.Vp8Info info,
+    out usize out_n
+)
+requires payload.len <= vp8.MAX_STREAM_SIZE
+requires dec_rgba.len <= vp8.MAX_RGBA_BYTES
+requires scratch.len <= vp8.MAX_SCRATCH_U32
+modifies dec_rgba, scratch, info, out_n
+{
+    return vp8.vp8_decode_rgba(payload, dec_rgba, scratch, info, out_n);
+}
+
+pub i32 test_webp_probe_client(const u8[] file, out webp.WebpInfo info)
+requires file.len <= webp.MAX_STREAM_SIZE
+modifies info
+{
+    return webp.webp_probe(file, info);
+}

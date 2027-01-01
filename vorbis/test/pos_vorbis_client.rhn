@@ -1,0 +1,35 @@
+//! Native Rhenium client composition test across `ogg.stream` and `vorbis.decoder`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module vorbis.pos_vorbis_client;
+import ogg.stream as ogg;
+import vorbis.decoder as vorbis;
+pub i32 compose_decode_ogg_vorbis(
+    out vorbis.VorbisDecoder dec,
+    noalias const u8[] ogg_src,
+    noalias u8[] pkt_scratch,
+    noalias float32[] pcm_out,
+    out u32 out_sample_rate,
+    out u32 out_channels,
+    out u64 out_frames
+)
+modifies dec, pkt_scratch, pcm_out, out_sample_rate, out_channels, out_frames
+{
+    out_sample_rate = 0u32;
+    out_channels = 0u32;
+    out_frames = 0u64;
+    ogg.OggPageHeader first_page;
+    const i32 prc = ogg.ogg_read_page(ogg_src, first_page);
+    if (prc != ogg.ERR_OK) {
+        return prc;
+    }
+    vorbis.VorbisStreamInfo info;
+    const i32 drc = vorbis.vorbis_decode_ogg_f32(dec, ogg_src, pkt_scratch, pcm_out, info);
+    if (drc != vorbis.ERR_OK) {
+        return drc;
+    }
+    out_sample_rate = info.sample_rate;
+    out_channels = info.channels;
+    out_frames = info.total_frames;
+    return 0;
+}

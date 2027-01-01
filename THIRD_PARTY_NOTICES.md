@@ -38,7 +38,44 @@ Jean-loup Gailly        Mark Adler
 jloup@gzip.org          madler@alumni.caltech.edu
 ```
 
-*(Note: `zlib/zlib_checksum.rhn`, `zlib/zlib_inflate.rhn`, `png/png_filters.rhn`, `png/png_codec.rhn`, and `crypto/*.rhn` are clean-room Rhenium implementations of the public ISO 3309, RFC 1950, RFC 1951, ISO 15948 / RFC 2083, RFC 8439, FIPS 180-4, RFC 2104 / RFC 4231, and BLAKE3 specifications.)*
+*(Note: `zlib/zlib_checksum.rhn`, `zlib/zlib_inflate.rhn`, `png/png_filters.rhn`, `png/png_codec.rhn`, `crypto/*.rhn`, `webp/*.rhn`, `jpeg/jpeg_codec.rhn`, and `bdelta/*.rhn` are clean-room Rhenium implementations of the public ISO 3309, RFC 1950, RFC 1951, ISO 15948 / RFC 2083, RFC 8439, FIPS 180-4, RFC 2104 / RFC 4231, BLAKE3, RFC 9649, RFC 6386, ITU-T T.81 / JFIF, and `BDLT`/`BDC1` specifications.)*
+
+### Xiph.Org Foundation `libogg` & `libvorbis` Specification / Reference (`ogg/ogg_stream.rhn`, `vorbis/vorbis_decoder.rhn`)
+
+- **Upstream project:** [https://xiph.org/vorbis/](https://xiph.org/vorbis/) (`libogg` / `libvorbis`)
+- **Attribution notice:** `ogg/ogg_stream.rhn` and `vorbis/vorbis_decoder.rhn` are pure-Rhenium zero-allocation implementations following the Xiph.Org Foundation RFC 3533 / Vorbis I specifications and BSD-3-Clause `libogg`/`libvorbis` reference algorithms, including the 256-entry `FLOOR1_fromdB_LOOKUP` table.
+- **License:** BSD-3-Clause:
+
+```text
+Copyright (c) 2002-2020 Xiph.org Foundation
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of the Xiph.org Foundation nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ---
 
@@ -61,3 +98,6 @@ The library modules themselves have **zero external third-party C/C++ codec depe
 | **zlib** (`-lz`, `<zlib.h>`) | zlib License | Differential cross-verification and benchmarking in `zlib/test/test_zlib.c`, `png/test/test_png_vs_libpng.c`, and `png/bench/bench_png.c` |
 | **libpng** (`-lpng`, `<png.h>`) | libpng License (libpng-2.0) | Differential cross-verification and benchmarking in `png/test/test_png_vs_libpng.c` and `png/bench/bench_png.c` |
 | **OpenSSL (`libcrypto`)** (`-lcrypto`, `<openssl/evp.h>`, `<openssl/hmac.h>`, `<openssl/x509.h>`) | Apache-2.0 | Optional differential cross-verification and benchmarking in `crypto/test/test_crypto*.c`, `crypto/bench/bench_crypto.c`, and `asn1/test/test_asn1.c` |
+| **libjpeg / libjpeg-turbo** (`-ljpeg` / `libjpeg.so.62`) | IJG / BSD-3-Clause / zlib | Differential cross-verification and encoder interop testing in `jpeg/test/test_jpeg.c` |
+| **libwebp** (`libwebp.so.7` via `dlopen`) | BSD-3-Clause | Optional differential cross-verification in `webp/test/test_webp.c` |
+| **FFmpeg** (`ffmpeg` CLI) | LGPL-2.1+ / GPL-2.0+ | Optional reference bitstream generation and differential audio/image testing in `ogg/test/test_ogg.c`, `vorbis/test/test_vorbis.c`, `webp/test/test_webp.c`, and `jpeg/test/test_jpeg.c` |

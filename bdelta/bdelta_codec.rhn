@@ -1,0 +1,5030 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Verified binary delta (`BDLT` v1) and standalone buffer (`BDC1`)
+//! compression codec (`bdelta.codec`).
+//!
+//! Composes three certified Rhenium modules end-to-end:
+//!   - `hash.xxh64` for 64-bit base and target integrity verification
+//!   - `lz4.block` for fast byte-level block compression
+//!   - `bdelta.range` for Q11 adaptive binary range coding and LZMA-lite compression
+//!
+//! Features:
+//!   - Exact 40-byte `BDLT` v1 header (`inspect_header`, `write_header`) and
+//!     `BDC1` buffer framing (`compress_buffer`, `decompress_buffer`).
+//!   - All delta modes: `Identical`, `Append` (`encode_known_append`), `InPlaceXor`
+//!     (runtime-dispatched AVX2 / 64-bit scalar XOR + zero-run RLE), `General`
+//!     (hash-chain `COPY`/`ADD` with SIMD match extension), and `Auto` selection.
+//!   - Stream-split (+ 4-lane alignment-shuffled XOR) wire encodings plus direct
+//!     syntax-aware Q11 range coders (MTF repeat lengths, sparse zero-byte
+//!     contexts, per-lane XOR bit-trees, order-1 literal bit-trees).
+//!   - Composable split-payload encode/decode entry points for external outer
+//!     block compressors.
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved
+//!     under `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and
+//!     `--checked-exports`.
+module bdelta.codec;
+import hash.xxh64 as xxh;
+import lz4.block as lz4;
+import bdelta.range as rc;
+// ============================================================================
+// Public Constants & Status Codes
+// ============================================================================
+pub const i32 STATUS_OK = 0;
+pub const i32 STATUS_INVALID_PATCH = -1;
+pub const i32 STATUS_BASE_MISMATCH = -2;
+pub const i32 STATUS_TARGET_CORRUPT = -3;
+pub const i32 STATUS_OUTPUT_TOO_LARGE = -4;
+pub const i32 STATUS_COMPRESSION_FAILED = -5;
+pub const i32 STATUS_BUFFER_TOO_SMALL = -6;
+pub const i32 STATUS_WORKSPACE_TOO_SMALL = -7;
+pub const i32 STATUS_UNSUPPORTED_CODEC = -8;
+pub const u32 MODE_AUTO = 0u32;
+pub const u32 MODE_GENERAL = 1u32;
+pub const u32 MODE_INPLACE_XOR = 2u32;
+pub const u32 ENTROPY_NONE = 0u32;
+pub const u32 ENTROPY_LZ4 = 1u32;
+pub const u32 ENTROPY_EXTERNAL = 2u32;
+pub const u32 ENTROPY_RANGE = 3u32;
+pub const u32 SIMD_SCALAR = 0u32;
+pub const u32 SIMD_AVX2 = 1u32;
+pub const u32 SIMD_NEON = 2u32;
+pub const u8 CODEC_IDENTICAL = 0u8;
+pub const u8 CODEC_GENERAL = 1u8;
+pub const u8 CODEC_INPLACE_XOR = 2u8;
+pub const u8 CODEC_RAW = 3u8;
+pub const u8 FLAG_STREAM_SPLIT = 0x20u8;
+pub const usize HEADER_SIZE = 40;
+pub const usize MAX_INPUT_SIZE = 268_435_456; // 256 MiB
+pub const usize MAX_PATCH_SIZE = 536_870_912; // 512 MiB
+pub const u64 HASH_SEED = 0x5852_4958_30u64;
+const u8 VERSION_V1 = 1u8;
+const u8 OP_COPY = 0x00u8;
+const u8 OP_ADD = 0x40u8;
+const u8 XOR_SKIP = 0x00u8;
+const u8 XOR_DIFF = 0x40u8;
+const u8 XOR_APPEND = 0x80u8;
+const u64 ANCHOR_HASH_MULT = 0x9E37_79B1_85EB_CA87u64;
+const u32 PATTERN_HASH_MULT = 0x9E37_79B1u32;
+const usize[11] HASH_TABLE_SIZES = {
+    1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576
+};
+// ============================================================================
+// Public Types (zero-padding C ABI layouts)
+// ============================================================================
+/// Parsed 40-byte `BDLT` v1 patch header.
+pub struct BdeltaPatchHeader {
+    u64 old_size;
+    u64 new_size;
+    u64 old_xxh64;
+    u64 new_xxh64;
+    u8 version;
+    u8 flags;
+    u8 reserved0;
+    u8 reserved1;
+    u32 reserved2;
+}
+
+/// Encoder tuning options (all fields validated and clamped internally).
+pub struct BdeltaEncodeOptions {
+    u32 mode;
+    u32 entropy;
+    u32 min_match;
+    u32 hash_bits;
+    u32 max_chain;
+    u32 force_scalar;
+}
+
+/// Returns default `BdeltaEncodeOptions` (`MODE_AUTO`, `ENTROPY_RANGE`, `min_match=12`, `hash_bits=15`, `max_chain=6`).
+pub BdeltaEncodeOptions default_encode_options() {
+    BdeltaEncodeOptions o;
+    o.mode = 0u32;
+    o.entropy = 3u32;
+    o.min_match = 12u32;
+    o.hash_bits = 15u32;
+    o.max_chain = 6u32;
+    o.force_scalar = 0u32;
+    return o;
+}
+
+/// Returns the active SIMD backend (`SIMD_AVX2` when AVX2 is available, else `SIMD_SCALAR`).
+pub u32 active_simd_kind() {
+    if (cpu_has("avx2")) {
+        return 1u32;
+    }
+    return 0u32;
+}
+
+/// Computes the standard 64-bit xxHash64 checksum used by `BDLT` v1 headers.
+pub u64 hash64(const u8[] data) {
+    if (data.len <= 268_435_456) {
+        return xxh.xxh64(data, HASH_SEED);
+    }
+    xxh.Xxh64State st;
+    xxh.xxh64_init(st, HASH_SEED);
+    usize pos = 0;
+    while (pos < data.len)
+    invariant pos <= data.len
+    invariant st.state_status == 1u32
+    invariant st.memsize < 32u32
+    decreases data.len - pos {
+        const usize rem = data.len - pos;
+        usize chunk = rem;
+        if (chunk > 268_435_456) {
+            chunk = 268_435_456;
+        }
+        const usize next = pos + chunk;
+        assert next <= data.len;
+        assert next > pos;
+        xxh.xxh64_update(st, data[pos..next]);
+        pos = next;
+    }
+    return xxh.xxh64_digest(st);
+}
+
+// ============================================================================
+// Workspace & Scratch Size Helpers
+// ============================================================================
+inline usize clamp_hash_bits_idx(u32 hash_bits)
+ensures result <= 10
+{
+    if (hash_bits <= 10u32) {
+        return 0;
+    }
+    if (hash_bits >= 20u32) {
+        return 10;
+    }
+    return usize(hash_bits - 10u32);
+}
+
+/// Returns the required `u32` workspace length covering General hash chains,
+/// LZMA-lite range coding, and LZ4 block compression.
+pub usize workspace_u32_len(usize old_len, usize new_len, u32 hash_bits)
+requires old_len <= MAX_INPUT_SIZE
+requires new_len <= MAX_INPUT_SIZE
+ensures result >= 4096
+{
+    const usize hidx = clamp_hash_bits_idx(hash_bits);
+    const usize table_size = HASH_TABLE_SIZES[hidx];
+    usize slots = 0;
+    if (old_len >= 8) {
+        if (old_len <= 262_144) {
+            slots = old_len - 7;
+        } else if (old_len <= 4_194_304) {
+            const usize s2 = (old_len - 8) / 2 + 1;
+            slots = s2 > 262_137 ? s2 : 262_137;
+        } else {
+            const usize s4 = (old_len - 8) / 4 + 1;
+            slots = s4 > 2_097_149 ? s4 : 2_097_149;
+        }
+    }
+    const usize gen_ws = table_size + slots;
+    const usize est_raw = new_len + (new_len / 2) + 65536;
+    const usize lzma_dict = est_raw < 1_048_576 ? est_raw : 1_048_576;
+    const usize lzma_ws = 40960 + lzma_dict;
+    return gen_ws > lzma_ws ? gen_ws : lzma_ws;
+}
+
+/// Recommended byte capacity for each scratch buffer (`scratch_a`, `scratch_b`) and `dst`.
+pub usize scratch_byte_len(usize new_len)
+requires new_len <= MAX_INPUT_SIZE
+ensures result >= 65536
+ensures result <= MAX_PATCH_SIZE
+{
+    return new_len + (new_len / 2) + 65536;
+}
+
+// ============================================================================
+// Portable & AVX2 Verified Byte Kernels (100% Bit-Exact Scalar <-> AVX2)
+// ============================================================================
+void copy_bytes(u8[] dst, usize dst_off, const u8[] src, usize src_off, usize n)
+requires dst_off <= dst.len && n <= dst.len - dst_off
+requires src_off <= src.len && n <= src.len - src_off
+modifies dst
+{
+    usize i = 0;
+    while (n - i >= 16)
+    invariant i <= n
+    decreases n - i {
+        vstore_bytes(dst, dst_off + i, vload_bytes(u8x16, src, src_off + i));
+        i += 16;
+    }
+    while (n - i >= 8)
+    invariant i <= n
+    decreases n - i {
+        store_le64(dst, dst_off + i, load_le64(src, src_off + i));
+        i += 8;
+    }
+    while (i < n)
+    invariant i <= n
+    decreases n - i {
+        dst[dst_off + i] = src[src_off + i];
+        i += 1;
+    }
+}
+
+void zero_bytes(u8[] dst, usize dst_off, usize n)
+requires dst_off <= dst.len && n <= dst.len - dst_off
+modifies dst
+{
+    const u8x16 z16 = u8x16(0u8);
+    usize i = 0;
+    while (n - i >= 16)
+    invariant i <= n
+    decreases n - i {
+        vstore_bytes(dst, dst_off + i, z16);
+        i += 16;
+    }
+    while (i < n)
+    invariant i <= n
+    decreases n - i {
+        dst[dst_off + i] = 0u8;
+        i += 1;
+    }
+}
+
+usize common_prefix_scalar(const u8[] a, usize a_off, const u8[] b, usize b_off, usize len)
+requires a_off <= a.len && len <= a.len - a_off
+requires b_off <= b.len && len <= b.len - b_off
+ensures result <= len
+{
+    usize i = 0;
+    while (len - i >= 8)
+    invariant i <= len
+    decreases len - i {
+        const u64 diff = load_le64(a, a_off + i) ^ load_le64(b, b_off + i);
+        if (diff != 0u64) {
+            const usize eq = usize(ctz64(diff) / 8u32);
+            if (eq < 8) {
+                return i + eq;
+            }
+            return i;
+        }
+        i += 8;
+    }
+    while (i < len)
+    invariant i <= len
+    decreases len - i {
+        if (a[a_off + i] != b[b_off + i]) {
+            return i;
+        }
+        i += 1;
+    }
+    return i;
+}
+
+target_feature("avx2") usize common_prefix_avx2(const u8[] a, usize a_off, const u8[] b, usize b_off, usize len)
+requires len <= MAX_PATCH_SIZE
+requires a_off <= a.len && len <= a.len - a_off
+requires b_off <= b.len && len <= b.len - b_off
+ensures result <= len
+{
+    usize i = 0;
+    while (len - i >= 64)
+    invariant i <= len
+    decreases len - i {
+        const u8x32 va0 = vload_bytes(u8x32, a, a_off + i);
+        const u8x32 vb0 = vload_bytes(u8x32, b, b_off + i);
+        const u32 m0 = u32(vmovemask(va0 == vb0));
+        if (m0 != 0xFFFF_FFFFu32) {
+            const usize eq = usize(ctz32(~m0));
+            if (eq < 32) {
+                return i + eq;
+            }
+            return i;
+        }
+        const u8x32 va1 = vload_bytes(u8x32, a, a_off + i + 32);
+        const u8x32 vb1 = vload_bytes(u8x32, b, b_off + i + 32);
+        const u32 m1 = u32(vmovemask(va1 == vb1));
+        if (m1 != 0xFFFF_FFFFu32) {
+            const usize eq = usize(ctz32(~m1));
+            if (eq < 32) {
+                return i + 32 + eq;
+            }
+            return i + 32;
+        }
+        i += 64;
+    }
+    while (len - i >= 32)
+    invariant i <= len
+    decreases len - i {
+        const u8x32 va = vload_bytes(u8x32, a, a_off + i);
+        const u8x32 vb = vload_bytes(u8x32, b, b_off + i);
+        const u32 m = u32(vmovemask(va == vb));
+        if (m != 0xFFFF_FFFFu32) {
+            const usize eq = usize(ctz32(~m));
+            if (eq < 32) {
+                return i + eq;
+            }
+            return i;
+        }
+        i += 32;
+    }
+    const usize tail = common_prefix_scalar(a, a_off + i, b, b_off + i, len - i);
+    return i + tail;
+}
+
+usize common_prefix(const u8[] a, usize a_off, const u8[] b, usize b_off, usize len, u32 force_scalar)
+requires len <= MAX_PATCH_SIZE
+requires a_off <= a.len && len <= a.len - a_off
+requires b_off <= b.len && len <= b.len - b_off
+ensures result <= len
+{
+    if (force_scalar == 0u32 && len >= 32 && cpu_has("avx2")) {
+        return common_prefix_avx2(a, a_off, b, b_off, len);
+    }
+    return common_prefix_scalar(a, a_off, b, b_off, len);
+}
+
+usize common_suffix_scalar(const u8[] a, usize a_end, const u8[] b, usize b_end, usize max_len)
+requires a_end <= a.len && max_len <= a_end
+requires b_end <= b.len && max_len <= b_end
+ensures result <= max_len
+{
+    usize i = 0;
+    while (max_len - i >= 8)
+    invariant i <= max_len
+    decreases max_len - i {
+        const usize ap = a_end - i - 8;
+        const usize bp = b_end - i - 8;
+        const u64 diff = load_le64(a, ap) ^ load_le64(b, bp);
+        if (diff != 0u64) {
+            const usize eq = usize(clz64(diff) / 8u32);
+            if (eq < 8) {
+                return i + eq;
+            }
+            return i;
+        }
+        i += 8;
+    }
+    while (i < max_len)
+    invariant i <= max_len
+    decreases max_len - i {
+        const usize ap = a_end - 1 - i;
+        const usize bp = b_end - 1 - i;
+        if (a[ap] != b[bp]) {
+            return i;
+        }
+        i += 1;
+    }
+    return i;
+}
+
+target_feature("avx2") usize common_suffix_avx2(
+    const u8[] a,
+    usize a_end,
+    const u8[] b,
+    usize b_end,
+    usize max_len
+)
+requires max_len <= MAX_PATCH_SIZE
+requires a_end <= a.len && max_len <= a_end
+requires b_end <= b.len && max_len <= b_end
+ensures result <= max_len
+{
+    usize i = 0;
+    while (max_len - i >= 32)
+    invariant i <= max_len
+    decreases max_len - i {
+        const usize ap = a_end - i - 32;
+        const usize bp = b_end - i - 32;
+        const u8x32 va = vload_bytes(u8x32, a, ap);
+        const u8x32 vb = vload_bytes(u8x32, b, bp);
+        const u32 m = u32(vmovemask(va == vb));
+        if (m != 0xFFFF_FFFFu32) {
+            const usize eq = usize(clz32(~m));
+            if (eq < 32) {
+                return i + eq;
+            }
+            return i;
+        }
+        i += 32;
+    }
+    const usize tail = common_suffix_scalar(a, a_end - i, b, b_end - i, max_len - i);
+    return i + tail;
+}
+
+usize common_suffix(const u8[] a, usize a_end, const u8[] b, usize b_end, usize max_len, u32 force_scalar)
+requires max_len <= MAX_PATCH_SIZE
+requires a_end <= a.len && max_len <= a_end
+requires b_end <= b.len && max_len <= b_end
+ensures result <= max_len
+{
+    if (force_scalar == 0u32 && max_len >= 32 && cpu_has("avx2")) {
+        return common_suffix_avx2(a, a_end, b, b_end, max_len);
+    }
+    return common_suffix_scalar(a, a_end, b, b_end, max_len);
+}
+
+void xor_bytes_scalar(
+    const u8[] a,
+    usize a_off,
+    const u8[] b,
+    usize b_off,
+    noalias u8[] dst,
+    usize dst_off,
+    usize len
+)
+requires a_off <= a.len && len <= a.len - a_off
+requires b_off <= b.len && len <= b.len - b_off
+requires dst_off <= dst.len && len <= dst.len - dst_off
+modifies dst
+{
+    usize i = 0;
+    while (len - i >= 8)
+    invariant i <= len
+    decreases len - i {
+        const u64 v = load_le64(a, a_off + i) ^ load_le64(b, b_off + i);
+        store_le64(dst, dst_off + i, v);
+        i += 8;
+    }
+    while (i < len)
+    invariant i <= len
+    decreases len - i {
+        dst[dst_off + i] = a[a_off + i] ^ b[b_off + i];
+        i += 1;
+    }
+}
+
+target_feature("avx2") void xor_bytes_avx2(
+    const u8[] a,
+    usize a_off,
+    const u8[] b,
+    usize b_off,
+    noalias u8[] dst,
+    usize dst_off,
+    usize len
+)
+requires a_off <= a.len && len <= a.len - a_off
+requires b_off <= b.len && len <= b.len - b_off
+requires dst_off <= dst.len && len <= dst.len - dst_off
+modifies dst
+{
+    usize i = 0;
+    while (len - i >= 64)
+    invariant i <= len
+    decreases len - i {
+        const u8x32 x0 = vload_bytes(u8x32, a, a_off + i) ^ vload_bytes(u8x32, b, b_off + i);
+        const u8x32 x1 = vload_bytes(u8x32, a, a_off + i + 32) ^ vload_bytes(u8x32, b, b_off + i + 32);
+        vstore_bytes(dst, dst_off + i, x0);
+        vstore_bytes(dst, dst_off + i + 32, x1);
+        i += 64;
+    }
+    while (len - i >= 32)
+    invariant i <= len
+    decreases len - i {
+        const u8x32 x = vload_bytes(u8x32, a, a_off + i) ^ vload_bytes(u8x32, b, b_off + i);
+        vstore_bytes(dst, dst_off + i, x);
+        i += 32;
+    }
+    xor_bytes_scalar(a, a_off + i, b, b_off + i, dst, dst_off + i, len - i);
+}
+
+void xor_bytes(
+    const u8[] a,
+    usize a_off,
+    const u8[] b,
+    usize b_off,
+    noalias u8[] dst,
+    usize dst_off,
+    usize len,
+    u32 force_scalar
+)
+requires a_off <= a.len && len <= a.len - a_off
+requires b_off <= b.len && len <= b.len - b_off
+requires dst_off <= dst.len && len <= dst.len - dst_off
+modifies dst
+{
+    if (force_scalar == 0u32 && len >= 32 && cpu_has("avx2")) {
+        xor_bytes_avx2(a, a_off, b, b_off, dst, dst_off, len);
+        return;
+    }
+    xor_bytes_scalar(a, a_off, b, b_off, dst, dst_off, len);
+}
+
+usize count_diff_span_scalar(const u8[] a, usize a_off, const u8[] b, usize b_off, usize len, usize min_eq_run)
+requires a_off <= a.len && len <= a.len - a_off
+requires b_off <= b.len && len <= b.len - b_off
+requires min_eq_run >= 1 && min_eq_run <= 32
+ensures result <= len
+{
+    usize i = 0;
+    usize eq_run = 0;
+    while (i < len)
+    invariant i <= len
+    invariant eq_run <= i
+    invariant eq_run < min_eq_run
+    decreases len - i {
+        if (a[a_off + i] == b[b_off + i]) {
+            eq_run += 1;
+            if (eq_run >= min_eq_run) {
+                return i + 1 - eq_run;
+            }
+            i += 1;
+            continue;
+        }
+        eq_run = 0;
+        i += 1;
+    }
+    return len;
+}
+
+target_feature("avx2") usize count_diff_span_avx2(
+    const u8[] a,
+    usize a_off,
+    const u8[] b,
+    usize b_off,
+    usize len,
+    usize min_eq_run
+)
+requires a_off <= a.len && len <= a.len - a_off
+requires b_off <= b.len && len <= b.len - b_off
+requires min_eq_run >= 4 && min_eq_run <= 32
+ensures result <= len
+{
+    usize i = 0;
+    usize eq_run = 0;
+    while (len - i >= 32)
+    invariant i <= len
+    invariant eq_run <= i
+    invariant eq_run < min_eq_run
+    decreases len - i {
+        const u8x32 va = vload_bytes(u8x32, a, a_off + i);
+        const u8x32 vb = vload_bytes(u8x32, b, b_off + i);
+        const u32 eq_mask = u32(vmovemask(va == vb));
+        if (eq_mask == 0u32) {
+            eq_run = 0;
+            i += 32;
+            continue;
+        }
+        if (eq_mask == 0xFFFF_FFFFu32) {
+            return i - eq_run;
+        }
+        u32 bit = 0u32;
+        while (bit < 32u32)
+        invariant bit <= 32u32
+        invariant eq_run <= i + usize(bit)
+        invariant eq_run < min_eq_run
+        decreases 32u32 - bit {
+            if (((eq_mask >> bit) & 1u32) != 0u32) {
+                eq_run += 1;
+                if (eq_run >= min_eq_run) {
+                    return i + usize(bit) + 1 - eq_run;
+                }
+                bit += 1u32;
+                continue;
+            }
+            eq_run = 0;
+            bit += 1u32;
+        }
+        i += 32;
+    }
+    while (i < len)
+    invariant i <= len
+    invariant eq_run <= i
+    invariant eq_run < min_eq_run
+    decreases len - i {
+        if (a[a_off + i] == b[b_off + i]) {
+            eq_run += 1;
+            if (eq_run >= min_eq_run) {
+                return i + 1 - eq_run;
+            }
+            i += 1;
+            continue;
+        }
+        eq_run = 0;
+        i += 1;
+    }
+    return len;
+}
+
+usize count_diff_span(
+    const u8[] a,
+    usize a_off,
+    const u8[] b,
+    usize b_off,
+    usize len,
+    usize min_eq_run,
+    u32 force_scalar
+)
+requires a_off <= a.len && len <= a.len - a_off
+requires b_off <= b.len && len <= b.len - b_off
+requires min_eq_run >= 4 && min_eq_run <= 32
+ensures result <= len
+{
+    if (force_scalar == 0u32 && len >= 32 && cpu_has("avx2")) {
+        return count_diff_span_avx2(a, a_off, b, b_off, len, min_eq_run);
+    }
+    return count_diff_span_scalar(a, a_off, b, b_off, len, min_eq_run);
+}
+
+// ============================================================================
+// Wire Primitives: VarU64, ZigZag, OpHeader, Header I/O
+// ============================================================================
+/// Encodes an unsigned LEB128 varint (`1..=10` bytes) at `dst[pos..]`.
+pub bool write_varu64(u8[] dst, usize pos, u64 val, out usize out_pos)
+requires pos <= dst.len
+ensures out_pos >= pos
+ensures out_pos <= dst.len
+modifies dst, out_pos
+{
+    usize p = pos;
+    u64 v = val;
+    u32 iter = 0u32;
+    while (iter < 10u32)
+    invariant iter <= 10u32
+    invariant p >= pos && p <= dst.len
+    decreases 10u32 - iter {
+        if (p >= dst.len) {
+            out_pos = pos;
+            return false;
+        }
+        if (v >= 0x80u64) {
+            dst[p] = u8((v & 0x7Fu64) | 0x80u64);
+            p += 1;
+            v = v >> 7u64;
+            iter += 1u32;
+        } else {
+            dst[p] = u8(v);
+            out_pos = p + 1;
+            return true;
+        }
+    }
+    out_pos = pos;
+    return false;
+}
+
+/// Decodes an unsigned LEB128 varint from `src[pos..]`, rejecting truncated or >64-bit encodings.
+pub bool read_varu64(const u8[] src, usize pos, out usize out_pos, out u64 out_val)
+requires pos <= src.len
+ensures out_pos >= pos
+ensures out_pos <= src.len
+modifies out_pos, out_val
+{
+    usize p = pos;
+    u64 acc = 0u64;
+    u32 shift = 0u32;
+    while (p < src.len)
+    invariant p >= pos && p <= src.len
+    invariant shift <= 70u32
+    decreases src.len - p {
+        const u8 b = src[p];
+        p += 1;
+        if (shift >= 64u32) {
+            out_pos = pos;
+            out_val = 0u64;
+            return false;
+        }
+        if (shift == 63u32 && b > 1u8) {
+            out_pos = pos;
+            out_val = 0u64;
+            return false;
+        }
+        u64 chunk = 0u64;
+        wrapping {
+            chunk = u64(b & 0x7Fu8) << u64(shift);
+        }
+        acc = acc | chunk;
+        if ((b & 0x80u8) == 0u8) {
+            out_pos = p;
+            out_val = acc;
+            return true;
+        }
+        shift += 7u32;
+    }
+    out_pos = pos;
+    out_val = 0u64;
+    return false;
+}
+
+inline u64 zigzag_encode_delta(usize base_off, usize last_base) {
+    if (base_off >= last_base) {
+        const u64 diff = u64(base_off - last_base);
+        u64 z = 0u64;
+        wrapping {
+            z = diff << 1u64;
+        }
+        return z;
+    }
+    const u64 diff = u64(last_base - base_off);
+    u64 z = 0u64;
+    wrapping {
+        z = (diff << 1u64) - 1u64;
+    }
+    return z;
+}
+
+bool apply_zigzag_offset(usize last_base, u64 zz, usize old_len, out usize out_base)
+requires last_base <= old_len
+ensures out_base <= old_len
+modifies out_base
+{
+    const u64 mag = zz >> 1u64;
+    if ((zz & 1u64) == 0u64) {
+        const u64 rem = u64(old_len - last_base);
+        if (mag > rem) {
+            out_base = 0;
+            return false;
+        }
+        out_base = last_base + usize(mag);
+        return true;
+    }
+    // Negative delta: -((zz >> 1) + 1)
+    if (mag >= u64(last_base)) {
+        out_base = 0;
+        return false;
+    }
+    out_base = last_base - usize(mag) - 1;
+    return true;
+}
+
+bool emit_op_header(u8[] dst, usize pos, u8 op_bits, u64 len, out usize out_pos)
+requires pos <= dst.len
+ensures out_pos >= pos
+ensures out_pos <= dst.len
+modifies dst, out_pos
+{
+    if (pos >= dst.len) {
+        out_pos = pos;
+        return false;
+    }
+    if (len > 0u64 && len < 64u64) {
+        dst[pos] = op_bits | u8(len);
+        out_pos = pos + 1;
+        return true;
+    }
+    dst[pos] = op_bits;
+    usize np = pos + 1;
+    if (!write_varu64(dst, pos + 1, len, np)) {
+        out_pos = pos;
+        return false;
+    }
+    out_pos = np;
+    return true;
+}
+
+bool read_op_header(const u8[] src, usize pos, out usize out_pos, out u8 out_op, out u64 out_len)
+requires pos <= src.len
+ensures out_pos >= pos
+ensures out_pos <= src.len
+modifies out_pos, out_op, out_len
+{
+    if (pos >= src.len) {
+        out_pos = pos;
+        out_op = 0u8;
+        out_len = 0u64;
+        return false;
+    }
+    const u8 tag = src[pos];
+    const u8 op = tag & 0xC0u8;
+    const u8 small_len = tag & 0x3Fu8;
+    if (small_len != 0u8) {
+        out_pos = pos + 1;
+        out_op = op;
+        out_len = u64(small_len);
+        return true;
+    }
+    usize np = pos + 1;
+    u64 v = 0u64;
+    if (!read_varu64(src, pos + 1, np, v)) {
+        out_pos = pos;
+        out_op = 0u8;
+        out_len = 0u64;
+        return false;
+    }
+    out_pos = np;
+    out_op = op;
+    out_len = v;
+    return true;
+}
+
+/// Composes the `BDLT` v1 header flags byte.
+pub u8 make_flags(u8 delta_codec, u32 entropy, bool stream_split) {
+    const u8 dc = delta_codec & 0x03u8;
+    const u8 e = u8(entropy & 0x07u32);
+    const u8 sp = stream_split ? 0x20u8 : 0u8;
+    return dc | (e << 2u8) | sp;
+}
+
+usize min_usize(usize a, usize b)
+ensures result <= a
+ensures result <= b
+{
+    if (a <= b) {
+        return a;
+    }
+    return b;
+}
+
+bool apply_signed_delta(usize last_base, u32 neg, usize mag, usize old_len, out usize out_base)
+requires last_base <= old_len
+ensures out_base <= old_len
+modifies out_base
+{
+    if (neg != 0u32) {
+        if (mag > last_base) {
+            out_base = 0;
+            return false;
+        }
+        out_base = last_base - mag;
+        return true;
+    }
+    if (mag > old_len - last_base) {
+        out_base = 0;
+        return false;
+    }
+    out_base = last_base + mag;
+    return true;
+}
+
+/// Writes the 40-byte `BDLT` v1 header into `dst[0..40]`.
+pub void write_header(u8[] dst, u8 flags, u64 old_size, u64 new_size, u64 old_hash, u64 new_hash)
+requires dst.len >= HEADER_SIZE
+modifies dst
+{
+    dst[0] = 66u8; // 'B'
+    dst[1] = 68u8; // 'D'
+    dst[2] = 76u8; // 'L'
+    dst[3] = 84u8; // 'T'
+    dst[4] = VERSION_V1;
+    dst[5] = flags;
+    dst[6] = 0u8;
+    dst[7] = 0u8;
+    store_le64(dst, 8, old_size);
+    store_le64(dst, 16, new_size);
+    store_le64(dst, 24, old_hash);
+    store_le64(dst, 32, new_hash);
+}
+
+/// Parses and validates the 40-byte `BDLT` v1 patch header without decoding the payload.
+pub i32 inspect_header(const u8[] patch, out BdeltaPatchHeader out_hdr)
+modifies out_hdr
+{
+    out_hdr.old_size = 0u64;
+    out_hdr.new_size = 0u64;
+    out_hdr.old_xxh64 = 0u64;
+    out_hdr.new_xxh64 = 0u64;
+    out_hdr.version = 0u8;
+    out_hdr.flags = 0u8;
+    out_hdr.reserved0 = 0u8;
+    out_hdr.reserved1 = 0u8;
+    out_hdr.reserved2 = 0u32;
+    if (patch.len < HEADER_SIZE) {
+        return STATUS_INVALID_PATCH;
+    }
+    if (patch[0] != 66u8 || patch[1] != 68u8 || patch[2] != 76u8 || patch[3] != 84u8) {
+        return STATUS_INVALID_PATCH;
+    }
+    if (patch[4] != VERSION_V1) {
+        return STATUS_INVALID_PATCH;
+    }
+    out_hdr.version = patch[4];
+    out_hdr.flags = patch[5];
+    out_hdr.old_size = load_le64(patch, 8);
+    out_hdr.new_size = load_le64(patch, 16);
+    out_hdr.old_xxh64 = load_le64(patch, 24);
+    out_hdr.new_xxh64 = load_le64(patch, 32);
+    return STATUS_OK;
+}
+
+// ============================================================================
+// Pattern Heuristic & Framed Outer Compressors (LZ4 & LZMA-lite)
+// ============================================================================
+bool has_repeating_byte_patterns(const u8[] data)
+requires data.len <= MAX_PATCH_SIZE
+{
+    const usize n = data.len;
+    if (n < 256) {
+        return false;
+    }
+    u16[1024] seen;
+    const u16x8 z8 = u16x8(0u16);
+    usize zi = 0;
+    while (1024 - zi >= 8)
+    invariant zi <= 1024
+    decreases 1024 - zi {
+        vstore(seen, zi, z8);
+        zi += 8;
+    }
+    const usize q = n / 512;
+    const usize step = q > 4 ? q : 4;
+    usize probes = 0;
+    usize hits = 0;
+    usize i = 0;
+    while (n - i >= 4 && probes < 2048)
+    invariant i <= n
+    invariant probes <= 2048
+    invariant hits <= probes
+    decreases n - i {
+        const u32 w = load_le32(data, i);
+        u32 prod = 0u32;
+        wrapping {
+            prod = w * PATTERN_HASH_MULT;
+        }
+        const usize h = usize((prod >> 22u32) & 1023u32);
+        const u16 tag = u16(((w ^ (w >> 16u32)) | 1u32) & 0xFFFFu32);
+        probes += 1;
+        if (seen[h] == tag) {
+            hits += 1;
+        } else {
+            seen[h] = tag;
+        }
+        if (step > n - i) {
+            break;
+        }
+        i += step;
+    }
+    return probes > 0 && hits * 100 >= probes * 20;
+}
+
+inline bool compress_lz4_framed(
+    noalias const u8[] raw,
+    noalias u8[] out_buf,
+    noalias u32[] ws,
+    out usize out_written
+)
+requires raw.len <= MAX_PATCH_SIZE
+requires ws.len >= 4096
+ensures out_written <= out_buf.len
+modifies out_buf, ws, out_written
+{
+    out_written = 0;
+    if (raw.len == 0 || raw.len > MAX_INPUT_SIZE) {
+        return false;
+    }
+    usize hdr_len = 0;
+    if (!write_varu64(out_buf, 0, u64(raw.len), hdr_len)) {
+        return false;
+    }
+    usize comp_len = 0;
+    const u32 lrc = lz4.compress_block_ws(raw, out_buf[hdr_len..out_buf.len], ws, comp_len);
+    if (lrc != lz4.ERR_OK || comp_len == 0) {
+        return false;
+    }
+    assert hdr_len + comp_len <= out_buf.len;
+    out_written = hdr_len + comp_len;
+    return true;
+}
+
+inline i32 decompress_lz4_framed(
+    noalias const u8[] wire,
+    usize max_raw_bytes,
+    noalias u8[] out_buf,
+    out usize out_written
+)
+ensures out_written <= out_buf.len
+modifies out_buf, out_written
+{
+    out_written = 0;
+    usize c = 0;
+    u64 raw_size64 = 0u64;
+    if (!read_varu64(wire, 0, c, raw_size64)) {
+        return STATUS_INVALID_PATCH;
+    }
+    if (raw_size64 > u64(max_raw_bytes) || raw_size64 > u64(MAX_PATCH_SIZE)) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    const usize raw_size = usize(raw_size64);
+    if (raw_size > out_buf.len) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (raw_size == 0) {
+        if (c == wire.len) {
+            return STATUS_OK;
+        }
+        // LZ4 empty block is single 0x00 byte; let lz4.decompress_block validate.
+    }
+    usize dec_len = 0;
+    const u32 lrc = lz4.decompress_block(wire[c..wire.len], out_buf[0..raw_size], dec_len);
+    if (lrc != lz4.ERR_OK || dec_len != raw_size) {
+        return STATUS_COMPRESSION_FAILED;
+    }
+    out_written = raw_size;
+    return STATUS_OK;
+}
+
+inline i32 compress_lzma_framed(
+    noalias const u8[] raw,
+    noalias u8[] out_buf,
+    noalias u32[] ws,
+    out u32 epoch,
+    out usize out_written
+)
+requires raw.len <= MAX_PATCH_SIZE
+requires out_buf.len <= MAX_PATCH_SIZE
+ensures out_written <= out_buf.len
+modifies out_buf, ws, epoch, out_written
+{
+    out_written = 0;
+    if (raw.len == 0) {
+        return STATUS_COMPRESSION_FAILED;
+    }
+    usize hdr_len = 0;
+    if (!write_varu64(out_buf, 0, u64(raw.len), hdr_len)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    usize comp_len = 0;
+    const i32 rc_res = rc.lzma_compress_ws(raw, out_buf[hdr_len..out_buf.len], ws, epoch, comp_len);
+    if (rc_res == rc.ERR_WORKSPACE_TOO_SMALL) {
+        return STATUS_WORKSPACE_TOO_SMALL;
+    }
+    if (rc_res != rc.ERR_OK) {
+        return STATUS_COMPRESSION_FAILED;
+    }
+    assert hdr_len + comp_len <= out_buf.len;
+    out_written = hdr_len + comp_len;
+    return STATUS_OK;
+}
+
+inline i32 decompress_lzma_framed(
+    noalias const u8[] wire,
+    usize max_raw_bytes,
+    noalias u8[] out_buf,
+    out usize out_written
+)
+requires wire.len <= MAX_PATCH_SIZE
+requires out_buf.len <= MAX_PATCH_SIZE
+ensures out_written <= out_buf.len
+modifies out_buf, out_written
+{
+    out_written = 0;
+    usize c = 0;
+    u64 raw_size64 = 0u64;
+    if (!read_varu64(wire, 0, c, raw_size64)) {
+        return STATUS_INVALID_PATCH;
+    }
+    if (raw_size64 > u64(max_raw_bytes) || raw_size64 > u64(MAX_PATCH_SIZE)) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    const usize raw_size = usize(raw_size64);
+    if (raw_size > out_buf.len) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    usize dec_len = 0;
+    const i32 rc_res = rc.lzma_decompress(wire[c..wire.len], raw_size, out_buf[0..raw_size], dec_len);
+    if (rc_res != rc.ERR_OK || dec_len != raw_size) {
+        return STATUS_COMPRESSION_FAILED;
+    }
+    out_written = raw_size;
+    return STATUS_OK;
+}
+
+// ============================================================================
+// 1. General COPY/ADD Engine (Zero-Alloc Flat, Stream-Split, and Q11 Range)
+// ============================================================================
+struct GeneralStats {
+    usize flat_len;
+    usize op_count;
+    usize copy_count;
+    usize add_count;
+    usize lit_bytes;
+}
+
+inline u32 hash_anchor8(const u8[] data, usize pos, u32 shift_amt, u32 mask)
+requires pos <= data.len && data.len - pos >= 8
+requires shift_amt >= 44u32 && shift_amt <= 54u32
+{
+    const u64 v = load_le64(data, pos);
+    u64 prod = 0u64;
+    wrapping {
+        prod = v * ANCHOR_HASH_MULT;
+    }
+    return u32(prod >> u64(shift_amt)) & mask;
+}
+
+bool emit_general_copy(
+    u8[] flat,
+    usize pos,
+    usize base_off,
+    usize len,
+    out usize last_base,
+    out usize out_pos,
+    out GeneralStats stats
+)
+requires pos <= flat.len
+requires stats.op_count <= MAX_PATCH_SIZE
+requires stats.lit_bytes <= MAX_PATCH_SIZE
+ensures out_pos >= pos && out_pos <= flat.len
+ensures stats.op_count <= MAX_PATCH_SIZE
+ensures stats.lit_bytes <= MAX_PATCH_SIZE
+modifies flat, last_base, out_pos, stats
+{
+    if (len == 0) {
+        out_pos = pos;
+        return true;
+    }
+    usize p1 = pos;
+    if (!emit_op_header(flat, pos, OP_COPY, u64(len), p1)) {
+        out_pos = pos;
+        return false;
+    }
+    const u64 zz = zigzag_encode_delta(base_off, last_base);
+    usize p2 = p1;
+    if (!write_varu64(flat, p1, zz, p2)) {
+        out_pos = pos;
+        return false;
+    }
+    wrapping {
+        last_base = base_off + len;
+    }
+    if (stats.op_count < MAX_PATCH_SIZE) {
+        stats.op_count += 1;
+    }
+    if (stats.copy_count < MAX_PATCH_SIZE) {
+        stats.copy_count += 1;
+    }
+    out_pos = p2;
+    return true;
+}
+
+bool emit_general_add(
+    noalias u8[] flat,
+    usize pos,
+    const u8[] new_data,
+    usize lit_off,
+    usize len,
+    out usize out_pos,
+    out GeneralStats stats
+)
+requires pos <= flat.len
+requires lit_off <= new_data.len && len <= new_data.len - lit_off
+requires stats.op_count <= MAX_PATCH_SIZE
+requires stats.lit_bytes <= MAX_PATCH_SIZE
+ensures out_pos >= pos && out_pos <= flat.len
+ensures stats.op_count <= MAX_PATCH_SIZE
+ensures stats.lit_bytes <= MAX_PATCH_SIZE
+modifies flat, out_pos, stats
+{
+    if (len == 0) {
+        out_pos = pos;
+        return true;
+    }
+    usize p1 = pos;
+    if (!emit_op_header(flat, pos, OP_ADD, u64(len), p1)) {
+        out_pos = pos;
+        return false;
+    }
+    if (len > flat.len - p1) {
+        out_pos = pos;
+        return false;
+    }
+    copy_bytes(flat, p1, new_data, lit_off, len);
+    if (stats.op_count < MAX_PATCH_SIZE) {
+        stats.op_count += 1;
+    }
+    if (stats.add_count < MAX_PATCH_SIZE) {
+        stats.add_count += 1;
+    }
+    const usize cur_lit = stats.lit_bytes;
+    if (len <= MAX_PATCH_SIZE - cur_lit) {
+        const usize next_lit = cur_lit + len;
+        stats.lit_bytes = next_lit;
+    }
+    out_pos = p1 + len;
+    return true;
+}
+
+struct GeneralMatch {
+    usize best_len;
+    usize best_base;
+    usize best_back;
+    usize best_end;
+}
+
+void find_general_match(
+    const u8[] old_data,
+    const u8[] new_data,
+    usize cur,
+    usize new_mid_end,
+    usize lit_start,
+    usize idx_start,
+    usize index_step,
+    usize num_slots,
+    usize table_size,
+    u32 shift_amt,
+    u32 table_mask,
+    usize min_match,
+    u32 max_chain,
+    u32 force_scalar,
+    const u32[] ws,
+    out GeneralMatch m
+)
+requires old_data.len <= MAX_INPUT_SIZE
+requires new_data.len <= MAX_INPUT_SIZE
+requires new_mid_end <= new_data.len
+requires lit_start <= cur && cur <= new_mid_end && new_mid_end - cur >= 8
+requires min_match >= 8 && min_match <= 64
+requires shift_amt >= 44u32 && shift_amt <= 54u32
+requires table_size >= 1024 && table_size <= 1_048_576
+requires index_step >= 1 && index_step <= 4
+requires idx_start <= old_data.len
+requires num_slots <= MAX_INPUT_SIZE
+requires ws.len >= table_size && ws.len - table_size >= num_slots
+ensures m.best_back <= cur - lit_start
+ensures m.best_end >= cur && m.best_end <= new_mid_end
+modifies m
+{
+    const usize max_back = cur - lit_start;
+    const usize h = usize(hash_anchor8(new_data, cur, shift_amt, table_mask));
+    u32 slot_p1 = h < table_size ? ws[h] : 0u32;
+    usize best_len = min_match - 1;
+    usize best_base = 0;
+    usize best_back = 0;
+    usize best_end = cur;
+    u32 steps = 0u32;
+    while (slot_p1 > 0u32 && steps < max_chain)
+    invariant steps <= max_chain
+    invariant best_back <= max_back
+    invariant best_end >= cur
+    invariant best_end <= new_mid_end
+    decreases max_chain - steps {
+        const usize sidx = usize(slot_p1 - 1u32);
+        if (sidx >= num_slots) {
+            break;
+        }
+        const u32 next_p1 = ws[table_size + sidx];
+        const usize cand = idx_start + sidx * index_step;
+        if (cand <= old_data.len && old_data.len - cand >= 8) {
+            if (load_le64(old_data, cand) == load_le64(new_data, cur)) {
+                const usize fwd_max = min_usize(old_data.len - cand, new_mid_end - cur);
+                if (fwd_max >= 8) {
+                    const usize fwd_tail = common_prefix(
+                        old_data,
+                        cand + 8,
+                        new_data,
+                        cur + 8,
+                        fwd_max - 8,
+                        force_scalar
+                    );
+                    const usize fwd = 8 + fwd_tail;
+                    assert fwd <= fwd_max;
+                    assert fwd <= new_mid_end - cur;
+                    const usize cand_end = cur + fwd;
+                    assert cand_end <= new_mid_end;
+                    const usize bwd_max = min_usize(cand, max_back);
+                    usize bwd = 0;
+                    if (bwd_max > 0) {
+                        bwd = common_suffix(old_data, cand, new_data, cur, bwd_max, force_scalar);
+                    }
+                    assert bwd <= cand;
+                    assert bwd <= max_back;
+                    const usize total = fwd + bwd;
+                    if (total > best_len) {
+                        best_len = total;
+                        best_base = cand - bwd;
+                        best_back = bwd;
+                        best_end = cand_end;
+                        if (fwd == fwd_max) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        slot_p1 = next_p1;
+        steps += 1u32;
+    }
+    m.best_len = best_len;
+    m.best_base = best_base;
+    m.best_back = best_back;
+    m.best_end = best_end;
+}
+
+/// Emits General COPY/ADD operations directly into flat wire format in `flat`.
+i32 build_general_flat(
+    const u8[] old_data,
+    const u8[] new_data,
+    usize prefix,
+    usize suffix,
+    BdeltaEncodeOptions opts,
+    noalias u32[] ws,
+    noalias u8[] flat,
+    out GeneralStats stats
+)
+requires old_data.len <= MAX_INPUT_SIZE
+requires new_data.len <= MAX_INPUT_SIZE
+requires prefix <= old_data.len && prefix <= new_data.len
+requires suffix <= old_data.len - prefix && suffix <= new_data.len - prefix
+requires flat.len <= MAX_PATCH_SIZE
+ensures stats.flat_len <= flat.len
+ensures stats.op_count <= MAX_PATCH_SIZE
+modifies ws, flat, stats
+{
+    stats.flat_len = 0;
+    stats.op_count = 0;
+    stats.copy_count = 0;
+    stats.add_count = 0;
+    stats.lit_bytes = 0;
+    usize out_pos = 0;
+    usize last_base = 0;
+    if (prefix > 0) {
+        usize np = out_pos;
+        if (!emit_general_copy(flat, out_pos, 0, prefix, last_base, np, stats)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        out_pos = np;
+    }
+    const usize old_mid_end = old_data.len - suffix;
+    const usize new_mid_end = new_data.len - suffix;
+    const usize new_mid_len = new_mid_end - prefix;
+    usize min_match_v = usize(opts.min_match);
+    if (min_match_v < 8) {
+        min_match_v = 8;
+    } else if (min_match_v > 64) {
+        min_match_v = 64;
+    }
+    const usize min_match = min_match_v;
+    const usize hidx = clamp_hash_bits_idx(opts.hash_bits);
+    const u32 hbits = u32(10 + hidx);
+    const u32 shift_amt = 64u32 - hbits;
+    const usize table_size = HASH_TABLE_SIZES[hidx];
+    const u32 table_mask = u32(table_size - 1);
+    u32 max_chain_v = opts.max_chain;
+    if (max_chain_v < 1u32) {
+        max_chain_v = 1u32;
+    } else if (max_chain_v > 32u32) {
+        max_chain_v = 32u32;
+    }
+    const u32 max_chain = max_chain_v;
+    if (new_mid_len > 0) {
+        if (old_data.len < min_match || new_mid_len < min_match) {
+            usize np = out_pos;
+            if (!emit_general_add(flat, out_pos, new_data, prefix, new_mid_len, np, stats)) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            out_pos = np;
+        } else {
+            usize idx_start_v = 0;
+            if (prefix > 4096) {
+                idx_start_v = prefix - 4096;
+            }
+            const usize idx_start = idx_start_v;
+            assert idx_start <= old_data.len;
+            const usize idx_end = min_usize(old_mid_end + 4096, old_data.len);
+            const usize idx_span = idx_end > idx_start ? (idx_end - idx_start) : 0;
+            const usize index_step = idx_span > 4_194_304 ? 4 : (idx_span > 262_144 ? 2 : 1);
+            const usize num_slots = idx_span >= 8 ? ((idx_span - 8) / index_step + 1) : 0;
+            if (ws.len < table_size) {
+                return STATUS_WORKSPACE_TOO_SMALL;
+            }
+            if (ws.len - table_size < num_slots) {
+                return STATUS_WORKSPACE_TOO_SMALL;
+            }
+            // Zero hash head table (`0` = empty; slot stored as `slot + 1`).
+            const u32x4 z4 = u32x4(0u32);
+            usize zi = 0;
+            while (table_size - zi >= 4)
+            invariant zi <= table_size
+            decreases table_size - zi {
+                vstore(ws, zi, z4);
+                zi += 4;
+            }
+            // Populate hash chains for old_data[idx_start..idx_end].
+            usize slot = 0;
+            while (slot < num_slots)
+            invariant slot <= num_slots
+            decreases num_slots - slot {
+                const usize pos = idx_start + slot * index_step;
+                if (pos + 8 <= old_data.len) {
+                    const usize h = usize(hash_anchor8(old_data, pos, shift_amt, table_mask));
+                    if (h < table_size) {
+                        ws[table_size + slot] = ws[h];
+                        ws[h] = u32(slot + 1);
+                    }
+                }
+                slot += 1;
+            }
+            usize lit_start = prefix;
+            usize cur = prefix;
+            while (new_mid_end - cur >= 8)
+            invariant cur >= prefix
+            invariant cur <= new_mid_end
+            invariant lit_start >= prefix
+            invariant lit_start <= cur
+            invariant out_pos <= flat.len
+            invariant stats.op_count <= MAX_PATCH_SIZE
+            invariant stats.lit_bytes <= MAX_PATCH_SIZE
+            decreases new_mid_end - cur {
+                GeneralMatch gm;
+                find_general_match(
+                    old_data,
+                    new_data,
+                    cur,
+                    new_mid_end,
+                    lit_start,
+                    idx_start,
+                    index_step,
+                    num_slots,
+                    table_size,
+                    shift_amt,
+                    table_mask,
+                    min_match,
+                    max_chain,
+                    opts.force_scalar,
+                    ws,
+                    gm
+                );
+                const usize next_match_cur = gm.best_end;
+                if (gm.best_len >= min_match) {
+                    if (next_match_cur > cur) {
+                        const usize match_new_start = cur - gm.best_back;
+                        if (match_new_start > lit_start) {
+                            usize np = out_pos;
+                            if (
+                                !emit_general_add(
+                                    flat,
+                                    out_pos,
+                                    new_data,
+                                    lit_start,
+                                    match_new_start - lit_start,
+                                    np,
+                                    stats
+                                )
+                            ) {
+                                return STATUS_BUFFER_TOO_SMALL;
+                            }
+                            out_pos = np;
+                        }
+                        usize np2 = out_pos;
+                        if (
+                            !emit_general_copy(
+                                flat,
+                                out_pos,
+                                gm.best_base,
+                                gm.best_len,
+                                last_base,
+                                np2,
+                                stats
+                            )
+                        ) {
+                            return STATUS_BUFFER_TOO_SMALL;
+                        }
+                        out_pos = np2;
+                        assert next_match_cur > cur;
+                        assert next_match_cur <= new_mid_end;
+                        cur = next_match_cur;
+                        lit_start = next_match_cur;
+                        continue;
+                    }
+                }
+                const usize miss_run = cur - lit_start;
+                const usize adv = 1 + (miss_run / 128);
+                if (adv >= new_mid_end - cur) {
+                    assert new_mid_end > cur;
+                    cur = new_mid_end;
+                    continue;
+                }
+                const usize next_cur = cur + adv;
+                assert next_cur > cur && next_cur <= new_mid_end;
+                cur = next_cur;
+            }
+            if (lit_start < new_mid_end) {
+                usize np = out_pos;
+                if (!emit_general_add(flat, out_pos, new_data, lit_start, new_mid_end - lit_start, np, stats)) {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+                out_pos = np;
+            }
+        }
+    }
+    if (suffix > 0) {
+        usize np = out_pos;
+        if (!emit_general_copy(flat, out_pos, old_data.len - suffix, suffix, last_base, np, stats)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        out_pos = np;
+    }
+    stats.flat_len = out_pos;
+    return STATUS_OK;
+}
+
+/// Converts a flat General payload into stream-split layout with zero heap allocations.
+i32 serialize_general_split_from_flat(
+    noalias const u8[] flat,
+    usize op_count,
+    noalias u8[] out_buf,
+    out usize out_written
+)
+requires flat.len <= MAX_PATCH_SIZE
+requires op_count <= MAX_PATCH_SIZE
+requires out_buf.len <= MAX_PATCH_SIZE
+ensures out_written <= out_buf.len
+modifies out_buf, out_written
+{
+    out_written = 0;
+    usize out_pos = 0;
+    if (!write_varu64(out_buf, 0, u64(op_count), out_pos)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    const usize bit_bytes = (op_count + 7) / 8;
+    if (bit_bytes > out_buf.len - out_pos) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    const usize bit_off = out_pos;
+    const usize post_bits = out_pos + bit_bytes;
+    assert post_bits <= out_buf.len;
+    zero_bytes(out_buf, bit_off, bit_bytes);
+    out_pos = post_bits;
+    // Pass 1: op_bits + copy_lens
+    usize c = 0;
+    usize idx = 0;
+    while (c < flat.len)
+    invariant c <= flat.len
+    invariant out_pos <= out_buf.len
+    decreases flat.len - c {
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(flat, c, nc, op, len64)) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (nc <= start_c) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (op == OP_COPY) {
+            usize np = out_pos;
+            if (!write_varu64(out_buf, out_pos, len64, np)) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            out_pos = np;
+            u64 zz = 0u64;
+            usize nc2 = nc;
+            if (!read_varu64(flat, nc, nc2, zz)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c = nc2;
+        } else if (op == OP_ADD) {
+            if (idx < op_count) {
+                const usize bi = bit_off + (idx / 8);
+                if (bi < out_buf.len) {
+                    const u8 mask = u8(1u32 << u32(idx & 7));
+                    out_buf[bi] = out_buf[bi] | mask;
+                }
+            }
+            if (len64 > u64(flat.len - nc)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c = nc + usize(len64);
+        } else {
+            return STATUS_INVALID_PATCH;
+        }
+        if (idx < op_count) {
+            idx += 1;
+        }
+    }
+    // Pass 2: copy_rel_offsets
+    c = 0;
+    while (c < flat.len)
+    invariant c <= flat.len
+    invariant out_pos <= out_buf.len
+    decreases flat.len - c {
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(flat, c, nc, op, len64) || nc <= start_c) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (op == OP_COPY) {
+            u64 zz = 0u64;
+            usize nc2 = nc;
+            if (!read_varu64(flat, nc, nc2, zz)) {
+                return STATUS_INVALID_PATCH;
+            }
+            usize np = out_pos;
+            if (!write_varu64(out_buf, out_pos, zz, np)) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            out_pos = np;
+            c = nc2;
+        } else if (op == OP_ADD) {
+            if (len64 > u64(flat.len - nc)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c = nc + usize(len64);
+        } else {
+            return STATUS_INVALID_PATCH;
+        }
+    }
+    // Pass 3: add_lens
+    c = 0;
+    while (c < flat.len)
+    invariant c <= flat.len
+    invariant out_pos <= out_buf.len
+    decreases flat.len - c {
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(flat, c, nc, op, len64) || nc <= start_c) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (op == OP_COPY) {
+            u64 zz = 0u64;
+            usize nc2 = nc;
+            if (!read_varu64(flat, nc, nc2, zz)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c = nc2;
+        } else if (op == OP_ADD) {
+            usize np = out_pos;
+            if (!write_varu64(out_buf, out_pos, len64, np)) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            out_pos = np;
+            if (len64 > u64(flat.len - nc)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c = nc + usize(len64);
+        } else {
+            return STATUS_INVALID_PATCH;
+        }
+    }
+    // Pass 4: contiguous ADD literals
+    c = 0;
+    while (c < flat.len)
+    invariant c <= flat.len
+    invariant out_pos <= out_buf.len
+    decreases flat.len - c {
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(flat, c, nc, op, len64) || nc <= start_c) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (op == OP_COPY) {
+            u64 zz = 0u64;
+            usize nc2 = nc;
+            if (!read_varu64(flat, nc, nc2, zz)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c = nc2;
+            continue;
+        }
+        if (op == OP_ADD) {
+            if (len64 > u64(MAX_PATCH_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize alen = usize(len64);
+            if (alen > flat.len - nc) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (alen > out_buf.len - out_pos) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            const usize next_out = out_pos + alen;
+            const usize next_c = nc + alen;
+            assert next_out <= out_buf.len;
+            assert next_c <= flat.len;
+            if (alen > 0) {
+                copy_bytes(out_buf, out_pos, flat, nc, alen);
+            }
+            out_pos = next_out;
+            c = next_c;
+            continue;
+        }
+        return STATUS_INVALID_PATCH;
+    }
+    out_written = out_pos;
+    return STATUS_OK;
+}
+
+void init_fast_half_slice(u16[] model, usize base, usize count)
+requires base <= model.len && count <= model.len - base
+modifies model
+{
+    const u16x8 h8 = u16x8(1024u16);
+    usize i = 0;
+    while (count - i >= 8)
+    invariant i <= count
+    decreases count - i {
+        vstore(model, base + i, h8);
+        i += 8;
+    }
+    while (i < count)
+    invariant i <= count
+    decreases count - i {
+        model[base + i] = 1024u16;
+        i += 1;
+    }
+}
+
+void ensure_lit_tree_init(u16[] lit_trees, usize hi, out u16 init_mask)
+requires hi < 16
+requires lit_trees.len >= 4096
+modifies lit_trees, init_mask
+{
+    const u16 bit = u16(1u32 << u32(hi));
+    if ((init_mask & bit) == 0u16) {
+        init_mask = init_mask | bit;
+        init_fast_half_slice(lit_trees, hi * 256, 256);
+    }
+}
+
+/// Syntax-aware Q11 adaptive binary range encoder for General COPY/ADD ops (streamed from flat).
+bool encode_general_range_from_flat(noalias const u8[] flat, noalias u8[] dst, out usize out_written)
+requires flat.len <= MAX_PATCH_SIZE
+requires dst.len <= MAX_PATCH_SIZE
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    rc.RangeEncoder enc;
+    rc.enc_init(enc);
+    // Header contexts: [0..2]=is_copy, [2..18]=copy_len, [18..34]=add_len, [34..35]=rel_neg, [35..51]=rel_mag
+    u16[56] hdr_model;
+    init_fast_half_slice(hdr_model, 0, 56);
+    u16 rel_is_zero = rc.ctx_init(1792u32, true, true);
+    u16[4096] lit_trees;
+    u16 lit_init_mask = 0u16;
+    usize prev_was_copy = 0;
+    u8 prev_byte = 0u8;
+    usize c = 0;
+    while (c < flat.len)
+    invariant c <= flat.len
+    invariant prev_was_copy <= 1
+    invariant enc.out_pos <= dst.len
+    invariant enc.tail_cnt <= 4u8
+    invariant enc.emitted_dummy <= 1u8
+    invariant enc.range >= rc.RANGE_TOP
+    decreases flat.len - c {
+        if (enc.failed != 0u8) {
+            return false;
+        }
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(flat, c, nc, op, len64) || nc <= start_c) {
+            return false;
+        }
+        if (op == OP_COPY) {
+            u64 zz = 0u64;
+            usize nc2 = nc;
+            if (!read_varu64(flat, nc, nc2, zz)) {
+                return false;
+            }
+            c = nc2;
+            if (len64 == 0u64) {
+                continue;
+            }
+            if (len64 > 0x7FFF_FFFF_FFFF_FFFFu64) {
+                return false;
+            }
+            rc.enc_bit_fast_at(enc, dst, hdr_model, prev_was_copy, 1u32);
+            rc.enc_exp_golomb_fast(enc, dst, hdr_model, 2, 16, len64 - 1u64);
+            if (zz == 0u64) {
+                rc.enc_bit(enc, dst, rel_is_zero, 0u32);
+            } else {
+                rc.enc_bit(enc, dst, rel_is_zero, 1u32);
+                const u32 neg = u32(zz & 1u64);
+                rc.enc_bit_fast_at(enc, dst, hdr_model, 34, neg);
+                const u64 mag = neg != 0u32 ? ((zz >> 1u64) + 1u64) : (zz >> 1u64);
+                if (mag == 0u64 || mag > 0x7FFF_FFFF_FFFF_FFFFu64) {
+                    return false;
+                }
+                rc.enc_exp_golomb_fast(enc, dst, hdr_model, 35, 16, mag - 1u64);
+            }
+            prev_was_copy = 1;
+            continue;
+        }
+        if (op == OP_ADD) {
+            if (len64 > u64(MAX_PATCH_SIZE)) {
+                return false;
+            }
+            const usize alen = usize(len64);
+            if (alen > flat.len - nc) {
+                return false;
+            }
+            const usize next_c = nc + alen;
+            assert next_c <= flat.len;
+            if (alen == 0) {
+                c = next_c;
+                continue;
+            }
+            rc.enc_bit_fast_at(enc, dst, hdr_model, prev_was_copy, 0u32);
+            rc.enc_exp_golomb_fast(enc, dst, hdr_model, 18, 16, len64 - 1u64);
+            usize k = 0;
+            while (k < alen)
+            invariant k <= alen
+            invariant enc.out_pos <= dst.len
+            invariant enc.tail_cnt <= 4u8
+            invariant enc.emitted_dummy <= 1u8
+            invariant enc.range >= rc.RANGE_TOP
+            decreases alen - k {
+                const u8 b = flat[nc + k];
+                const usize hi = usize(prev_byte >> 4u8);
+                ensure_lit_tree_init(lit_trees, hi, lit_init_mask);
+                rc.enc_byte_tree_fast(enc, dst, lit_trees, hi * 256, b);
+                prev_byte = b;
+                k += 1;
+            }
+            prev_was_copy = 0;
+            c = next_c;
+            continue;
+        }
+        return false;
+    }
+    usize final_len = 0;
+    if (!rc.enc_finish(enc, dst, final_len)) {
+        return false;
+    }
+    out_written = final_len;
+    return true;
+}
+
+/// Syntax-aware Q11 adaptive binary range decoder for General COPY/ADD ops.
+i32 decode_general_range(const u8[] old_data, const u8[] comp, usize expected_new_size, noalias u8[] dst)
+requires old_data.len <= MAX_INPUT_SIZE
+requires comp.len <= MAX_PATCH_SIZE
+requires expected_new_size <= dst.len && expected_new_size <= MAX_INPUT_SIZE
+modifies dst
+{
+    if (expected_new_size == 0) {
+        return STATUS_OK;
+    }
+    if (comp.len == 0) {
+        return STATUS_INVALID_PATCH;
+    }
+    rc.RangeDecoder dec;
+    if (!rc.dec_init(dec, comp)) {
+        return STATUS_INVALID_PATCH;
+    }
+    u16[56] hdr_model;
+    init_fast_half_slice(hdr_model, 0, 56);
+    u16 rel_is_zero = rc.ctx_init(1792u32, true, true);
+    u16[4096] lit_trees;
+    u16 lit_init_mask = 0u16;
+    usize prev_was_copy = 0;
+    u8 prev_byte = 0u8;
+    usize last_base = 0;
+    usize out_pos = 0;
+    while (out_pos < expected_new_size)
+    invariant out_pos <= expected_new_size
+    invariant prev_was_copy <= 1
+    invariant last_base <= old_data.len
+    invariant dec.pos <= comp.len + 4
+    invariant dec.range >= rc.RANGE_TOP
+    decreases expected_new_size - out_pos {
+        u32 is_copy = 0u32;
+        if (!rc.dec_bit_fast_at(dec, comp, hdr_model, prev_was_copy, is_copy)) {
+            return STATUS_COMPRESSION_FAILED;
+        }
+        if (is_copy != 0u32) {
+            u64 len_m1 = 0u64;
+            if (!rc.dec_exp_golomb_fast(dec, comp, hdr_model, 2, 16, len_m1)) {
+                return STATUS_COMPRESSION_FAILED;
+            }
+            if (len_m1 >= u64(MAX_INPUT_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize len = usize(len_m1) + 1;
+            if (len > expected_new_size - out_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_out = out_pos + len;
+            assert next_out > out_pos && next_out <= expected_new_size;
+            u32 rel_nz = 0u32;
+            if (!rc.dec_bit(dec, comp, rel_is_zero, rel_nz)) {
+                return STATUS_COMPRESSION_FAILED;
+            }
+            usize base_off = last_base;
+            if (rel_nz != 0u32) {
+                u32 neg = 0u32;
+                u64 mag_m1 = 0u64;
+                if (!rc.dec_bit_fast_at(dec, comp, hdr_model, 34, neg)) {
+                    return STATUS_COMPRESSION_FAILED;
+                }
+                if (!rc.dec_exp_golomb_fast(dec, comp, hdr_model, 35, 16, mag_m1)) {
+                    return STATUS_COMPRESSION_FAILED;
+                }
+                if (mag_m1 >= u64(MAX_INPUT_SIZE)) {
+                    return STATUS_INVALID_PATCH;
+                }
+                const usize mag = usize(mag_m1) + 1;
+                if (!apply_signed_delta(last_base, neg, mag, old_data.len, base_off)) {
+                    return STATUS_INVALID_PATCH;
+                }
+            }
+            if (len > old_data.len - base_off) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_base = base_off + len;
+            assert next_base <= old_data.len;
+            copy_bytes(dst, out_pos, old_data, base_off, len);
+            out_pos = next_out;
+            last_base = next_base;
+            prev_was_copy = 1;
+            continue;
+        }
+        u64 len_m1 = 0u64;
+        if (!rc.dec_exp_golomb_fast(dec, comp, hdr_model, 18, 16, len_m1)) {
+            return STATUS_COMPRESSION_FAILED;
+        }
+        if (len_m1 >= u64(MAX_INPUT_SIZE)) {
+            return STATUS_INVALID_PATCH;
+        }
+        const usize len = usize(len_m1) + 1;
+        if (len > expected_new_size - out_pos) {
+            return STATUS_INVALID_PATCH;
+        }
+        const usize next_out = out_pos + len;
+        assert next_out > out_pos && next_out <= expected_new_size;
+        usize k = 0;
+        while (k < len)
+        invariant k <= len
+        invariant dec.pos <= comp.len + 4
+        invariant dec.range >= rc.RANGE_TOP
+        decreases len - k {
+            u8 b = 0u8;
+            const usize hi = usize(prev_byte >> 4u8);
+            ensure_lit_tree_init(lit_trees, hi, lit_init_mask);
+            if (!rc.dec_byte_tree_fast(dec, comp, lit_trees, hi * 256, b)) {
+                return STATUS_COMPRESSION_FAILED;
+            }
+            dst[out_pos + k] = b;
+            prev_byte = b;
+            k += 1;
+        }
+        out_pos = next_out;
+        prev_was_copy = 0;
+    }
+    if (!rc.dec_finish(dec, comp)) {
+        return STATUS_COMPRESSION_FAILED;
+    }
+    return STATUS_OK;
+}
+
+/// Decodes a flat General COPY/ADD payload directly into `dst`.
+i32 decode_general_flat(const u8[] old_data, const u8[] payload, usize expected_new_size, noalias u8[] dst)
+requires old_data.len <= MAX_INPUT_SIZE
+requires expected_new_size <= dst.len && expected_new_size <= MAX_INPUT_SIZE
+modifies dst
+{
+    usize c = 0;
+    usize out_pos = 0;
+    usize last_base = 0;
+    while (c < payload.len)
+    invariant c <= payload.len
+    invariant out_pos <= expected_new_size
+    invariant last_base <= old_data.len
+    decreases payload.len - c {
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(payload, c, nc, op, len64) || nc <= start_c) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (len64 > u64(MAX_INPUT_SIZE)) {
+            return STATUS_INVALID_PATCH;
+        }
+        const usize slen = usize(len64);
+        if (slen > expected_new_size - out_pos) {
+            return STATUS_INVALID_PATCH;
+        }
+        const usize next_out = out_pos + slen;
+        assert next_out <= expected_new_size;
+        if (op == OP_COPY) {
+            u64 zz = 0u64;
+            usize nc2 = nc;
+            if (!read_varu64(payload, nc, nc2, zz)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c = nc2;
+            usize base_off = 0;
+            if (!apply_zigzag_offset(last_base, zz, old_data.len, base_off)) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (slen > old_data.len - base_off) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_base = base_off + slen;
+            assert next_base <= old_data.len;
+            copy_bytes(dst, out_pos, old_data, base_off, slen);
+            out_pos = next_out;
+            last_base = next_base;
+            continue;
+        }
+        if (op == OP_ADD) {
+            if (slen > payload.len - nc) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_c = nc + slen;
+            assert next_c <= payload.len;
+            copy_bytes(dst, out_pos, payload, nc, slen);
+            out_pos = next_out;
+            c = next_c;
+            continue;
+        }
+        return STATUS_INVALID_PATCH;
+    }
+    return out_pos == expected_new_size ? STATUS_OK : STATUS_INVALID_PATCH;
+}
+
+/// Zero-allocation lockstep decoder for stream-split General COPY/ADD payloads.
+i32 decode_general_split(const u8[] old_data, const u8[] payload, usize expected_new_size, noalias u8[] dst)
+requires old_data.len <= MAX_INPUT_SIZE
+requires payload.len <= MAX_PATCH_SIZE
+requires expected_new_size <= dst.len && expected_new_size <= MAX_INPUT_SIZE
+modifies dst
+{
+    usize c = 0;
+    u64 op_count64 = 0u64;
+    if (!read_varu64(payload, 0, c, op_count64)) {
+        return STATUS_INVALID_PATCH;
+    }
+    if (op_count64 > u64(expected_new_size) + 16u64) {
+        return STATUS_INVALID_PATCH;
+    }
+    const usize op_count = usize(op_count64);
+    const usize bit_bytes = (op_count + 7) / 8;
+    if (bit_bytes > payload.len - c) {
+        return STATUS_INVALID_PATCH;
+    }
+    const usize bit_off = c;
+    const usize bit_end = c + bit_bytes;
+    assert bit_end <= payload.len;
+    c = bit_end;
+    usize copy_count = 0;
+    usize add_count = 0;
+    usize i = 0;
+    while (i < op_count)
+    invariant i <= op_count
+    invariant copy_count <= i
+    invariant add_count <= i
+    decreases op_count - i {
+        const usize bi = bit_off + (i / 8);
+        if (bi >= payload.len) {
+            return STATUS_INVALID_PATCH;
+        }
+        const u8 byte_b = payload[bi];
+        if (((byte_b >> u8(i & 7)) & 1u8) != 0u8) {
+            add_count += 1;
+            i += 1;
+            continue;
+        }
+        copy_count += 1;
+        i += 1;
+    }
+    // Locate sub-stream start offsets by validating varints in-place (zero allocation!).
+    const usize copy_lens_off = c;
+    usize ci = 0;
+    while (ci < copy_count)
+    invariant ci <= copy_count
+    invariant c <= payload.len
+    decreases copy_count - ci {
+        u64 tmp = 0u64;
+        usize nc = c;
+        if (!read_varu64(payload, c, nc, tmp)) {
+            return STATUS_INVALID_PATCH;
+        }
+        c = nc;
+        ci += 1;
+    }
+    const usize copy_rels_off = c;
+    ci = 0;
+    while (ci < copy_count)
+    invariant ci <= copy_count
+    invariant c <= payload.len
+    decreases copy_count - ci {
+        u64 tmp = 0u64;
+        usize nc = c;
+        if (!read_varu64(payload, c, nc, tmp)) {
+            return STATUS_INVALID_PATCH;
+        }
+        c = nc;
+        ci += 1;
+    }
+    const usize add_lens_off = c;
+    usize ai = 0;
+    while (ai < add_count)
+    invariant ai <= add_count
+    invariant c <= payload.len
+    decreases add_count - ai {
+        u64 tmp = 0u64;
+        usize nc = c;
+        if (!read_varu64(payload, c, nc, tmp)) {
+            return STATUS_INVALID_PATCH;
+        }
+        c = nc;
+        ai += 1;
+    }
+    // Replay all ops in lockstep using the 4 stream cursors.
+    usize c_clen = copy_lens_off;
+    usize c_crel = copy_rels_off;
+    usize c_alen = add_lens_off;
+    usize c_lit = c;
+    usize out_pos = 0;
+    usize last_base = 0;
+    i = 0;
+    while (i < op_count)
+    invariant i <= op_count
+    invariant c_clen <= payload.len
+    invariant c_crel <= payload.len
+    invariant c_alen <= payload.len
+    invariant c_lit <= payload.len
+    invariant out_pos <= expected_new_size
+    invariant last_base <= old_data.len
+    decreases op_count - i {
+        const usize bi = bit_off + (i / 8);
+        if (bi >= payload.len) {
+            return STATUS_INVALID_PATCH;
+        }
+        const u8 byte_b = payload[bi];
+        if (((byte_b >> u8(i & 7)) & 1u8) == 0u8) {
+            u64 len64 = 0u64;
+            u64 zz = 0u64;
+            usize nc1 = c_clen;
+            usize nc2 = c_crel;
+            if (!read_varu64(payload, c_clen, nc1, len64)) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (!read_varu64(payload, c_crel, nc2, zz)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c_clen = nc1;
+            c_crel = nc2;
+            if (len64 > u64(MAX_INPUT_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize slen = usize(len64);
+            if (slen > expected_new_size - out_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_out = out_pos + slen;
+            assert next_out <= expected_new_size;
+            usize base_off = 0;
+            if (!apply_zigzag_offset(last_base, zz, old_data.len, base_off)) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (slen > old_data.len - base_off) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_base = base_off + slen;
+            assert next_base <= old_data.len;
+            copy_bytes(dst, out_pos, old_data, base_off, slen);
+            out_pos = next_out;
+            last_base = next_base;
+            i += 1;
+            continue;
+        }
+        u64 len64 = 0u64;
+        usize nc1 = c_alen;
+        if (!read_varu64(payload, c_alen, nc1, len64)) {
+            return STATUS_INVALID_PATCH;
+        }
+        c_alen = nc1;
+        if (len64 > u64(MAX_INPUT_SIZE)) {
+            return STATUS_INVALID_PATCH;
+        }
+        const usize slen = usize(len64);
+        if (slen > expected_new_size - out_pos) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (slen > payload.len - c_lit) {
+            return STATUS_INVALID_PATCH;
+        }
+        const usize next_out = out_pos + slen;
+        const usize next_lit = c_lit + slen;
+        assert next_out <= expected_new_size;
+        assert next_lit <= payload.len;
+        copy_bytes(dst, out_pos, payload, c_lit, slen);
+        out_pos = next_out;
+        c_lit = next_lit;
+        i += 1;
+    }
+    if (out_pos != expected_new_size || c_lit != payload.len) {
+        return STATUS_INVALID_PATCH;
+    }
+    return STATUS_OK;
+}
+
+// ============================================================================
+// 2. InPlaceXor Engine (Zero-Alloc Flat, 4-Lane Stream-Split, and Q11 Range)
+// ============================================================================
+/// Emits InPlaceXor operations directly into flat wire format in `flat`.
+i32 build_xor_flat(
+    const u8[] old_data,
+    const u8[] new_data,
+    u32 force_scalar,
+    noalias u8[] flat,
+    out usize out_flat_len,
+    out usize out_op_count
+)
+requires old_data.len <= MAX_INPUT_SIZE
+requires new_data.len <= MAX_INPUT_SIZE
+requires flat.len <= MAX_PATCH_SIZE
+ensures out_flat_len <= flat.len
+ensures out_op_count <= MAX_PATCH_SIZE
+modifies flat, out_flat_len, out_op_count
+{
+    out_flat_len = 0;
+    out_op_count = 0;
+    const usize common = min_usize(old_data.len, new_data.len);
+    usize pos = 0;
+    usize out_pos = 0;
+    usize op_count = 0;
+    while (pos < common)
+    invariant pos <= common
+    invariant out_pos <= flat.len
+    invariant op_count <= pos + 1
+    decreases common - pos {
+        const usize rem_common = common - pos;
+        const usize eq = common_prefix(old_data, pos, new_data, pos, rem_common, force_scalar);
+        if (eq > 0) {
+            const usize next_pos = pos + eq;
+            const usize next_op = op_count + 1;
+            assert next_pos > pos && next_pos <= common;
+            assert next_op <= next_pos + 1;
+            usize np = out_pos;
+            if (!emit_op_header(flat, out_pos, XOR_SKIP, u64(eq), np)) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            out_pos = np;
+            op_count = next_op;
+            pos = next_pos;
+            continue;
+        }
+        const usize diff_len = count_diff_span(old_data, pos, new_data, pos, rem_common, 8, force_scalar);
+        if (diff_len == 0) {
+            break;
+        }
+        const usize next_pos = pos + diff_len;
+        const usize next_op = op_count + 1;
+        assert next_pos > pos && next_pos <= common;
+        assert next_op <= next_pos + 1;
+        assert diff_len <= old_data.len - pos;
+        assert diff_len <= new_data.len - pos;
+        usize np2 = out_pos;
+        if (!emit_op_header(flat, out_pos, XOR_DIFF, u64(diff_len), np2)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if (diff_len > flat.len - np2) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        const usize next_out = np2 + diff_len;
+        assert next_out <= flat.len;
+        xor_bytes(old_data, pos, new_data, pos, flat, np2, diff_len, force_scalar);
+        out_pos = next_out;
+        op_count = next_op;
+        pos = next_pos;
+    }
+    if (new_data.len > common) {
+        const usize app_len = new_data.len - common;
+        usize np = out_pos;
+        if (!emit_op_header(flat, out_pos, XOR_APPEND, u64(app_len), np)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if (app_len > flat.len - np) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        copy_bytes(flat, np, new_data, common, app_len);
+        out_pos = np + app_len;
+        op_count += 1;
+    }
+    out_flat_len = out_pos;
+    out_op_count = op_count;
+    return STATUS_OK;
+}
+
+struct LaneCounts {
+    usize c0;
+    usize c1;
+    usize c2;
+    usize c3;
+    usize lane_base;
+}
+
+void add_lane_counts(out LaneCounts lc, usize dlen, usize max_total)
+requires lc.lane_base < 4
+requires dlen <= max_total && max_total <= MAX_PATCH_SIZE
+requires lc.c0 <= max_total - dlen
+requires lc.c1 <= max_total - dlen
+requires lc.c2 <= max_total - dlen
+requires lc.c3 <= max_total - dlen
+ensures lc.lane_base < 4
+ensures lc.c0 <= max_total
+ensures lc.c1 <= max_total
+ensures lc.c2 <= max_total
+ensures lc.c3 <= max_total
+modifies lc
+{
+    const usize full_q = dlen / 4;
+    const usize rem = dlen - full_q * 4;
+    assert full_q <= dlen;
+    const usize o0 = lc.c0;
+    const usize o1 = lc.c1;
+    const usize o2 = lc.c2;
+    const usize o3 = lc.c3;
+    if (rem == 0) {
+        lc.c0 = o0 + full_q;
+        lc.c1 = o1 + full_q;
+        lc.c2 = o2 + full_q;
+        lc.c3 = o3 + full_q;
+        return;
+    }
+    assert full_q + 1 <= dlen;
+    const usize lb = lc.lane_base;
+    const usize lb1 = (lb + 1) & 3;
+    const usize lb2 = (lb + 2) & 3;
+    usize a0 = full_q;
+    usize a1 = full_q;
+    usize a2 = full_q;
+    usize a3 = full_q;
+    if (rem == 1) {
+        if (lb == 0) {
+            a0 = full_q + 1;
+        } else if (lb == 1) {
+            a1 = full_q + 1;
+        } else if (lb == 2) {
+            a2 = full_q + 1;
+        } else {
+            a3 = full_q + 1;
+        }
+        lc.c0 = o0 + a0;
+        lc.c1 = o1 + a1;
+        lc.c2 = o2 + a2;
+        lc.c3 = o3 + a3;
+        lc.lane_base = lb1;
+        return;
+    }
+    if (rem == 2) {
+        if (lb == 0) {
+            a0 = full_q + 1;
+        } else if (lb == 1) {
+            a1 = full_q + 1;
+        } else if (lb == 2) {
+            a2 = full_q + 1;
+        } else {
+            a3 = full_q + 1;
+        }
+        if (lb1 == 0) {
+            a0 = full_q + 1;
+        } else if (lb1 == 1) {
+            a1 = full_q + 1;
+        } else if (lb1 == 2) {
+            a2 = full_q + 1;
+        } else {
+            a3 = full_q + 1;
+        }
+        lc.c0 = o0 + a0;
+        lc.c1 = o1 + a1;
+        lc.c2 = o2 + a2;
+        lc.c3 = o3 + a3;
+        lc.lane_base = lb2;
+        return;
+    }
+    const usize skip_ln = (lb + 3) & 3;
+    if (skip_ln != 0) {
+        a0 = full_q + 1;
+    }
+    if (skip_ln != 1) {
+        a1 = full_q + 1;
+    }
+    if (skip_ln != 2) {
+        a2 = full_q + 1;
+    }
+    if (skip_ln != 3) {
+        a3 = full_q + 1;
+    }
+    lc.c0 = o0 + a0;
+    lc.c1 = o1 + a1;
+    lc.c2 = o2 + a2;
+    lc.c3 = o3 + a3;
+    lc.lane_base = skip_ln;
+}
+
+/// Converts a flat InPlaceXor payload into 4-lane alignment-shuffled stream-split layout (zero heap!).
+i32 serialize_xor_split_from_flat(
+    noalias const u8[] flat,
+    usize op_count,
+    noalias u8[] out_buf,
+    out usize out_written
+)
+requires flat.len <= MAX_PATCH_SIZE
+requires op_count <= MAX_PATCH_SIZE
+requires out_buf.len <= MAX_PATCH_SIZE
+ensures out_written <= out_buf.len
+modifies out_buf, out_written
+{
+    out_written = 0;
+    usize out_pos = 0;
+    if (!write_varu64(out_buf, 0, u64(op_count), out_pos)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    const usize kind_bytes = (op_count + 3) / 4;
+    if (kind_bytes > out_buf.len - out_pos) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    const usize kind_off = out_pos;
+    const usize post_kind = out_pos + kind_bytes;
+    assert post_kind <= out_buf.len;
+    zero_bytes(out_buf, kind_off, kind_bytes);
+    out_pos = post_kind;
+    LaneCounts lc;
+    lc.c0 = 0;
+    lc.c1 = 0;
+    lc.c2 = 0;
+    lc.c3 = 0;
+    lc.lane_base = 0;
+    // Pass 1: op_kinds + skip_lens + exact 4-lane byte counts
+    usize c = 0;
+    usize idx = 0;
+    while (c < flat.len)
+    invariant c <= flat.len
+    invariant idx <= op_count
+    invariant out_pos <= out_buf.len
+    invariant lc.lane_base < 4
+    invariant lc.c0 <= c
+    invariant lc.c1 <= c
+    invariant lc.c2 <= c
+    invariant lc.c3 <= c
+    decreases flat.len - c {
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(flat, c, nc, op, len64) || nc <= start_c) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (op == XOR_SKIP) {
+            usize np = out_pos;
+            if (!write_varu64(out_buf, out_pos, len64, np)) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            out_pos = np;
+            lc.lane_base = (lc.lane_base + usize(len64 & 3u64)) & 3;
+            if (idx < op_count) {
+                idx += 1;
+            }
+            c = nc;
+            continue;
+        }
+        if (op == XOR_DIFF) {
+            if (len64 > u64(MAX_PATCH_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize dlen = usize(len64);
+            if (dlen > flat.len - nc) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_c = nc + dlen;
+            assert next_c <= flat.len;
+            add_lane_counts(lc, dlen, next_c);
+            if (idx < op_count) {
+                const usize ki = kind_off + (idx / 4);
+                if (ki < out_buf.len) {
+                    const u32 sh = u32((idx & 3) * 2);
+                    out_buf[ki] = out_buf[ki] | u8(1u32 << sh);
+                }
+                idx += 1;
+            }
+            c = next_c;
+            continue;
+        }
+        if (op == XOR_APPEND) {
+            if (len64 > u64(MAX_PATCH_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize alen = usize(len64);
+            if (alen > flat.len - nc) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (idx < op_count) {
+                const usize ki = kind_off + (idx / 4);
+                if (ki < out_buf.len) {
+                    const u32 sh = u32((idx & 3) * 2);
+                    out_buf[ki] = out_buf[ki] | u8(2u32 << sh);
+                }
+                idx += 1;
+            }
+            c = nc + alen;
+            continue;
+        }
+        return STATUS_INVALID_PATCH;
+    }
+    // Pass 2: diff_lens
+    c = 0;
+    while (c < flat.len)
+    invariant c <= flat.len
+    invariant out_pos <= out_buf.len
+    decreases flat.len - c {
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(flat, c, nc, op, len64) || nc <= start_c) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (op == XOR_SKIP) {
+            c = nc;
+        } else if (op == XOR_DIFF) {
+            usize np = out_pos;
+            if (!write_varu64(out_buf, out_pos, len64, np)) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            out_pos = np;
+            if (len64 > u64(flat.len - nc)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c = nc + usize(len64);
+        } else if (op == XOR_APPEND) {
+            if (len64 > u64(flat.len - nc)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c = nc + usize(len64);
+        } else {
+            return STATUS_INVALID_PATCH;
+        }
+    }
+    // Pass 3: append_lens
+    c = 0;
+    while (c < flat.len)
+    invariant c <= flat.len
+    invariant out_pos <= out_buf.len
+    decreases flat.len - c {
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(flat, c, nc, op, len64) || nc <= start_c) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (op == XOR_SKIP) {
+            c = nc;
+        } else if (op == XOR_DIFF) {
+            if (len64 > u64(flat.len - nc)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c = nc + usize(len64);
+        } else if (op == XOR_APPEND) {
+            usize np = out_pos;
+            if (!write_varu64(out_buf, out_pos, len64, np)) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            out_pos = np;
+            if (len64 > u64(flat.len - nc)) {
+                return STATUS_INVALID_PATCH;
+            }
+            c = nc + usize(len64);
+        } else {
+            return STATUS_INVALID_PATCH;
+        }
+    }
+    // Reserve exact 4 lane regions inside out_buf and scatter XOR bytes directly in Pass 4!
+    if (lc.c0 > out_buf.len - out_pos) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    usize l0 = out_pos;
+    const usize l0_end = out_pos + lc.c0;
+    if (lc.c1 > out_buf.len - l0_end) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    usize l1 = l0_end;
+    const usize l1_end = l0_end + lc.c1;
+    if (lc.c2 > out_buf.len - l1_end) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    usize l2 = l1_end;
+    const usize l2_end = l1_end + lc.c2;
+    if (lc.c3 > out_buf.len - l2_end) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    usize l3 = l2_end;
+    const usize l3_end = l2_end + lc.c3;
+    out_pos = l3_end;
+    usize lane_base = 0;
+    c = 0;
+    while (c < flat.len)
+    invariant c <= flat.len
+    invariant lane_base < 4
+    invariant l0 <= l0_end
+    invariant l1 <= l1_end
+    invariant l2 <= l2_end
+    invariant l3 <= l3_end
+    invariant out_pos <= out_buf.len
+    decreases flat.len - c {
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(flat, c, nc, op, len64) || nc <= start_c) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (op == XOR_SKIP) {
+            lane_base = (lane_base + usize(len64 & 3u64)) & 3;
+            c = nc;
+            continue;
+        }
+        if (op == XOR_DIFF) {
+            if (len64 > u64(MAX_PATCH_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize dlen = usize(len64);
+            if (dlen > flat.len - nc) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_c = nc + dlen;
+            assert next_c <= flat.len;
+            usize k = 0;
+            while (k < dlen)
+            invariant k <= dlen
+            invariant l0 <= l0_end
+            invariant l1 <= l1_end
+            invariant l2 <= l2_end
+            invariant l3 <= l3_end
+            decreases dlen - k {
+                const u8 xb = flat[nc + k];
+                const usize ln = (lane_base + k) & 3;
+                if (ln == 0) {
+                    if (l0 < l0_end) {
+                        out_buf[l0] = xb;
+                        l0 += 1;
+                    }
+                } else if (ln == 1) {
+                    if (l1 < l1_end) {
+                        out_buf[l1] = xb;
+                        l1 += 1;
+                    }
+                } else if (ln == 2) {
+                    if (l2 < l2_end) {
+                        out_buf[l2] = xb;
+                        l2 += 1;
+                    }
+                } else {
+                    if (l3 < l3_end) {
+                        out_buf[l3] = xb;
+                        l3 += 1;
+                    }
+                }
+                k += 1;
+            }
+            lane_base = (lane_base + (dlen & 3)) & 3;
+            c = next_c;
+            continue;
+        }
+        if (op == XOR_APPEND) {
+            if (len64 > u64(MAX_PATCH_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize alen = usize(len64);
+            if (alen > flat.len - nc) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (alen > out_buf.len - out_pos) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            const usize next_out = out_pos + alen;
+            const usize next_c = nc + alen;
+            assert next_out <= out_buf.len;
+            assert next_c <= flat.len;
+            if (alen > 0) {
+                copy_bytes(out_buf, out_pos, flat, nc, alen);
+            }
+            out_pos = next_out;
+            c = next_c;
+            continue;
+        }
+        return STATUS_INVALID_PATCH;
+    }
+    out_written = out_pos;
+    return STATUS_OK;
+}
+
+/// Decodes a flat InPlaceXor payload directly into `dst` using SIMD XOR.
+i32 decode_xor_flat(
+    const u8[] old_data,
+    const u8[] payload,
+    usize expected_new_size,
+    u32 force_scalar,
+    noalias u8[] dst
+)
+requires old_data.len <= MAX_INPUT_SIZE
+requires expected_new_size <= dst.len && expected_new_size <= MAX_INPUT_SIZE
+modifies dst
+{
+    usize c = 0;
+    usize out_pos = 0;
+    usize old_pos = 0;
+    while (c < payload.len)
+    invariant c <= payload.len
+    invariant out_pos <= expected_new_size
+    invariant old_pos <= old_data.len
+    decreases payload.len - c {
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(payload, c, nc, op, len64) || nc <= start_c) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (len64 > u64(MAX_INPUT_SIZE)) {
+            return STATUS_INVALID_PATCH;
+        }
+        const usize slen = usize(len64);
+        if (slen > expected_new_size - out_pos) {
+            return STATUS_INVALID_PATCH;
+        }
+        const usize next_out = out_pos + slen;
+        assert next_out <= expected_new_size;
+        if (op == XOR_SKIP) {
+            if (slen > old_data.len - old_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_old = old_pos + slen;
+            assert next_old <= old_data.len;
+            copy_bytes(dst, out_pos, old_data, old_pos, slen);
+            out_pos = next_out;
+            old_pos = next_old;
+            c = nc;
+            continue;
+        }
+        if (op == XOR_DIFF) {
+            if (slen > old_data.len - old_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (slen > payload.len - nc) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_old = old_pos + slen;
+            const usize next_c = nc + slen;
+            assert next_old <= old_data.len;
+            assert next_c <= payload.len;
+            xor_bytes(old_data, old_pos, payload, nc, dst, out_pos, slen, force_scalar);
+            out_pos = next_out;
+            old_pos = next_old;
+            c = next_c;
+            continue;
+        }
+        if (op == XOR_APPEND) {
+            if (slen > payload.len - nc) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_c = nc + slen;
+            assert next_c <= payload.len;
+            copy_bytes(dst, out_pos, payload, nc, slen);
+            out_pos = next_out;
+            c = next_c;
+            continue;
+        }
+        return STATUS_INVALID_PATCH;
+    }
+    return out_pos == expected_new_size ? STATUS_OK : STATUS_INVALID_PATCH;
+}
+
+/// Zero-allocation lockstep decoder for 4-lane alignment-shuffled InPlaceXor payloads.
+i32 decode_xor_split(const u8[] old_data, const u8[] payload, usize expected_new_size, noalias u8[] dst)
+requires old_data.len <= MAX_INPUT_SIZE
+requires payload.len <= MAX_PATCH_SIZE
+requires expected_new_size <= dst.len && expected_new_size <= MAX_INPUT_SIZE
+modifies dst
+{
+    usize c = 0;
+    u64 op_count64 = 0u64;
+    if (!read_varu64(payload, 0, c, op_count64)) {
+        return STATUS_INVALID_PATCH;
+    }
+    if (op_count64 > u64(expected_new_size) + 16u64) {
+        return STATUS_INVALID_PATCH;
+    }
+    const usize op_count = usize(op_count64);
+    const usize kind_bytes = (op_count + 3) / 4;
+    if (kind_bytes > payload.len - c) {
+        return STATUS_INVALID_PATCH;
+    }
+    const usize kind_off = c;
+    const usize kind_end = c + kind_bytes;
+    assert kind_end <= payload.len;
+    c = kind_end;
+    usize n_skip = 0;
+    usize n_diff = 0;
+    usize n_app = 0;
+    usize i = 0;
+    while (i < op_count)
+    invariant i <= op_count
+    invariant n_skip <= i
+    invariant n_diff <= i
+    invariant n_app <= i
+    decreases op_count - i {
+        const usize ki = kind_off + (i / 4);
+        if (ki >= payload.len) {
+            return STATUS_INVALID_PATCH;
+        }
+        const u8 kb = payload[ki];
+        const u8 k = (kb >> u8((i & 3) * 2)) & 0x03u8;
+        if (k == 0u8) {
+            n_skip += 1;
+            i += 1;
+            continue;
+        }
+        if (k == 1u8) {
+            n_diff += 1;
+            i += 1;
+            continue;
+        }
+        if (k == 2u8) {
+            n_app += 1;
+            i += 1;
+            continue;
+        }
+        return STATUS_INVALID_PATCH;
+    }
+    const usize skip_off = c;
+    assert skip_off <= payload.len;
+    usize si = 0;
+    while (si < n_skip)
+    invariant si <= n_skip
+    invariant c <= payload.len
+    decreases n_skip - si {
+        u64 tmp = 0u64;
+        usize nc = c;
+        if (!read_varu64(payload, c, nc, tmp)) {
+            return STATUS_INVALID_PATCH;
+        }
+        c = nc;
+        si += 1;
+    }
+    const usize diff_off = c;
+    assert diff_off <= payload.len;
+    usize di = 0;
+    while (di < n_diff)
+    invariant di <= n_diff
+    invariant c <= payload.len
+    decreases n_diff - di {
+        u64 tmp = 0u64;
+        usize nc = c;
+        if (!read_varu64(payload, c, nc, tmp)) {
+            return STATUS_INVALID_PATCH;
+        }
+        c = nc;
+        di += 1;
+    }
+    const usize app_off = c;
+    assert app_off <= payload.len;
+    usize ai = 0;
+    while (ai < n_app)
+    invariant ai <= n_app
+    invariant c <= payload.len
+    decreases n_app - ai {
+        u64 tmp = 0u64;
+        usize nc = c;
+        if (!read_varu64(payload, c, nc, tmp)) {
+            return STATUS_INVALID_PATCH;
+        }
+        c = nc;
+        ai += 1;
+    }
+    // Pass 1 over lengths: compute exact byte count per 4-byte alignment lane!
+    LaneCounts lc;
+    lc.c0 = 0;
+    lc.c1 = 0;
+    lc.c2 = 0;
+    lc.c3 = 0;
+    lc.lane_base = 0;
+    usize cs1 = skip_off;
+    usize cd1 = diff_off;
+    usize old_scan = 0;
+    i = 0;
+    while (i < op_count)
+    invariant i <= op_count
+    invariant cs1 <= payload.len
+    invariant cd1 <= payload.len
+    invariant old_scan <= old_data.len
+    invariant lc.lane_base < 4
+    invariant lc.c0 <= old_scan
+    invariant lc.c1 <= old_scan
+    invariant lc.c2 <= old_scan
+    invariant lc.c3 <= old_scan
+    decreases op_count - i {
+        const usize ki = kind_off + (i / 4);
+        if (ki >= payload.len) {
+            return STATUS_INVALID_PATCH;
+        }
+        const u8 kb = payload[ki];
+        const u8 k = (kb >> u8((i & 3) * 2)) & 0x03u8;
+        if (k == 0u8) {
+            u64 sl64 = 0u64;
+            usize nc = cs1;
+            if (!read_varu64(payload, cs1, nc, sl64)) {
+                return STATUS_INVALID_PATCH;
+            }
+            cs1 = nc;
+            if (sl64 > u64(MAX_INPUT_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize slen = usize(sl64);
+            if (slen > old_data.len - old_scan) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_scan_s = old_scan + slen;
+            assert next_scan_s <= old_data.len;
+            assert lc.c0 <= next_scan_s;
+            assert lc.c1 <= next_scan_s;
+            assert lc.c2 <= next_scan_s;
+            assert lc.c3 <= next_scan_s;
+            old_scan = next_scan_s;
+            lc.lane_base = (lc.lane_base + (slen & 3)) & 3;
+            i += 1;
+            continue;
+        }
+        if (k == 1u8) {
+            u64 dl64 = 0u64;
+            usize nc = cd1;
+            if (!read_varu64(payload, cd1, nc, dl64)) {
+                return STATUS_INVALID_PATCH;
+            }
+            cd1 = nc;
+            if (dl64 > u64(MAX_INPUT_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize dlen = usize(dl64);
+            if (dlen > old_data.len - old_scan) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_scan = old_scan + dlen;
+            assert next_scan <= old_data.len;
+            add_lane_counts(lc, dlen, next_scan);
+            old_scan = next_scan;
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    const usize total_xor = lc.c0 + lc.c1 + lc.c2 + lc.c3;
+    if (total_xor > payload.len - c) {
+        return STATUS_INVALID_PATCH;
+    }
+    usize l0 = c;
+    usize l1 = l0 + lc.c0;
+    usize l2 = l1 + lc.c1;
+    usize l3 = l2 + lc.c2;
+    const usize l0_end = l1;
+    const usize l1_end = l2;
+    const usize l2_end = l3;
+    const usize l3_end = l3 + lc.c3;
+    assert l0_end <= payload.len;
+    assert l1_end <= payload.len;
+    assert l2_end <= payload.len;
+    assert l3_end <= payload.len;
+    usize c_app_bytes = l3_end;
+    // Pass 2: lockstep decode directly into dst!
+    usize cs = skip_off;
+    usize cd = diff_off;
+    usize ca = app_off;
+    usize out_pos = 0;
+    usize old_pos = 0;
+    i = 0;
+    while (i < op_count)
+    invariant i <= op_count
+    invariant cs <= payload.len
+    invariant cd <= payload.len
+    invariant ca <= payload.len
+    invariant l0 <= l0_end
+    invariant l1 <= l1_end
+    invariant l2 <= l2_end
+    invariant l3 <= l3_end
+    invariant c_app_bytes <= payload.len
+    invariant out_pos <= expected_new_size
+    invariant old_pos <= old_data.len
+    decreases op_count - i {
+        const usize ki = kind_off + (i / 4);
+        if (ki >= payload.len) {
+            return STATUS_INVALID_PATCH;
+        }
+        const u8 kb = payload[ki];
+        const u8 k = (kb >> u8((i & 3) * 2)) & 0x03u8;
+        if (k == 0u8) {
+            u64 sl64 = 0u64;
+            usize nc = cs;
+            if (!read_varu64(payload, cs, nc, sl64)) {
+                return STATUS_INVALID_PATCH;
+            }
+            cs = nc;
+            if (sl64 > u64(MAX_INPUT_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize slen = usize(sl64);
+            if (slen > expected_new_size - out_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (slen > old_data.len - old_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_out = out_pos + slen;
+            const usize next_old = old_pos + slen;
+            assert next_out <= expected_new_size;
+            assert next_old <= old_data.len;
+            copy_bytes(dst, out_pos, old_data, old_pos, slen);
+            out_pos = next_out;
+            old_pos = next_old;
+            i += 1;
+            continue;
+        }
+        if (k == 1u8) {
+            u64 dl64 = 0u64;
+            usize nc = cd;
+            if (!read_varu64(payload, cd, nc, dl64)) {
+                return STATUS_INVALID_PATCH;
+            }
+            cd = nc;
+            if (dl64 > u64(MAX_INPUT_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize dlen = usize(dl64);
+            if (dlen > expected_new_size - out_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (dlen > old_data.len - old_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_out = out_pos + dlen;
+            const usize next_old = old_pos + dlen;
+            assert next_out <= expected_new_size;
+            assert next_old <= old_data.len;
+            usize j = 0;
+            while (j < dlen)
+            invariant j <= dlen
+            invariant l0 <= l0_end
+            invariant l1 <= l1_end
+            invariant l2 <= l2_end
+            invariant l3 <= l3_end
+            decreases dlen - j {
+                const usize ln = (old_pos + j) & 3;
+                u8 xb = 0u8;
+                if (ln == 0) {
+                    if (l0 >= l0_end) {
+                        return STATUS_INVALID_PATCH;
+                    }
+                    assert l0 < payload.len;
+                    xb = payload[l0];
+                    l0 += 1;
+                } else if (ln == 1) {
+                    if (l1 >= l1_end) {
+                        return STATUS_INVALID_PATCH;
+                    }
+                    assert l1 < payload.len;
+                    xb = payload[l1];
+                    l1 += 1;
+                } else if (ln == 2) {
+                    if (l2 >= l2_end) {
+                        return STATUS_INVALID_PATCH;
+                    }
+                    assert l2 < payload.len;
+                    xb = payload[l2];
+                    l2 += 1;
+                } else {
+                    if (l3 >= l3_end) {
+                        return STATUS_INVALID_PATCH;
+                    }
+                    assert l3 < payload.len;
+                    xb = payload[l3];
+                    l3 += 1;
+                }
+                dst[out_pos + j] = old_data[old_pos + j] ^ xb;
+                j += 1;
+            }
+            out_pos = next_out;
+            old_pos = next_old;
+            i += 1;
+            continue;
+        }
+        if (k == 2u8) {
+            u64 al64 = 0u64;
+            usize nc = ca;
+            if (!read_varu64(payload, ca, nc, al64)) {
+                return STATUS_INVALID_PATCH;
+            }
+            ca = nc;
+            if (al64 > u64(MAX_INPUT_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize alen = usize(al64);
+            if (alen > expected_new_size - out_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (alen > payload.len - c_app_bytes) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_out = out_pos + alen;
+            const usize next_app = c_app_bytes + alen;
+            assert next_out <= expected_new_size;
+            assert next_app <= payload.len;
+            copy_bytes(dst, out_pos, payload, c_app_bytes, alen);
+            out_pos = next_out;
+            c_app_bytes = next_app;
+            i += 1;
+            continue;
+        }
+        return STATUS_INVALID_PATCH;
+    }
+    if (out_pos != expected_new_size || c_app_bytes != payload.len) {
+        return STATUS_INVALID_PATCH;
+    }
+    return STATUS_OK;
+}
+
+// ============================================================================
+// Syntax-Aware Q11 Range Coder for InPlaceXor (MTF Lengths + 4-Lane Bit-Trees)
+// ============================================================================
+// Header context offsets in xor_hdr[64]:
+//   [0..3]   = is_not_skip[3]   (fast non-sparse)
+//   [3..6]   = rep_len1[3]      (fast non-sparse)
+//   [6..22]  = len_ctx[0][16]   (fast non-sparse)
+//   [22..38] = len_ctx[1][16]   (fast non-sparse)
+//   [38..54] = len_ctx[2][16]   (fast non-sparse)
+// Sparse contexts held separately:
+//   is_append (init 1984, fast, sparse)
+//   rep_len0[3] (init 1024, fast, sparse)
+//   xor_nz[4]   (init 1024, fast, sparse)
+void encode_mtf_len(
+    out rc.RangeEncoder enc,
+    noalias u8[] dst,
+    u16[] xor_hdr,
+    u16[] rep_len0,
+    usize op,
+    u64 len,
+    u64[] last_len
+)
+requires dst.len <= MAX_PATCH_SIZE
+requires xor_hdr.len >= 56
+requires rep_len0.len >= 3
+requires last_len.len >= 6
+requires op < 3
+requires len >= 1u64 && len <= 0x7FFF_FFFF_FFFF_FFFFu64
+requires enc.out_pos <= dst.len
+requires enc.tail_cnt <= 4u8
+requires enc.emitted_dummy <= 1u8
+requires enc.range >= rc.RANGE_TOP
+ensures enc.out_pos <= dst.len
+ensures enc.tail_cnt <= 4u8
+ensures enc.emitted_dummy <= 1u8
+ensures enc.range >= rc.RANGE_TOP
+modifies enc, dst, xor_hdr, rep_len0, last_len
+{
+    const usize base_ll = op * 2;
+    u16 r0_ctx = rep_len0[op];
+    if (len == last_len[base_ll]) {
+        rc.enc_bit(enc, dst, r0_ctx, 1u32);
+        rep_len0[op] = r0_ctx;
+        return;
+    }
+    rc.enc_bit(enc, dst, r0_ctx, 0u32);
+    rep_len0[op] = r0_ctx;
+    if (len == last_len[base_ll + 1]) {
+        rc.enc_bit_fast_at(enc, dst, xor_hdr, 3 + op, 1u32);
+        const u64 tmp = last_len[base_ll];
+        last_len[base_ll] = last_len[base_ll + 1];
+        last_len[base_ll + 1] = tmp;
+        return;
+    }
+    rc.enc_bit_fast_at(enc, dst, xor_hdr, 3 + op, 0u32);
+    rc.enc_exp_golomb_fast(enc, dst, xor_hdr, 6 + op * 16, 16, len - 1u64);
+    last_len[base_ll + 1] = last_len[base_ll];
+    last_len[base_ll] = len;
+}
+
+bool decode_mtf_len(
+    out rc.RangeDecoder dec,
+    const u8[] src,
+    u16[] xor_hdr,
+    u16[] rep_len0,
+    usize op,
+    u64[] last_len,
+    out u64 out_len
+)
+requires src.len >= 1 && src.len <= MAX_PATCH_SIZE
+requires xor_hdr.len >= 56
+requires rep_len0.len >= 3
+requires last_len.len >= 6
+requires op < 3
+requires dec.pos <= src.len + 4
+requires dec.range >= rc.RANGE_TOP
+ensures dec.pos <= src.len + 4
+ensures dec.range >= rc.RANGE_TOP
+modifies dec, xor_hdr, rep_len0, last_len, out_len
+{
+    out_len = 0u64;
+    const usize base_ll = op * 2;
+    u16 r0_ctx = rep_len0[op];
+    u32 r0 = 0u32;
+    const bool ok0 = rc.dec_bit(dec, src, r0_ctx, r0);
+    rep_len0[op] = r0_ctx;
+    if (!ok0) {
+        return false;
+    }
+    if (r0 != 0u32) {
+        const u64 lv = last_len[base_ll];
+        out_len = lv;
+        return lv > 0u64;
+    }
+    u32 r1 = 0u32;
+    if (!rc.dec_bit_fast_at(dec, src, xor_hdr, 3 + op, r1)) {
+        return false;
+    }
+    if (r1 != 0u32) {
+        const u64 tmp = last_len[base_ll];
+        last_len[base_ll] = last_len[base_ll + 1];
+        last_len[base_ll + 1] = tmp;
+        const u64 lv = last_len[base_ll];
+        out_len = lv;
+        return lv > 0u64;
+    }
+    u64 len_m1 = 0u64;
+    if (!rc.dec_exp_golomb_fast(dec, src, xor_hdr, 6 + op * 16, 16, len_m1)) {
+        return false;
+    }
+    if (len_m1 >= 0xFFFF_FFFF_FFFF_FFFFu64) {
+        return false;
+    }
+    const u64 lv = len_m1 + 1u64;
+    last_len[base_ll + 1] = last_len[base_ll];
+    last_len[base_ll] = lv;
+    out_len = lv;
+    return true;
+}
+
+/// Syntax-aware Q11 range encoder for InPlaceXor ops (streamed directly from flat wire format).
+bool encode_xor_range_from_flat(noalias const u8[] flat, noalias u8[] dst, out usize out_written)
+requires flat.len <= MAX_PATCH_SIZE
+requires dst.len <= MAX_PATCH_SIZE
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    rc.RangeEncoder enc;
+    rc.enc_init(enc);
+    u16[56] xor_hdr;
+    init_fast_half_slice(xor_hdr, 0, 56);
+    u16 is_append = rc.ctx_init(1984u32, true, true);
+    const u16 sparse_half = rc.ctx_init(1024u32, true, true);
+    u16[3] rep_len0;
+    rep_len0[0] = sparse_half;
+    rep_len0[1] = sparse_half;
+    rep_len0[2] = sparse_half;
+    u16[4] xor_nz;
+    xor_nz[0] = sparse_half;
+    xor_nz[1] = sparse_half;
+    xor_nz[2] = sparse_half;
+    xor_nz[3] = sparse_half;
+    u16[1024] xor_tree;
+    init_fast_half_slice(xor_tree, 0, 1024);
+    u16[4096] app_tree;
+    u16 app_init_mask = 0u16;
+    u64[6] last_len;
+    last_len[0] = 0u64;
+    last_len[1] = 0u64;
+    last_len[2] = 4u64;
+    last_len[3] = 8u64;
+    last_len[4] = 0u64;
+    last_len[5] = 0u64;
+    usize prev_op = 0;
+    u8 prev_app = 0u8;
+    usize lane_base = 0;
+    usize c = 0;
+    while (c < flat.len)
+    invariant c <= flat.len
+    invariant prev_op < 3
+    invariant lane_base < 4
+    invariant enc.out_pos <= dst.len
+    invariant enc.tail_cnt <= 4u8
+    invariant enc.emitted_dummy <= 1u8
+    invariant enc.range >= rc.RANGE_TOP
+    decreases flat.len - c {
+        if (enc.failed != 0u8) {
+            return false;
+        }
+        const usize start_c = c;
+        u8 op = 0u8;
+        u64 len64 = 0u64;
+        usize nc = c;
+        if (!read_op_header(flat, c, nc, op, len64) || nc <= start_c) {
+            return false;
+        }
+        if (op == XOR_SKIP) {
+            c = nc;
+            if (len64 == 0u64) {
+                continue;
+            }
+            if (len64 > 0x7FFF_FFFF_FFFF_FFFFu64) {
+                return false;
+            }
+            rc.enc_bit_fast_at(enc, dst, xor_hdr, prev_op, 0u32);
+            encode_mtf_len(enc, dst, xor_hdr, rep_len0, 0, len64, last_len);
+            lane_base = (lane_base + usize(len64 & 3u64)) & 3;
+            prev_op = 0;
+            continue;
+        }
+        if (op == XOR_DIFF) {
+            if (len64 > u64(MAX_PATCH_SIZE)) {
+                return false;
+            }
+            const usize dlen = usize(len64);
+            if (dlen > flat.len - nc) {
+                return false;
+            }
+            const usize next_c = nc + dlen;
+            assert next_c <= flat.len;
+            if (dlen == 0) {
+                c = next_c;
+                continue;
+            }
+            rc.enc_bit_fast_at(enc, dst, xor_hdr, prev_op, 1u32);
+            rc.enc_bit(enc, dst, is_append, 0u32);
+            encode_mtf_len(enc, dst, xor_hdr, rep_len0, 1, len64, last_len);
+            usize k = 0;
+            while (k < dlen)
+            invariant k <= dlen
+            invariant enc.out_pos <= dst.len
+            invariant enc.tail_cnt <= 4u8
+            invariant enc.emitted_dummy <= 1u8
+            invariant enc.range >= rc.RANGE_TOP
+            decreases dlen - k {
+                const usize lane = (lane_base + k) & 3;
+                const u8 xb = flat[nc + k];
+                u16 nz_ctx = xor_nz[lane];
+                if (xb == 0u8) {
+                    rc.enc_bit(enc, dst, nz_ctx, 0u32);
+                    xor_nz[lane] = nz_ctx;
+                } else {
+                    rc.enc_bit(enc, dst, nz_ctx, 1u32);
+                    xor_nz[lane] = nz_ctx;
+                    rc.enc_byte_tree_fast(enc, dst, xor_tree, lane * 256, xb);
+                }
+                k += 1;
+            }
+            lane_base = (lane_base + (dlen & 3)) & 3;
+            prev_op = 1;
+            c = next_c;
+            continue;
+        }
+        if (op == XOR_APPEND) {
+            if (len64 > u64(MAX_PATCH_SIZE)) {
+                return false;
+            }
+            const usize alen = usize(len64);
+            if (alen > flat.len - nc) {
+                return false;
+            }
+            const usize next_c = nc + alen;
+            assert next_c <= flat.len;
+            if (alen == 0) {
+                c = next_c;
+                continue;
+            }
+            rc.enc_bit_fast_at(enc, dst, xor_hdr, prev_op, 1u32);
+            rc.enc_bit(enc, dst, is_append, 1u32);
+            encode_mtf_len(enc, dst, xor_hdr, rep_len0, 2, len64, last_len);
+            usize k = 0;
+            while (k < alen)
+            invariant k <= alen
+            invariant enc.out_pos <= dst.len
+            invariant enc.tail_cnt <= 4u8
+            invariant enc.emitted_dummy <= 1u8
+            invariant enc.range >= rc.RANGE_TOP
+            decreases alen - k {
+                const u8 b = flat[nc + k];
+                const usize hi = usize(prev_app >> 4u8);
+                ensure_lit_tree_init(app_tree, hi, app_init_mask);
+                rc.enc_byte_tree_fast(enc, dst, app_tree, hi * 256, b);
+                prev_app = b;
+                k += 1;
+            }
+            prev_op = 2;
+            c = next_c;
+            continue;
+        }
+        return false;
+    }
+    usize final_len = 0;
+    if (!rc.enc_finish(enc, dst, final_len)) {
+        return false;
+    }
+    out_written = final_len;
+    return true;
+}
+
+/// Syntax-aware Q11 range decoder for InPlaceXor ops.
+i32 decode_xor_range(const u8[] old_data, const u8[] comp, usize expected_new_size, noalias u8[] dst)
+requires old_data.len <= MAX_INPUT_SIZE
+requires comp.len <= MAX_PATCH_SIZE
+requires expected_new_size <= dst.len && expected_new_size <= MAX_INPUT_SIZE
+modifies dst
+{
+    if (expected_new_size == 0) {
+        return STATUS_OK;
+    }
+    if (comp.len == 0) {
+        return STATUS_INVALID_PATCH;
+    }
+    rc.RangeDecoder dec;
+    if (!rc.dec_init(dec, comp)) {
+        return STATUS_INVALID_PATCH;
+    }
+    u16[56] xor_hdr;
+    init_fast_half_slice(xor_hdr, 0, 56);
+    u16 is_append = rc.ctx_init(1984u32, true, true);
+    const u16 sparse_half = rc.ctx_init(1024u32, true, true);
+    u16[3] rep_len0;
+    rep_len0[0] = sparse_half;
+    rep_len0[1] = sparse_half;
+    rep_len0[2] = sparse_half;
+    u16[4] xor_nz;
+    xor_nz[0] = sparse_half;
+    xor_nz[1] = sparse_half;
+    xor_nz[2] = sparse_half;
+    xor_nz[3] = sparse_half;
+    u16[1024] xor_tree;
+    init_fast_half_slice(xor_tree, 0, 1024);
+    u16[4096] app_tree;
+    u16 app_init_mask = 0u16;
+    u64[6] last_len;
+    last_len[0] = 0u64;
+    last_len[1] = 0u64;
+    last_len[2] = 4u64;
+    last_len[3] = 8u64;
+    last_len[4] = 0u64;
+    last_len[5] = 0u64;
+    usize prev_op = 0;
+    u8 prev_app = 0u8;
+    usize old_pos = 0;
+    usize out_pos = 0;
+    while (out_pos < expected_new_size)
+    invariant out_pos <= expected_new_size
+    invariant old_pos <= old_data.len
+    invariant prev_op < 3
+    invariant dec.pos <= comp.len + 4
+    invariant dec.range >= rc.RANGE_TOP
+    decreases expected_new_size - out_pos {
+        u32 not_skip = 0u32;
+        if (!rc.dec_bit_fast_at(dec, comp, xor_hdr, prev_op, not_skip)) {
+            return STATUS_COMPRESSION_FAILED;
+        }
+        if (not_skip == 0u32) {
+            u64 len64 = 0u64;
+            if (!decode_mtf_len(dec, comp, xor_hdr, rep_len0, 0, last_len, len64)) {
+                return STATUS_COMPRESSION_FAILED;
+            }
+            if (len64 == 0u64) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (len64 > u64(MAX_INPUT_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize slen = usize(len64);
+            if (slen > expected_new_size - out_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (slen > old_data.len - old_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_out = out_pos + slen;
+            const usize next_old = old_pos + slen;
+            assert next_out > out_pos && next_out <= expected_new_size;
+            assert next_old <= old_data.len;
+            copy_bytes(dst, out_pos, old_data, old_pos, slen);
+            out_pos = next_out;
+            old_pos = next_old;
+            prev_op = 0;
+            continue;
+        }
+        u32 is_app = 0u32;
+        if (!rc.dec_bit(dec, comp, is_append, is_app)) {
+            return STATUS_COMPRESSION_FAILED;
+        }
+        if (is_app == 0u32) {
+            u64 len64 = 0u64;
+            if (!decode_mtf_len(dec, comp, xor_hdr, rep_len0, 1, last_len, len64)) {
+                return STATUS_COMPRESSION_FAILED;
+            }
+            if (len64 == 0u64) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (len64 > u64(MAX_INPUT_SIZE)) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize dlen = usize(len64);
+            if (dlen > expected_new_size - out_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            if (dlen > old_data.len - old_pos) {
+                return STATUS_INVALID_PATCH;
+            }
+            const usize next_out = out_pos + dlen;
+            const usize next_old = old_pos + dlen;
+            assert next_out > out_pos && next_out <= expected_new_size;
+            assert next_old <= old_data.len;
+            usize k = 0;
+            while (k < dlen)
+            invariant k <= dlen
+            invariant dec.pos <= comp.len + 4
+            invariant dec.range >= rc.RANGE_TOP
+            decreases dlen - k {
+                const usize lane = (old_pos + k) & 3;
+                u16 nz_ctx = xor_nz[lane];
+                u32 nz = 0u32;
+                const bool ok_nz = rc.dec_bit(dec, comp, nz_ctx, nz);
+                xor_nz[lane] = nz_ctx;
+                if (!ok_nz) {
+                    return STATUS_COMPRESSION_FAILED;
+                }
+                u8 xb = 0u8;
+                if (nz != 0u32) {
+                    if (!rc.dec_byte_tree_fast(dec, comp, xor_tree, lane * 256, xb)) {
+                        return STATUS_COMPRESSION_FAILED;
+                    }
+                }
+                dst[out_pos + k] = old_data[old_pos + k] ^ xb;
+                k += 1;
+            }
+            out_pos = next_out;
+            old_pos = next_old;
+            prev_op = 1;
+            continue;
+        }
+        u64 len64 = 0u64;
+        if (!decode_mtf_len(dec, comp, xor_hdr, rep_len0, 2, last_len, len64)) {
+            return STATUS_COMPRESSION_FAILED;
+        }
+        if (len64 == 0u64) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (len64 > u64(MAX_INPUT_SIZE)) {
+            return STATUS_INVALID_PATCH;
+        }
+        const usize alen = usize(len64);
+        if (alen > expected_new_size - out_pos) {
+            return STATUS_INVALID_PATCH;
+        }
+        const usize next_out = out_pos + alen;
+        assert next_out > out_pos && next_out <= expected_new_size;
+        usize k = 0;
+        while (k < alen)
+        invariant k <= alen
+        invariant dec.pos <= comp.len + 4
+        invariant dec.range >= rc.RANGE_TOP
+        decreases alen - k {
+            u8 b = 0u8;
+            const usize hi = usize(prev_app >> 4u8);
+            ensure_lit_tree_init(app_tree, hi, app_init_mask);
+            if (!rc.dec_byte_tree_fast(dec, comp, app_tree, hi * 256, b)) {
+                return STATUS_COMPRESSION_FAILED;
+            }
+            dst[out_pos + k] = b;
+            prev_app = b;
+            k += 1;
+        }
+        out_pos = next_out;
+        prev_op = 2;
+    }
+    if (!rc.dec_finish(dec, comp)) {
+        return STATUS_COMPRESSION_FAILED;
+    }
+    return STATUS_OK;
+}
+
+// ============================================================================
+// Patch Emission & Finalization Helpers
+// ============================================================================
+inline i32 emit_final_patch(
+    u8 flags,
+    u64 old_size,
+    u64 new_size,
+    u64 old_hash,
+    u64 new_hash,
+    const u8[] wire,
+    noalias u8[] dst,
+    out usize out_written
+)
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    if (dst.len < HEADER_SIZE || wire.len > dst.len - HEADER_SIZE) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    write_header(dst, flags, old_size, new_size, old_hash, new_hash);
+    if (wire.len > 0) {
+        copy_bytes(dst, HEADER_SIZE, wire, 0, wire.len);
+    }
+    out_written = HEADER_SIZE + wire.len;
+    return STATUS_OK;
+}
+
+i32 finalize_raw(
+    u64 old_size,
+    u64 new_size,
+    u64 old_hash,
+    u64 new_hash,
+    noalias const u8[] raw_target,
+    u32 entropy,
+    noalias u8[] comp_buf,
+    noalias u32[] ws,
+    out u32 epoch,
+    noalias u8[] dst,
+    out usize out_written
+)
+requires raw_target.len <= MAX_INPUT_SIZE
+requires comp_buf.len <= MAX_PATCH_SIZE
+requires ws.len >= 4096
+ensures out_written <= dst.len
+modifies comp_buf, ws, epoch, dst, out_written
+{
+    out_written = 0;
+    if (entropy == ENTROPY_RANGE && raw_target.len > 0) {
+        usize csz = 0;
+        const i32 r = rc.lzma_compress_ws(raw_target, comp_buf, ws, epoch, csz);
+        if (r == rc.ERR_WORKSPACE_TOO_SMALL) {
+            return STATUS_WORKSPACE_TOO_SMALL;
+        }
+        if (r == rc.ERR_OK && csz < raw_target.len) {
+            return emit_final_patch(
+                make_flags(CODEC_RAW, ENTROPY_RANGE, false),
+                old_size,
+                new_size,
+                old_hash,
+                new_hash,
+                comp_buf[0..csz],
+                dst,
+                out_written
+            );
+        }
+    } else if (entropy == ENTROPY_LZ4 && raw_target.len > 0) {
+        usize csz = 0;
+        if (compress_lz4_framed(raw_target, comp_buf, ws, csz) && csz < raw_target.len) {
+            return emit_final_patch(
+                make_flags(CODEC_RAW, ENTROPY_LZ4, false),
+                old_size,
+                new_size,
+                old_hash,
+                new_hash,
+                comp_buf[0..csz],
+                dst,
+                out_written
+            );
+        }
+    }
+    return emit_final_patch(
+        make_flags(CODEC_RAW, ENTROPY_NONE, false),
+        old_size,
+        new_size,
+        old_hash,
+        new_hash,
+        raw_target,
+        dst,
+        out_written
+    );
+}
+
+i32 finalize_general_from_flat(
+    u64 old_size,
+    u64 new_size,
+    u64 old_hash,
+    u64 new_hash,
+    noalias const u8[] flat,
+    GeneralStats stats,
+    u32 entropy,
+    noalias u8[] aux_buf,
+    noalias u32[] ws,
+    out u32 epoch,
+    noalias u8[] dst,
+    out usize out_written
+)
+requires flat.len <= MAX_PATCH_SIZE
+requires stats.op_count <= MAX_PATCH_SIZE
+requires aux_buf.len <= MAX_PATCH_SIZE
+requires ws.len >= 4096
+requires dst.len <= MAX_PATCH_SIZE
+ensures out_written <= dst.len
+modifies aux_buf, ws, epoch, dst, out_written
+{
+    out_written = 0;
+    if (dst.len < HEADER_SIZE) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (entropy == ENTROPY_RANGE && flat.len > 0) {
+        if (stats.lit_bytes >= 96) {
+            usize split_len = 0;
+            const i32 s_rc = serialize_general_split_from_flat(flat, stats.op_count, aux_buf, split_len);
+            if (s_rc == STATUS_OK) {
+                usize csz = 0;
+                const i32 lrc = compress_lzma_framed(
+                    aux_buf[0..split_len],
+                    dst[HEADER_SIZE..dst.len],
+                    ws,
+                    epoch,
+                    csz
+                );
+                if (lrc == STATUS_WORKSPACE_TOO_SMALL) {
+                    return STATUS_WORKSPACE_TOO_SMALL;
+                }
+                if (lrc == STATUS_OK && csz < flat.len) {
+                    write_header(
+                        dst,
+                        make_flags(CODEC_GENERAL, ENTROPY_RANGE, true),
+                        old_size,
+                        new_size,
+                        old_hash,
+                        new_hash
+                    );
+                    out_written = HEADER_SIZE + csz;
+                    return STATUS_OK;
+                }
+            }
+        } else {
+            usize csz = 0;
+            if (encode_general_range_from_flat(flat, dst[HEADER_SIZE..dst.len], csz) && csz < flat.len) {
+                write_header(
+                    dst,
+                    make_flags(CODEC_GENERAL, ENTROPY_RANGE, false),
+                    old_size,
+                    new_size,
+                    old_hash,
+                    new_hash
+                );
+                out_written = HEADER_SIZE + csz;
+                return STATUS_OK;
+            }
+        }
+    } else if (entropy == ENTROPY_LZ4 && flat.len > 0) {
+        usize csz = 0;
+        if (compress_lz4_framed(flat, dst[HEADER_SIZE..dst.len], ws, csz) && csz < flat.len) {
+            write_header(
+                dst,
+                make_flags(CODEC_GENERAL, ENTROPY_LZ4, false),
+                old_size,
+                new_size,
+                old_hash,
+                new_hash
+            );
+            out_written = HEADER_SIZE + csz;
+            return STATUS_OK;
+        }
+    }
+    return emit_final_patch(
+        make_flags(CODEC_GENERAL, ENTROPY_NONE, false),
+        old_size,
+        new_size,
+        old_hash,
+        new_hash,
+        flat,
+        dst,
+        out_written
+    );
+}
+
+i32 finalize_xor_from_flat(
+    u64 old_size,
+    u64 new_size,
+    u64 old_hash,
+    u64 new_hash,
+    noalias const u8[] flat,
+    usize op_count,
+    u32 entropy,
+    noalias u8[] aux_buf,
+    noalias u32[] ws,
+    out u32 epoch,
+    noalias u8[] dst,
+    out usize out_written
+)
+requires flat.len <= MAX_PATCH_SIZE
+requires op_count <= MAX_PATCH_SIZE
+requires aux_buf.len <= MAX_PATCH_SIZE
+requires ws.len >= 4096
+requires dst.len <= MAX_PATCH_SIZE
+ensures out_written <= dst.len
+modifies aux_buf, ws, epoch, dst, out_written
+{
+    out_written = 0;
+    if (dst.len < HEADER_SIZE) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (entropy == ENTROPY_RANGE && flat.len > 0) {
+        if (has_repeating_byte_patterns(flat)) {
+            usize split_len = 0;
+            const i32 s_rc = serialize_xor_split_from_flat(flat, op_count, aux_buf, split_len);
+            if (s_rc == STATUS_OK) {
+                usize csz = 0;
+                const i32 lrc = compress_lzma_framed(
+                    aux_buf[0..split_len],
+                    dst[HEADER_SIZE..dst.len],
+                    ws,
+                    epoch,
+                    csz
+                );
+                if (lrc == STATUS_WORKSPACE_TOO_SMALL) {
+                    return STATUS_WORKSPACE_TOO_SMALL;
+                }
+                if (lrc == STATUS_OK && csz < flat.len) {
+                    write_header(
+                        dst,
+                        make_flags(CODEC_INPLACE_XOR, ENTROPY_RANGE, true),
+                        old_size,
+                        new_size,
+                        old_hash,
+                        new_hash
+                    );
+                    out_written = HEADER_SIZE + csz;
+                    return STATUS_OK;
+                }
+            }
+        } else {
+            usize csz = 0;
+            if (encode_xor_range_from_flat(flat, dst[HEADER_SIZE..dst.len], csz) && csz < flat.len) {
+                write_header(
+                    dst,
+                    make_flags(CODEC_INPLACE_XOR, ENTROPY_RANGE, false),
+                    old_size,
+                    new_size,
+                    old_hash,
+                    new_hash
+                );
+                out_written = HEADER_SIZE + csz;
+                return STATUS_OK;
+            }
+        }
+    } else if (entropy == ENTROPY_LZ4 && flat.len > 0) {
+        usize csz = 0;
+        if (compress_lz4_framed(flat, dst[HEADER_SIZE..dst.len], ws, csz) && csz < flat.len) {
+            write_header(
+                dst,
+                make_flags(CODEC_INPLACE_XOR, ENTROPY_LZ4, false),
+                old_size,
+                new_size,
+                old_hash,
+                new_hash
+            );
+            out_written = HEADER_SIZE + csz;
+            return STATUS_OK;
+        }
+    }
+    return emit_final_patch(
+        make_flags(CODEC_INPLACE_XOR, ENTROPY_NONE, false),
+        old_size,
+        new_size,
+        old_hash,
+        new_hash,
+        flat,
+        dst,
+        out_written
+    );
+}
+
+// ============================================================================
+// Public High-Level Delta Encode / Decode & Composable Split-Payload APIs
+// ============================================================================
+/// Encodes a `BDLT` v1 binary delta patch transforming `old_data` into `new_data`.
+/// Supports `ENTROPY_NONE`, `ENTROPY_LZ4`, and `ENTROPY_RANGE`.
+/// Caller contract: initialize `epoch` to `0` for a fresh `ws` and pass it unchanged across calls reusing `ws`.
+pub i32 encode(
+    const u8[] old_data,
+    const u8[] new_data,
+    BdeltaEncodeOptions opts,
+    noalias u8[] scratch_a,
+    noalias u8[] scratch_b,
+    noalias u32[] ws,
+    out u32 epoch,
+    noalias u8[] dst,
+    out usize out_written
+)
+requires old_data.len <= MAX_INPUT_SIZE
+requires new_data.len <= MAX_INPUT_SIZE
+requires scratch_a.len <= MAX_PATCH_SIZE
+requires scratch_b.len <= MAX_PATCH_SIZE
+requires dst.len <= MAX_PATCH_SIZE
+ensures out_written <= dst.len
+modifies scratch_a, scratch_b, ws, epoch, dst, out_written
+{
+    out_written = 0;
+    if (dst.len < HEADER_SIZE) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (opts.entropy == ENTROPY_EXTERNAL || opts.entropy > ENTROPY_RANGE) {
+        return STATUS_UNSUPPORTED_CODEC;
+    }
+    if (ws.len < 4096) {
+        return STATUS_WORKSPACE_TOO_SMALL;
+    }
+    const u64 old_hash = hash64(old_data);
+    const u64 new_hash = hash64(new_data);
+    const u64 old_size = u64(old_data.len);
+    const u64 new_size = u64(new_data.len);
+    // Fast path 1: identical buffers.
+    usize min_len = old_data.len;
+    if (new_data.len < min_len) {
+        min_len = new_data.len;
+    }
+    const usize prefix = common_prefix(old_data, 0, new_data, 0, min_len, opts.force_scalar);
+    if (old_data.len == new_data.len && prefix == old_data.len) {
+        write_header(
+            dst,
+            make_flags(CODEC_IDENTICAL, ENTROPY_NONE, false),
+            old_size,
+            new_size,
+            old_hash,
+            new_hash
+        );
+        out_written = HEADER_SIZE;
+        return STATUS_OK;
+    }
+    // Fast path 2: empty base or empty target -> Raw.
+    if (old_data.len == 0 || new_data.len == 0) {
+        return finalize_raw(
+            old_size,
+            new_size,
+            old_hash,
+            new_hash,
+            new_data,
+            opts.entropy,
+            scratch_b,
+            ws,
+            epoch,
+            dst,
+            out_written
+        );
+    }
+    // Fast path 3: pure append -> single COPY + ADD in O(tail).
+    if (prefix == old_data.len && new_data.len > old_data.len) {
+        GeneralStats st;
+        st.flat_len = 0;
+        st.op_count = 0;
+        st.copy_count = 0;
+        st.add_count = 0;
+        st.lit_bytes = 0;
+        usize fp = 0;
+        usize last_base = 0;
+        if (!emit_general_copy(scratch_a, 0, 0, old_data.len, last_base, fp, st)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        usize fp2 = fp;
+        if (
+            !emit_general_add(scratch_a, fp, new_data, old_data.len, new_data.len - old_data.len, fp2, st)
+        ) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        st.flat_len = fp2;
+        return finalize_general_from_flat(
+            old_size,
+            new_size,
+            old_hash,
+            new_hash,
+            scratch_a[0..fp2],
+            st,
+            opts.entropy,
+            scratch_b,
+            ws,
+            epoch,
+            dst,
+            out_written
+        );
+    }
+    // Fast path 4: explicit InPlaceXor mode.
+    if (opts.mode == MODE_INPLACE_XOR) {
+        usize flat_len = 0;
+        usize op_count = 0;
+        const i32 xrc = build_xor_flat(old_data, new_data, opts.force_scalar, scratch_a, flat_len, op_count);
+        if (xrc != STATUS_OK) {
+            return xrc;
+        }
+        return finalize_xor_from_flat(
+            old_size,
+            new_size,
+            old_hash,
+            new_hash,
+            scratch_a[0..flat_len],
+            op_count,
+            opts.entropy,
+            scratch_b,
+            ws,
+            epoch,
+            dst,
+            out_written
+        );
+    }
+    const usize suffix_max = min_len - prefix;
+    const usize suffix = common_suffix(
+        old_data,
+        old_data.len,
+        new_data,
+        new_data.len,
+        suffix_max,
+        opts.force_scalar
+    );
+    assert suffix <= old_data.len - prefix;
+    assert suffix <= new_data.len - prefix;
+    // Auto mode heuristic: fixed-size in-place mutations -> InPlaceXor.
+    if (opts.mode == MODE_AUTO && old_data.len == new_data.len) {
+        const usize limit = old_data.len - suffix;
+        if (limit - prefix >= 64) {
+            const usize mid_len = limit - prefix;
+            usize step_v = mid_len / 256;
+            if (step_v < 1) {
+                step_v = 1;
+            }
+            const usize step = step_v;
+            assert step >= 1;
+            usize sampled = 0;
+            usize same = 0;
+            usize p = prefix;
+            while (p < limit && sampled < 1024)
+            invariant p >= prefix
+            invariant p <= limit
+            invariant sampled <= 1024
+            invariant same <= sampled
+            decreases limit - p {
+                sampled += 1;
+                if (old_data[p] == new_data[p]) {
+                    same += 1;
+                }
+                if (step >= limit - p) {
+                    break;
+                }
+                p += step;
+            }
+            if (sampled > 0 && same * 100 >= sampled * 55) {
+                usize flat_len = 0;
+                usize op_count = 0;
+                const i32 xrc = build_xor_flat(
+                    old_data,
+                    new_data,
+                    opts.force_scalar,
+                    scratch_a,
+                    flat_len,
+                    op_count
+                );
+                if (xrc != STATUS_OK) {
+                    return xrc;
+                }
+                return finalize_xor_from_flat(
+                    old_size,
+                    new_size,
+                    old_hash,
+                    new_hash,
+                    scratch_a[0..flat_len],
+                    op_count,
+                    opts.entropy,
+                    scratch_b,
+                    ws,
+                    epoch,
+                    dst,
+                    out_written
+                );
+            }
+        }
+    }
+    // General COPY/ADD mode.
+    GeneralStats st;
+    const i32 grc = build_general_flat(old_data, new_data, prefix, suffix, opts, ws, scratch_a, st);
+    if (grc != STATUS_OK) {
+        return grc;
+    }
+    if (st.op_count == 1 && st.copy_count == 0 && st.lit_bytes == new_data.len) {
+        return finalize_raw(
+            old_size,
+            new_size,
+            old_hash,
+            new_hash,
+            new_data,
+            opts.entropy,
+            scratch_b,
+            ws,
+            epoch,
+            dst,
+            out_written
+        );
+    }
+    return finalize_general_from_flat(
+        old_size,
+        new_size,
+        old_hash,
+        new_hash,
+        scratch_a[0..st.flat_len],
+        st,
+        opts.entropy,
+        scratch_b,
+        ws,
+        epoch,
+        dst,
+        out_written
+    );
+}
+
+/// O(appended_tail) fast path producing a standard `BDLT` v1 patch when base & target hashes are known.
+/// Caller contract: initialize `epoch` to `0` for a fresh `ws` and pass it unchanged across calls reusing `ws`.
+pub i32 encode_known_append(
+    u64 old_size,
+    u64 old_xxh64,
+    noalias const u8[] appended_tail,
+    u64 new_xxh64,
+    u32 entropy,
+    noalias u8[] scratch_a,
+    noalias u8[] scratch_b,
+    noalias u32[] ws,
+    out u32 epoch,
+    noalias u8[] dst,
+    out usize out_written
+)
+requires appended_tail.len <= MAX_INPUT_SIZE
+requires scratch_a.len <= MAX_PATCH_SIZE
+requires scratch_b.len <= MAX_PATCH_SIZE
+requires dst.len <= MAX_PATCH_SIZE
+ensures out_written <= dst.len
+modifies scratch_a, scratch_b, ws, epoch, dst, out_written
+{
+    out_written = 0;
+    if (old_size > u64(MAX_INPUT_SIZE) || u64(appended_tail.len) > u64(MAX_INPUT_SIZE) - old_size) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    if (dst.len < HEADER_SIZE) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (appended_tail.len == 0) {
+        write_header(
+            dst,
+            make_flags(CODEC_IDENTICAL, ENTROPY_NONE, false),
+            old_size,
+            old_size,
+            old_xxh64,
+            old_xxh64
+        );
+        out_written = HEADER_SIZE;
+        return STATUS_OK;
+    }
+    if (entropy == ENTROPY_EXTERNAL || entropy > ENTROPY_RANGE) {
+        return STATUS_UNSUPPORTED_CODEC;
+    }
+    if (ws.len < 4096) {
+        return STATUS_WORKSPACE_TOO_SMALL;
+    }
+    const u64 new_size = old_size + u64(appended_tail.len);
+    GeneralStats st;
+    st.flat_len = 0;
+    st.op_count = 0;
+    st.copy_count = 0;
+    st.add_count = 0;
+    st.lit_bytes = 0;
+    usize fp = 0;
+    if (old_size > 0u64) {
+        usize p1 = 0;
+        if (!emit_op_header(scratch_a, 0, OP_COPY, old_size, p1)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        usize p2 = p1;
+        if (!write_varu64(scratch_a, p1, 0u64, p2)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        fp = p2;
+        st.op_count += 1;
+        st.copy_count += 1;
+    }
+    usize fp2 = fp;
+    if (!emit_general_add(scratch_a, fp, appended_tail, 0, appended_tail.len, fp2, st)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    st.flat_len = fp2;
+    return finalize_general_from_flat(
+        old_size,
+        new_size,
+        old_xxh64,
+        new_xxh64,
+        scratch_a[0..fp2],
+        st,
+        entropy,
+        scratch_b,
+        ws,
+        epoch,
+        dst,
+        out_written
+    );
+}
+
+/// Composable delta payload generator for external outer block compressors:
+/// computes the exact delta strategy (`out_codec`), flat fallback payload (`flat_buf[0..out_flat_len]`),
+/// and stream-split payload (`split_buf[0..out_split_len]`).
+pub i32 prepare_split_payload(
+    const u8[] old_data,
+    const u8[] new_data,
+    BdeltaEncodeOptions opts,
+    noalias u32[] ws,
+    noalias u8[] flat_buf,
+    noalias u8[] split_buf,
+    out u8 out_codec,
+    out usize out_flat_len,
+    out usize out_split_len
+)
+requires old_data.len <= MAX_INPUT_SIZE
+requires new_data.len <= MAX_INPUT_SIZE
+requires flat_buf.len <= MAX_PATCH_SIZE
+requires split_buf.len <= MAX_PATCH_SIZE
+ensures out_flat_len <= flat_buf.len
+ensures out_split_len <= split_buf.len
+modifies ws, flat_buf, split_buf, out_codec, out_flat_len, out_split_len
+{
+    out_codec = CODEC_IDENTICAL;
+    out_flat_len = 0;
+    out_split_len = 0;
+    usize min_len = old_data.len;
+    if (new_data.len < min_len) {
+        min_len = new_data.len;
+    }
+    const usize prefix = common_prefix(old_data, 0, new_data, 0, min_len, opts.force_scalar);
+    if (old_data.len == new_data.len && prefix == old_data.len) {
+        out_codec = CODEC_IDENTICAL;
+        return STATUS_OK;
+    }
+    if (old_data.len == 0 || new_data.len == 0) {
+        if (new_data.len > flat_buf.len) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        copy_bytes(flat_buf, 0, new_data, 0, new_data.len);
+        out_codec = CODEC_RAW;
+        out_flat_len = new_data.len;
+        out_split_len = 0;
+        return STATUS_OK;
+    }
+    if (prefix == old_data.len && new_data.len > old_data.len) {
+        GeneralStats st;
+        st.flat_len = 0;
+        st.op_count = 0;
+        st.copy_count = 0;
+        st.add_count = 0;
+        st.lit_bytes = 0;
+        usize fp = 0;
+        usize last_base = 0;
+        if (!emit_general_copy(flat_buf, 0, 0, old_data.len, last_base, fp, st)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        usize fp2 = fp;
+        if (
+            !emit_general_add(flat_buf, fp, new_data, old_data.len, new_data.len - old_data.len, fp2, st)
+        ) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        usize slen = 0;
+        const i32 s_rc = serialize_general_split_from_flat(flat_buf[0..fp2], st.op_count, split_buf, slen);
+        if (s_rc != STATUS_OK) {
+            return s_rc;
+        }
+        out_codec = CODEC_GENERAL;
+        out_flat_len = fp2;
+        out_split_len = slen;
+        return STATUS_OK;
+    }
+    if (opts.mode == MODE_INPLACE_XOR) {
+        usize flen = 0;
+        usize ocnt = 0;
+        const i32 xrc = build_xor_flat(old_data, new_data, opts.force_scalar, flat_buf, flen, ocnt);
+        if (xrc != STATUS_OK) {
+            return xrc;
+        }
+        usize slen = 0;
+        const i32 s_rc = serialize_xor_split_from_flat(flat_buf[0..flen], ocnt, split_buf, slen);
+        if (s_rc != STATUS_OK) {
+            return s_rc;
+        }
+        out_codec = CODEC_INPLACE_XOR;
+        out_flat_len = flen;
+        out_split_len = slen;
+        return STATUS_OK;
+    }
+    const usize suffix_max = min_len - prefix;
+    const usize suffix = common_suffix(
+        old_data,
+        old_data.len,
+        new_data,
+        new_data.len,
+        suffix_max,
+        opts.force_scalar
+    );
+    assert suffix <= old_data.len - prefix;
+    assert suffix <= new_data.len - prefix;
+    if (opts.mode == MODE_AUTO && old_data.len == new_data.len) {
+        const usize limit = old_data.len - suffix;
+        if (limit - prefix >= 64) {
+            const usize mid_len = limit - prefix;
+            usize step_v = mid_len / 256;
+            if (step_v < 1) {
+                step_v = 1;
+            }
+            const usize step = step_v;
+            assert step >= 1;
+            usize sampled = 0;
+            usize same = 0;
+            usize p = prefix;
+            while (p < limit && sampled < 1024)
+            invariant p >= prefix
+            invariant p <= limit
+            invariant sampled <= 1024
+            invariant same <= sampled
+            decreases limit - p {
+                sampled += 1;
+                if (old_data[p] == new_data[p]) {
+                    same += 1;
+                }
+                if (step >= limit - p) {
+                    break;
+                }
+                p += step;
+            }
+            if (sampled > 0 && same * 100 >= sampled * 55) {
+                usize flen = 0;
+                usize ocnt = 0;
+                const i32 xrc = build_xor_flat(old_data, new_data, opts.force_scalar, flat_buf, flen, ocnt);
+                if (xrc != STATUS_OK) {
+                    return xrc;
+                }
+                usize slen = 0;
+                const i32 s_rc = serialize_xor_split_from_flat(flat_buf[0..flen], ocnt, split_buf, slen);
+                if (s_rc != STATUS_OK) {
+                    return s_rc;
+                }
+                out_codec = CODEC_INPLACE_XOR;
+                out_flat_len = flen;
+                out_split_len = slen;
+                return STATUS_OK;
+            }
+        }
+    }
+    GeneralStats st;
+    const i32 grc = build_general_flat(old_data, new_data, prefix, suffix, opts, ws, flat_buf, st);
+    if (grc != STATUS_OK) {
+        return grc;
+    }
+    if (st.op_count == 1 && st.copy_count == 0 && st.lit_bytes == new_data.len) {
+        if (new_data.len > flat_buf.len) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        copy_bytes(flat_buf, 0, new_data, 0, new_data.len);
+        out_codec = CODEC_RAW;
+        out_flat_len = new_data.len;
+        out_split_len = 0;
+        return STATUS_OK;
+    }
+    usize slen = 0;
+    const i32 s_rc = serialize_general_split_from_flat(
+        flat_buf[0..st.flat_len],
+        st.op_count,
+        split_buf,
+        slen
+    );
+    if (s_rc != STATUS_OK) {
+        return s_rc;
+    }
+    out_codec = CODEC_GENERAL;
+    out_flat_len = st.flat_len;
+    out_split_len = slen;
+    return STATUS_OK;
+}
+
+/// Composable known-append split-payload helper for external outer block compressors.
+pub i32 prepare_known_append_split(
+    u64 old_size,
+    noalias const u8[] appended_tail,
+    noalias u8[] flat_buf,
+    noalias u8[] split_buf,
+    out usize out_flat_len,
+    out usize out_split_len
+)
+requires appended_tail.len <= MAX_INPUT_SIZE
+requires flat_buf.len <= MAX_PATCH_SIZE
+requires split_buf.len <= MAX_PATCH_SIZE
+ensures out_flat_len <= flat_buf.len
+ensures out_split_len <= split_buf.len
+modifies flat_buf, split_buf, out_flat_len, out_split_len
+{
+    out_flat_len = 0;
+    out_split_len = 0;
+    if (old_size > u64(MAX_INPUT_SIZE) || u64(appended_tail.len) > u64(MAX_INPUT_SIZE) - old_size) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    if (appended_tail.len == 0) {
+        return STATUS_OK;
+    }
+    GeneralStats st;
+    st.flat_len = 0;
+    st.op_count = 0;
+    st.copy_count = 0;
+    st.add_count = 0;
+    st.lit_bytes = 0;
+    usize fp = 0;
+    if (old_size > 0u64) {
+        usize p1 = 0;
+        if (!emit_op_header(flat_buf, 0, OP_COPY, old_size, p1)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        usize p2 = p1;
+        if (!write_varu64(flat_buf, p1, 0u64, p2)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        fp = p2;
+        st.op_count += 1;
+        st.copy_count += 1;
+    }
+    usize fp2 = fp;
+    if (!emit_general_add(flat_buf, fp, appended_tail, 0, appended_tail.len, fp2, st)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    usize slen = 0;
+    const i32 s_rc = serialize_general_split_from_flat(flat_buf[0..fp2], st.op_count, split_buf, slen);
+    if (s_rc != STATUS_OK) {
+        return s_rc;
+    }
+    out_flat_len = fp2;
+    out_split_len = slen;
+    return STATUS_OK;
+}
+
+/// Decodes a decompressed delta payload (`CODEC_RAW`, `CODEC_GENERAL`, or `CODEC_INPLACE_XOR`,
+/// flat or stream-split) directly into `dst[0..expected_new_size]`.
+pub i32 decode_delta_payload(
+    const u8[] old_data,
+    const u8[] payload,
+    u8 codec,
+    bool stream_split,
+    u32 force_scalar,
+    usize expected_new_size,
+    noalias u8[] dst
+)
+requires old_data.len <= MAX_INPUT_SIZE
+requires payload.len <= MAX_PATCH_SIZE
+requires expected_new_size <= dst.len && expected_new_size <= MAX_INPUT_SIZE
+modifies dst
+{
+    if (codec == CODEC_RAW) {
+        if (payload.len != expected_new_size) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (expected_new_size > 0) {
+            copy_bytes(dst, 0, payload, 0, expected_new_size);
+        }
+        return STATUS_OK;
+    }
+    if (codec == CODEC_GENERAL) {
+        if (stream_split) {
+            return decode_general_split(old_data, payload, expected_new_size, dst);
+        }
+        return decode_general_flat(old_data, payload, expected_new_size, dst);
+    }
+    if (codec == CODEC_INPLACE_XOR) {
+        if (stream_split) {
+            return decode_xor_split(old_data, payload, expected_new_size, dst);
+        }
+        return decode_xor_flat(old_data, payload, expected_new_size, force_scalar, dst);
+    }
+    return STATUS_INVALID_PATCH;
+}
+
+/// Applies `patch` to `old_data` to reconstruct `dst`, verifying `max_output_bytes`,
+/// base `XXH64`, and target `XXH64`.
+pub i32 decode(
+    const u8[] old_data,
+    const u8[] patch,
+    usize max_output_bytes,
+    u32 force_scalar,
+    noalias u8[] scratch_raw,
+    noalias u8[] dst,
+    out usize out_written
+)
+requires old_data.len <= MAX_INPUT_SIZE
+requires patch.len <= MAX_PATCH_SIZE
+requires scratch_raw.len <= MAX_PATCH_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+ensures out_written <= dst.len
+modifies scratch_raw, dst, out_written
+{
+    out_written = 0;
+    if (patch.len < HEADER_SIZE) {
+        return STATUS_INVALID_PATCH;
+    }
+    BdeltaPatchHeader hdr;
+    const i32 hst = inspect_header(patch, hdr);
+    if (hst != STATUS_OK) {
+        return hst;
+    }
+    if (hdr.new_size > u64(max_output_bytes) || hdr.new_size > u64(MAX_INPUT_SIZE)) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    if (u64(old_data.len) != hdr.old_size || hash64(old_data) != hdr.old_xxh64) {
+        return STATUS_BASE_MISMATCH;
+    }
+    const usize expected_new = usize(hdr.new_size);
+    if (expected_new > dst.len) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    const u8 codec = hdr.flags & 0x03u8;
+    const u32 entropy = u32((hdr.flags >> 2u8) & 0x07u8);
+    const bool stream_split = (hdr.flags & FLAG_STREAM_SPLIT) != 0u8;
+    if (codec == CODEC_IDENTICAL) {
+        if (patch.len != HEADER_SIZE || hdr.new_size != hdr.old_size) {
+            return STATUS_INVALID_PATCH;
+        }
+        if (expected_new > 0) {
+            copy_bytes(dst, 0, old_data, 0, expected_new);
+        }
+        if (hash64(dst[0..expected_new]) != hdr.new_xxh64) {
+            return STATUS_TARGET_CORRUPT;
+        }
+        out_written = expected_new;
+        return STATUS_OK;
+    }
+    i32 st = STATUS_INVALID_PATCH;
+    if (entropy == ENTROPY_RANGE && !stream_split) {
+        if (codec == CODEC_RAW) {
+            usize rw = 0;
+            const i32 r = rc.lzma_decompress(
+                patch[HEADER_SIZE..patch.len],
+                expected_new,
+                dst[0..expected_new],
+                rw
+            );
+            st = (r == rc.ERR_OK && rw == expected_new) ? STATUS_OK : STATUS_COMPRESSION_FAILED;
+        } else if (codec == CODEC_GENERAL) {
+            st = decode_general_range(old_data, patch[HEADER_SIZE..patch.len], expected_new, dst);
+        } else if (codec == CODEC_INPLACE_XOR) {
+            st = decode_xor_range(old_data, patch[HEADER_SIZE..patch.len], expected_new, dst);
+        }
+    } else if (entropy == ENTROPY_NONE) {
+        st = decode_delta_payload(
+            old_data,
+            patch[HEADER_SIZE..patch.len],
+            codec,
+            stream_split,
+            force_scalar,
+            expected_new,
+            dst
+        );
+    } else if (entropy == ENTROPY_LZ4) {
+        const usize max_raw = max_output_bytes < (MAX_PATCH_SIZE / 2 - 32768) ? (max_output_bytes * 2 + 65536) : MAX_PATCH_SIZE;
+        usize raw_len = 0;
+        const i32 drc = decompress_lz4_framed(patch[HEADER_SIZE..patch.len], max_raw, scratch_raw, raw_len);
+        if (drc != STATUS_OK) {
+            return drc;
+        }
+        st = decode_delta_payload(
+            old_data,
+            scratch_raw[0..raw_len],
+            codec,
+            stream_split,
+            force_scalar,
+            expected_new,
+            dst
+        );
+    } else if (entropy == ENTROPY_RANGE && stream_split) {
+        const usize max_raw = max_output_bytes < (MAX_PATCH_SIZE / 2 - 32768) ? (max_output_bytes * 2 + 65536) : MAX_PATCH_SIZE;
+        usize raw_len = 0;
+        const i32 drc = decompress_lzma_framed(patch[HEADER_SIZE..patch.len], max_raw, scratch_raw, raw_len);
+        if (drc != STATUS_OK) {
+            return drc;
+        }
+        st = decode_delta_payload(
+            old_data,
+            scratch_raw[0..raw_len],
+            codec,
+            true,
+            force_scalar,
+            expected_new,
+            dst
+        );
+    } else if (entropy == ENTROPY_EXTERNAL) {
+        return STATUS_UNSUPPORTED_CODEC;
+    } else {
+        return STATUS_INVALID_PATCH;
+    }
+    if (st != STATUS_OK) {
+        return st;
+    }
+    if (hash64(dst[0..expected_new]) != hdr.new_xxh64) {
+        return STATUS_TARGET_CORRUPT;
+    }
+    out_written = expected_new;
+    return STATUS_OK;
+}
+
+// ============================================================================
+// Standalone `BDC1` Buffer Compression / Decompression
+// ============================================================================
+inline i32 emit_bdc1_frame(
+    noalias u8[] dst,
+    u8 chosen,
+    u64 raw_len,
+    noalias const u8[] body,
+    out usize out_written
+)
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    if (dst.len < 6) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    dst[0] = 66u8; // 'B'
+    dst[1] = 68u8; // 'D'
+    dst[2] = 67u8; // 'C'
+    dst[3] = 49u8; // '1'
+    dst[4] = chosen;
+    usize p = 5;
+    if (!write_varu64(dst, 5, raw_len, p)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (body.len > dst.len - p) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (body.len > 0) {
+        copy_bytes(dst, p, body, 0, body.len);
+    }
+    out_written = p + body.len;
+    return STATUS_OK;
+}
+
+/// Compresses `input` into a `BDC1` container (`ENTROPY_NONE`, `ENTROPY_LZ4`, or `ENTROPY_RANGE`).
+/// Falls back automatically to `ENTROPY_NONE` if compressed output does not shrink.
+pub i32 compress_buffer(
+    noalias const u8[] input,
+    u32 entropy,
+    noalias u8[] comp_scratch,
+    noalias u32[] ws,
+    out u32 epoch,
+    noalias u8[] dst,
+    out usize out_written
+)
+requires input.len <= MAX_INPUT_SIZE
+requires comp_scratch.len <= MAX_PATCH_SIZE
+requires dst.len <= MAX_PATCH_SIZE
+ensures out_written <= dst.len
+modifies comp_scratch, ws, epoch, dst, out_written
+{
+    out_written = 0;
+    if (entropy == ENTROPY_EXTERNAL || entropy > ENTROPY_RANGE) {
+        return STATUS_UNSUPPORTED_CODEC;
+    }
+    if (dst.len < 6) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (input.len > 0) {
+        if (entropy == ENTROPY_RANGE) {
+            usize csz = 0;
+            const i32 r = rc.lzma_compress_ws(input, comp_scratch, ws, epoch, csz);
+            if (r == rc.ERR_WORKSPACE_TOO_SMALL) {
+                return STATUS_WORKSPACE_TOO_SMALL;
+            }
+            if (r == rc.ERR_OK && csz < input.len) {
+                return emit_bdc1_frame(dst, 3u8, u64(input.len), comp_scratch[0..csz], out_written);
+            }
+        } else if (entropy == ENTROPY_LZ4) {
+            if (ws.len < 4096) {
+                return STATUS_WORKSPACE_TOO_SMALL;
+            }
+            usize csz = 0;
+            const u32 lrc = lz4.compress_block_ws(input, comp_scratch, ws, csz);
+            if (lrc == lz4.ERR_OK && csz > 0 && csz < input.len) {
+                return emit_bdc1_frame(dst, 1u8, u64(input.len), comp_scratch[0..csz], out_written);
+            }
+        }
+    }
+    return emit_bdc1_frame(dst, 0u8, u64(input.len), input, out_written);
+}
+
+/// Decompresses a `BDC1` container (`ENTROPY_NONE`, `ENTROPY_LZ4`, or `ENTROPY_RANGE`),
+/// enforcing `max_output_bytes`.
+pub i32 decompress_buffer(
+    noalias const u8[] input,
+    usize max_output_bytes,
+    noalias u8[] dst,
+    out usize out_written
+)
+requires input.len <= MAX_PATCH_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    if (input.len < 6) {
+        return STATUS_INVALID_PATCH;
+    }
+    if (input[0] != 66u8 || input[1] != 68u8 || input[2] != 67u8 || input[3] != 49u8) {
+        return STATUS_INVALID_PATCH;
+    }
+    const u32 codec = u32(input[4]);
+    usize c = 5;
+    u64 raw_size64 = 0u64;
+    if (!read_varu64(input, 5, c, raw_size64)) {
+        return STATUS_INVALID_PATCH;
+    }
+    if (raw_size64 > u64(max_output_bytes) || raw_size64 > u64(MAX_INPUT_SIZE)) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    const usize raw_size = usize(raw_size64);
+    if (raw_size > dst.len) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    const usize body_len = input.len - c;
+    if (raw_size == 0) {
+        return body_len == 0 ? STATUS_OK : STATUS_INVALID_PATCH;
+    }
+    if (codec == ENTROPY_NONE) {
+        if (body_len != raw_size) {
+            return STATUS_INVALID_PATCH;
+        }
+        copy_bytes(dst, 0, input, c, raw_size);
+        out_written = raw_size;
+        return STATUS_OK;
+    }
+    if (codec == ENTROPY_RANGE) {
+        usize rw = 0;
+        const i32 r = rc.lzma_decompress(input[c..input.len], raw_size, dst[0..raw_size], rw);
+        if (r != rc.ERR_OK || rw != raw_size) {
+            return STATUS_COMPRESSION_FAILED;
+        }
+        out_written = raw_size;
+        return STATUS_OK;
+    }
+    if (codec == ENTROPY_LZ4) {
+        usize dw = 0;
+        const u32 lrc = lz4.decompress_block(input[c..input.len], dst[0..raw_size], dw);
+        if (lrc != lz4.ERR_OK || dw != raw_size) {
+            return STATUS_COMPRESSION_FAILED;
+        }
+        out_written = raw_size;
+        return STATUS_OK;
+    }
+    if (codec == ENTROPY_EXTERNAL) {
+        return STATUS_UNSUPPORTED_CODEC;
+    }
+    return STATUS_INVALID_PATCH;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+export c u32 rhn_bdelta_active_simd_kind() {
+    return active_simd_kind();
+}
+
+export c u64 rhn_bdelta_hash64(const u8[] data) {
+    return hash64(data);
+}
+
+export c usize rhn_bdelta_workspace_u32_len(usize old_len, usize new_len, u32 hash_bits) {
+    if (old_len > MAX_INPUT_SIZE || new_len > MAX_INPUT_SIZE) {
+        return 0;
+    }
+    return workspace_u32_len(old_len, new_len, hash_bits);
+}
+
+export c usize rhn_bdelta_scratch_byte_len(usize new_len) {
+    if (new_len > MAX_INPUT_SIZE) {
+        return 0;
+    }
+    return scratch_byte_len(new_len);
+}
+
+export c i32 rhn_bdelta_inspect_header(const u8[] patch, out BdeltaPatchHeader out_hdr)
+modifies out_hdr
+{
+    return inspect_header(patch, out_hdr);
+}
+
+export c i32 rhn_bdelta_write_header(u8[] dst, u8 flags, u64 old_size, u64 new_size, u64 old_hash, u64 new_hash)
+modifies dst
+{
+    if (dst.len < HEADER_SIZE) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    write_header(dst, flags, old_size, new_size, old_hash, new_hash);
+    return STATUS_OK;
+}
+
+export c i32 rhn_bdelta_write_varu64(u8[] dst, u64 val, out usize out_written)
+modifies dst, out_written
+{
+    out_written = 0;
+    usize p = 0;
+    if (!write_varu64(dst, 0, val, p)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    out_written = p;
+    return STATUS_OK;
+}
+
+export c i32 rhn_bdelta_read_varu64(const u8[] src, out usize out_consumed, out u64 out_val)
+modifies out_consumed, out_val
+{
+    out_consumed = 0;
+    out_val = 0u64;
+    usize p = 0;
+    u64 v = 0u64;
+    if (!read_varu64(src, 0, p, v)) {
+        return STATUS_INVALID_PATCH;
+    }
+    out_consumed = p;
+    out_val = v;
+    return STATUS_OK;
+}
+
+export c i32 rhn_bdelta_encode(
+    const u8[] old_data,
+    const u8[] new_data,
+    u32 mode,
+    u32 entropy,
+    u32 min_match,
+    u32 hash_bits,
+    u32 max_chain,
+    u32 force_scalar,
+    noalias u8[] scratch_a,
+    noalias u8[] scratch_b,
+    noalias u32[] ws,
+    out u32 epoch,
+    noalias u8[] dst,
+    out usize out_written
+)
+modifies scratch_a, scratch_b, ws, epoch, dst, out_written
+{
+    out_written = 0;
+    if (old_data.len > MAX_INPUT_SIZE || new_data.len > MAX_INPUT_SIZE) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    if (scratch_a.len > MAX_PATCH_SIZE || scratch_b.len > MAX_PATCH_SIZE || dst.len > MAX_PATCH_SIZE) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    BdeltaEncodeOptions opts;
+    opts.mode = mode;
+    opts.entropy = entropy;
+    opts.min_match = min_match;
+    opts.hash_bits = hash_bits;
+    opts.max_chain = max_chain;
+    opts.force_scalar = force_scalar;
+    return encode(old_data, new_data, opts, scratch_a, scratch_b, ws, epoch, dst, out_written);
+}
+
+export c i32 rhn_bdelta_encode_known_append(
+    u64 old_size,
+    u64 old_xxh64,
+    noalias const u8[] appended_tail,
+    u64 new_xxh64,
+    u32 entropy,
+    noalias u8[] scratch_a,
+    noalias u8[] scratch_b,
+    noalias u32[] ws,
+    out u32 epoch,
+    noalias u8[] dst,
+    out usize out_written
+)
+modifies scratch_a, scratch_b, ws, epoch, dst, out_written
+{
+    out_written = 0;
+    if (
+        appended_tail.len > MAX_INPUT_SIZE || scratch_a.len > MAX_PATCH_SIZE || scratch_b.len > MAX_PATCH_SIZE || dst.len > MAX_PATCH_SIZE
+    ) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    return encode_known_append(
+        old_size,
+        old_xxh64,
+        appended_tail,
+        new_xxh64,
+        entropy,
+        scratch_a,
+        scratch_b,
+        ws,
+        epoch,
+        dst,
+        out_written
+    );
+}
+
+export c i32 rhn_bdelta_prepare_split_payload(
+    const u8[] old_data,
+    const u8[] new_data,
+    u32 mode,
+    u32 min_match,
+    u32 hash_bits,
+    u32 max_chain,
+    u32 force_scalar,
+    noalias u32[] ws,
+    noalias u8[] flat_buf,
+    noalias u8[] split_buf,
+    out u8 out_codec,
+    out usize out_flat_len,
+    out usize out_split_len
+)
+modifies ws, flat_buf, split_buf, out_codec, out_flat_len, out_split_len
+{
+    out_codec = CODEC_IDENTICAL;
+    out_flat_len = 0;
+    out_split_len = 0;
+    if (
+        old_data.len > MAX_INPUT_SIZE || new_data.len > MAX_INPUT_SIZE || flat_buf.len > MAX_PATCH_SIZE || split_buf.len > MAX_PATCH_SIZE
+    ) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    BdeltaEncodeOptions opts;
+    opts.mode = mode;
+    opts.entropy = ENTROPY_EXTERNAL;
+    opts.min_match = min_match;
+    opts.hash_bits = hash_bits;
+    opts.max_chain = max_chain;
+    opts.force_scalar = force_scalar;
+    return prepare_split_payload(
+        old_data,
+        new_data,
+        opts,
+        ws,
+        flat_buf,
+        split_buf,
+        out_codec,
+        out_flat_len,
+        out_split_len
+    );
+}
+
+export c i32 rhn_bdelta_prepare_known_append_split(
+    u64 old_size,
+    noalias const u8[] appended_tail,
+    noalias u8[] flat_buf,
+    noalias u8[] split_buf,
+    out usize out_flat_len,
+    out usize out_split_len
+)
+modifies flat_buf, split_buf, out_flat_len, out_split_len
+{
+    out_flat_len = 0;
+    out_split_len = 0;
+    if (appended_tail.len > MAX_INPUT_SIZE || flat_buf.len > MAX_PATCH_SIZE || split_buf.len > MAX_PATCH_SIZE) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    return prepare_known_append_split(old_size, appended_tail, flat_buf, split_buf, out_flat_len, out_split_len);
+}
+
+export c i32 rhn_bdelta_decode_delta_payload(
+    const u8[] old_data,
+    const u8[] payload,
+    u8 codec,
+    bool stream_split,
+    u32 force_scalar,
+    usize expected_new_size,
+    noalias u8[] dst
+)
+modifies dst
+{
+    if (old_data.len > MAX_INPUT_SIZE || payload.len > MAX_PATCH_SIZE || expected_new_size > MAX_INPUT_SIZE) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    if (expected_new_size > dst.len) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    return decode_delta_payload(old_data, payload, codec, stream_split, force_scalar, expected_new_size, dst);
+}
+
+export c i32 rhn_bdelta_decode(
+    const u8[] old_data,
+    const u8[] patch,
+    usize max_output_bytes,
+    u32 force_scalar,
+    noalias u8[] scratch_raw,
+    noalias u8[] dst,
+    out usize out_written
+)
+modifies scratch_raw, dst, out_written
+{
+    out_written = 0;
+    if (
+        old_data.len > MAX_INPUT_SIZE || patch.len > MAX_PATCH_SIZE || scratch_raw.len > MAX_PATCH_SIZE || dst.len > MAX_INPUT_SIZE
+    ) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    return decode(old_data, patch, max_output_bytes, force_scalar, scratch_raw, dst, out_written);
+}
+
+export c i32 rhn_bdelta_compress_buffer(
+    noalias const u8[] input,
+    u32 entropy,
+    noalias u8[] comp_scratch,
+    noalias u32[] ws,
+    out u32 epoch,
+    noalias u8[] dst,
+    out usize out_written
+)
+modifies comp_scratch, ws, epoch, dst, out_written
+{
+    out_written = 0;
+    if (input.len > MAX_INPUT_SIZE || comp_scratch.len > MAX_PATCH_SIZE || dst.len > MAX_PATCH_SIZE) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    return compress_buffer(input, entropy, comp_scratch, ws, epoch, dst, out_written);
+}
+
+export c i32 rhn_bdelta_decompress_buffer(
+    noalias const u8[] input,
+    usize max_output_bytes,
+    noalias u8[] dst,
+    out usize out_written
+)
+modifies dst, out_written
+{
+    out_written = 0;
+    if (input.len > MAX_PATCH_SIZE || dst.len > MAX_INPUT_SIZE) {
+        return STATUS_OUTPUT_TOO_LARGE;
+    }
+    return decompress_buffer(input, max_output_bytes, dst, out_written);
+}

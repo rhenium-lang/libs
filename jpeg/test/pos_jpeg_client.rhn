@@ -1,0 +1,56 @@
+//! Native Rhenium client composition test for `jpeg.codec`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module jpeg.pos_jpeg_client;
+
+import jpeg.codec as jpeg;
+
+pub i32 test_jpeg_roundtrip_rgb(
+    noalias const u8[] pixels,
+    u32 w,
+    u32 h,
+    u8 quality,
+    u8 subsampling,
+    noalias u8[] enc_buf,
+    out jpeg.JpegWorkspace work,
+    noalias i16[] prog_buf,
+    noalias u8[] dec_rgb,
+    out jpeg.JpegInfo info,
+    out usize out_dec_n
+)
+requires pixels.len <= jpeg.MAX_PIXEL_BYTES
+requires enc_buf.len <= jpeg.MAX_STREAM_BYTES
+requires prog_buf.len <= jpeg.MAX_PROGRESSIVE_COEFF_LEN
+requires dec_rgb.len <= jpeg.MAX_PIXEL_BYTES
+modifies enc_buf, work, prog_buf, dec_rgb, info, out_dec_n
+{
+    out_dec_n = 0;
+    usize enc_n = 0;
+    const i32 erc = jpeg.jpeg_encode_rgb(pixels, w, h, quality, subsampling, enc_buf, enc_n);
+    if (erc != jpeg.ERR_OK) {
+        return erc;
+    }
+    const i32 prc = jpeg.jpeg_probe(enc_buf[0..enc_n], info);
+    if (prc != jpeg.ERR_OK) {
+        return prc;
+    }
+    return jpeg.jpeg_decode_rgb(enc_buf[0..enc_n], work, prog_buf, dec_rgb, info, out_dec_n);
+}
+
+pub i32 test_jpeg_decode_rgba_box(
+    noalias const u8[] stream,
+    out jpeg.JpegWorkspace work,
+    noalias i16[] prog_buf,
+    noalias u8[] dec_rgba,
+    out jpeg.JpegInfo info,
+    out usize out_dec_n
+)
+requires stream.len <= jpeg.MAX_STREAM_BYTES
+requires prog_buf.len <= jpeg.MAX_PROGRESSIVE_COEFF_LEN
+requires dec_rgba.len <= jpeg.MAX_PIXEL_BYTES
+modifies work, prog_buf, dec_rgba, info, out_dec_n
+{
+    return jpeg.jpeg_decode_rgba_ex(
+        stream, work, prog_buf, jpeg.JPEG_FLAG_BOX_UPSAMPLE, dec_rgba, info, out_dec_n
+    );
+}

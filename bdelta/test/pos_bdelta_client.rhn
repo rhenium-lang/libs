@@ -1,0 +1,123 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium composition check importing `bdelta.range` and `bdelta.codec` via `.rhi`.
+module bdelta.pos_bdelta_client;
+import bdelta.range as rc;
+import bdelta.codec as bd;
+pub i32 delta_encode_and_verify(
+    const u8[] old_data,
+    const u8[] new_data,
+    noalias u8[] scratch_a,
+    noalias u8[] scratch_b,
+    noalias u32[] ws,
+    out u32 epoch,
+    noalias u8[] patch_buf,
+    out usize patch_len,
+    noalias u8[] decoded_buf,
+    out usize decoded_len
+)
+requires old_data.len <= bd.MAX_INPUT_SIZE
+requires new_data.len <= bd.MAX_INPUT_SIZE
+requires scratch_a.len <= bd.MAX_PATCH_SIZE
+requires scratch_b.len <= bd.MAX_PATCH_SIZE
+requires patch_buf.len <= bd.MAX_PATCH_SIZE
+requires decoded_buf.len <= bd.MAX_INPUT_SIZE
+ensures patch_len <= patch_buf.len
+ensures decoded_len <= decoded_buf.len
+modifies scratch_a, scratch_b, ws, epoch, patch_buf, patch_len, decoded_buf, decoded_len
+{
+    patch_len = 0;
+    decoded_len = 0;
+    const bd.BdeltaEncodeOptions opts = bd.default_encode_options();
+    const i32 enc_rc = bd.encode(
+        old_data,
+        new_data,
+        opts,
+        scratch_a,
+        scratch_b,
+        ws,
+        epoch,
+        patch_buf,
+        patch_len
+    );
+    if (enc_rc != bd.STATUS_OK) {
+        return enc_rc;
+    }
+    bd.BdeltaPatchHeader hdr;
+    const i32 hdr_rc = bd.inspect_header(patch_buf[0..patch_len], hdr);
+    if (hdr_rc != bd.STATUS_OK) {
+        return hdr_rc;
+    }
+    if (hdr.new_size != u64(new_data.len)) {
+        return bd.STATUS_INVALID_PATCH;
+    }
+    const i32 dec_rc = bd.decode(
+        old_data,
+        patch_buf[0..patch_len],
+        new_data.len,
+        0u32,
+        scratch_a,
+        decoded_buf,
+        decoded_len
+    );
+    if (dec_rc != bd.STATUS_OK) {
+        return dec_rc;
+    }
+    if (decoded_len != new_data.len) {
+        return bd.STATUS_TARGET_CORRUPT;
+    }
+    return bd.STATUS_OK;
+}
+
+pub i32 buffer_and_lzma_roundtrip(
+    noalias const u8[] input,
+    noalias u8[] comp_scratch,
+    noalias u32[] ws,
+    out u32 epoch,
+    noalias u8[] bdc_buf,
+    out usize bdc_len,
+    noalias u8[] out_buf,
+    out usize out_len
+)
+requires input.len <= bd.MAX_INPUT_SIZE
+requires comp_scratch.len <= bd.MAX_PATCH_SIZE
+requires bdc_buf.len <= bd.MAX_PATCH_SIZE
+requires out_buf.len <= bd.MAX_INPUT_SIZE
+ensures bdc_len <= bdc_buf.len
+ensures out_len <= out_buf.len
+modifies comp_scratch, ws, epoch, bdc_buf, bdc_len, out_buf, out_len
+{
+    bdc_len = 0;
+    out_len = 0;
+    const i32 c_rc = bd.compress_buffer(input, bd.ENTROPY_RANGE, comp_scratch, ws, epoch, bdc_buf, bdc_len);
+    if (c_rc != bd.STATUS_OK) {
+        return c_rc;
+    }
+    const i32 d_rc = bd.decompress_buffer(bdc_buf[0..bdc_len], input.len, out_buf, out_len);
+    if (d_rc != bd.STATUS_OK) {
+        return d_rc;
+    }
+    if (out_len != input.len) {
+        return bd.STATUS_TARGET_CORRUPT;
+    }
+    if (input.len > 0) {
+        usize lz_len = 0;
+        const i32 r1 = rc.lzma_compress_ws(input, comp_scratch, ws, epoch, lz_len);
+        if (r1 == rc.ERR_WORKSPACE_TOO_SMALL) {
+            return bd.STATUS_WORKSPACE_TOO_SMALL;
+        }
+        if (r1 == rc.ERR_OUTPUT_TOO_SMALL) {
+            return bd.STATUS_BUFFER_TOO_SMALL;
+        }
+        if (r1 != rc.ERR_OK) {
+            return bd.STATUS_COMPRESSION_FAILED;
+        }
+        usize lz_dec = 0;
+        const i32 r2 = rc.lzma_decompress(comp_scratch[0..lz_len], input.len, out_buf, lz_dec);
+        if (r2 != rc.ERR_OK || lz_dec != input.len) {
+            return bd.STATUS_COMPRESSION_FAILED;
+        }
+        out_len = lz_dec;
+    }
+    return bd.STATUS_OK;
+}
