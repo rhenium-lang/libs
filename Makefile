@@ -54,6 +54,9 @@ lib:
 	$(MAKE) -C websocket lib $(MAKE_VARS)
 	$(MAKE) -C uuid      lib $(MAKE_VARS)
 	$(MAKE) -C wasm_bin  lib $(MAKE_VARS)
+	$(MAKE) -C semver    lib $(MAKE_VARS)
+	$(MAKE) -C hpack     lib $(MAKE_VARS)
+	$(MAKE) -C ini       lib $(MAKE_VARS)
 
 test:
 	$(MAKE) -C decimal   test $(MAKE_VARS)
@@ -85,6 +88,9 @@ test:
 	$(MAKE) -C websocket test $(MAKE_VARS)
 	$(MAKE) -C uuid      test $(MAKE_VARS)
 	$(MAKE) -C wasm_bin  test $(MAKE_VARS)
+	$(MAKE) -C semver    test $(MAKE_VARS)
+	$(MAKE) -C hpack     test $(MAKE_VARS)
+	$(MAKE) -C ini       test $(MAKE_VARS)
 
 check: test
 
@@ -93,6 +99,9 @@ bench:
 	$(MAKE) -C crypto bench $(MAKE_VARS)
 
 clean:
+	$(MAKE) -C ini       clean
+	$(MAKE) -C hpack     clean
+	$(MAKE) -C semver    clean
 	$(MAKE) -C wasm_bin  clean
 	$(MAKE) -C uuid      clean
 	$(MAKE) -C websocket clean
@@ -125,7 +134,7 @@ clean:
 
 help:
 	@echo "rhenium-lang/libs targets:"
-	@echo "  make lib    - Build & certify all 29 verified libraries (53 modules)"
+	@echo "  make lib    - Build & certify all 32 verified libraries (56 modules)"
 	@echo "  make check  - Build, verify .rhcert v5 proofs (--minimal-tcb), and run all test suites"
 	@echo "  make test   - Alias for make check"
 	@echo "  make bench  - Run SIMD-accelerated Rhenium benchmarks (png vs libpng/zlib and crypto vs OpenSSL)"

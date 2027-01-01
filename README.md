@@ -24,7 +24,7 @@ Statically verified, zero-`unsafe`, `--no-abort-alloc` codec and parsing librari
 | [`csv/`](csv/README.md) | `csv.pull` | Zero-allocation RFC 4180 SIMD CSV pull parser (`CsvReader`), strict `unescape_field`, and atomic escaping `CsvWriter` with `--checked-exports` | 358 |
 | [`hash/`](hash/README.md) | `hash.crc32c`, `hash.xxh64`, `hash.siphash` | Slice-by-8 RFC 3720 CRC-32C (Castagnoli), streaming + one-shot xxHash64, and `secret`-typed constant-time SipHash-2-4 & SipHash-1-3 keyed PRF with `--checked-exports` | 502 (63 + 201 + 238) |
 | [`archive/`](archive/README.md) | `archive.gzip`, `archive.tar` | RFC 1952 multi-member Gzip over `zlib.*` (FEXTRA/FNAME/FCOMMENT/FHCRC + strict CRC-32/ISIZE) and streaming POSIX `ustar`/PAX/GNU Tar reader/writer with Tar-Slip path & link sanitizer | 1,604 (265 + 1,339) |
-| [`image/`](image/README.md) | `image.qoi`, `image.gif`, `image.bmp` | Lossless QOI v1.0 encoder/decoder, GIF87a/89a multi-frame decoder with verified 2..12-bit LZW & disposal 0..3, and CVE-hardened Windows BMP v1/v3/v4/v5 (1/4/8/16/24/32-bit, BITFIELDS, RLE8) | 1,856 (348 + 886 + 622) |
+| [`image/`](image/README.md) | `image.qoi`, `image.gif`, `image.bmp` | Lossless QOI v1.0 encoder/decoder, GIF87a/89a multi-frame decoder with verified 2..12-bit LZW & disposal 0..3, and CVE-hardened Windows BMP v1/v3/v4/v5 (1/4/8/16/24/32-bit, BITFIELDS, RLE8) | 1,861 (348 + 891 + 622) |
 | [`snappy/`](snappy/README.md) | `snappy.codec` | Clean-room Snappy raw block & Framing Format codec with 16 KiB caller `u16` hash workspace, Castagnoli CRC-32C masked chunk checksums, strict canonical varint & overlapping RLE copy verification, and `--checked-exports` | 1,107 |
 | [`msgpack/`](msgpack/README.md) | `msgpack.codec` | Zero-allocation MessagePack streaming pull decoder, validator, skipper, Timestamp ext `-1` (32/64/96-bit) helpers, and minimal-width canonical writer with optional strict RFC 3629 UTF-8 & canonical validation and `--checked-exports` | 1,259 |
 | [`elf/`](elf/README.md) | `elf.parser` | Hardened zero-allocation ELF32 & ELF64 (LE/BE) binary inspector with System V gABI extended numbering (`SHN_XINDEX`/`PN_XNUM`/`SHT_SYMTAB_SHNDX`), bounds-proved program/section/symbol/dynamic/relocation iterators, and safe `SHT_STRTAB` lookup with `--checked-exports` | 604 |
@@ -35,6 +35,9 @@ Statically verified, zero-`unsafe`, `--no-abort-alloc` codec and parsing librari
 | [`websocket/`](websocket/README.md) | `websocket.frame` | Zero-allocation RFC 6455 WebSocket frame parser & canonical encoder, portable 16-byte SIMD XOR masker, streaming RFC 3629 UTF-8 validator, Autobahn Close payload validator, and fragmentation state machine with `--checked-exports` | 466 |
 | [`uuid/`](uuid/README.md) | `uuid.rfc9562` | Zero-allocation, freestanding (`nm -u` empty) RFC 9562 UUID (v1/v4/v5 standalone SHA-1/v6/v7/v8 + Nil/Max) and ULID (strict/forgiving Crockford Base32) parser, formatter, deterministic builder, and lossless 128-bit converter with `--checked-exports` | 1,193 |
 | [`wasm_bin/`](wasm_bin/README.md) | `wasm_bin.parser` | Zero-allocation, freestanding (`nm -u` empty) WebAssembly Core 2.0 (+ EH `Tag`/`exnref`, extended const exprs, multi-memory) single-pass structural binary validator and streaming section/item/locals iterators with `--checked-exports` | 1,585 |
+| [`semver/`](semver/README.md) | `semver.v2` | Zero-allocation, freestanding (`nm -u` empty) strict SemVer 2.0.0 BNF parser, exact §11 precedence comparator, atomic formatter, and overflow-free streaming npm-style version-requirement matcher with `--checked-exports` | 764 |
+| [`hpack/`](hpack/README.md) | `hpack.codec` | Zero-allocation RFC 7541 HTTP/2 HPACK header decoder & encoder with caller-owned dynamic table arena, 61-entry static table, canonical 256-state Huffman codec, HPACK-bomb budgets, and `--checked-exports` | 1,049 |
+| [`ini/`](ini/README.md) | `ini.parser` | Zero-allocation, freestanding (`nm -u` empty) streaming INI / `.env` / gitconfig-style pull parser, validator, value unescaper, and atomic escaping writer with `--checked-exports` | 1,429 |
 
 Looking for DOM-style JSON? The verified RFC 8259 DOM JSON library (`json.string`, `json.number`, `json.codec`, plus `Rhenium::JsonValue`) ships in [`rhenium-lang/rhenium/libs/json`](https://github.com/rhenium-lang/rhenium/tree/main/libs/json).
 
@@ -91,6 +94,9 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 - **WebSocket (`websocket/`):** Single-call slice cap of **256 MiB** (`268,435,456` B); enforces strict RFC 6455 §5.2 opcodes, canonical minimal-length encodings, control-frame invariants (`FIN=1`, `len <= 125`), role-based masking, strict RFC 6455 §7.4.1 / Autobahn Close codes, streaming 9-state RFC 3629 UTF-8 validation across fragments, sticky error states in `WsMessageState`, atomic encoder capacity checks, and `--checked-exports` boundary wrappers.
 - **UUID & ULID (`uuid/`):** Zero external symbols (`nm -u` empty) even with standalone FIPS 180-4 SHA-1 for UUIDv5 (`name.len <= 256 MiB`); supports canonical, simple, braced, and `urn:uuid:` parsing, deterministic v1/v4/v5/v6/v7/v8 + ULID builders (zero hidden RNG/clock calls), strict and forgiving Crockford Base32 ULIDs with 128-bit overflow rejection, atomic formatter capacity checks, and `--checked-exports` boundary wrappers.
 - **WebAssembly Binary (`wasm_bin/`):** Zero external symbols (`nm -u` empty) single-pass $O(n)$ structural validator (`WASM_FLAG_DEFAULT` and `WASM_FLAG_STRICT_CORE_2`) with bounded LEB128 (`<= 5`/`<= 10` bytes), strict RFC 3629 UTF-8 names, canonical section ordering, checked `u32` locals-sum bounds, cross-section index validation, streaming section/payload iterators, and `--checked-exports` boundary wrappers.
+- **SemVer (`semver/`):** Zero external symbols (`nm -u` empty); caps version strings at **4 KiB** (`4,096` B) and requirement expressions at **16 KiB** (`16,384` B) to bound worst-case matching without allocation; implements strict SemVer 2.0.0 BNF parsing, overflow-free §11 precedence and `u64::MAX` range matching (`^`, `~`, `*`/`x`, comparators, hyphen ranges, `||`, per-clause pre-release opt-in), atomic formatting, and `--checked-exports` boundary wrappers.
+- **HPACK (`hpack/`):** Caller-owned dynamic table arena up to **1 MiB** (`32,768` entries), single-header cap of **16 MiB** (`64 MiB` wire/Huffman cap), default 64 KiB HPACK-bomb decoded budget, max 32 leading size updates per block, strict canonical prefix integers and RFC 7541 Appendix B Huffman padding, fatal table poisoning on protocol errors (RFC 9113 §10.5.1), atomic encoder capacity checks, and `--checked-exports` boundary wrappers.
+- **INI / `.env` (`ini/`):** Zero external symbols (`nm -u` empty), caller-owned 24-byte `IniCursor` / 16-byte `IniWriter` (on x86-64 C ABI), single-buffer cap of **256 MiB** (`268,435,456` B), strict NUL and bare-CR rejection, configurable inline comments / subsections / `.env` `export` / multiline quotes / UTF-8 BOM, atomic escaping writer, and `--checked-exports` boundary wrappers.
 
 ---
 
@@ -99,10 +105,10 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 Prerequisites: `rheniumc`, `rhenium-verify-cert`, GNU Make, a C compiler (`cc`/`clang`/`gcc`), `ar`, and system `zlib-devel` + `libpng-devel` + OpenSSL (`libssl-dev`/`openssl`) for differential C test suites.
 
 ```bash
-# Build static archives, .rhi interfaces, C headers, and verify all 53 --minimal-tcb .rhcert v5 certificates
+# Build static archives, .rhi interfaces, C headers, and verify all 56 --minimal-tcb .rhcert v5 certificates
 make lib
 
-# Run full differential, round-trip, and adversarial test suites across all 29 libraries
+# Run full differential, round-trip, and adversarial test suites across all 32 libraries
 make check
 ```
 
@@ -123,4 +129,4 @@ Original Rhenium code in this repository is dual-licensed under:
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `image`, `snappy`, `msgpack`, `elf`, `time`, `net`, `toml`, `collections`, `websocket`, `uuid`, `wasm_bin`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.
+at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `image`, `snappy`, `msgpack`, `elf`, `time`, `net`, `toml`, `collections`, `websocket`, `uuid`, `wasm_bin`, `semver`, `hpack`, `ini`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.

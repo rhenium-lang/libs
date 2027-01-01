@@ -1,0 +1,2252 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room, zero-`unsafe`, zero-allocation streaming INI / `.env` /
+//! gitconfig-style section parser, validator, value unescaper, and atomic
+//! escaping writer (`ini.parser`).
+//!
+//! Features:
+//!   - Caller-owned 24-byte `IniCursor` (on x86-64 C ABI) with sticky error state
+//!     and 1-based line tracking across LF and CRLF line endings.
+//!   - Standard `[section]` headers, optional gitconfig-style `[section "subsection"]`
+//!     headers (`OPT_ALLOW_SUBSECTION`), and optional flat `.env` mode (`OPT_NO_SECTIONS`).
+//!     Note: `OPT_PRESET_GITCONFIG` implements a gitconfig-style INI dialect
+//!     (not full `git-config(1)`: valueless keys, same-line `[sec] k = v`, and
+//!     `\b` are rejected; unquoted backslashes are literal with no line
+//!     continuations, mid-value quotes do not shield inline comments, `'...'` is
+//!     a literal quote delimiter, and double-quoted values/subsections decode
+//!     `\n\r\t\"\\` uniformly).
+//!   - Key-value pairs (`key = value`, optional `key: value` via `OPT_ALLOW_COLON`,
+//!     and optional `.env` `export KEY=VALUE` prefix via `OPT_ALLOW_EXPORT`).
+//!   - Full-line `;` and `#` comments (independently disableable via
+//!     `OPT_NO_SEMI_COMMENT` / `OPT_NO_HASH_COMMENT`) and configurable inline-comment
+//!     rules (`OPT_INLINE_COMMENTS` on unquoted values, keys, and after `]` or
+//!     closing quotes; or `OPT_INLINE_COMMENTS_WS` only after horizontal whitespace).
+//!   - Single-quoted (`'...'` literal) and double-quoted (`"..."` with
+//!     `\n`, `\r`, `\t`, `\\`, `\"` escapes) values, optional multiline quoted values
+//!     (`OPT_MULTILINE_QUOTED`), optional whitespace preservation on unquoted values
+//!     (`OPT_PRESERVE_WS`; quoted values after `=` still parse as quoted), and
+//!     optional leading UTF-8 BOM stripping (`OPT_ALLOW_BOM`).
+//!   - Strict rejection of NUL bytes (`0x00`), bare CR (`0x0D` not followed by `0x0A`),
+//!     unclosed brackets, empty sections, unclosed quotes, unknown/truncated escapes,
+//!     empty keys, missing delimiters, and trailing garbage.
+//!   - Caller-buffer `unescape_value` proving `out_len <= raw.len` and
+//!     `out_len <= dst.len`.
+//!   - Caller-owned zero-allocation `IniWriter` with automatic quoting/escaping and
+//!     atomic buffer-capacity checks (no partial writes on `ERR_BUFFER_TOO_SMALL`,
+//!     `ERR_NUL_BYTE`, or `ERR_INVALID_ARG`). Note: `WOPT_EXPORT` emits dotenv-format
+//!     `export KEY=...` lines for INI/`.env` parsers, NOT POSIX shell-escaped scripts
+//!     (do not `source` or `eval` untrusted writer output in a shell).
+//!
+//! Certified under `--minimal-tcb` (`domain_step=0`), `--no-abort-alloc`,
+//! `--verify-translation`, and `--checked-exports`.
+module ini.parser;
+
+// ============================================================================
+// Public Constants: Error Codes, Options, Events, Flags, and Limits
+// ============================================================================
+
+pub const u32 ERR_OK               = 0u32;
+pub const u32 ERR_EOF              = 1u32;
+pub const u32 ERR_UNCLOSED_SECTION = 2u32;
+pub const u32 ERR_EMPTY_SECTION    = 3u32;
+pub const u32 ERR_INVALID_SECTION  = 4u32;
+pub const u32 ERR_EMPTY_KEY        = 5u32;
+pub const u32 ERR_MISSING_DELIM    = 6u32;
+pub const u32 ERR_UNCLOSED_QUOTE   = 7u32;
+pub const u32 ERR_INVALID_ESCAPE   = 8u32;
+pub const u32 ERR_TRAILING_GARBAGE = 9u32;
+pub const u32 ERR_NUL_BYTE         = 10u32;
+pub const u32 ERR_BARE_CR          = 11u32;
+pub const u32 ERR_BUFFER_TOO_SMALL = 12u32;
+pub const u32 ERR_INVALID_ARG      = 13u32;
+
+// Parser option flags
+pub const u32 OPT_DEFAULT            = 0u32;
+pub const u32 OPT_ALLOW_COLON        = 1u32;
+pub const u32 OPT_ALLOW_SUBSECTION   = 2u32;
+pub const u32 OPT_ALLOW_EXPORT       = 4u32;
+pub const u32 OPT_NO_SECTIONS        = 8u32;
+pub const u32 OPT_NO_HASH_COMMENT    = 16u32;
+pub const u32 OPT_NO_SEMI_COMMENT    = 32u32;
+pub const u32 OPT_INLINE_COMMENTS    = 64u32;
+pub const u32 OPT_INLINE_COMMENTS_WS = 128u32;
+pub const u32 OPT_PRESERVE_WS        = 256u32;
+pub const u32 OPT_MULTILINE_QUOTED   = 512u32;
+pub const u32 OPT_ALLOW_BOM          = 1024u32;
+const u32 OPT_ALL_MASK               = 2047u32;
+
+// Convenience parser presets
+pub const u32 OPT_PRESET_DOTENV = OPT_ALLOW_EXPORT | OPT_NO_SECTIONS
+    | OPT_NO_SEMI_COMMENT | OPT_INLINE_COMMENTS_WS | OPT_MULTILINE_QUOTED | OPT_ALLOW_BOM;
+pub const u32 OPT_PRESET_GITCONFIG = OPT_ALLOW_SUBSECTION | OPT_INLINE_COMMENTS;
+
+// Event kinds
+pub const u32 EV_EOF     = 0u32;
+pub const u32 EV_SECTION = 1u32;
+pub const u32 EV_KV      = 2u32;
+
+// Event flags
+pub const u32 EV_FLAG_SINGLE_QUOTED  = 1u32;
+pub const u32 EV_FLAG_DOUBLE_QUOTED  = 2u32;
+pub const u32 EV_FLAG_HAS_ESCAPE     = 4u32;
+pub const u32 EV_FLAG_HAS_CRLF       = 8u32;
+pub const u32 EV_FLAG_EXPORTED       = 16u32;
+pub const u32 EV_FLAG_HAS_SUBSECTION = 32u32;
+pub const u32 EV_FLAG_COLON_DELIM    = 64u32;
+
+// Unescape options
+pub const u32 UNESCAPE_NONE          = 0u32;
+pub const u32 UNESCAPE_PRESERVE_CRLF = 1u32;
+
+// Writer option flags
+pub const u32 WOPT_DEFAULT       = 0u32;
+pub const u32 WOPT_CRLF          = 1u32;
+pub const u32 WOPT_COLON_DELIM   = 2u32;
+pub const u32 WOPT_COMPACT_DELIM = 4u32;
+pub const u32 WOPT_EXPORT        = 8u32;
+pub const u32 WOPT_ALWAYS_QUOTE  = 16u32;
+const u32 WOPT_ALL_MASK          = 31u32;
+
+pub const usize MAX_INPUT_SIZE = 268_435_456; // 256 MiB
+
+// ============================================================================
+// Public C ABI Structs (plain integer fields; zero heap allocation)
+// ============================================================================
+
+/// Caller-owned streaming INI / `.env` / gitconfig parser cursor.
+pub struct IniCursor {
+    usize pos;
+    u32 line;
+    u32 opts;
+    u32 err;
+    u8 started;
+    u8 initialized;
+    u8 pad0;
+    u8 pad1;
+}
+
+/// Zero-copy event emitted by `pull_next`.
+///
+/// - For `EV_SECTION`:
+///     `key_start..key_start+key_len` is the trimmed section name.
+///     When `EV_FLAG_HAS_SUBSECTION` is set, `val_start..val_start+val_len` is
+///     the inner subsection span (unescapeable via `unescape_value` with
+///     `EV_FLAG_DOUBLE_QUOTED`).
+/// - For `EV_KV`:
+///     `key_start..key_start+key_len` is the trimmed key span.
+///     `val_start..val_start+val_len` is the value span (inner bytes between
+///     enclosing quotes when `EV_FLAG_SINGLE_QUOTED` or `EV_FLAG_DOUBLE_QUOTED`
+///     is set).
+pub struct IniEvent {
+    u32 kind;
+    u32 flags;
+    u32 line;
+    u32 pad0;
+    usize key_start;
+    usize key_len;
+    usize val_start;
+    usize val_len;
+}
+
+/// Structural summary returned by `validate`.
+pub struct IniScanStats {
+    u64 sections;
+    u64 subsections;
+    u64 pairs;
+    u64 exported_pairs;
+    u64 quoted_values;
+    u32 lines;
+    u32 error_line;
+    usize error_offset;
+}
+
+/// Caller-owned zero-allocation escaping INI / `.env` writer.
+pub struct IniWriter {
+    usize pos;
+    u32 opts;
+    u8 initialized;
+    u8 pad0;
+    u8 pad1;
+    u8 pad2;
+}
+
+// ============================================================================
+// Low-Level Classification & Option Validation Helpers
+// ============================================================================
+
+inline bool is_ws(u8 c) {
+    return c == 0x20u8 || c == 0x09u8;
+}
+
+inline bool is_comment_char(u8 c, u32 opts) {
+    if (c == b'#' && (opts & OPT_NO_HASH_COMMENT) == 0u32) {
+        return true;
+    }
+    if (c == b';' && (opts & OPT_NO_SEMI_COMMENT) == 0u32) {
+        return true;
+    }
+    return false;
+}
+
+inline bool is_valid_parser_opts(u32 opts) {
+    if (opts > OPT_ALL_MASK) {
+        return false;
+    }
+    if ((opts & OPT_INLINE_COMMENTS) != 0u32 && (opts & OPT_INLINE_COMMENTS_WS) != 0u32) {
+        return false;
+    }
+    return true;
+}
+
+inline bool is_valid_escape_byte(u8 c) {
+    return c == b'n' || c == b'r' || c == b't' || c == b'\\' || c == b'"';
+}
+
+inline bool is_escapable_val_byte(u8 c) {
+    return c == 0x0Au8 || c == 0x0Du8 || c == 0x09u8 || c == b'\\' || c == b'"';
+}
+
+inline void bump_line(out u32 line)
+modifies line
+{
+    if (line < u32.max) {
+        line += 1u32;
+    }
+}
+
+inline void reset_event(out IniEvent ev)
+ensures ev.key_start == 0
+ensures ev.key_len == 0
+ensures ev.val_start == 0
+ensures ev.val_len == 0
+modifies ev
+{
+    ev.kind = EV_EOF;
+    ev.flags = 0u32;
+    ev.line = 0u32;
+    ev.pad0 = 0u32;
+    ev.key_start = 0;
+    ev.key_len = 0;
+    ev.val_start = 0;
+    ev.val_len = 0;
+}
+
+inline void reset_stats(out IniScanStats st)
+ensures st.error_offset == 0
+modifies st
+{
+    st.sections = 0u64;
+    st.subsections = 0u64;
+    st.pairs = 0u64;
+    st.exported_pairs = 0u64;
+    st.quoted_values = 0u64;
+    st.lines = 0u32;
+    st.error_line = 0u32;
+    st.error_offset = 0;
+}
+
+usize skip_ws(const u8[] src, usize pos)
+requires pos <= src.len
+ensures result >= pos && result <= src.len
+{
+    usize p = pos;
+    while (p < src.len && is_ws(src[p]))
+    invariant p >= pos && p <= src.len
+    decreases src.len - p {
+        p += 1;
+    }
+    return p;
+}
+
+// Scan from comment marker (or comment body) to EOL/EOF, rejecting NUL and bare CR.
+u32 scan_comment_to_eol(const u8[] src, usize pos, out usize out_pos, out u32 line)
+requires pos <= src.len
+ensures out_pos >= pos && out_pos <= src.len
+modifies out_pos, line
+{
+    usize p = pos;
+    while (p < src.len)
+    invariant p >= pos && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == 0x00u8) {
+            out_pos = p;
+            return ERR_NUL_BYTE;
+        }
+        if (c == 0x0Au8) {
+            bump_line(line);
+            out_pos = p + 1;
+            return ERR_OK;
+        }
+        if (c == 0x0Du8) {
+            if (src.len - p >= 2 && src[p + 1] == 0x0Au8) {
+                bump_line(line);
+                out_pos = p + 2;
+                return ERR_OK;
+            }
+            out_pos = p;
+            return ERR_BARE_CR;
+        }
+        p += 1;
+    }
+    out_pos = p;
+    return ERR_OK;
+}
+
+// Skip blank lines and full-line comments (`#` and/or `;`), validating NUL and CRLF.
+u32 skip_blank_and_comments(
+    const u8[] src,
+    usize pos,
+    u32 opts,
+    out usize out_pos,
+    out u32 line
+)
+requires pos <= src.len
+ensures out_pos >= pos && out_pos <= src.len
+modifies out_pos, line
+{
+    usize p = pos;
+    while (p < src.len)
+    invariant p >= pos && p <= src.len
+    decreases src.len - p {
+        const usize ws_end = skip_ws(src, p);
+        if (ws_end >= src.len) {
+            out_pos = ws_end;
+            return ERR_OK;
+        }
+        const u8 c = src[ws_end];
+        if (c == 0x00u8) {
+            out_pos = ws_end;
+            return ERR_NUL_BYTE;
+        }
+        if (c == 0x0Au8) {
+            bump_line(line);
+            p = ws_end + 1;
+            continue;
+        }
+        if (c == 0x0Du8) {
+            if (src.len - ws_end >= 2 && src[ws_end + 1] == 0x0Au8) {
+                bump_line(line);
+                p = ws_end + 2;
+                continue;
+            }
+            out_pos = ws_end;
+            return ERR_BARE_CR;
+        }
+        if (is_comment_char(c, opts)) {
+            usize after_c = ws_end + 1;
+            const u32 crc = scan_comment_to_eol(src, ws_end + 1, after_c, line);
+            if (crc != ERR_OK) {
+                out_pos = after_c;
+                return crc;
+            }
+            p = after_c;
+            continue;
+        }
+        out_pos = ws_end;
+        return ERR_OK;
+    }
+    out_pos = p;
+    return ERR_OK;
+}
+
+// Consume trailing horizontal whitespace, optional inline comment, and EOL/EOF
+// immediately after `]` of a section header or closing quote of a quoted value.
+u32 consume_rest_of_line(
+    const u8[] src,
+    usize pos,
+    u32 opts,
+    out usize out_pos,
+    out u32 line
+)
+requires pos <= src.len
+ensures out_pos >= pos && out_pos <= src.len
+modifies out_pos, line
+{
+    const usize p = skip_ws(src, pos);
+    const bool had_ws = (p > pos);
+    if (p >= src.len) {
+        out_pos = p;
+        return ERR_OK;
+    }
+    const u8 c = src[p];
+    if (c == 0x00u8) {
+        out_pos = p;
+        return ERR_NUL_BYTE;
+    }
+    if (c == 0x0Au8) {
+        bump_line(line);
+        out_pos = p + 1;
+        return ERR_OK;
+    }
+    if (c == 0x0Du8) {
+        if (src.len - p >= 2 && src[p + 1] == 0x0Au8) {
+            bump_line(line);
+            out_pos = p + 2;
+            return ERR_OK;
+        }
+        out_pos = p;
+        return ERR_BARE_CR;
+    }
+    if (is_comment_char(c, opts)) {
+        const bool allow_inline = (opts & OPT_INLINE_COMMENTS) != 0u32
+            || ((opts & OPT_INLINE_COMMENTS_WS) != 0u32 && had_ws);
+        if (allow_inline) {
+            usize after_c = p + 1;
+            const u32 crc = scan_comment_to_eol(src, p + 1, after_c, line);
+            out_pos = after_c;
+            return crc;
+        }
+    }
+    out_pos = p;
+    return ERR_TRAILING_GARBAGE;
+}
+
+// ============================================================================
+// Section & Key-Value Parsers
+// ============================================================================
+
+u32 parse_section_line(
+    const u8[] src,
+    usize start_pos,
+    u32 opts,
+    out IniCursor cur,
+    out IniEvent ev
+)
+requires start_pos < src.len
+ensures cur.pos <= src.len
+ensures ev.key_start <= src.len
+ensures ev.key_len <= src.len - ev.key_start
+ensures ev.val_start <= src.len
+ensures ev.val_len <= src.len - ev.val_start
+modifies cur, ev
+{
+    reset_event(ev);
+    const u32 start_line = cur.line;
+    if ((opts & OPT_NO_SECTIONS) != 0u32) {
+        cur.pos = start_pos;
+        cur.err = ERR_INVALID_SECTION;
+        return ERR_INVALID_SECTION;
+    }
+
+    usize p = skip_ws(src, start_pos + 1);
+    if (p >= src.len) {
+        cur.pos = p;
+        cur.err = ERR_UNCLOSED_SECTION;
+        return ERR_UNCLOSED_SECTION;
+    }
+    if (src[p] == 0x00u8) {
+        cur.pos = p;
+        cur.err = ERR_NUL_BYTE;
+        return ERR_NUL_BYTE;
+    }
+    if (src[p] == 0x0Au8) {
+        cur.pos = p;
+        cur.err = ERR_UNCLOSED_SECTION;
+        return ERR_UNCLOSED_SECTION;
+    }
+    if (src[p] == 0x0Du8) {
+        cur.pos = p;
+        cur.err = (src.len - p >= 2 && src[p + 1] == 0x0Au8) ? ERR_UNCLOSED_SECTION : ERR_BARE_CR;
+        return cur.err;
+    }
+    if (src[p] == b']') {
+        cur.pos = p;
+        cur.err = ERR_EMPTY_SECTION;
+        return ERR_EMPTY_SECTION;
+    }
+
+    const usize sec_start = p;
+
+    // Mode 1: Plain INI `[section]` (no gitconfig subsections).
+    if ((opts & OPT_ALLOW_SUBSECTION) == 0u32) {
+        usize last_nonws = sec_start;
+        while (p < src.len)
+        invariant p >= sec_start && p <= src.len
+        invariant last_nonws >= sec_start && last_nonws <= p
+        decreases src.len - p {
+            const u8 c = src[p];
+            if (c == 0x00u8) {
+                cur.pos = p;
+                cur.err = ERR_NUL_BYTE;
+                return ERR_NUL_BYTE;
+            }
+            if (c == 0x0Au8) {
+                cur.pos = p;
+                cur.err = ERR_UNCLOSED_SECTION;
+                return ERR_UNCLOSED_SECTION;
+            }
+            if (c == 0x0Du8) {
+                cur.pos = p;
+                cur.err = (src.len - p >= 2 && src[p + 1] == 0x0Au8) ? ERR_UNCLOSED_SECTION : ERR_BARE_CR;
+                return cur.err;
+            }
+            if (c == b'[') {
+                cur.pos = p;
+                cur.err = ERR_INVALID_SECTION;
+                return ERR_INVALID_SECTION;
+            }
+            if (c == b']') {
+                if (last_nonws <= sec_start) {
+                    cur.pos = p;
+                    cur.err = ERR_EMPTY_SECTION;
+                    return ERR_EMPTY_SECTION;
+                }
+                usize next_p = p + 1;
+                u32 ln = cur.line;
+                const u32 rrc = consume_rest_of_line(src, p + 1, opts, next_p, ln);
+                cur.line = ln;
+                cur.pos = next_p;
+                if (rrc != ERR_OK) {
+                    cur.err = rrc;
+                    return rrc;
+                }
+                ev.kind = EV_SECTION;
+                ev.flags = 0u32;
+                ev.line = start_line;
+                ev.key_start = sec_start;
+                ev.key_len = last_nonws - sec_start;
+                ev.val_start = 0;
+                ev.val_len = 0;
+                return ERR_OK;
+            }
+            if (!is_ws(c)) {
+                last_nonws = p + 1;
+                p += 1;
+                continue;
+            }
+            p += 1;
+        }
+        cur.pos = p;
+        cur.err = ERR_UNCLOSED_SECTION;
+        return ERR_UNCLOSED_SECTION;
+    }
+
+    // Mode 2: Gitconfig `[section]` or `[section "subsection"]`.
+    if (src[p] == b'"') {
+        cur.pos = p;
+        cur.err = ERR_EMPTY_SECTION;
+        return ERR_EMPTY_SECTION;
+    }
+    usize sec_end = sec_start;
+    bool saw_ws = false;
+    bool has_sub = false;
+    while (p < src.len)
+    invariant p >= sec_start && p <= src.len
+    invariant sec_end >= sec_start && sec_end <= p
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == 0x00u8) {
+            cur.pos = p;
+            cur.err = ERR_NUL_BYTE;
+            return ERR_NUL_BYTE;
+        }
+        if (c == 0x0Au8) {
+            cur.pos = p;
+            cur.err = ERR_UNCLOSED_SECTION;
+            return ERR_UNCLOSED_SECTION;
+        }
+        if (c == 0x0Du8) {
+            cur.pos = p;
+            cur.err = (src.len - p >= 2 && src[p + 1] == 0x0Au8) ? ERR_UNCLOSED_SECTION : ERR_BARE_CR;
+            return cur.err;
+        }
+        if (c == b'[') {
+            cur.pos = p;
+            cur.err = ERR_INVALID_SECTION;
+            return ERR_INVALID_SECTION;
+        }
+        if (c == b']') {
+            if (sec_end <= sec_start) {
+                cur.pos = p;
+                cur.err = ERR_EMPTY_SECTION;
+                return ERR_EMPTY_SECTION;
+            }
+            usize next_p = p + 1;
+            u32 ln = cur.line;
+            const u32 rrc = consume_rest_of_line(src, p + 1, opts, next_p, ln);
+            cur.line = ln;
+            cur.pos = next_p;
+            if (rrc != ERR_OK) {
+                cur.err = rrc;
+                return rrc;
+            }
+            ev.kind = EV_SECTION;
+            ev.flags = 0u32;
+            ev.line = start_line;
+            ev.key_start = sec_start;
+            ev.key_len = sec_end - sec_start;
+            ev.val_start = 0;
+            ev.val_len = 0;
+            return ERR_OK;
+        }
+        if (c == b'"') {
+            if (!saw_ws || sec_end <= sec_start) {
+                cur.pos = p;
+                cur.err = ERR_INVALID_SECTION;
+                return ERR_INVALID_SECTION;
+            }
+            has_sub = true;
+            break;
+        }
+        if (is_ws(c)) {
+            saw_ws = true;
+            p += 1;
+            continue;
+        }
+        if (saw_ws) {
+            // Bare token after whitespace inside `[section ...]` is invalid gitconfig syntax.
+            cur.pos = p;
+            cur.err = ERR_INVALID_SECTION;
+            return ERR_INVALID_SECTION;
+        }
+        sec_end = p + 1;
+        p += 1;
+    }
+
+    if (!has_sub || p >= src.len || sec_end <= sec_start) {
+        cur.pos = p;
+        cur.err = ERR_UNCLOSED_SECTION;
+        return ERR_UNCLOSED_SECTION;
+    }
+    const usize sec_len = sec_end - sec_start;
+
+    // Parse quoted subsection `"..."` starting at `src[p] == '"'`.
+    const usize sub_start = p + 1;
+    p = sub_start;
+    bool sub_has_escape = false;
+    while (p < src.len)
+    invariant p >= sub_start && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == 0x00u8) {
+            cur.pos = p;
+            cur.err = ERR_NUL_BYTE;
+            return ERR_NUL_BYTE;
+        }
+        if (c == 0x0Au8) {
+            cur.pos = p;
+            cur.err = ERR_UNCLOSED_QUOTE;
+            return ERR_UNCLOSED_QUOTE;
+        }
+        if (c == 0x0Du8) {
+            cur.pos = p;
+            cur.err = (src.len - p >= 2 && src[p + 1] == 0x0Au8) ? ERR_UNCLOSED_QUOTE : ERR_BARE_CR;
+            return cur.err;
+        }
+        if (c == b'\\') {
+            if (src.len - p < 2) {
+                cur.pos = p;
+                cur.err = ERR_INVALID_ESCAPE;
+                return ERR_INVALID_ESCAPE;
+            }
+            const u8 esc = src[p + 1];
+            if (esc == 0x00u8) {
+                cur.pos = p + 1;
+                cur.err = ERR_NUL_BYTE;
+                return ERR_NUL_BYTE;
+            }
+            if (esc == 0x0Du8 && (src.len - p < 3 || src[p + 2] != 0x0Au8)) {
+                cur.pos = p + 1;
+                cur.err = ERR_BARE_CR;
+                return ERR_BARE_CR;
+            }
+            if (!is_valid_escape_byte(esc)) {
+                cur.pos = p;
+                cur.err = ERR_INVALID_ESCAPE;
+                return ERR_INVALID_ESCAPE;
+            }
+            sub_has_escape = true;
+            p += 2;
+            continue;
+        }
+        if (c == b'"') {
+            const usize sub_len = p - sub_start;
+            const usize after_q = skip_ws(src, p + 1);
+            if (after_q >= src.len) {
+                cur.pos = after_q;
+                cur.err = ERR_UNCLOSED_SECTION;
+                return ERR_UNCLOSED_SECTION;
+            }
+            if (src[after_q] == 0x00u8) {
+                cur.pos = after_q;
+                cur.err = ERR_NUL_BYTE;
+                return ERR_NUL_BYTE;
+            }
+            if (src[after_q] == 0x0Au8) {
+                cur.pos = after_q;
+                cur.err = ERR_UNCLOSED_SECTION;
+                return ERR_UNCLOSED_SECTION;
+            }
+            if (src[after_q] == 0x0Du8) {
+                cur.pos = after_q;
+                cur.err = (src.len - after_q >= 2 && src[after_q + 1] == 0x0Au8)
+                    ? ERR_UNCLOSED_SECTION : ERR_BARE_CR;
+                return cur.err;
+            }
+            if (src[after_q] != b']') {
+                cur.pos = after_q;
+                cur.err = ERR_INVALID_SECTION;
+                return ERR_INVALID_SECTION;
+            }
+            usize next_p = after_q + 1;
+            u32 ln = cur.line;
+            const u32 rrc = consume_rest_of_line(src, after_q + 1, opts, next_p, ln);
+            cur.line = ln;
+            cur.pos = next_p;
+            if (rrc != ERR_OK) {
+                cur.err = rrc;
+                return rrc;
+            }
+            ev.kind = EV_SECTION;
+            ev.flags = EV_FLAG_HAS_SUBSECTION | (sub_has_escape ? EV_FLAG_HAS_ESCAPE : 0u32);
+            ev.line = start_line;
+            ev.key_start = sec_start;
+            ev.key_len = sec_len;
+            ev.val_start = sub_start;
+            ev.val_len = sub_len;
+            return ERR_OK;
+        }
+        p += 1;
+    }
+
+    cur.pos = p;
+    cur.err = ERR_UNCLOSED_QUOTE;
+    return ERR_UNCLOSED_QUOTE;
+}
+
+inline bool starts_with_export_ws(const u8[] src, usize pos)
+requires pos <= src.len
+{
+    if (src.len - pos < 7) {
+        return false;
+    }
+    return src[pos] == b'e'
+        && src[pos + 1] == b'x'
+        && src[pos + 2] == b'p'
+        && src[pos + 3] == b'o'
+        && src[pos + 4] == b'r'
+        && src[pos + 5] == b't'
+        && is_ws(src[pos + 6]);
+}
+
+u32 parse_unquoted_value(
+    const u8[] src,
+    usize unq_start,
+    usize key_start,
+    usize key_len,
+    u32 start_line,
+    u32 ev_flags,
+    u32 opts,
+    bool skipped_ws_after_delim,
+    out IniCursor cur,
+    out IniEvent ev
+)
+requires unq_start <= src.len
+requires key_start <= src.len
+requires key_len <= src.len - key_start
+ensures cur.pos <= src.len
+ensures ev.key_start <= src.len
+ensures ev.key_len <= src.len - ev.key_start
+ensures ev.val_start <= src.len
+ensures ev.val_len <= src.len - ev.val_start
+modifies cur, ev
+{
+    reset_event(ev);
+    const bool preserve_ws = (opts & OPT_PRESERVE_WS) != 0u32;
+    usize p = unq_start;
+    usize last_nonws = unq_start;
+    bool prev_ws = skipped_ws_after_delim;
+    u32 ln = cur.line;
+
+    while (p < src.len)
+    invariant p >= unq_start
+    invariant p <= src.len
+    invariant last_nonws >= unq_start
+    invariant last_nonws <= p
+    invariant last_nonws <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == 0x00u8) {
+            cur.line = ln;
+            cur.pos = p;
+            cur.err = ERR_NUL_BYTE;
+            return ERR_NUL_BYTE;
+        }
+        if (c == 0x0Au8) {
+            bump_line(ln);
+            cur.line = ln;
+            cur.pos = p + 1;
+            ev.kind = EV_KV;
+            ev.flags = ev_flags;
+            ev.line = start_line;
+            ev.key_start = key_start;
+            ev.key_len = key_len;
+            ev.val_start = unq_start;
+            if (preserve_ws) {
+                ev.val_len = p - unq_start;
+                return ERR_OK;
+            }
+            ev.val_len = last_nonws - unq_start;
+            return ERR_OK;
+        }
+        if (c == 0x0Du8) {
+            if (src.len - p >= 2 && src[p + 1] == 0x0Au8) {
+                bump_line(ln);
+                cur.line = ln;
+                cur.pos = p + 2;
+                ev.kind = EV_KV;
+                ev.flags = ev_flags;
+                ev.line = start_line;
+                ev.key_start = key_start;
+                ev.key_len = key_len;
+                ev.val_start = unq_start;
+                if (preserve_ws) {
+                    ev.val_len = p - unq_start;
+                    return ERR_OK;
+                }
+                ev.val_len = last_nonws - unq_start;
+                return ERR_OK;
+            }
+            cur.line = ln;
+            cur.pos = p;
+            cur.err = ERR_BARE_CR;
+            return ERR_BARE_CR;
+        }
+        if (is_comment_char(c, opts)) {
+            const bool start_comment = (opts & OPT_INLINE_COMMENTS) != 0u32
+                || ((opts & OPT_INLINE_COMMENTS_WS) != 0u32 && prev_ws);
+            if (start_comment) {
+                usize after_c = p + 1;
+                const u32 crc = scan_comment_to_eol(src, p + 1, after_c, ln);
+                cur.line = ln;
+                cur.pos = after_c;
+                if (crc != ERR_OK) {
+                    cur.err = crc;
+                    return crc;
+                }
+                ev.kind = EV_KV;
+                ev.flags = ev_flags;
+                ev.line = start_line;
+                ev.key_start = key_start;
+                ev.key_len = key_len;
+                ev.val_start = unq_start;
+                if (preserve_ws) {
+                    ev.val_len = p - unq_start;
+                    return ERR_OK;
+                }
+                ev.val_len = last_nonws - unq_start;
+                return ERR_OK;
+            }
+        }
+        if (is_ws(c)) {
+            prev_ws = true;
+            p += 1;
+            continue;
+        }
+        prev_ws = false;
+        last_nonws = p + 1;
+        p += 1;
+    }
+
+    cur.line = ln;
+    cur.pos = p;
+    ev.kind = EV_KV;
+    ev.flags = ev_flags;
+    ev.line = start_line;
+    ev.key_start = key_start;
+    ev.key_len = key_len;
+    ev.val_start = unq_start;
+    if (preserve_ws) {
+        ev.val_len = p - unq_start;
+        return ERR_OK;
+    }
+    ev.val_len = last_nonws - unq_start;
+    return ERR_OK;
+}
+
+u32 parse_kv_line(
+    const u8[] src,
+    usize start_pos,
+    u32 opts,
+    out IniCursor cur,
+    out IniEvent ev
+)
+requires start_pos < src.len
+ensures cur.pos <= src.len
+ensures ev.key_start <= src.len
+ensures ev.key_len <= src.len - ev.key_start
+ensures ev.val_start <= src.len
+ensures ev.val_len <= src.len - ev.val_start
+modifies cur, ev
+{
+    reset_event(ev);
+    const u32 start_line = cur.line;
+    const bool allow_colon = (opts & OPT_ALLOW_COLON) != 0u32;
+    usize p = start_pos;
+    u32 ev_flags = 0u32;
+
+    // Optional `.env` `export ` prefix (only when followed by horizontal whitespace).
+    if ((opts & OPT_ALLOW_EXPORT) != 0u32 && src.len - p >= 7 && starts_with_export_ws(src, p)) {
+        ev_flags |= EV_FLAG_EXPORTED;
+        p = skip_ws(src, p + 6);
+        if (p >= src.len || src[p] == 0x0Au8) {
+            cur.pos = p;
+            cur.err = ERR_EMPTY_KEY;
+            return ERR_EMPTY_KEY;
+        }
+        if (src[p] == 0x00u8) {
+            cur.pos = p;
+            cur.err = ERR_NUL_BYTE;
+            return ERR_NUL_BYTE;
+        }
+        if (src[p] == 0x0Du8) {
+            cur.pos = p;
+            cur.err = (src.len - p >= 2 && src[p + 1] == 0x0Au8) ? ERR_EMPTY_KEY : ERR_BARE_CR;
+            return cur.err;
+        }
+        if (is_comment_char(src[p], opts)) {
+            cur.pos = p;
+            cur.err = ERR_EMPTY_KEY;
+            return ERR_EMPTY_KEY;
+        }
+    }
+
+    if (src[p] == b'=' || (allow_colon && src[p] == b':')) {
+        cur.pos = p;
+        cur.err = ERR_EMPTY_KEY;
+        return ERR_EMPTY_KEY;
+    }
+
+    const usize key_start = p;
+    usize key_end = key_start;
+    bool found_delim = false;
+    bool key_prev_ws = false;
+    while (p < src.len)
+    invariant p >= key_start && p <= src.len
+    invariant key_end >= key_start && key_end <= p
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == 0x00u8) {
+            cur.pos = p;
+            cur.err = ERR_NUL_BYTE;
+            return ERR_NUL_BYTE;
+        }
+        if (c == 0x0Au8) {
+            cur.pos = p;
+            cur.err = ERR_MISSING_DELIM;
+            return ERR_MISSING_DELIM;
+        }
+        if (c == 0x0Du8) {
+            cur.pos = p;
+            cur.err = (src.len - p >= 2 && src[p + 1] == 0x0Au8) ? ERR_MISSING_DELIM : ERR_BARE_CR;
+            return cur.err;
+        }
+        if (c == b'=') {
+            found_delim = true;
+            p += 1;
+            break;
+        }
+        if (allow_colon && c == b':') {
+            found_delim = true;
+            ev_flags |= EV_FLAG_COLON_DELIM;
+            p += 1;
+            break;
+        }
+        if (is_comment_char(c, opts)) {
+            const bool comment_here = (opts & OPT_INLINE_COMMENTS) != 0u32
+                || ((opts & OPT_INLINE_COMMENTS_WS) != 0u32 && key_prev_ws);
+            if (comment_here) {
+                cur.pos = p;
+                cur.err = ERR_MISSING_DELIM;
+                return ERR_MISSING_DELIM;
+            }
+        }
+        if (is_ws(c)) {
+            key_prev_ws = true;
+            p += 1;
+            continue;
+        }
+        key_prev_ws = false;
+        key_end = p + 1;
+        p += 1;
+    }
+
+    if (!found_delim) {
+        cur.pos = p;
+        cur.err = ERR_MISSING_DELIM;
+        return ERR_MISSING_DELIM;
+    }
+    if (key_end <= key_start) {
+        // Defensive guard for verifier (key_start was non-ws, non-delim).
+        cur.pos = key_start;
+        cur.err = ERR_EMPTY_KEY;
+        return ERR_EMPTY_KEY;
+    }
+    const usize key_len = key_end - key_start;
+
+    // Parse value after `=` or `:`.
+    // Look past horizontal whitespace to detect quoted values even when
+    // OPT_PRESERVE_WS is enabled (OPT_PRESERVE_WS applies to unquoted values only).
+    const usize after_delim = p;
+    const bool preserve_ws = (opts & OPT_PRESERVE_WS) != 0u32;
+    const usize nonws_p = skip_ws(src, after_delim);
+    const bool has_quoted_start = nonws_p < src.len && (src[nonws_p] == b'\'' || src[nonws_p] == b'"');
+    if (has_quoted_start || !preserve_ws) {
+        p = nonws_p;
+    }
+    const bool skipped_ws_after_delim = (p > after_delim);
+
+    // Immediate EOF or EOL -> empty unquoted value.
+    if (p >= src.len) {
+        cur.pos = p;
+        ev.kind = EV_KV;
+        ev.flags = ev_flags;
+        ev.line = start_line;
+        ev.key_start = key_start;
+        ev.key_len = key_len;
+        ev.val_start = p;
+        ev.val_len = 0;
+        return ERR_OK;
+    }
+    if (src[p] == 0x00u8) {
+        cur.pos = p;
+        cur.err = ERR_NUL_BYTE;
+        return ERR_NUL_BYTE;
+    }
+    if (src[p] == 0x0Au8) {
+        u32 ln = cur.line;
+        bump_line(ln);
+        cur.line = ln;
+        cur.pos = p + 1;
+        ev.kind = EV_KV;
+        ev.flags = ev_flags;
+        ev.line = start_line;
+        ev.key_start = key_start;
+        ev.key_len = key_len;
+        ev.val_start = p;
+        ev.val_len = 0;
+        return ERR_OK;
+    }
+    if (src[p] == 0x0Du8) {
+        if (src.len - p >= 2 && src[p + 1] == 0x0Au8) {
+            u32 ln = cur.line;
+            bump_line(ln);
+            cur.line = ln;
+            cur.pos = p + 2;
+            ev.kind = EV_KV;
+            ev.flags = ev_flags;
+            ev.line = start_line;
+            ev.key_start = key_start;
+            ev.key_len = key_len;
+            ev.val_start = p;
+            ev.val_len = 0;
+            return ERR_OK;
+        }
+        cur.pos = p;
+        cur.err = ERR_BARE_CR;
+        return ERR_BARE_CR;
+    }
+
+    const bool allow_ml = (opts & OPT_MULTILINE_QUOTED) != 0u32;
+
+    // Single-quoted literal value `'...'`
+    if (src[p] == b'\'') {
+        const usize val_start = p + 1;
+        p = val_start;
+        u32 ln = cur.line;
+        bool has_crlf = false;
+        while (p < src.len)
+        invariant p >= val_start && p <= src.len
+        decreases src.len - p {
+            const u8 c = src[p];
+            if (c == 0x00u8) {
+                cur.line = ln;
+                cur.pos = p;
+                cur.err = ERR_NUL_BYTE;
+                return ERR_NUL_BYTE;
+            }
+            if (c == 0x0Au8) {
+                if (!allow_ml) {
+                    cur.line = ln;
+                    cur.pos = p;
+                    cur.err = ERR_UNCLOSED_QUOTE;
+                    return ERR_UNCLOSED_QUOTE;
+                }
+                bump_line(ln);
+                p += 1;
+                continue;
+            }
+            if (c == 0x0Du8) {
+                if (src.len - p < 2 || src[p + 1] != 0x0Au8) {
+                    cur.line = ln;
+                    cur.pos = p;
+                    cur.err = ERR_BARE_CR;
+                    return ERR_BARE_CR;
+                }
+                if (!allow_ml) {
+                    cur.line = ln;
+                    cur.pos = p;
+                    cur.err = ERR_UNCLOSED_QUOTE;
+                    return ERR_UNCLOSED_QUOTE;
+                }
+                has_crlf = true;
+                bump_line(ln);
+                p += 2;
+                continue;
+            }
+            if (c == b'\'') {
+                const usize val_len = p - val_start;
+                usize next_p = p + 1;
+                const u32 rrc = consume_rest_of_line(src, p + 1, opts, next_p, ln);
+                cur.line = ln;
+                cur.pos = next_p;
+                if (rrc != ERR_OK) {
+                    cur.err = rrc;
+                    return rrc;
+                }
+                ev.kind = EV_KV;
+                ev.flags = ev_flags | EV_FLAG_SINGLE_QUOTED | (has_crlf ? EV_FLAG_HAS_CRLF : 0u32);
+                ev.line = start_line;
+                ev.key_start = key_start;
+                ev.key_len = key_len;
+                ev.val_start = val_start;
+                ev.val_len = val_len;
+                return ERR_OK;
+            }
+            p += 1;
+        }
+        cur.line = ln;
+        cur.pos = p;
+        cur.err = ERR_UNCLOSED_QUOTE;
+        return ERR_UNCLOSED_QUOTE;
+    }
+
+    // Double-quoted escaped value `"..."`
+    if (src[p] == b'"') {
+        const usize val_start = p + 1;
+        p = val_start;
+        u32 ln = cur.line;
+        bool has_escape = false;
+        bool has_crlf = false;
+        while (p < src.len)
+        invariant p >= val_start && p <= src.len
+        decreases src.len - p {
+            const u8 c = src[p];
+            if (c == 0x00u8) {
+                cur.line = ln;
+                cur.pos = p;
+                cur.err = ERR_NUL_BYTE;
+                return ERR_NUL_BYTE;
+            }
+            if (c == 0x0Au8) {
+                if (!allow_ml) {
+                    cur.line = ln;
+                    cur.pos = p;
+                    cur.err = ERR_UNCLOSED_QUOTE;
+                    return ERR_UNCLOSED_QUOTE;
+                }
+                bump_line(ln);
+                p += 1;
+                continue;
+            }
+            if (c == 0x0Du8) {
+                if (src.len - p < 2 || src[p + 1] != 0x0Au8) {
+                    cur.line = ln;
+                    cur.pos = p;
+                    cur.err = ERR_BARE_CR;
+                    return ERR_BARE_CR;
+                }
+                if (!allow_ml) {
+                    cur.line = ln;
+                    cur.pos = p;
+                    cur.err = ERR_UNCLOSED_QUOTE;
+                    return ERR_UNCLOSED_QUOTE;
+                }
+                has_crlf = true;
+                bump_line(ln);
+                p += 2;
+                continue;
+            }
+            if (c == b'\\') {
+                if (src.len - p < 2) {
+                    cur.line = ln;
+                    cur.pos = p;
+                    cur.err = ERR_INVALID_ESCAPE;
+                    return ERR_INVALID_ESCAPE;
+                }
+                const u8 esc = src[p + 1];
+                if (esc == 0x00u8) {
+                    cur.line = ln;
+                    cur.pos = p + 1;
+                    cur.err = ERR_NUL_BYTE;
+                    return ERR_NUL_BYTE;
+                }
+                if (esc == 0x0Du8 && (src.len - p < 3 || src[p + 2] != 0x0Au8)) {
+                    cur.line = ln;
+                    cur.pos = p + 1;
+                    cur.err = ERR_BARE_CR;
+                    return ERR_BARE_CR;
+                }
+                if (!is_valid_escape_byte(esc)) {
+                    cur.line = ln;
+                    cur.pos = p;
+                    cur.err = ERR_INVALID_ESCAPE;
+                    return ERR_INVALID_ESCAPE;
+                }
+                has_escape = true;
+                p += 2;
+                continue;
+            }
+            if (c == b'"') {
+                const usize val_len = p - val_start;
+                usize next_p = p + 1;
+                const u32 rrc = consume_rest_of_line(src, p + 1, opts, next_p, ln);
+                cur.line = ln;
+                cur.pos = next_p;
+                if (rrc != ERR_OK) {
+                    cur.err = rrc;
+                    return rrc;
+                }
+                ev.kind = EV_KV;
+                ev.flags = ev_flags | EV_FLAG_DOUBLE_QUOTED
+                    | (has_escape ? EV_FLAG_HAS_ESCAPE : 0u32)
+                    | (has_crlf ? EV_FLAG_HAS_CRLF : 0u32);
+                ev.line = start_line;
+                ev.key_start = key_start;
+                ev.key_len = key_len;
+                ev.val_start = val_start;
+                ev.val_len = val_len;
+                return ERR_OK;
+            }
+            p += 1;
+        }
+        cur.line = ln;
+        cur.pos = p;
+        cur.err = ERR_UNCLOSED_QUOTE;
+        return ERR_UNCLOSED_QUOTE;
+    }
+
+    // Unquoted value (single-line up to EOL/EOF or optional inline comment).
+    return parse_unquoted_value(
+        src,
+        p,
+        key_start,
+        key_len,
+        start_line,
+        ev_flags,
+        opts,
+        skipped_ws_after_delim,
+        cur,
+        ev
+    );
+}
+
+// ============================================================================
+// Public Streaming Pull Parser & Validator
+// ============================================================================
+
+/// Initialize a streaming `IniCursor` with parser option flags `opts`.
+///
+/// Returns `ERR_OK` on valid options or `ERR_INVALID_ARG` if `opts` contains
+/// unknown bits or sets both `OPT_INLINE_COMMENTS` and `OPT_INLINE_COMMENTS_WS`.
+pub u32 cursor_init(out IniCursor cur, u32 opts)
+ensures cur.pos == 0
+modifies cur
+{
+    cur.pos = 0;
+    cur.line = 1u32;
+    cur.opts = opts;
+    cur.started = 0u8;
+    cur.pad0 = 0u8;
+    cur.pad1 = 0u8;
+    if (!is_valid_parser_opts(opts)) {
+        cur.err = ERR_INVALID_ARG;
+        cur.initialized = 0u8;
+        return ERR_INVALID_ARG;
+    }
+    cur.err = ERR_OK;
+    cur.initialized = 1u8;
+    return ERR_OK;
+}
+
+/// Pull the next INI / `.env` / gitconfig event (`EV_SECTION` or `EV_KV`) from `src`.
+///
+/// Returns `ERR_OK` with populated `ev`, `ERR_EOF` (`ev.kind == EV_EOF`) at clean
+/// end of document, or a sticky `ERR_*` code leaving `cur.pos` and `cur.line` at
+/// the offending byte/line.
+pub u32 pull_next(const u8[] src, out IniCursor cur, out IniEvent ev)
+requires src.len <= MAX_INPUT_SIZE
+requires cur.pos <= src.len
+ensures cur.pos <= src.len
+ensures ev.key_start <= src.len
+ensures ev.key_len <= src.len - ev.key_start
+ensures ev.val_start <= src.len
+ensures ev.val_len <= src.len - ev.val_start
+modifies cur, ev
+{
+    reset_event(ev);
+
+    if (cur.err != ERR_OK) {
+        if (cur.err == ERR_EOF || cur.err > ERR_INVALID_ARG) {
+            cur.err = ERR_INVALID_ARG;
+        }
+        return cur.err;
+    }
+    if (cur.initialized != 1u8 || cur.started > 1u8 || cur.line == 0u32
+        || (cur.started == 0u8 && cur.pos > 0) || !is_valid_parser_opts(cur.opts)) {
+        cur.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+
+    const u32 opts = cur.opts;
+    usize p = cur.pos;
+    if (cur.started == 0u8) {
+        cur.started = 1u8;
+        if ((opts & OPT_ALLOW_BOM) != 0u32 && p == 0 && src.len >= 3
+            && src[0] == 0xEFu8 && src[1] == 0xBBu8 && src[2] == 0xBFu8) {
+            p = 3;
+            cur.pos = 3;
+        }
+    }
+
+    usize next_p = p;
+    u32 ln = cur.line;
+    const u32 wrc = skip_blank_and_comments(src, p, opts, next_p, ln);
+    cur.line = ln;
+    cur.pos = next_p;
+    if (wrc != ERR_OK) {
+        cur.err = wrc;
+        return wrc;
+    }
+    if (next_p >= src.len) {
+        ev.kind = EV_EOF;
+        ev.line = ln;
+        return ERR_EOF;
+    }
+    if (src[next_p] == b'[') {
+        return parse_section_line(src, next_p, opts, cur, ev);
+    }
+    return parse_kv_line(src, next_p, opts, cur, ev);
+}
+
+/// Validate an entire INI / `.env` / gitconfig document and collect structural statistics.
+pub u32 validate(const u8[] src, u32 opts, out IniScanStats out_stats)
+requires src.len <= MAX_INPUT_SIZE
+ensures out_stats.error_offset <= src.len
+modifies out_stats
+{
+    reset_stats(out_stats);
+    IniCursor cur;
+    const u32 irc = cursor_init(cur, opts);
+    if (irc != ERR_OK) {
+        return irc;
+    }
+    IniEvent ev;
+    usize rem = src.len + 1;
+    while (true)
+    invariant cur.pos <= src.len
+    decreases rem {
+        const u32 rc = pull_next(src, cur, ev);
+        if (rc == ERR_EOF) {
+            out_stats.lines = cur.line;
+            return ERR_OK;
+        }
+        if (rc != ERR_OK) {
+            out_stats.lines = cur.line;
+            out_stats.error_line = cur.line;
+            out_stats.error_offset = cur.pos;
+            return rc;
+        }
+        const usize next_rem = src.len - cur.pos;
+        if (next_rem >= rem) {
+            out_stats.lines = cur.line;
+            out_stats.error_line = cur.line;
+            out_stats.error_offset = cur.pos;
+            return ERR_INVALID_ARG;
+        }
+        rem = next_rem;
+        wrapping {
+            if (ev.kind == EV_SECTION) {
+                out_stats.sections += 1u64;
+                if ((ev.flags & EV_FLAG_HAS_SUBSECTION) != 0u32) {
+                    out_stats.subsections += 1u64;
+                }
+            } else if (ev.kind == EV_KV) {
+                out_stats.pairs += 1u64;
+                if ((ev.flags & EV_FLAG_EXPORTED) != 0u32) {
+                    out_stats.exported_pairs += 1u64;
+                }
+                if ((ev.flags & (EV_FLAG_SINGLE_QUOTED | EV_FLAG_DOUBLE_QUOTED)) != 0u32) {
+                    out_stats.quoted_values += 1u64;
+                }
+            }
+        }
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Value / Subsection Unescaper into Caller-Owned Buffer
+// ============================================================================
+
+/// Unescape an INI / `.env` value span (or gitconfig-style subsection span) into `dst`.
+///
+/// Pass `ev.flags` directly as `val_flags` (works for unquoted values, single-quoted
+/// values, double-quoted values, and `EV_SECTION` events with `EV_FLAG_HAS_SUBSECTION`;
+/// passing `EV_FLAG_DOUBLE_QUOTED` explicitly for a subsection also works).
+/// `EV_FLAG_SINGLE_QUOTED` is mutually exclusive with `EV_FLAG_DOUBLE_QUOTED` and
+/// `EV_FLAG_HAS_SUBSECTION`; `EV_FLAG_HAS_ESCAPE` without double-quoted/subsection
+/// mode returns `ERR_INVALID_ARG`.
+///
+/// - Unquoted (`0`): copies verbatim, rejecting NUL (`ERR_NUL_BYTE`), CR
+///   (`ERR_BARE_CR`), and raw LF (`ERR_INVALID_ARG`).
+/// - Single-quoted (`EV_FLAG_SINGLE_QUOTED`): copies literally, normalizing raw
+///   CRLF to LF unless `UNESCAPE_PRESERVE_CRLF` is set, rejecting NUL, bare CR,
+///   and raw `'`.
+/// - Double-quoted (`EV_FLAG_DOUBLE_QUOTED` or `EV_FLAG_HAS_SUBSECTION`): decodes
+///   `\n`, `\r`, `\t`, `\\`, `\"`, normalizing raw multiline CRLF to LF unless
+///   `UNESCAPE_PRESERVE_CRLF` is set (explicit `\r\n` escapes always decode to
+///   `0x0D 0x0A`), rejecting NUL, bare CR, raw unescaped `"`, and unknown/truncated
+///   escapes.
+///
+/// On error, `out_len` is set to `0` (`dst` may contain partially written bytes).
+/// Contract: `out_len <= dst.len` and `out_len <= raw.len`.
+pub u32 unescape_value(
+    noalias const u8[] raw,
+    u32 val_flags,
+    u32 unescape_opts,
+    noalias u8[] dst,
+    out usize out_len
+)
+ensures out_len <= dst.len
+ensures out_len <= raw.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (unescape_opts > UNESCAPE_PRESERVE_CRLF) {
+        return ERR_INVALID_ARG;
+    }
+    const bool is_sq = (val_flags & EV_FLAG_SINGLE_QUOTED) != 0u32;
+    const bool is_dq = (val_flags & (EV_FLAG_DOUBLE_QUOTED | EV_FLAG_HAS_SUBSECTION)) != 0u32;
+    if (is_sq && is_dq) {
+        return ERR_INVALID_ARG;
+    }
+    if (!is_dq && (val_flags & EV_FLAG_HAS_ESCAPE) != 0u32) {
+        return ERR_INVALID_ARG;
+    }
+    const bool preserve_crlf = (unescape_opts & UNESCAPE_PRESERVE_CRLF) != 0u32;
+
+    if (!is_sq && !is_dq) {
+        // Unquoted value: single-line verbatim copy, rejecting NUL, CR, LF.
+        if (dst.len < raw.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        for (usize i = 0; i < raw.len; i++)
+        invariant i <= raw.len
+        decreases raw.len - i {
+            const u8 c = raw[i];
+            if (c == 0x00u8) {
+                return ERR_NUL_BYTE;
+            }
+            if (c == 0x0Du8) {
+                return ERR_BARE_CR;
+            }
+            if (c == 0x0Au8) {
+                return ERR_INVALID_ARG;
+            }
+            dst[i] = c;
+        }
+        out_len = raw.len;
+        return ERR_OK;
+    }
+
+    usize p = 0;
+    usize w = 0;
+    while (p < raw.len)
+    invariant p <= raw.len
+    invariant w <= dst.len
+    invariant w <= p
+    decreases raw.len - p {
+        const u8 c = raw[p];
+        if (c == 0x00u8) {
+            return ERR_NUL_BYTE;
+        }
+        if (c == 0x0Du8) {
+            if (raw.len - p < 2 || raw[p + 1] != 0x0Au8) {
+                return ERR_BARE_CR;
+            }
+            if (preserve_crlf) {
+                if (dst.len - w < 2) {
+                    return ERR_BUFFER_TOO_SMALL;
+                }
+                dst[w] = 0x0Du8;
+                dst[w + 1] = 0x0Au8;
+                w += 2;
+                p += 2;
+                continue;
+            }
+            if (w >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[w] = 0x0Au8;
+            w += 1;
+            p += 2;
+            continue;
+        }
+        if (is_sq) {
+            if (c == b'\'') {
+                return ERR_UNCLOSED_QUOTE;
+            }
+            if (w >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[w] = c;
+            w += 1;
+            p += 1;
+            continue;
+        }
+        // Double-quoted mode
+        if (c == b'"') {
+            return ERR_UNCLOSED_QUOTE;
+        }
+        if (c == b'\\') {
+            if (raw.len - p < 2) {
+                return ERR_INVALID_ESCAPE;
+            }
+            const u8 esc = raw[p + 1];
+            if (esc == 0x00u8) {
+                return ERR_NUL_BYTE;
+            }
+            if (esc == 0x0Du8 && (raw.len - p < 3 || raw[p + 2] != 0x0Au8)) {
+                return ERR_BARE_CR;
+            }
+            if (!is_valid_escape_byte(esc)) {
+                return ERR_INVALID_ESCAPE;
+            }
+            if (w >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            u8 out_b = esc;
+            if (esc == b'n') {
+                out_b = 0x0Au8;
+            } else if (esc == b'r') {
+                out_b = 0x0Du8;
+            } else if (esc == b't') {
+                out_b = 0x09u8;
+            }
+            dst[w] = out_b;
+            w += 1;
+            p += 2;
+            continue;
+        }
+        if (w >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[w] = c;
+        w += 1;
+        p += 1;
+    }
+
+    out_len = w;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Zero-Allocation Atomic Escaping IniWriter
+// ============================================================================
+
+/// Initialize a zero-allocation `IniWriter` with writer option flags `opts`.
+pub u32 writer_init(out IniWriter w, u32 opts)
+ensures w.pos == 0
+modifies w
+{
+    w.pos = 0;
+    w.opts = opts;
+    w.pad0 = 0u8;
+    w.pad1 = 0u8;
+    w.pad2 = 0u8;
+    if (opts > WOPT_ALL_MASK) {
+        w.initialized = 0u8;
+        return ERR_INVALID_ARG;
+    }
+    w.initialized = 1u8;
+    return ERR_OK;
+}
+
+inline usize eol_len(u32 opts)
+ensures result >= 1 && result <= 2
+{
+    return (opts & WOPT_CRLF) != 0u32 ? 2 : 1;
+}
+
+inline bool starts_with_utf8_bom(const u8[] s) {
+    return s.len >= 3 && s[0] == 0xEFu8 && s[1] == 0xBBu8 && s[2] == 0xBFu8;
+}
+
+inline bool is_literal_export_word(const u8[] s) {
+    return s.len == 6
+        && s[0] == b'e' && s[1] == b'x' && s[2] == b'p'
+        && s[3] == b'o' && s[4] == b'r' && s[5] == b't';
+}
+
+u32 validate_section_name(const u8[] section, bool forbid_ws)
+requires section.len <= MAX_INPUT_SIZE
+{
+    if (section.len == 0) {
+        return ERR_INVALID_ARG;
+    }
+    if (is_ws(section[0]) || is_ws(section[section.len - 1]) || starts_with_utf8_bom(section)) {
+        return ERR_INVALID_ARG;
+    }
+    for (usize i = 0; i < section.len; i++)
+    invariant i <= section.len
+    decreases section.len - i {
+        const u8 c = section[i];
+        if (c == 0x00u8) {
+            return ERR_NUL_BYTE;
+        }
+        if (c == b'[' || c == b']' || c == b'"' || c == 0x0Au8 || c == 0x0Du8) {
+            return ERR_INVALID_ARG;
+        }
+        if (forbid_ws && is_ws(c)) {
+            return ERR_INVALID_ARG;
+        }
+    }
+    return ERR_OK;
+}
+
+u32 validate_key_name(const u8[] key, u32 opts)
+requires key.len <= MAX_INPUT_SIZE
+{
+    if (key.len == 0) {
+        return ERR_INVALID_ARG;
+    }
+    if (is_ws(key[0]) || is_ws(key[key.len - 1]) || starts_with_utf8_bom(key)) {
+        return ERR_INVALID_ARG;
+    }
+    const u8 first = key[0];
+    if (first == b'[' || first == b'#' || first == b';') {
+        return ERR_INVALID_ARG;
+    }
+    // Reject keys starting with `export ` (prevents silent key mutation under OPT_ALLOW_EXPORT),
+    // and reject bare `export` when emitted non-compact without WOPT_EXPORT (`export = v`
+    // is rejected as ERR_EMPTY_KEY under OPT_ALLOW_EXPORT; use WOPT_COMPACT_DELIM or WOPT_EXPORT).
+    if (starts_with_export_ws(key, 0)) {
+        return ERR_INVALID_ARG;
+    }
+    if ((opts & WOPT_EXPORT) == 0u32 && (opts & WOPT_COMPACT_DELIM) == 0u32
+        && is_literal_export_word(key)) {
+        return ERR_INVALID_ARG;
+    }
+    for (usize i = 0; i < key.len; i++)
+    invariant i <= key.len
+    decreases key.len - i {
+        const u8 c = key[i];
+        if (c == 0x00u8) {
+            return ERR_NUL_BYTE;
+        }
+        // Reject `=`, `:`, `#`, `;`, LF, CR so keys cannot be split or truncated
+        // when read back with OPT_ALLOW_COLON or OPT_INLINE_COMMENTS.
+        if (c == b'=' || c == b':' || c == b'#' || c == b';' || c == 0x0Au8 || c == 0x0Du8) {
+            return ERR_INVALID_ARG;
+        }
+    }
+    return ERR_OK;
+}
+
+// Validate a value or subsection slice (rejecting NUL), determine whether double-quoting
+// is required, and compute the exact number of extra escape bytes needed if quoted.
+u32 analyze_value_escape(
+    const u8[] val,
+    bool always_quote,
+    bool compact_delim,
+    out bool out_needs_quote,
+    out usize out_extra
+)
+requires val.len <= MAX_INPUT_SIZE
+ensures out_extra <= val.len
+modifies out_needs_quote, out_extra
+{
+    out_needs_quote = always_quote;
+    out_extra = 0;
+    if (val.len == 0) {
+        if (!compact_delim) {
+            out_needs_quote = true;
+        }
+        return ERR_OK;
+    }
+    if (is_ws(val[0]) || is_ws(val[val.len - 1])) {
+        out_needs_quote = true;
+    }
+    usize extra = 0;
+    usize i = 0;
+    while (i < val.len)
+    invariant i <= val.len
+    invariant extra <= i
+    decreases val.len - i {
+        const u8 c = val[i];
+        if (c == 0x00u8) {
+            out_needs_quote = false;
+            out_extra = 0;
+            return ERR_NUL_BYTE;
+        }
+        if (is_escapable_val_byte(c)) {
+            out_needs_quote = true;
+            extra += 1;
+            i += 1;
+            continue;
+        }
+        if (c == b'\'' || c == b'#' || c == b';') {
+            out_needs_quote = true;
+        }
+        i += 1;
+    }
+    out_extra = extra;
+    return ERR_OK;
+}
+
+// Write `src` bytes escaped for double-quoted context (`\n\r\t\"\\`) into `dst[pos..]`.
+u32 write_escaped_bytes(const u8[] src, noalias u8[] dst, out usize pos)
+requires pos <= dst.len
+ensures pos <= dst.len
+modifies dst, pos
+{
+    usize wp = pos;
+    usize i = 0;
+    while (i < src.len)
+    invariant i <= src.len
+    invariant wp <= dst.len
+    decreases src.len - i {
+        const u8 c = src[i];
+        if (is_escapable_val_byte(c)) {
+            if (dst.len - wp < 2) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = b'\\';
+            u8 esc = c;
+            if (c == 0x0Au8) {
+                esc = b'n';
+            } else if (c == 0x0Du8) {
+                esc = b'r';
+            } else if (c == 0x09u8) {
+                esc = b't';
+            }
+            dst[wp + 1] = esc;
+            wp += 2;
+            i += 1;
+            continue;
+        }
+        if (wp >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = c;
+        wp += 1;
+        i += 1;
+    }
+    pos = wp;
+    return ERR_OK;
+}
+
+inline u32 write_eol(noalias u8[] dst, u32 opts, out usize pos)
+requires pos <= dst.len
+ensures pos <= dst.len
+modifies dst, pos
+{
+    const usize wp = pos;
+    if ((opts & WOPT_CRLF) != 0u32) {
+        if (dst.len - wp < 2) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = 0x0Du8;
+        dst[wp + 1] = 0x0Au8;
+        pos = wp + 2;
+        return ERR_OK;
+    }
+    if (wp >= dst.len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[wp] = 0x0Au8;
+    pos = wp + 1;
+    return ERR_OK;
+}
+
+/// Write a standard section header `[section]` + EOL. Atomic on error.
+pub u32 writer_write_section(out IniWriter w, noalias u8[] dst, const u8[] section)
+requires section.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+requires w.pos <= dst.len
+ensures w.pos <= dst.len
+modifies w, dst
+{
+    if (w.initialized != 1u8 || w.opts > WOPT_ALL_MASK) {
+        return ERR_INVALID_ARG;
+    }
+    const u32 vrc = validate_section_name(section, false);
+    if (vrc != ERR_OK) {
+        return vrc;
+    }
+    const usize needed = 2 + section.len + eol_len(w.opts);
+    if (needed > dst.len - w.pos) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    usize wp = w.pos;
+    dst[wp] = b'[';
+    wp += 1;
+    for (usize i = 0; i < section.len; i++)
+    invariant i <= section.len
+    invariant wp <= dst.len
+    decreases section.len - i {
+        if (wp >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = section[i];
+        wp += 1;
+    }
+    if (wp >= dst.len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[wp] = b']';
+    wp += 1;
+    const u32 erc = write_eol(dst, w.opts, wp);
+    if (erc != ERR_OK) {
+        return erc;
+    }
+    w.pos = wp;
+    return ERR_OK;
+}
+
+/// Write a gitconfig-style section header `[section "escaped_subsection"]` + EOL.
+/// Atomic on error.
+pub u32 writer_write_subsection(
+    out IniWriter w,
+    noalias u8[] dst,
+    const u8[] section,
+    const u8[] subsection
+)
+requires section.len <= MAX_INPUT_SIZE
+requires subsection.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+requires w.pos <= dst.len
+ensures w.pos <= dst.len
+modifies w, dst
+{
+    if (w.initialized != 1u8 || w.opts > WOPT_ALL_MASK) {
+        return ERR_INVALID_ARG;
+    }
+    const u32 vrc = validate_section_name(section, true);
+    if (vrc != ERR_OK) {
+        return vrc;
+    }
+    bool dummy_q = true;
+    usize extra = 0;
+    const u32 arc = analyze_value_escape(subsection, true, true, dummy_q, extra);
+    if (arc != ERR_OK) {
+        return arc;
+    }
+    // `[` + section + ` "` + escaped_subsection + `"]` + eol
+    const usize needed = 5 + section.len + subsection.len + extra + eol_len(w.opts);
+    if (needed > dst.len - w.pos) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    usize wp = w.pos;
+    dst[wp] = b'[';
+    wp += 1;
+    for (usize i = 0; i < section.len; i++)
+    invariant i <= section.len
+    invariant wp <= dst.len
+    decreases section.len - i {
+        if (wp >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = section[i];
+        wp += 1;
+    }
+    if (dst.len - wp < 2) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[wp] = 0x20u8;
+    dst[wp + 1] = b'"';
+    wp += 2;
+    const u32 wrc = write_escaped_bytes(subsection, dst, wp);
+    if (wrc != ERR_OK) {
+        return wrc;
+    }
+    if (dst.len - wp < 2) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[wp] = b'"';
+    dst[wp + 1] = b']';
+    wp += 2;
+    const u32 erc = write_eol(dst, w.opts, wp);
+    if (erc != ERR_OK) {
+        return erc;
+    }
+    w.pos = wp;
+    return ERR_OK;
+}
+
+/// Write a key-value pair (`[export ]key = value` or `:`/compact/quoted per `w.opts`),
+/// automatically quoting and escaping values containing leading/trailing whitespace,
+/// quotes, backslashes, newlines, CRs, tabs, `#`, or `;`. Atomic on error.
+pub u32 writer_write_kv(
+    out IniWriter w,
+    noalias u8[] dst,
+    const u8[] key,
+    const u8[] val
+)
+requires key.len <= MAX_INPUT_SIZE
+requires val.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+requires w.pos <= dst.len
+ensures w.pos <= dst.len
+modifies w, dst
+{
+    if (w.initialized != 1u8 || w.opts > WOPT_ALL_MASK) {
+        return ERR_INVALID_ARG;
+    }
+    const u32 krc = validate_key_name(key, w.opts);
+    if (krc != ERR_OK) {
+        return krc;
+    }
+    const bool use_export = (w.opts & WOPT_EXPORT) != 0u32;
+    const bool use_colon = (w.opts & WOPT_COLON_DELIM) != 0u32;
+    const bool compact = (w.opts & WOPT_COMPACT_DELIM) != 0u32;
+    const bool always_quote = (w.opts & WOPT_ALWAYS_QUOTE) != 0u32;
+
+    bool needs_quote = false;
+    usize extra = 0;
+    const u32 arc = analyze_value_escape(val, always_quote, compact, needs_quote, extra);
+    if (arc != ERR_OK) {
+        return arc;
+    }
+
+    const usize prefix_len = use_export ? 7 : 0;
+    const usize sep_len = compact ? 1 : (use_colon ? 2 : 3); // `=`/`:` vs `: ` vs ` = `
+    const usize val_written = needs_quote ? (val.len + extra + 2) : val.len;
+    const usize needed = prefix_len + key.len + sep_len + val_written + eol_len(w.opts);
+    if (needed > dst.len - w.pos) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+
+    usize wp = w.pos;
+    if (use_export) {
+        if (dst.len - wp < 7) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = b'e';
+        dst[wp + 1] = b'x';
+        dst[wp + 2] = b'p';
+        dst[wp + 3] = b'o';
+        dst[wp + 4] = b'r';
+        dst[wp + 5] = b't';
+        dst[wp + 6] = 0x20u8;
+        wp += 7;
+    }
+    for (usize i = 0; i < key.len; i++)
+    invariant i <= key.len
+    invariant wp <= dst.len
+    decreases key.len - i {
+        if (wp >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = key[i];
+        wp += 1;
+    }
+    if (compact) {
+        if (wp >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = use_colon ? b':' : b'=';
+        wp += 1;
+    } else if (use_colon) {
+        if (dst.len - wp < 2) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = b':';
+        dst[wp + 1] = 0x20u8;
+        wp += 2;
+    } else {
+        if (dst.len - wp < 3) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = 0x20u8;
+        dst[wp + 1] = b'=';
+        dst[wp + 2] = 0x20u8;
+        wp += 3;
+    }
+
+    if (needs_quote) {
+        if (wp >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = b'"';
+        wp += 1;
+        const u32 wrc = write_escaped_bytes(val, dst, wp);
+        if (wrc != ERR_OK) {
+            return wrc;
+        }
+        if (wp >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = b'"';
+        wp += 1;
+    } else {
+        for (usize i = 0; i < val.len; i++)
+        invariant i <= val.len
+        invariant wp <= dst.len
+        decreases val.len - i {
+            if (wp >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = val[i];
+            wp += 1;
+        }
+    }
+
+    const u32 erc = write_eol(dst, w.opts, wp);
+    if (erc != ERR_OK) {
+        return erc;
+    }
+    w.pos = wp;
+    return ERR_OK;
+}
+
+/// Write a full-line comment (`# text` or `; text`) + EOL. `marker` must be `#` or `;`.
+/// Atomic on error.
+pub u32 writer_write_comment(
+    out IniWriter w,
+    noalias u8[] dst,
+    const u8[] text,
+    u8 marker
+)
+requires text.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+requires w.pos <= dst.len
+ensures w.pos <= dst.len
+modifies w, dst
+{
+    if (w.initialized != 1u8 || w.opts > WOPT_ALL_MASK) {
+        return ERR_INVALID_ARG;
+    }
+    if (marker != b'#' && marker != b';') {
+        return ERR_INVALID_ARG;
+    }
+    for (usize i = 0; i < text.len; i++)
+    invariant i <= text.len
+    decreases text.len - i {
+        const u8 c = text[i];
+        if (c == 0x00u8) {
+            return ERR_NUL_BYTE;
+        }
+        if (c == 0x0Au8 || c == 0x0Du8) {
+            return ERR_INVALID_ARG;
+        }
+    }
+    const usize needed = (text.len > 0 ? (2 + text.len) : 1) + eol_len(w.opts);
+    if (needed > dst.len - w.pos) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    usize wp = w.pos;
+    dst[wp] = marker;
+    wp += 1;
+    if (text.len > 0) {
+        if (wp >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = 0x20u8;
+        wp += 1;
+        for (usize i = 0; i < text.len; i++)
+        invariant i <= text.len
+        invariant wp <= dst.len
+        decreases text.len - i {
+            if (wp >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = text[i];
+            wp += 1;
+        }
+        const u32 erc1 = write_eol(dst, w.opts, wp);
+        if (erc1 != ERR_OK) {
+            return erc1;
+        }
+        w.pos = wp;
+        return ERR_OK;
+    }
+    const u32 erc = write_eol(dst, w.opts, wp);
+    if (erc != ERR_OK) {
+        return erc;
+    }
+    w.pos = wp;
+    return ERR_OK;
+}
+
+/// Write a blank line (`\n` or `\r\n`). Atomic on error.
+pub u32 writer_write_blank_line(out IniWriter w, noalias u8[] dst)
+requires dst.len <= MAX_INPUT_SIZE
+requires w.pos <= dst.len
+ensures w.pos <= dst.len
+modifies w, dst
+{
+    if (w.initialized != 1u8 || w.opts > WOPT_ALL_MASK) {
+        return ERR_INVALID_ARG;
+    }
+    const usize needed = eol_len(w.opts);
+    if (needed > dst.len - w.pos) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    usize wp = w.pos;
+    const u32 erc = write_eol(dst, w.opts, wp);
+    if (erc != ERR_OK) {
+        return erc;
+    }
+    w.pos = wp;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Drop-in C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+/// C ABI: Initialize a streaming `IniCursor`.
+export c u32 rhn_ini_cursor_init(out IniCursor cur, u32 opts)
+modifies cur
+{
+    return cursor_init(cur, opts);
+}
+
+/// C ABI: Pull the next INI / `.env` / gitconfig event from `src`.
+export c u32 rhn_ini_pull_next(
+    noalias const u8[] src,
+    out IniCursor cur,
+    out IniEvent ev
+)
+modifies cur, ev
+{
+    if (cur.err != ERR_OK) {
+        reset_event(ev);
+        if (cur.err == ERR_EOF || cur.err > ERR_INVALID_ARG) {
+            cur.err = ERR_INVALID_ARG;
+        }
+        return cur.err;
+    }
+    if (src.len > MAX_INPUT_SIZE || cur.pos > src.len) {
+        reset_event(ev);
+        cur.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    return pull_next(src, cur, ev);
+}
+
+/// C ABI: Validate an entire document and collect structural statistics.
+export c u32 rhn_ini_validate(
+    noalias const u8[] src,
+    u32 opts,
+    out IniScanStats out_stats
+)
+modifies out_stats
+{
+    if (src.len > MAX_INPUT_SIZE) {
+        reset_stats(out_stats);
+        return ERR_INVALID_ARG;
+    }
+    return validate(src, opts, out_stats);
+}
+
+/// C ABI: Unescape a value or gitconfig subsection span into `dst`.
+export c u32 rhn_ini_unescape_value(
+    noalias const u8[] raw,
+    u32 val_flags,
+    u32 unescape_opts,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    if (raw.len > MAX_INPUT_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return unescape_value(raw, val_flags, unescape_opts, dst, out_len);
+}
+
+/// C ABI: Initialize an escaping `IniWriter`.
+export c u32 rhn_ini_writer_init(out IniWriter w, u32 opts)
+modifies w
+{
+    return writer_init(w, opts);
+}
+
+/// C ABI: Write `[section]` + EOL. Atomic on error.
+export c u32 rhn_ini_writer_write_section(
+    out IniWriter w,
+    noalias u8[] dst,
+    noalias const u8[] section
+)
+modifies w, dst
+{
+    if (dst.len > MAX_INPUT_SIZE || section.len > MAX_INPUT_SIZE || w.pos > dst.len) {
+        return ERR_INVALID_ARG;
+    }
+    return writer_write_section(w, dst, section);
+}
+
+/// C ABI: Write `[section "escaped_subsection"]` + EOL. Atomic on error.
+export c u32 rhn_ini_writer_write_subsection(
+    out IniWriter w,
+    noalias u8[] dst,
+    noalias const u8[] section,
+    noalias const u8[] subsection
+)
+modifies w, dst
+{
+    if (dst.len > MAX_INPUT_SIZE || section.len > MAX_INPUT_SIZE
+        || subsection.len > MAX_INPUT_SIZE || w.pos > dst.len) {
+        return ERR_INVALID_ARG;
+    }
+    return writer_write_subsection(w, dst, section, subsection);
+}
+
+/// C ABI: Write `[export ]key = value` (auto-quoted/escaped). Atomic on error.
+export c u32 rhn_ini_writer_write_kv(
+    out IniWriter w,
+    noalias u8[] dst,
+    noalias const u8[] key,
+    noalias const u8[] val
+)
+modifies w, dst
+{
+    if (dst.len > MAX_INPUT_SIZE || key.len > MAX_INPUT_SIZE
+        || val.len > MAX_INPUT_SIZE || w.pos > dst.len) {
+        return ERR_INVALID_ARG;
+    }
+    return writer_write_kv(w, dst, key, val);
+}
+
+/// C ABI: Write `# text` or `; text` comment line. Atomic on error.
+export c u32 rhn_ini_writer_write_comment(
+    out IniWriter w,
+    noalias u8[] dst,
+    noalias const u8[] text,
+    u8 marker
+)
+modifies w, dst
+{
+    if (dst.len > MAX_INPUT_SIZE || text.len > MAX_INPUT_SIZE || w.pos > dst.len) {
+        return ERR_INVALID_ARG;
+    }
+    return writer_write_comment(w, dst, text, marker);
+}
+
+/// C ABI: Write a blank line (`\n` or `\r\n`). Atomic on error.
+export c u32 rhn_ini_writer_write_blank_line(
+    out IniWriter w,
+    noalias u8[] dst
+)
+modifies w, dst
+{
+    if (dst.len > MAX_INPUT_SIZE || w.pos > dst.len) {
+        return ERR_INVALID_ARG;
+    }
+    return writer_write_blank_line(w, dst);
+}

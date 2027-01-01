@@ -1,0 +1,140 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium `.rhi` client composition and runtime test for `ini.parser`:
+//! verifies IniWriter -> IniCursor round-trip, validation, and value/subsection
+//! unescaping compose cleanly under `--minimal-tcb` and execute end-to-end.
+module ini.pos_client;
+
+import ini.parser as ini;
+
+bool slice_eq(const u8[] a, const u8[] b) {
+    if (a.len != b.len) {
+        return false;
+    }
+    for (usize i = 0; i < a.len; i++)
+    invariant i <= a.len
+    decreases a.len - i {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub u32 roundtrip_check() {
+    u8[512] buf;
+    ini.IniWriter w;
+    if (ini.writer_init(w, ini.WOPT_DEFAULT) != ini.ERR_OK) {
+        return ini.ERR_INVALID_ARG;
+    }
+    if (ini.writer_write_comment(w, buf, b"config header", b'#') != ini.ERR_OK) {
+        return ini.ERR_INVALID_ARG;
+    }
+    if (ini.writer_write_subsection(w, buf, b"remote", b"origin \"main\"") != ini.ERR_OK) {
+        return ini.ERR_INVALID_ARG;
+    }
+    if (ini.writer_write_kv(w, buf, b"greeting", b"hi\nthere #1") != ini.ERR_OK) {
+        return ini.ERR_INVALID_ARG;
+    }
+    if (ini.writer_write_blank_line(w, buf) != ini.ERR_OK) {
+        return ini.ERR_INVALID_ARG;
+    }
+    if (ini.writer_write_section(w, buf, b"core") != ini.ERR_OK) {
+        return ini.ERR_INVALID_ARG;
+    }
+    if (ini.writer_write_kv(w, buf, b"bare", b"true") != ini.ERR_OK) {
+        return ini.ERR_INVALID_ARG;
+    }
+
+    const usize doc_len = w.pos;
+    ini.IniScanStats stats;
+    const u32 vrc = ini.validate(buf[0..doc_len], ini.OPT_PRESET_GITCONFIG, stats);
+    if (vrc != ini.ERR_OK || stats.sections != 2u64 || stats.subsections != 1u64 || stats.pairs != 2u64) {
+        return vrc != ini.ERR_OK ? vrc : ini.ERR_INVALID_ARG;
+    }
+
+    ini.IniCursor cur;
+    if (ini.cursor_init(cur, ini.OPT_PRESET_GITCONFIG) != ini.ERR_OK) {
+        return ini.ERR_INVALID_ARG;
+    }
+    ini.IniEvent ev;
+    u8[64] unesc;
+    u32 stage = 0u32;
+
+    usize rem = doc_len + 1;
+    while (true)
+    invariant cur.pos <= doc_len
+    decreases rem {
+        const u32 rc = ini.pull_next(buf[0..doc_len], cur, ev);
+        if (rc == ini.ERR_EOF) {
+            return stage == 4u32 ? ini.ERR_OK : ini.ERR_INVALID_ARG;
+        }
+        if (rc != ini.ERR_OK) {
+            return rc;
+        }
+        const usize next_rem = doc_len - cur.pos;
+        if (next_rem >= rem) {
+            return ini.ERR_INVALID_ARG;
+        }
+        rem = next_rem;
+
+        if (stage == 0u32) {
+            if (ev.kind != ini.EV_SECTION || (ev.flags & ini.EV_FLAG_HAS_SUBSECTION) == 0u32
+                || !slice_eq(buf[ev.key_start..ev.key_start + ev.key_len], b"remote")
+                || ev.val_len > 64) {
+                return ini.ERR_INVALID_SECTION;
+            }
+            usize ulen = 0;
+            // Pass ev.flags directly (EV_FLAG_HAS_SUBSECTION triggers double-quoted unescape)
+            const u32 urc = ini.unescape_value(
+                buf[ev.val_start..ev.val_start + ev.val_len],
+                ev.flags,
+                ini.UNESCAPE_NONE,
+                unesc,
+                ulen
+            );
+            if (urc != ini.ERR_OK || !slice_eq(unesc[0..ulen], b"origin \"main\"")) {
+                return urc != ini.ERR_OK ? urc : ini.ERR_INVALID_ESCAPE;
+            }
+            stage = 1u32;
+        } else if (stage == 1u32) {
+            if (ev.kind != ini.EV_KV || (ev.flags & ini.EV_FLAG_DOUBLE_QUOTED) == 0u32
+                || !slice_eq(buf[ev.key_start..ev.key_start + ev.key_len], b"greeting")
+                || ev.val_len > 64) {
+                return ini.ERR_INVALID_ARG;
+            }
+            usize ulen = 0;
+            const u32 urc = ini.unescape_value(
+                buf[ev.val_start..ev.val_start + ev.val_len],
+                ev.flags,
+                ini.UNESCAPE_NONE,
+                unesc,
+                ulen
+            );
+            if (urc != ini.ERR_OK || !slice_eq(unesc[0..ulen], b"hi\nthere #1")) {
+                return urc != ini.ERR_OK ? urc : ini.ERR_INVALID_ESCAPE;
+            }
+            stage = 2u32;
+        } else if (stage == 2u32) {
+            if (ev.kind != ini.EV_SECTION || (ev.flags & ini.EV_FLAG_HAS_SUBSECTION) != 0u32
+                || !slice_eq(buf[ev.key_start..ev.key_start + ev.key_len], b"core")) {
+                return ini.ERR_INVALID_SECTION;
+            }
+            stage = 3u32;
+        } else if (stage == 3u32) {
+            if (ev.kind != ini.EV_KV || (ev.flags & (ini.EV_FLAG_SINGLE_QUOTED | ini.EV_FLAG_DOUBLE_QUOTED)) != 0u32
+                || !slice_eq(buf[ev.key_start..ev.key_start + ev.key_len], b"bare")
+                || !slice_eq(buf[ev.val_start..ev.val_start + ev.val_len], b"true")) {
+                return ini.ERR_INVALID_ARG;
+            }
+            stage = 4u32;
+        } else {
+            return ini.ERR_INVALID_ARG;
+        }
+    }
+    return ini.ERR_OK;
+}
+
+export c i32 main() {
+    return roundtrip_check() == ini.ERR_OK ? 0 : 1;
+}
