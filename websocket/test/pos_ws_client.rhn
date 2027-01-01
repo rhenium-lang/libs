@@ -1,0 +1,144 @@
+//! Native Rhenium client composition test for `websocket.frame`:
+//! verifies frame header parsing, SIMD unmasking/copy-masking, Close payload
+//! validation, canonical encoding, and streaming fragmented message state machine
+//! compose cleanly under `--check --minimal-tcb` using the generated `.rhi` interface.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module websocket.pos_ws_client;
+
+import websocket.frame as ws;
+
+pub i32 handle_server_frame(
+    out ws.WsMessageState msg,
+    noalias u8[] wire_frame,
+    out u8 out_opcode,
+    out u16 out_close_code,
+    out usize out_consumed
+)
+requires wire_frame.len <= ws.WS_MAX_BUF_SIZE
+ensures out_consumed <= wire_frame.len
+modifies msg, wire_frame, out_opcode, out_close_code, out_consumed
+{
+    out_opcode = 0u8;
+    out_close_code = 0u16;
+    out_consumed = 0;
+
+    if (msg.close_received != 0u8) {
+        return ws.ERR_PROTOCOL;
+    }
+
+    ws.WsFrameHeader hdr;
+    const i32 rc_hdr = ws.ws_parse_frame_header(
+        wire_frame,
+        ws.WS_ROLE_SERVER,
+        ws.WS_RSV_NONE,
+        65536u64,
+        hdr
+    );
+    if (rc_hdr != ws.ERR_OK) {
+        return rc_hdr;
+    }
+
+    const usize hlen = usize(hdr.header_len);
+    const usize avail = wire_frame.len - hlen;
+    if (u64(avail) < hdr.payload_len) {
+        return ws.ERR_INCOMPLETE;
+    }
+    const usize plen = usize(hdr.payload_len);
+    assert hlen + plen <= wire_frame.len;
+
+    if (hdr.masked != 0u8) {
+        ws.ws_apply_mask(wire_frame[hlen..(hlen + plen)], hdr.mask_key);
+    }
+
+    const i32 rc_msg = ws.ws_msg_process_frame(msg, hdr, wire_frame[hlen..(hlen + plen)]);
+    if (rc_msg != ws.ERR_OK) {
+        return rc_msg;
+    }
+
+    out_opcode = hdr.opcode;
+    out_consumed = hlen + plen;
+    if (msg.close_received != 0u8) {
+        out_close_code = msg.close_code;
+    }
+    return ws.ERR_OK;
+}
+
+pub i32 stream_frame_two_chunks(
+    out ws.WsMessageState msg,
+    out ws.WsFrameHeader hdr,
+    const u8[] part1,
+    const u8[] part2
+)
+requires part1.len <= ws.WS_MAX_BUF_SIZE
+requires part2.len <= ws.WS_MAX_BUF_SIZE
+modifies msg
+{
+    const i32 r0 = ws.ws_msg_begin_frame(msg, hdr);
+    if (r0 != ws.ERR_OK) {
+        return r0;
+    }
+    const i32 r1 = ws.ws_msg_feed_payload(msg, part1);
+    if (r1 != ws.ERR_OK) {
+        return r1;
+    }
+    const i32 r2 = ws.ws_msg_feed_payload(msg, part2);
+    if (r2 != ws.ERR_OK) {
+        return r2;
+    }
+    return ws.ws_msg_end_frame(msg);
+}
+
+pub i32 build_client_text_frame(
+    const u8[] text,
+    const u8[] mask_key,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires text.len <= ws.WS_MAX_BUF_SIZE
+requires mask_key.len == 4
+requires dst.len <= ws.WS_MAX_BUF_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    const i32 rc_u = ws.ws_validate_utf8(text);
+    if (rc_u != ws.ERR_OK) {
+        return rc_u;
+    }
+    ws.WsFrameHeader hdr;
+    hdr.payload_len = u64(text.len);
+    hdr.fin = 1u8;
+    hdr.rsv = ws.WS_RSV_NONE;
+    hdr.opcode = ws.WS_OP_TEXT;
+    hdr.masked = 1u8;
+    hdr.mask_key[0] = mask_key[0];
+    hdr.mask_key[1] = mask_key[1];
+    hdr.mask_key[2] = mask_key[2];
+    hdr.mask_key[3] = mask_key[3];
+    hdr.header_len = 0u8;
+    hdr.is_control = 0u8;
+    hdr.pad0 = 0u16;
+    hdr.pad1 = 0u32;
+    return ws.ws_encode_frame(hdr, text, dst, out_len);
+}
+
+pub i32 mask_and_encode_close(
+    const u8[] src,
+    noalias u8[] masked_dst,
+    const u8[] mask_key,
+    const u8[] close_reason,
+    noalias u8[] close_dst,
+    out usize close_len
+)
+requires src.len <= ws.WS_MAX_BUF_SIZE
+requires masked_dst.len == src.len
+requires mask_key.len == 4
+requires close_reason.len <= ws.WS_MAX_BUF_SIZE
+requires close_dst.len <= ws.WS_MAX_BUF_SIZE
+ensures close_len <= close_dst.len
+modifies masked_dst, close_dst, close_len
+{
+    ws.ws_apply_mask_copy(src, masked_dst, mask_key, 3u64);
+    return ws.ws_encode_close_payload(ws.WS_CLOSE_NORMAL, close_reason, close_dst, close_len);
+}
