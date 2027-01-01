@@ -1,21 +1,68 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND MIT AND Zlib
-//
-// Defensive upstream attribution:
-//   Fast/lazy hash-chain and near-optimal DP deflate techniques draw on Eric
-//   Biggers' `libdeflate` (Copyright (c) Eric Biggers, MIT) and Jean-loup Gailly
-//   & Mark Adler's `zlib` (Zlib License) alongside RFC 1950/1951.
-//   See `../THIRD_PARTY_NOTICES.md` for full upstream license notices.
-//! Verified pure-Rhenium high-speed RFC 1951 Deflate + RFC 1950 Zlib Encoder (Deflate v2).
+//! High-speed RFC 1951 Deflate + RFC 1950 Zlib Encoder (Deflate v2) in verified Rhenium.
+//!
+//! Algorithmic techniques (including multi-level LZ77 hash-table / bucketed match finding,
+//! lazy evaluation, bounded block splitting, length-limited canonical Huffman coding, and
+//! 64-bit bit-buffer emission) draw on well-known DEFLATE/Zlib designs from `libdeflate`
+//! and `zlib`. Their permissive upstream copyright and license notices are retained below:
+//!
+//!   libdeflate (MIT License):
+//!     Copyright 2016 Eric Biggers
+//!     Copyright 2024 Google LLC
+//!
+//!     Permission is hereby granted, free of charge, to any person
+//!     obtaining a copy of this software and associated documentation files
+//!     (the "Software"), to deal in the Software without restriction,
+//!     including without limitation the rights to use, copy, modify, merge,
+//!     publish, distribute, sublicense, and/or sell copies of the Software,
+//!     and to permit persons to whom the Software is furnished to do so,
+//!     subject to the following conditions:
+//!
+//!     The above copyright notice and this permission notice shall be
+//!     included in all copies or substantial portions of the Software.
+//!
+//!     THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//!     EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//!     MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//!     NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+//!     BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+//!     ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+//!     CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//!     SOFTWARE.
+//!
+//!   zlib (zlib License — note: this Rhenium module is an independent
+//!   implementation and is not the original C zlib software):
+//!     Copyright (C) 1995-2017 Jean-loup Gailly and Mark Adler
+//!
+//!     This software is provided 'as-is', without any express or implied
+//!     warranty.  In no event will the authors be held liable for any damages
+//!     arising from the use of this software.
+//!
+//!     Permission is granted to anyone to use this software for any purpose,
+//!     including commercial applications, and to alter it and redistribute it
+//!     freely, subject to the following restrictions:
+//!
+//!     1. The origin of this software must not be misrepresented; you must not
+//!        claim that you wrote the original software. If you use this software
+//!        in a product, an acknowledgment in the product documentation would be
+//!        appreciated but is not required.
+//!     2. Altered source versions must be plainly marked as such, and must not be
+//!        misrepresented as being the original software.
+//!     3. This notice may not be removed or altered from any source distribution.
+//!
+//!     Jean-loup Gailly        Mark Adler
+//!     jloup@gzip.org          madler@alumni.caltech.edu
 //!
 //! Architecture:
 //!   - Level 0: RFC 1951 stored blocks (`emit_stored_blocks`).
 //!   - Levels 1–3 (`deflate_v2_fast_core`): 1-probe 64K 4-byte hash table with adaptive
 //!     incompressible-run skip acceleration (`miss >> 6`) and 64-bit `load_le64`+`ctz64`
 //!     match extension.
-//!   - Levels 4–7 (`deflate_v2_lazy_core`, including default L6): 16K 3-byte direct hash
-//!     + 32K 4-byte hash-chain matcher with 1-step lazy evaluation and fast 64-bit match
-//!     extension.
+//!   - Levels 4–7 (`deflate_v2_lazy_core`, including default L6): 4K x 16-way ZERO-STF
+//!     shift-insert SIMD-tagged buckets (64 B/bucket; single cache line when workspace is
+//!     64-byte aligned) + 16-bit exact-tagged 16K 3-byte hash + 1-instruction saturating-sub
+//!     32 KiB rebase + cost-aware 1-step lazy evaluation + entropy-drift block splitting.
 //!   - Levels 8–9 (`deflate_v2_dp_core`): bounded 4 KiB chunk forward-push / backward-DP
 //!     heuristic parser over a 4-way inline bucketed 4-byte hash table + 3-byte direct
 //!     table, adaptive symbol bit-cost updates, and sub-length relaxation.
@@ -32,8 +79,6 @@
 //! steps) and `--verify-translation`.
 module zlib.deflate_v2;
 
-import zlib.checksum;
-
 pub const u32 ERR_OK = 0;
 pub const u32 ERR_OUTPUT_TOO_SMALL = 1;
 pub const u32 ERR_INPUT_TOO_LARGE = 2;
@@ -41,6 +86,153 @@ pub const u32 ERR_WORKSPACE_TOO_SMALL = 3;
 
 pub const usize MAX_STREAM_SIZE = 268_435_456; // 256 MiB
 pub const usize WORKSPACE_U32_LEN = 196_608;   // 768 KiB reusable scratch
+
+// 64-byte/iter AVX2 Adler-32 weights (zero per-32B horizontal reduction).
+const i8x32 kAdlerW64Hi = i8x32 {
+    64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49,
+    48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33,
+};
+const i8x32 kAdlerW64Lo = i8x32 {
+    32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+    16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,
+};
+
+target_feature("avx2") u32 adler32_v2_avx2(const u8[] data)
+requires data.len <= MAX_STREAM_SIZE
+{
+    u64 s1 = 1u64;
+    u64 s2 = 0u64;
+    const i8x32 kOnes8 = i8x32(1);
+    const i16x16 kOnes16 = i16x16(1);
+    usize pos = 0;
+    while (pos < data.len)
+    invariant pos <= data.len
+    invariant s1 < 65521u64 && s2 < 65521u64
+    decreases data.len - pos {
+        usize chunk = data.len - pos;
+        if (chunk > 5504) {
+            chunk = 5504;
+        }
+        const usize rows = chunk / 64;
+        const usize full = rows * 64;
+        if (rows > 0) {
+            i32x8 v_s1 = i32x8(0);
+            i32x8 v_s2_rows = i32x8(0);
+            i32x8 v_s2_dot = i32x8(0);
+            for (usize r = 0; r < rows; r++)
+            invariant r <= rows
+            decreases rows - r {
+                const usize base = pos + r * 64;
+                assert base + 64 <= data.len;
+                const u8x32 b0 = vload_bytes(u8x32, data, base);
+                const u8x32 b1 = vload_bytes(u8x32, data, base + 32);
+                const i16x16 p1 = vdot_u8_i8(b0, kOnes8);
+                const i16x16 p2 = vdot_u8_i8(b1, kOnes8);
+                const i16x16 w0 = vdot_u8_i8(b0, kAdlerW64Hi);
+                const i16x16 w1 = vdot_u8_i8(b1, kAdlerW64Lo);
+                wrapping {
+                    v_s2_rows += v_s1;
+                    v_s1 += vdot_i16(p1 + p2, kOnes16);
+                    v_s2_dot += vdot_i16(w0, kOnes16) + vdot_i16(w1, kOnes16);
+                }
+            }
+            const u64 sum_all = vhsum_wide(vbitcast(u32x8, v_s1)) % 65521u64;
+            const u64 s2_rows = vhsum_wide(vbitcast(u32x8, v_s2_rows)) % 65521u64;
+            const u64 s2_cols = vhsum_wide(vbitcast(u32x8, v_s2_dot)) % 65521u64;
+            s2 = (s2 + s1 * u64(full) + s2_rows * 64u64 + s2_cols) % 65521u64;
+            s1 = (s1 + sum_all) % 65521u64;
+        }
+        for (usize j = full; j < chunk; j++)
+        invariant j >= full && j <= chunk
+        invariant s1 <= 65520u64 + u64(j) * 255u64
+        invariant s2 <= 65520u64 + u64(j) * 2_000_000u64
+        decreases chunk - j {
+            s1 += u64(data[pos + j]);
+            s2 += s1;
+        }
+        s1 = s1 % 65521u64;
+        s2 = s2 % 65521u64;
+        pos += chunk;
+    }
+    return u32((s2 << 16u64) | s1);
+}
+
+// 32-byte/iter baseline-SSE2/portable Adler-32 weights (zero globals, zero `cpu_has`, thread-safe).
+const i8x16 kAdlerW32Hi = i8x16 {
+    32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+};
+const i8x16 kAdlerW32Lo = i8x16 {
+    16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,
+};
+
+u32 adler32_v2_portable(const u8[] data)
+requires data.len <= MAX_STREAM_SIZE
+{
+    u64 s1 = 1u64;
+    u64 s2 = 0u64;
+    const i8x16 kOnes8 = i8x16(1);
+    const i16x8 kOnes16 = i16x8(1);
+    usize pos = 0;
+    while (pos < data.len)
+    invariant pos <= data.len
+    invariant s1 < 65521u64 && s2 < 65521u64
+    decreases data.len - pos {
+        usize chunk = data.len - pos;
+        if (chunk > 5504) {
+            chunk = 5504;
+        }
+        const usize rows = chunk / 32;
+        const usize full = rows * 32;
+        if (rows > 0) {
+            i32x4 v_s1 = i32x4(0);
+            i32x4 v_s2_rows = i32x4(0);
+            i32x4 v_s2_dot = i32x4(0);
+            for (usize r = 0; r < rows; r++)
+            invariant r <= rows
+            decreases rows - r {
+                const usize base = pos + r * 32;
+                assert base + 32 <= data.len;
+                const u8x16 b0 = vload_bytes(u8x16, data, base);
+                const u8x16 b1 = vload_bytes(u8x16, data, base + 16);
+                const i16x8 p1 = vdot_u8_i8(b0, kOnes8);
+                const i16x8 p2 = vdot_u8_i8(b1, kOnes8);
+                const i16x8 w0 = vdot_u8_i8(b0, kAdlerW32Hi);
+                const i16x8 w1 = vdot_u8_i8(b1, kAdlerW32Lo);
+                wrapping {
+                    v_s2_rows += v_s1;
+                    v_s1 += vdot_i16(p1 + p2, kOnes16);
+                    v_s2_dot += vdot_i16(w0, kOnes16) + vdot_i16(w1, kOnes16);
+                }
+            }
+            const u64 sum_all = vhsum_wide(vbitcast(u32x4, v_s1)) % 65521u64;
+            const u64 s2_rows = vhsum_wide(vbitcast(u32x4, v_s2_rows)) % 65521u64;
+            const u64 s2_cols = vhsum_wide(vbitcast(u32x4, v_s2_dot)) % 65521u64;
+            s2 = (s2 + s1 * u64(full) + s2_rows * 32u64 + s2_cols) % 65521u64;
+            s1 = (s1 + sum_all) % 65521u64;
+        }
+        for (usize j = full; j < chunk; j++)
+        invariant j >= full && j <= chunk
+        invariant s1 <= 65520u64 + u64(j) * 255u64
+        invariant s2 <= 65520u64 + u64(j) * 2_000_000u64
+        decreases chunk - j {
+            s1 += u64(data[pos + j]);
+            s2 += s1;
+        }
+        s1 = s1 % 65521u64;
+        s2 = s2 % 65521u64;
+        pos += chunk;
+    }
+    return u32((s2 << 16u64) | s1);
+}
+
+inline u32 adler32_v2(const u8[] data)
+requires data.len <= MAX_STREAM_SIZE
+{
+    if (target_has("avx2")) {
+        return adler32_v2_avx2(data);
+    }
+    return adler32_v2_portable(data);
+}
 
 // Flat `ws` layout (total 196_608 u32):
 //   [0       .. 16384)   : ht3 (16K 3-byte direct hash table, stores pos + 1)
@@ -59,6 +251,29 @@ const usize WS_TOK_CAP = 32_768;
 const usize WS_DP_COST_OFF = 180_224;
 const usize WS_DP_CHOICE_OFF = 184_324;
 const usize WS_DP_REV_OFF = 188_424;
+
+// Sequence-mode workspace layout for L1..L7 (exact 196_608 u32 = 768 KiB):
+//   L1 (`deflate_v2_fast_core`):
+//     [0       .. 65_536)  : head4 (64K 1-way 4-byte hash table)
+//     [131_072 .. 196_608) : seq_buf (32_768 two-word sequences: [litrun, match_word])
+//   L4..L7 (`deflate_v2_lazy_core`, default L6):
+//     [0       .. 65_536)  : 4096 S16 buckets x 16 u32 (64 B/bucket: pos[16] + tags[16] + 16B pad)
+//     [98_304  .. 114_688) : ht3   (16K exact-16b-tagged 3-byte hash: ((w4 & 0xffff) << 16) | rel16)
+//     [131_072 .. 196_608) : seq_buf (32_768 two-word sequences: [litrun, match_word])
+//     match_word = 0 (trailing literals) OR 0x8000 | ((ml-3)<<24) | (dcode<<16) | (dist-1)
+const usize SEQ_HEAD4_OFF = 0;
+const usize SEQ_PREV4_OFF = 65_536;
+const usize LAZY_HT3_OFF = 98_304;
+const usize SEQ_BUF_OFF = 131_072;
+const usize SEQ_BUF_CAP = 32_768;
+
+// Fixed-point Q8 fractional log2 table: round(log2(1 + i/64) * 256) for i in 0..63.
+const u16[64] kLog2FracQ8 = {
+    0, 6, 11, 17, 22, 28, 33, 38, 44, 49, 54, 59, 63, 68, 73, 78,
+    82, 87, 92, 96, 100, 105, 109, 113, 118, 122, 126, 130, 134, 138, 142, 146,
+    150, 154, 157, 161, 165, 169, 172, 176, 179, 183, 186, 190, 193, 197, 200, 203,
+    207, 210, 213, 216, 220, 223, 226, 229, 232, 235, 238, 241, 244, 247, 250, 253,
+};
 
 const usize DP_CHUNK = 4096;
 const usize MAX_DIST = 32_768;
@@ -200,7 +415,7 @@ ensures result < 32768u32
     return h & 32767u32;
 }
 
-inline bool bw_flush_fast(u8[] dst, out BitWriter bw)
+bool bw_flush_fast(u8[] dst, out BitWriter bw)
 requires bw.pos <= dst.len
 ensures bw.pos <= dst.len
 ensures bw.bits <= 64
@@ -253,7 +468,7 @@ modifies dst, bw
     return true;
 }
 
-inline bool bw_windup(u8[] dst, out BitWriter bw)
+bool bw_windup(u8[] dst, out BitWriter bw)
 requires bw.pos <= dst.len
 ensures bw.pos <= dst.len
 ensures bw.bits <= 64
@@ -338,7 +553,7 @@ modifies codes
     }
 }
 
-inline void heap_sift_down(
+void heap_sift_down(
     const u32[] node_freq,
     const u16[] node_depth,
     u16[] heap,
@@ -385,7 +600,7 @@ modifies heap
 }
 
 // Builds a Kraft-complete length-limited canonical Huffman code of max length `max_bits` (7 or 15).
-bool build_huff_tree(
+noinline bool build_huff_tree(
     const u32[] freqs,
     usize nsyms,
     u32 max_bits,
@@ -689,7 +904,7 @@ modifies out_lens, out_codes, out_max_sym
 // Dynamic / Fixed / Stored Block Emitter (exact bit-cost comparison across block types)
 // ============================================================================
 
-inline void count_rle_code_lens(const u8[] lens, usize count, u32[] bl_freqs)
+void count_rle_code_lens(const u8[] lens, usize count, u32[] bl_freqs)
 requires count <= lens.len && count <= 316
 requires bl_freqs.len == 19
 modifies bl_freqs
@@ -752,7 +967,7 @@ modifies bl_freqs
     }
 }
 
-bool emit_rle_code_lens(
+cold bool emit_rle_code_lens(
     const u8[] lens,
     usize count,
     const u8[] bl_lens,
@@ -846,7 +1061,7 @@ modifies dst, bw
     return true;
 }
 
-bool emit_stored_blocks(const u8[] raw, bool is_final, u8[] dst, out BitWriter bw)
+cold bool emit_stored_blocks(const u8[] raw, bool is_final, u8[] dst, out BitWriter bw)
 requires raw.len <= MAX_STREAM_SIZE
 requires bw.pos <= dst.len
 ensures bw.pos <= dst.len && bw.bits <= 64
@@ -1116,7 +1331,7 @@ modifies dst, bw
 
 // Flushes a block of tokens, choosing the strictly smallest of Dynamic / Fixed / Stored,
 // and writes updated adaptive bit-costs back into `lit_cost` / `len_cost` / `dist_cost`!
-bool flush_block_v2(
+noinline bool flush_block_v2(
     const u8[] raw_block,
     const u32[] tok_buf,
     usize tok_count,
@@ -1312,7 +1527,7 @@ modifies lfreqs, dfreqs, lit_cost, len_cost, dist_cost, dst, bw
 }
 
 // Fast 64-bit `load_le64` + `ctz64` match length extender (`start_m` bytes already matched).
-inline usize extend_match_fast(const u8[] src, usize cand, usize pos, usize max_len, usize start_m)
+usize extend_match_fast(const u8[] src, usize cand, usize pos, usize max_len, usize start_m)
 requires src.len <= MAX_STREAM_SIZE
 requires cand < pos && pos <= src.len
 requires max_len <= MAX_MATCH && max_len <= src.len - pos
@@ -1320,7 +1535,7 @@ requires start_m <= max_len
 ensures result >= start_m && result <= max_len
 {
     usize m = start_m;
-    while (m + 8 <= max_len)
+    nounroll while (m + 8 <= max_len)
     invariant m >= start_m && m <= max_len
     decreases max_len - m {
         const usize cp = cand + m;
@@ -1337,7 +1552,7 @@ ensures result >= start_m && result <= max_len
         }
         m += 8;
     }
-    while (m < max_len)
+    nounroll while (m < max_len)
     invariant m >= start_m && m <= max_len
     decreases max_len - m {
         if (src[cand + m] != src[pos + m]) {
@@ -1348,7 +1563,788 @@ ensures result >= start_m && result <= max_len
     return m;
 }
 
-inline void reset_freqs(u32[] lfreqs, u32[] dfreqs)
+// Compact AVX2/64-bit match extender for matches >= 12 bytes in the fast zone (`src.len - pos >= 258`).
+// Marked `cold` so LLVM keeps the hot SIMD bucket probe state in registers with 0 hot spills!
+cold usize extend_match_long_258(const u8[] src, usize cand, usize pos)
+requires src.len <= MAX_STREAM_SIZE
+requires cand < pos
+requires pos <= src.len
+requires src.len - pos >= 258
+ensures result >= 12 && result <= 258
+{
+    usize m = 12;
+    if (target_has("avx2")) {
+        nounroll while (m + 32 <= 258)
+        invariant m >= 12 && m <= 258
+        decreases 258 - m {
+            const usize cp = cand + m;
+            const usize sp = pos + m;
+            assert cp + 32 <= src.len;
+            assert sp + 32 <= src.len;
+            const u32 off = simd_mismatch_u8x32(src, cp, src, sp);
+            if (off < 32u32) {
+                return m + usize(off);
+            }
+            m += 32;
+        }
+    }
+    nounroll while (m + 8 <= 258)
+    invariant m >= 12 && m <= 258
+    decreases 258 - m {
+        const usize cp = cand + m;
+        const usize sp = pos + m;
+        assert cp + 8 <= src.len;
+        assert sp + 8 <= src.len;
+        const u64 diff = load_le64(src, cp) ^ load_le64(src, sp);
+        if (diff != 0u64) {
+            const usize off = usize(ctz64(diff) >> 3u32);
+            if (off <= 8 && m + off <= 258) {
+                return m + off;
+            }
+            return m;
+        }
+        m += 8;
+    }
+    nounroll while (m < 258)
+    invariant m >= 12 && m <= 258
+    decreases 258 - m {
+        if (src[cand + m] != src[pos + m]) {
+            return m;
+        }
+        m += 1;
+    }
+    return 258;
+}
+
+// Inline 1-word (4..11B, ~78% of all matches!) fast-zone match extender, delegating >= 12B to `extend_match_long_258`.
+inline usize extend_match_258_fast(const u8[] src, usize cand, usize pos)
+requires src.len <= MAX_STREAM_SIZE
+requires cand < pos
+requires pos <= src.len
+requires src.len - pos >= 258
+ensures result >= 4 && result <= 258
+{
+    assert cand + 12 <= src.len;
+    assert pos + 12 <= src.len;
+    const u64 x = load_le64(src, cand + 4) ^ load_le64(src, pos + 4);
+    if (likely(x != 0u64)) {
+        const usize off = usize(ctz64(x) >> 3u32);
+        if (off < 8) {
+            return 4 + off;
+        }
+        return 11;
+    }
+    return extend_match_long_258(src, cand, pos);
+}
+
+// ============================================================================
+// High-Speed Per-Block Sequence Emitter + Entropy-Drift Block Splitter
+// ============================================================================
+
+u64 x_log2_x_q8(u32 x)
+ensures result <= 9_000_000_000u64
+{
+    if (x <= 1u32) {
+        return 0u64;
+    }
+    const u32 xc = x <= 1_000_000u32 ? x : 1_000_000u32;
+    const u32 lz = clz32(xc);
+    if (lz >= 31u32) {
+        return 0u64;
+    }
+    const u32 exp = 31u32 - lz;
+    u32 frac_idx = 0u32;
+    if (exp >= 6u32) {
+        frac_idx = (xc >> (exp - 6u32)) & 63u32;
+    } else {
+        frac_idx = (xc << (6u32 - exp)) & 63u32;
+    }
+    const u64 log_q8 = (u64(exp) << 8u64) + u64(kLog2FracQ8[usize(frac_idx)]);
+    assert log_q8 <= 8200u64;
+    return u64(xc) * log_q8;
+}
+
+// Computes Shannon entropy penalty (in Q8 bits) of merging two frequency histograms `a` and `b`.
+u64 alphabet_merge_penalty_q8(const u32[] a, const u32[] b, usize nsyms)
+requires nsyms <= 286 && a.len >= nsyms && b.len >= nsyms
+ensures result <= 4_000_000_000_000u64
+{
+    u32 sum_a = 0u32;
+    u32 sum_b = 0u32;
+    u64 f_a = 0u64;
+    u64 f_b = 0u64;
+    u64 f_ab = 0u64;
+    for (usize i = 0; i < nsyms; i++)
+    invariant i <= nsyms
+    invariant sum_a <= 500_000u32
+    invariant sum_b <= 500_000u32
+    invariant f_a <= u64(i) * 9_000_000_000u64
+    invariant f_b <= u64(i) * 9_000_000_000u64
+    invariant f_ab <= u64(i) * 9_000_000_000u64
+    decreases nsyms - i {
+        u32 va = a[i];
+        if (va > 500_000u32) {
+            va = 500_000u32;
+        }
+        u32 vb = b[i];
+        if (vb > 500_000u32) {
+            vb = 500_000u32;
+        }
+        const u32 na = sum_a + va;
+        sum_a = na <= 500_000u32 ? na : 500_000u32;
+        const u32 nb = sum_b + vb;
+        sum_b = nb <= 500_000u32 ? nb : 500_000u32;
+        const u64 xa = x_log2_x_q8(va);
+        const u64 xb = x_log2_x_q8(vb);
+        const u64 xab = x_log2_x_q8(va + vb);
+        assert xa <= 9_000_000_000u64;
+        assert xb <= 9_000_000_000u64;
+        assert xab <= 9_000_000_000u64;
+        f_a += xa;
+        f_b += xb;
+        f_ab += xab;
+    }
+    const u64 lhs = x_log2_x_q8(sum_a + sum_b) + f_a + f_b;
+    const u64 rhs = x_log2_x_q8(sum_a) + x_log2_x_q8(sum_b) + f_ab;
+    if (lhs > rhs) {
+        const u64 diff = lhs - rhs;
+        if (diff <= 4_000_000_000_000u64) {
+            return diff;
+        }
+        return 4_000_000_000_000u64;
+    }
+    return 0u64;
+}
+
+noinline bool should_split_block_v2(
+    const u32[] h_lfreq,
+    const u32[] h_dfreq,
+    const u32[] w_lfreq,
+    const u32[] w_dfreq,
+    u32 threshold_bits
+)
+requires h_lfreq.len == 286 && w_lfreq.len == 286
+requires h_dfreq.len == 30 && w_dfreq.len == 30
+{
+    const u64 pen_l = alphabet_merge_penalty_q8(h_lfreq, w_lfreq, 286);
+    const u64 pen_d = alphabet_merge_penalty_q8(h_dfreq, w_dfreq, 30);
+    return (pen_l + pen_d) > (u64(threshold_bits) << 8u64);
+}
+
+// Seeds initial block-0 literal/length/distance bit costs from a fast 4 KiB sample of `src`.
+noinline void seed_initial_costs(
+    const u8[] src,
+    u32[] lit_cost,
+    u32[] len_cost,
+    u32[] dist_cost,
+    out u32 out_avg_lit
+)
+requires lit_cost.len == 256 && len_cost.len == 29 && dist_cost.len == 30
+ensures out_avg_lit >= 3u32 && out_avg_lit <= 12u32
+modifies lit_cost, len_cost, dist_cost, out_avg_lit
+{
+    for (usize i = 0; i < 29; i++)
+    invariant i <= 29
+    decreases 29 - i {
+        len_cost[i] = 5u32 + u32(kLenExtra[i]);
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    decreases 30 - i {
+        dist_cost[i] = 5u32 + u32(kDistExtra[i]);
+    }
+    const usize sample_n = src.len <= 4096 ? src.len : 4096;
+    if (sample_n < 256) {
+        for (usize i = 0; i < 256; i++)
+        invariant i <= 256
+        decreases 256 - i {
+            lit_cost[i] = 8u32;
+        }
+        out_avg_lit = 8u32;
+        return;
+    }
+    u32[256] cnt;
+    for (usize i = 0; i < 256; i++)
+    invariant i <= 256
+    decreases 256 - i {
+        cnt[i] = 0u32;
+    }
+    for (usize i = 0; i < sample_n; i++)
+    invariant i <= sample_n
+    decreases sample_n - i {
+        const usize b = usize(src[i]);
+        if (cnt[b] < 4096u32) {
+            cnt[b] += 1u32;
+        }
+    }
+    u32 sum_bits = 0u32;
+    for (usize i = 0; i < 256; i++)
+    invariant i <= 256
+    invariant sum_bits <= 15_000_000u32
+    decreases 256 - i {
+        u32 c = cnt[i];
+        if (c > 4096u32) {
+            c = 4096u32;
+        }
+        u32 bits = 11u32;
+        if (c > 0u32) {
+            const u32 ratio = u32(sample_n) / c;
+            if (ratio <= 1u32) {
+                bits = 3u32;
+            } else {
+                const u32 lz = clz32(ratio);
+                const u32 l = lz < 31u32 ? (31u32 - lz) : 0u32;
+                bits = l + 1u32;
+                if (bits < 3u32) {
+                    bits = 3u32;
+                }
+                if (bits > 11u32) {
+                    bits = 11u32;
+                }
+            }
+            const u32 prod = c * bits;
+            if (prod <= 49152u32 && sum_bits <= 14_950_000u32) {
+                sum_bits += prod;
+            }
+        }
+        lit_cost[i] = bits;
+    }
+    u32 avg = sum_bits / u32(sample_n);
+    if (avg < 3u32) {
+        avg = 3u32;
+    }
+    if (avg > 12u32) {
+        avg = 12u32;
+    }
+    out_avg_lit = avg;
+}
+
+// High-speed 64-bit branchless `store_le64` helpers (modular for instant --minimal-tcb verification).
+cold bool drain_bits_tail(
+    noalias u8[] dst,
+    usize op_in,
+    u64 bb_in,
+    u32 bits_in,
+    out usize op_out,
+    out u64 bb_out,
+    out u32 bits_out
+)
+requires op_in <= dst.len
+requires bits_in <= 56u32
+ensures op_out <= dst.len && bits_out < 8u32
+modifies dst, op_out, bb_out, bits_out
+{
+    usize op = op_in;
+    u64 bb = bb_in;
+    u32 rem_b = bits_in;
+    while (rem_b >= 8u32)
+    invariant op <= dst.len && rem_b <= 56u32
+    decreases rem_b {
+        if (op >= dst.len) {
+            op_out = op;
+            bb_out = bb;
+            bits_out = 0u32;
+            return false;
+        }
+        dst[op] = u8(bb & 255u64);
+        op += 1;
+        bb >>= 8u64;
+        rem_b -= 8u32;
+    }
+    op_out = op;
+    bb_out = bb;
+    bits_out = rem_b;
+    return true;
+}
+
+bool emit_lit_run_fast(
+    noalias const u8[] raw_block,
+    const u32[] lit_tab,
+    usize rp_in,
+    usize lit_cnt,
+    noalias u8[] dst,
+    usize op_in,
+    u64 bb_in,
+    u32 bits_in,
+    out usize rp_out,
+    out usize op_out,
+    out u64 bb_out,
+    out u32 bits_out
+)
+requires raw_block.len <= MAX_STREAM_SIZE
+requires lit_tab.len == 256
+requires rp_in <= raw_block.len && lit_cnt <= raw_block.len - rp_in
+requires op_in <= dst.len && bits_in < 8u32
+ensures rp_out <= raw_block.len
+ensures op_out <= dst.len && bits_out < 8u32
+modifies dst, rp_out, op_out, bb_out, bits_out
+{
+    usize rp = rp_in;
+    usize lit_rem = lit_cnt;
+    usize op = op_in;
+    u64 bb = bb_in;
+    u32 bits = bits_in;
+
+    // Fast 3-literal branchless `store_le64` loop (`7 + 15 + 15 + 15 = 52 <= 56` bits!).
+    while (lit_rem >= 3 && dst.len - op >= 8)
+    invariant rp <= raw_block.len
+    invariant lit_rem <= raw_block.len - rp
+    invariant op <= dst.len && bits < 8u32
+    decreases lit_rem {
+        const u32 t0 = lit_tab[usize(raw_block[rp])];
+        const u32 t1 = lit_tab[usize(raw_block[rp + 1])];
+        const u32 t2 = lit_tab[usize(raw_block[rp + 2])];
+        const u32 n0 = t0 & 15u32;
+        const u32 n1 = t1 & 15u32;
+        const u32 n2 = t2 & 15u32;
+        const u32 b1 = bits + n0;
+        const u32 b2 = b1 + n1;
+        const u32 b3 = b2 + n2;
+        assert b3 <= 52u32;
+        wrapping {
+            bb |= u64(t0 >> 8u32) << u64(bits);
+            bb |= u64(t1 >> 8u32) << u64(b1);
+            bb |= u64(t2 >> 8u32) << u64(b2);
+        }
+        store_le64(dst, op, bb);
+        const usize adv = usize(b3 >> 3u32);
+        assert adv <= 6;
+        const usize next_op = op + adv;
+        assert next_op <= dst.len;
+        op = next_op;
+        bb >>= u64(b3 & 56u32);
+        bits = b3 & 7u32;
+        rp += 3;
+        lit_rem -= 3;
+    }
+
+    while (lit_rem > 0)
+    invariant rp <= raw_block.len
+    invariant lit_rem <= raw_block.len - rp
+    invariant op <= dst.len && bits < 8u32
+    decreases lit_rem {
+        const u32 t0 = lit_tab[usize(raw_block[rp])];
+        const u32 n0 = t0 & 15u32;
+        const u32 b1 = bits + n0;
+        assert b1 <= 22u32;
+        wrapping {
+            bb |= u64(t0 >> 8u32) << u64(bits);
+        }
+        if (likely(dst.len - op >= 8)) {
+            store_le64(dst, op, bb);
+            const usize adv = usize(b1 >> 3u32);
+            assert adv <= 2;
+            const usize next_op = op + adv;
+            assert next_op <= dst.len;
+            op = next_op;
+            bb >>= u64(b1 & 56u32);
+            bits = b1 & 7u32;
+        } else {
+            usize op2 = op;
+            u64 bb2 = bb;
+            u32 bits2 = 0u32;
+            if (!drain_bits_tail(dst, op, bb, b1, op2, bb2, bits2)) {
+                rp_out = rp;
+                op_out = op2;
+                bb_out = bb2;
+                bits_out = bits2;
+                return false;
+            }
+            op = op2;
+            bb = bb2;
+            bits = bits2;
+        }
+        rp += 1;
+        lit_rem -= 1;
+    }
+
+    rp_out = rp;
+    op_out = op;
+    bb_out = bb;
+    bits_out = bits;
+    return true;
+}
+
+// High-speed 64-bit branchless `store_le64` sequence emitter!
+// Uses per-block fused `lit_tab[256]`, `len_tab[256]`, `dist_tab[30]` (zero `kLenCode`/`kDistBase`
+// lookups inside the inner loop!): 1 branchless flush per 3 literals, 1 flush per match!
+noinline bool emit_sequences_with_codes(
+    noalias const u8[] raw_block,
+    noalias const u32[] seq_buf,
+    usize seq_count,
+    const u8[] lit_lens,
+    const u16[] lit_codes,
+    const u8[] dist_lens,
+    const u16[] dist_codes,
+    noalias u8[] dst,
+    out BitWriter bw
+)
+requires raw_block.len <= MAX_STREAM_SIZE
+requires seq_count <= SEQ_BUF_CAP && seq_buf.len >= SEQ_BUF_CAP * 2
+requires lit_lens.len >= 286 && lit_codes.len >= 286
+requires dist_lens.len >= 30 && dist_codes.len >= 30
+requires bw.pos <= dst.len
+ensures bw.pos <= dst.len && bw.bits <= 64
+modifies dst, bw
+{
+    // Build compact per-block emission lookup tables on stack (~2 KiB L1-resident).
+    u32[256] lit_tab;
+    for (usize i = 0; i < 256; i++)
+    invariant i <= 256
+    decreases 256 - i {
+        const u32 ll = u32(lit_lens[i] & 15u8);
+        lit_tab[i] = (u32(lit_codes[i]) << 8u32) | ll;
+    }
+    u32[256] len_tab;
+    for (usize lm3 = 0; lm3 < 256; lm3++)
+    invariant lm3 <= 256
+    decreases 256 - lm3 {
+        const usize lc = usize(kLenCode[lm3]);
+        const usize lsym = 257 + lc;
+        const u32 ll = u32(lit_lens[lsym] & 15u8);
+        const u32 lex = u32(kLenExtra[lc]);
+        const usize lb = usize(kLenBase[lc]);
+        const usize lval = lm3 + 3;
+        const u32 l_ex_val = (lval >= lb && lval - lb < 256) ? u32(lval - lb) : 0u32;
+        u32 packed_l = 0u32;
+        wrapping {
+            packed_l = u32(lit_codes[lsym]) | (l_ex_val << ll);
+        }
+        const u32 ltot = ll + lex;
+        len_tab[lm3] = (packed_l << 8u32) | (ltot <= 20u32 ? ltot : 20u32);
+    }
+    u32[30] dist_tab;
+    for (usize dc = 0; dc < 30; dc++)
+    invariant dc <= 30
+    decreases 30 - dc {
+        const u32 dl = u32(dist_lens[dc] & 15u8);
+        const u32 dex = u32(kDistExtra[dc]);
+        dist_tab[dc] = (u32(dist_codes[dc]) << 16u32) | (dex << 8u32) | dl;
+    }
+
+    // Drain any pre-existing >= 8 bits so `bits < 8` at loop entry.
+    if (!bw_flush_fast(dst, bw)) {
+        return false;
+    }
+    usize op = bw.pos;
+    u64 bb = bw.buf;
+    u32 bits = bw.bits & 7u32;
+    usize rp = 0;
+
+    for (usize si = 0; si < seq_count; si++)
+    invariant si <= seq_count
+    invariant rp <= raw_block.len
+    invariant op <= dst.len && bits < 8u32
+    decreases seq_count - si {
+        const usize raw_lrun = usize(seq_buf[si * 2]);
+        const u32 mword = seq_buf[si * 2 + 1];
+        const usize rem_raw = raw_block.len - rp;
+        const usize lit_cnt = raw_lrun <= rem_raw ? raw_lrun : rem_raw;
+        if (lit_cnt > 0) {
+            usize rp2 = rp;
+            usize op2 = op;
+            u64 bb2 = bb;
+            u32 bits2 = bits;
+            if (!emit_lit_run_fast(raw_block, lit_tab, rp, lit_cnt, dst, op, bb, bits, rp2, op2, bb2, bits2)) {
+                bw.pos = op2;
+                bw.buf = bb2;
+                bw.bits = bits2;
+                return false;
+            }
+            assert rp2 <= raw_block.len && op2 <= dst.len && bits2 < 8u32;
+            rp = rp2;
+            op = op2;
+            bb = bb2;
+            bits = bits2;
+        }
+
+        // Emit match (if bit 15 is set) in ONE single branchless `store_le64` (`7 + 20 + 28 = 55 <= 56` bits!).
+        if ((mword & 0x8000u32) != 0u32) {
+            const usize lm3 = usize((mword >> 24u32) & 255u32);
+            const usize dc_raw = usize((mword >> 16u32) & 31u32);
+            const usize dc = dc_raw < 30 ? dc_raw : 0;
+            const u32 dm1 = mword & 32767u32;
+            const u32 lt = len_tab[lm3];
+            const u32 lbits_raw = lt & 31u32;
+            const u32 lbits = lbits_raw <= 20u32 ? lbits_raw : 20u32;
+            const u32 dt = dist_tab[dc];
+            const u32 dl = dt & 15u32;
+            const u32 dex_raw = (dt >> 8u32) & 15u32;
+            const u32 dex = dex_raw <= 13u32 ? dex_raw : 13u32;
+            u32 dmask = 0u32;
+            wrapping {
+                dmask = (1u32 << dex) - 1u32;
+            }
+            const u32 d_ex_val = dm1 & dmask;
+            const u32 b1 = bits + lbits;
+            const u32 b2 = b1 + dl + dex;
+            assert b2 <= 55u32;
+            wrapping {
+                bb |= u64(lt >> 8u32) << u64(bits);
+                const u64 dp = u64(dt >> 16u32) | (u64(d_ex_val) << u64(dl));
+                bb |= dp << u64(b1);
+            }
+            if (likely(dst.len - op >= 8)) {
+                store_le64(dst, op, bb);
+                const usize adv = usize(b2 >> 3u32);
+                assert adv <= 6;
+                const usize next_op = op + adv;
+                assert next_op <= dst.len;
+                op = next_op;
+                bb >>= u64(b2 & 56u32);
+                bits = b2 & 7u32;
+            } else {
+                usize op2 = op;
+                u64 bb2 = bb;
+                u32 bits2 = 0u32;
+                if (!drain_bits_tail(dst, op, bb, b2, op2, bb2, bits2)) {
+                    bw.pos = op2;
+                    bw.buf = bb2;
+                    bw.bits = bits2;
+                    return false;
+                }
+                op = op2;
+                bb = bb2;
+                bits = bits2;
+            }
+            const usize mlen = lm3 + 3;
+            const usize next_rp = rp + mlen;
+            if (next_rp <= raw_block.len) {
+                rp = next_rp;
+            } else {
+                rp = raw_block.len;
+            }
+        }
+    }
+
+    bw.pos = op;
+    bw.buf = bb;
+    bw.bits = bits;
+    // Emit EOB symbol 256.
+    return bw_put_bits(dst, bw, u32(lit_codes[256]), u32(lit_lens[256] & 15u8));
+}
+
+// Flushes a block of sequences, choosing strictly smallest of Dynamic / Fixed / Stored,
+// and writes updated adaptive bit-costs (`lit_cost`, `len_cost`, `dist_cost`, `avg_lit`)!
+noinline bool flush_seq_block_v2(
+    noalias const u8[] raw_block,
+    noalias const u32[] seq_buf,
+    usize seq_count,
+    u32[] lfreqs,
+    u32[] dfreqs,
+    bool is_final,
+    u32[] lit_cost,
+    u32[] len_cost,
+    u32[] dist_cost,
+    out u32 out_avg_lit,
+    noalias u8[] dst,
+    out BitWriter bw
+)
+requires raw_block.len <= MAX_STREAM_SIZE
+requires seq_count <= SEQ_BUF_CAP && seq_buf.len >= SEQ_BUF_CAP * 2
+requires lfreqs.len == 286 && dfreqs.len == 30
+requires lit_cost.len == 256 && len_cost.len == 29 && dist_cost.len == 30
+requires bw.pos <= dst.len
+ensures out_avg_lit >= 3u32 && out_avg_lit <= 12u32
+ensures bw.pos <= dst.len && bw.bits <= 64
+modifies lfreqs, dfreqs, lit_cost, len_cost, dist_cost, out_avg_lit, dst, bw
+{
+    out_avg_lit = 8u32;
+    if (lfreqs[256] == 0u32) {
+        lfreqs[256] = 1u32;
+    }
+
+    u8[286] lit_lens;
+    u16[286] lit_codes;
+    u8[30] dist_lens;
+    u16[30] dist_codes;
+    usize max_lit = 256;
+    usize max_dist = 0;
+
+    const bool lit_ok = build_huff_tree(lfreqs, 286, 15u32, lit_lens, lit_codes, max_lit);
+    const bool dist_ok = build_huff_tree(dfreqs, 30, 15u32, dist_lens, dist_codes, max_dist);
+    if (!lit_ok || !dist_ok) {
+        return emit_stored_blocks(raw_block, is_final, dst, bw);
+    }
+
+    // Update adaptive symbol bit-costs AND weighted average literal bit length!
+    u64 lit_wsum = 0u64;
+    u64 lit_cnt = 0u64;
+    for (usize i = 0; i < 256; i++)
+    invariant i <= 256
+    invariant lit_wsum <= u64(i) * 16_000_000u64
+    invariant lit_cnt <= u64(i) * 1_000_000u64
+    decreases 256 - i {
+        const u8 ll_b = lit_lens[i];
+        u32 c = 11u32;
+        if (ll_b > 0u8 && ll_b <= 15u8) {
+            c = u32(ll_b);
+        }
+        lit_cost[i] = c;
+        u32 fr = lfreqs[i];
+        if (fr > 1_000_000u32) {
+            fr = 1_000_000u32;
+        }
+        assert c <= 15u32 && fr <= 1_000_000u32;
+        lit_wsum += u64(fr) * u64(c);
+        lit_cnt += u64(fr);
+    }
+    if (lit_cnt > 0u64) {
+        const u64 avg64 = lit_wsum / lit_cnt;
+        u32 avg = avg64 <= 12u64 ? u32(avg64) : 12u32;
+        if (avg < 3u32) {
+            avg = 3u32;
+        }
+        out_avg_lit = avg;
+    }
+    for (usize i = 0; i < 29; i++)
+    invariant i <= 29
+    decreases 29 - i {
+        const u32 b = lit_lens[257 + i] > 0u8 ? u32(lit_lens[257 + i]) : 10u32;
+        len_cost[i] = b + u32(kLenExtra[i]);
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    decreases 30 - i {
+        const u32 b = dist_lens[i] > 0u8 ? u32(dist_lens[i]) : 10u32;
+        dist_cost[i] = b + u32(kDistExtra[i]);
+    }
+
+    const usize hlit = max_lit >= 256 ? (max_lit + 1) : 257;
+    const usize hdist = max_dist + 1;
+
+    u8[316] all_lens;
+    for (usize i = 0; i < 316; i++)
+    invariant i <= 316
+    decreases 316 - i {
+        all_lens[i] = 0u8;
+    }
+    for (usize i = 0; i < hlit; i++)
+    invariant i <= hlit
+    decreases hlit - i {
+        all_lens[i] = lit_lens[i];
+    }
+    for (usize i = 0; i < hdist; i++)
+    invariant i <= hdist
+    decreases hdist - i {
+        all_lens[hlit + i] = dist_lens[i];
+    }
+
+    u32[19] bl_freqs;
+    for (usize i = 0; i < 19; i++)
+    invariant i <= 19
+    decreases 19 - i {
+        bl_freqs[i] = 0u32;
+    }
+    count_rle_code_lens(all_lens, hlit + hdist, bl_freqs);
+
+    u8[19] bl_lens;
+    u16[19] bl_codes;
+    usize max_bl_dummy = 0;
+    const bool bl_ok = build_huff_tree(bl_freqs, 19, 7u32, bl_lens, bl_codes, max_bl_dummy);
+    if (!bl_ok) {
+        return emit_stored_blocks(raw_block, is_final, dst, bw);
+    }
+
+    usize hclen = 19;
+    while (hclen > 4 && bl_lens[usize(kCodeLenOrder[hclen - 1])] == 0u8)
+    invariant hclen >= 4 && hclen <= 19
+    decreases hclen {
+        hclen -= 1;
+    }
+
+    // Exact dynamic vs static vs stored bit costs (1_000_000 clamp supports up to 256 KiB blocks!).
+    u64 dyn_bits = 3u64 + 14u64 + u64(hclen) * 3u64;
+    for (usize i = 0; i < 19; i++)
+    invariant i <= 19
+    invariant dyn_bits <= 100u64 + u64(i) * 300_000u64
+    decreases 19 - i {
+        const u64 f = u64(bl_freqs[i] <= 1000u32 ? bl_freqs[i] : 1000u32);
+        dyn_bits += f * u64(u32(bl_lens[i]) + u32(kBlExtra[i]));
+    }
+    u64 stat_bits = 3u64;
+    for (usize i = 0; i < 286; i++)
+    invariant i <= 286
+    invariant dyn_bits <= 6_000_000u64 + u64(i) * 300_000_000u64
+    invariant stat_bits <= 10u64 + u64(i) * 300_000_000u64
+    decreases 286 - i {
+        const u64 f = u64(lfreqs[i] <= 1_000_000u32 ? lfreqs[i] : 1_000_000u32);
+        const u64 ex = i >= 257 ? u64(kLenExtra[i - 257]) : 0u64;
+        dyn_bits += f * (u64(lit_lens[i]) + ex);
+        stat_bits += f * (u64(kStaticLitLens[i]) + ex);
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    invariant dyn_bits <= 90_000_000_000u64 + u64(i) * 300_000_000u64
+    invariant stat_bits <= 90_000_000_000u64 + u64(i) * 300_000_000u64
+    decreases 30 - i {
+        const u64 f = u64(dfreqs[i] <= 1_000_000u32 ? dfreqs[i] : 1_000_000u32);
+        const u64 ex = u64(kDistExtra[i]);
+        dyn_bits += f * (u64(dist_lens[i]) + ex);
+        stat_bits += f * (5u64 + ex);
+    }
+
+    const u64 cur_rem = u64(bw.bits & 7u32);
+    const u64 first_pad = (8u64 - ((cur_rem + 3u64) & 7u64)) & 7u64;
+    const u64 chunks = raw_block.len == 0 ? 1u64 : ((u64(raw_block.len) + 65534u64) / 65535u64);
+    const u64 stored_bits = 3u64 + first_pad + 32u64 + (chunks - 1u64) * 40u64 + u64(raw_block.len) * 8u64;
+
+    u64 cmp_dyn = dyn_bits;
+    u64 cmp_stat = stat_bits;
+    if (is_final) {
+        cmp_dyn += (8u64 - ((cur_rem + dyn_bits) & 7u64)) & 7u64;
+        cmp_stat += (8u64 - ((cur_rem + stat_bits) & 7u64)) & 7u64;
+    }
+
+    if (stored_bits <= cmp_dyn && stored_bits <= cmp_stat) {
+        return emit_stored_blocks(raw_block, is_final, dst, bw);
+    }
+
+    if (cmp_stat <= cmp_dyn) {
+        u8[30] static_dl;
+        for (usize i = 0; i < 30; i++)
+        invariant i <= 30
+        decreases 30 - i {
+            static_dl[i] = 5u8;
+        }
+        if (!bw_put_bits(dst, bw, is_final ? 3u32 : 2u32, 3u32)) {
+            return false;
+        }
+        return emit_sequences_with_codes(
+            raw_block, seq_buf, seq_count, kStaticLitLens, kStaticLitCodes, static_dl, kStaticDistCodes, dst, bw
+        );
+    }
+
+    if (!bw_put_bits(dst, bw, is_final ? 5u32 : 4u32, 3u32)) {
+        return false;
+    }
+    if (!bw_put_bits(dst, bw, u32(hlit - 257), 5u32)) {
+        return false;
+    }
+    if (!bw_put_bits(dst, bw, u32(hdist - 1), 5u32)) {
+        return false;
+    }
+    if (!bw_put_bits(dst, bw, u32(hclen - 4), 4u32)) {
+        return false;
+    }
+    for (usize i = 0; i < hclen; i++)
+    invariant i <= hclen
+    invariant bw.pos <= dst.len && bw.bits <= 64u32
+    decreases hclen - i {
+        const u8 cl = bl_lens[usize(kCodeLenOrder[i])];
+        if (!bw_put_bits(dst, bw, u32(cl & 7u8), 3u32)) {
+            return false;
+        }
+    }
+    if (!emit_rle_code_lens(all_lens, hlit + hdist, bl_lens, bl_codes, dst, bw)) {
+        return false;
+    }
+    return emit_sequences_with_codes(
+        raw_block, seq_buf, seq_count, lit_lens, lit_codes, dist_lens, dist_codes, dst, bw
+    );
+}
+
+void reset_freqs(u32[] lfreqs, u32[] dfreqs)
 requires lfreqs.len == 286 && dfreqs.len == 30
 modifies lfreqs, dfreqs
 {
@@ -1368,7 +2364,7 @@ modifies lfreqs, dfreqs
 // Level 1: High-Speed 1-Probe Hash Encoder with Adaptive Miss Acceleration
 // ============================================================================
 
-inline usize fast_match_len(const u8[] src, usize cand, usize pos)
+usize fast_match_len(const u8[] src, usize cand, usize pos)
 requires src.len <= MAX_STREAM_SIZE
 requires cand < pos && pos <= src.len && src.len - pos >= 4
 ensures result >= 4 && result <= MAX_MATCH && result <= src.len - pos
@@ -1379,7 +2375,25 @@ ensures result >= 4 && result <= MAX_MATCH && result <= src.len - pos
     return extend_match_fast(src, cand, pos, src.len - pos, 4);
 }
 
-u32 deflate_v2_fast_core(
+// ============================================================================
+// Level 1..3: High-Speed 64K 1-Way Sequence Encoder (Fast-Zone + 64-Bit Writer)
+// ============================================================================
+
+inline void fast_insert_1way(const u8[] src, u32[] ws, usize pos)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+requires pos <= src.len && src.len - pos >= 4
+modifies ws
+{
+    const u32 w = load_le32(src, pos);
+    u32 h16 = 0u32;
+    wrapping {
+        h16 = (w * 0x1e35_a7bdu32) >> 16u32;
+    }
+    ws[SEQ_HEAD4_OFF + usize(h16 & 65535u32)] = u32(pos + 1);
+}
+
+noinline u32 deflate_v2_fast_core(
     noalias const u8[] src,
     noalias u8[] dst,
     noalias u32[] ws,
@@ -1401,11 +2415,11 @@ modifies dst, ws, out_written
         return ERR_OK;
     }
 
-    // Zero 64K 1-way direct ht4 (ws[WS_HT4_OFF .. WS_HT4_OFF + 65536]) — half the collisions of 32K!
+    // Zero 64K 1-way head4 table (64K u32 = 256 KiB).
     for (usize i = 0; i < 65_536; i++)
     invariant i <= 65_536
     decreases 65_536 - i {
-        ws[WS_HT4_OFF + i] = 0u32;
+        ws[SEQ_HEAD4_OFF + i] = 0u32;
     }
 
     u32[286] lfreqs;
@@ -1415,6 +2429,7 @@ modifies dst, ws, out_written
     u32[256] lit_cost;
     u32[29] len_cost;
     u32[30] dist_cost;
+    u32 avg_lit = 8u32;
     for (usize i = 0; i < 256; i++)
     invariant i <= 256
     decreases 256 - i {
@@ -1433,76 +2448,68 @@ modifies dst, ws, out_written
 
     usize pos = 0;
     usize block_start = 0;
-    usize tok_count = 0;
+    usize seq_count = 0;
+    u32 litrun = 0u32;
     usize miss = 64;
 
-    while (pos < src.len)
+    // Fast zone (`pos + 272 <= src.len`): ZERO end-of-stream bounds checks inside hot loop!
+    while (src.len >= 272 && pos < src.len - 272)
     invariant pos <= src.len
     invariant block_start <= pos
-    invariant tok_count <= WS_TOK_CAP
-    invariant miss >= 64 && miss <= 4096
+    invariant seq_count <= SEQ_BUF_CAP
+    invariant miss >= 64 && miss <= 1024
     invariant bw.pos <= dst.len && bw.bits <= 64u32
     decreases src.len - pos {
-        const usize rem = src.len - pos;
-        if (rem >= 4) {
-            const u32 w = load_le32(src, pos);
-            u32 h16 = 0u32;
-            wrapping {
-                h16 = (w * 0x1e35_a7bdu32) >> 16u32;
-            }
-            const usize h = usize(h16 & 65535u32);
-            const usize ref_p1 = usize(ws[WS_HT4_OFF + h]);
-            ws[WS_HT4_OFF + h] = u32(pos + 1);
+        assert src.len - pos >= 272;
+        const u32 w = load_le32(src, pos);
+        u32 h16 = 0u32;
+        wrapping {
+            h16 = (w * 0x1e35_a7bdu32) >> 16u32;
+        }
+        const usize bkt = SEQ_HEAD4_OFF + usize(h16 & 65535u32);
+        const u32 s0 = ws[bkt];
+        ws[bkt] = u32(pos + 1);
 
-            if (ref_p1 > 0 && ref_p1 <= pos) {
-                const usize cand = ref_p1 - 1;
-                const usize dist = pos - cand;
-                if (dist >= 1 && dist <= MAX_DIST && cand + 4 <= src.len && load_le32(src, cand) == w) {
-                    const usize ml = fast_match_len(src, cand, pos);
+        u32 d0_u = 0u32;
+        wrapping {
+            d0_u = u32(pos) - s0;
+        }
+        const usize d0 = usize(d0_u);
+        if (d0 < pos && d0 < MAX_DIST) {
+            const usize c0 = pos - 1 - d0;
+            if (load_le32(src, c0) == w) {
+                const usize best_ml = extend_match_258_fast(src, c0, pos);
+                const usize best_dist = d0 + 1;
+                if (best_ml > 4 || best_dist <= 16384) {
                     miss = 64;
-                    if (tok_count < WS_TOK_CAP) {
-                        ws[WS_TOK_OFF + tok_count] = 0x8000_0000u32 | (u32(ml - 3) << 16u32) | u32(dist - 1);
-                        const usize lsym = 257 + usize(kLenCode[ml - 3]);
-                        const usize dsym = dist_to_code(dist - 1);
+                    const usize dsym = dist_to_code(best_dist - 1);
+                    const usize lsym = 257 + usize(kLenCode[best_ml - 3]);
+                    if (seq_count < SEQ_BUF_CAP) {
+                        ws[SEQ_BUF_OFF + seq_count * 2] = litrun;
+                        ws[SEQ_BUF_OFF + seq_count * 2 + 1] =
+                            0x8000u32 | (u32(best_ml - 3) << 24u32) | (u32(dsym) << 16u32) | u32(best_dist - 1);
+                        seq_count += 1;
+                        litrun = 0u32;
                         wrapping {
                             lfreqs[lsym] += 1u32;
                             dfreqs[dsym] += 1u32;
                         }
-                        tok_count += 1;
                     }
-                    // Seed tail position near end of match to catch overlapping matches.
-                    if (ml >= 6 && src.len - pos >= ml + 2) {
-                        const usize hp = pos + ml - 2;
-                        const u32 hw2 = load_le32(src, hp);
-                        u32 h2 = 0u32;
-                        wrapping {
-                            h2 = (hw2 * 0x1e35_a7bdu32) >> 16u32;
-                        }
-                        ws[WS_HT4_OFF + usize(h2 & 65535u32)] = u32(hp + 1);
-                    }
-                    const usize next_pos = pos + ml;
-                    assert next_pos <= src.len;
-                    assert next_pos > pos;
-                    assert block_start <= next_pos;
-                    pos = next_pos;
-                    if (tok_count >= WS_TOK_CAP - 32 && pos < src.len) {
-                        if (!flush_block_v2(
+                    // Seed pos+1 to catch adjacent/overlapping matches at near-zero cost!
+                    fast_insert_1way(src, ws, pos + 1);
+                    assert best_ml <= src.len - pos;
+                    pos += best_ml;
+                    if ((seq_count >= SEQ_BUF_CAP - 32 || pos - block_start >= 131_072) && pos < src.len) {
+                        if (!flush_seq_block_v2(
                             src[block_start..pos],
-                            ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
-                            tok_count,
-                            lfreqs,
-                            dfreqs,
-                            false,
-                            lit_cost,
-                            len_cost,
-                            dist_cost,
-                            dst,
-                            bw
+                            ws[SEQ_BUF_OFF..(SEQ_BUF_OFF + SEQ_BUF_CAP * 2)],
+                            seq_count, lfreqs, dfreqs, false, lit_cost, len_cost, dist_cost, avg_lit, dst, bw
                         )) {
                             return ERR_OUTPUT_TOO_SMALL;
                         }
                         block_start = pos;
-                        tok_count = 0;
+                        seq_count = 0;
+                        litrun = 0u32;
                         reset_freqs(lfreqs, dfreqs);
                     }
                     continue;
@@ -1510,84 +2517,112 @@ modifies dst, ws, out_written
             }
         }
 
-        // Fast 1-literal common path vs adaptive skip on incompressible runs (`miss >> 6`).
-        usize take = miss >> 6;
-        if (miss < 4096) {
+        // Adaptive incompressible skip (`miss >> 6`, guaranteed in `1..16` bytes/step).
+        const usize take = miss >> 6;
+        if (miss < 1024) {
             miss += 1;
         }
-        if (take == 1 && tok_count < WS_TOK_CAP) {
-            const u8 b = src[pos];
-            ws[WS_TOK_OFF + tok_count] = u32(b);
+        if (take == 1) {
             wrapping {
-                lfreqs[usize(b)] += 1u32;
+                lfreqs[usize(src[pos])] += 1u32;
             }
-            tok_count += 1;
-            const usize next_pos = pos + 1;
-            assert next_pos <= src.len;
-            assert block_start <= next_pos;
-            pos = next_pos;
         } else {
-            const usize tok_room = WS_TOK_CAP - tok_count;
-            if (tok_room >= 1 && take > tok_room) {
-                take = tok_room;
-            }
-            if (take > rem) {
-                take = rem;
-            }
-            const usize next_pos = pos + take;
-            assert next_pos <= src.len;
-            assert next_pos > pos;
-            assert block_start <= next_pos;
             for (usize k = 0; k < take; k++)
             invariant k <= take
-            invariant tok_count <= WS_TOK_CAP
             decreases take - k {
-                if (tok_count < WS_TOK_CAP) {
-                    const u8 b = src[pos + k];
-                    ws[WS_TOK_OFF + tok_count] = u32(b);
-                    wrapping {
-                        lfreqs[usize(b)] += 1u32;
-                    }
-                    tok_count += 1;
+                wrapping {
+                    lfreqs[usize(src[pos + k])] += 1u32;
                 }
             }
-            pos = next_pos;
         }
+        wrapping {
+            litrun += u32(take);
+        }
+        pos += take;
 
-        if (tok_count >= WS_TOK_CAP - 32 && pos < src.len) {
-            if (!flush_block_v2(
+        if (pos - block_start >= 131_072 && pos < src.len) {
+            if (litrun > 0u32 && seq_count < SEQ_BUF_CAP) {
+                ws[SEQ_BUF_OFF + seq_count * 2] = litrun;
+                ws[SEQ_BUF_OFF + seq_count * 2 + 1] = 0u32;
+                seq_count += 1;
+                litrun = 0u32;
+            }
+            if (!flush_seq_block_v2(
                 src[block_start..pos],
-                ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
-                tok_count,
-                lfreqs,
-                dfreqs,
-                false,
-                lit_cost,
-                len_cost,
-                dist_cost,
-                dst,
-                bw
+                ws[SEQ_BUF_OFF..(SEQ_BUF_OFF + SEQ_BUF_CAP * 2)],
+                seq_count, lfreqs, dfreqs, false, lit_cost, len_cost, dist_cost, avg_lit, dst, bw
             )) {
                 return ERR_OUTPUT_TOO_SMALL;
             }
             block_start = pos;
-            tok_count = 0;
+            seq_count = 0;
+            litrun = 0u32;
             reset_freqs(lfreqs, dfreqs);
         }
     }
 
-    if (!flush_block_v2(
+    // Exact tail for final <= 272 bytes.
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant block_start <= pos
+    invariant seq_count <= SEQ_BUF_CAP
+    decreases src.len - pos {
+        const usize rem = src.len - pos;
+        if (rem >= 4 && seq_count + 2 < SEQ_BUF_CAP) {
+            const u32 w = load_le32(src, pos);
+            u32 h16 = 0u32;
+            wrapping {
+                h16 = (w * 0x1e35_a7bdu32) >> 16u32;
+            }
+            const usize bkt = SEQ_HEAD4_OFF + usize(h16 & 65535u32);
+            const u32 s0 = ws[bkt];
+            ws[bkt] = u32(pos + 1);
+            u32 d0_u = 0u32;
+            wrapping {
+                d0_u = u32(pos) - s0;
+            }
+            const usize d0 = usize(d0_u);
+            if (d0 < pos && d0 < MAX_DIST) {
+                const usize c0 = pos - 1 - d0;
+                if (c0 + 4 <= src.len && load_le32(src, c0) == w) {
+                    const usize ml = fast_match_len(src, c0, pos);
+                    const usize dist = d0 + 1;
+                    const usize dsym = dist_to_code(dist - 1);
+                    const usize lsym = 257 + usize(kLenCode[ml - 3]);
+                    ws[SEQ_BUF_OFF + seq_count * 2] = litrun;
+                    ws[SEQ_BUF_OFF + seq_count * 2 + 1] =
+                        0x8000u32 | (u32(ml - 3) << 24u32) | (u32(dsym) << 16u32) | u32(dist - 1);
+                    seq_count += 1;
+                    litrun = 0u32;
+                    wrapping {
+                        lfreqs[lsym] += 1u32;
+                        dfreqs[dsym] += 1u32;
+                    }
+                    const usize next_pos = pos + ml;
+                    assert next_pos <= src.len && next_pos > pos;
+                    pos = next_pos;
+                    continue;
+                }
+            }
+        }
+        wrapping {
+            lfreqs[usize(src[pos])] += 1u32;
+            litrun += 1u32;
+        }
+        const usize next_pos = pos + 1;
+        assert next_pos <= src.len;
+        pos = next_pos;
+    }
+
+    if (litrun > 0u32 && seq_count < SEQ_BUF_CAP) {
+        ws[SEQ_BUF_OFF + seq_count * 2] = litrun;
+        ws[SEQ_BUF_OFF + seq_count * 2 + 1] = 0u32;
+        seq_count += 1;
+    }
+    if (!flush_seq_block_v2(
         src[block_start..src.len],
-        ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
-        tok_count,
-        lfreqs,
-        dfreqs,
-        true,
-        lit_cost,
-        len_cost,
-        dist_cost,
-        dst,
-        bw
+        ws[SEQ_BUF_OFF..(SEQ_BUF_OFF + SEQ_BUF_CAP * 2)],
+        seq_count, lfreqs, dfreqs, true, lit_cost, len_cost, dist_cost, avg_lit, dst, bw
     )) {
         return ERR_OUTPUT_TOO_SMALL;
     }
@@ -1636,7 +2671,7 @@ modifies dp_cost, dp_choice
     }
 }
 
-u32 deflate_v2_dp_core(
+noinline u32 deflate_v2_dp_core(
     noalias const u8[] src,
     noalias u8[] dst,
     noalias u32[] ws,
@@ -1984,14 +3019,29 @@ modifies dst, ws, out_written
 }
 
 // ============================================================================
-// Level 4..7 (Default L6): High-Speed 1-Way 3-Byte + 4-Byte Hash-Chain Lazy Matcher
-// Uses unused `ws` space for 1-way 3-byte hash table (16K u32) +
-// 32K 4-byte head4 + 32K prev4 = 80K u32 (320 KiB, L2-resident on Xeon).
+// Level 4..7 (Default L6): 1-Cache-Line ZERO-STF Register-Inserted Shift-Insert
+// 4K x 16-Way SIMD-Tagged Buckets (256 KiB) + 16-Bit Exact-Tagged 16K ht3 (64 KiB),
+// 1-Instruction AVX2/SSE2 `vsub_sat` 32 KiB Rebase, Single-Hit Fast Path,
+// Cost-Aware Lazy-1, Entropy-Drift Splitting, and 64-Bit Sequence Emitter!
+//   ws layout for L4..L7 (196_608 u32 = 768 KiB):
+//     [0       .. 65_536)  : 4096 buckets x 16 u32 (64B = 1 cache line!):
+//                            ws[b..b+8)   = pos[16]  (u16x16 relative positions 1..65535)
+//                            ws[b+8..b+12)= tags[16] (u8x16 non-zero tags)
+//                            ws[b+12..b+16)= 16B alignment pad
+//     [98_304  .. 114_688) : ht3 (16K u32: ((w4 & 0xffff) << 16) | rel16)
+//     [131_072 .. 196_608) : seq_buf (32_768 two-word sequences)
 // ============================================================================
 
-const usize LAZY_HEAD4_OFF = 16_384; // 32K u32
-const usize LAZY_PREV4_OFF = 49_152; // 32K u32 (pos & 32767 -> previous pos+1)
-const usize LAZY_HT3_OFF = 81_920;   // 16K u32 (1-way 3-byte direct hash table)
+const usize S16_BUCKETS = 4096;
+const usize S16_STRIDE = 16;
+
+const u16x16 kHt3SubLo16 = u16x16 {
+    32768u16, 0u16, 32768u16, 0u16, 32768u16, 0u16, 32768u16, 0u16,
+    32768u16, 0u16, 32768u16, 0u16, 32768u16, 0u16, 32768u16, 0u16,
+};
+const u16x8 kHt3SubLo8 = u16x8 {
+    32768u16, 0u16, 32768u16, 0u16, 32768u16, 0u16, 32768u16, 0u16,
+};
 
 inline u32 hash3_from_u32(u32 w4)
 ensures result < 16384u32
@@ -2003,178 +3053,668 @@ ensures result < 16384u32
     return h & 16383u32;
 }
 
-inline void lazy_insert_pos(const u8[] src, u32[] ws, usize pos)
-requires src.len <= MAX_STREAM_SIZE
+// 1-instruction saturating-sub rebase across all 4K x 16 buckets + exact-tagged 16K ht3.
+noinline void rebase_s16_v2(noalias u32[] ws)
 requires ws.len >= WORKSPACE_U32_LEN
 modifies ws
 {
-    if (pos >= src.len || src.len - pos < 4) {
-        return;
+    if (target_has("avx2")) {
+        const u16x16 vsub = u16x16(32768u16);
+        const u16x16 vzero16 = u16x16(0u16);
+        const u8x16 vzero8 = u8x16(0u8);
+        for (usize bi = 0; bi < S16_BUCKETS; bi++)
+        invariant bi <= S16_BUCKETS
+        decreases S16_BUCKETS - bi {
+            const usize b = bi * S16_STRIDE;
+            assert b + 16 <= ws.len;
+            const u16x16 p = vsub_sat(vbitcast(u16x16, vload(u32x8, ws, b)), vsub);
+            vstore(ws, b, vbitcast(u32x8, p));
+            const u8x16 t = vbitcast(u8x16, vload(u32x4, ws, b + 8));
+            vstore(ws, b + 8, vbitcast(u32x4, vselect(p == vzero16, vzero8, t)));
+        }
+        for (usize k = 0; k < 2048; k++)
+        invariant k <= 2048
+        decreases 2048 - k {
+            const usize off = LAZY_HT3_OFF + k * 8;
+            assert off + 8 <= ws.len;
+            const u16x16 h = vbitcast(u16x16, vload(u32x8, ws, off));
+            vstore(ws, off, vbitcast(u32x8, vsub_sat(h, kHt3SubLo16)));
+        }
+    } else {
+        const u16x8 vsub = u16x8(32768u16);
+        const u16x8 vzero16 = u16x8(0u16);
+        const u8x16 vzero8 = u8x16(0u8);
+        for (usize bi = 0; bi < S16_BUCKETS; bi++)
+        invariant bi <= S16_BUCKETS
+        decreases S16_BUCKETS - bi {
+            const usize b = bi * S16_STRIDE;
+            assert b + 16 <= ws.len;
+            const u16x8 p0 = vsub_sat(vbitcast(u16x8, vload(u32x4, ws, b)), vsub);
+            const u16x8 p1 = vsub_sat(vbitcast(u16x8, vload(u32x4, ws, b + 4)), vsub);
+            vstore(ws, b, vbitcast(u32x4, p0));
+            vstore(ws, b + 4, vbitcast(u32x4, p1));
+            const u64 zm = vmovemask(p0 == vzero16) | (vmovemask(p1 == vzero16) << 8u64);
+            const u8x16 t = vbitcast(u8x16, vload(u32x4, ws, b + 8));
+            vstore(ws, b + 8, vbitcast(u32x4, vselect(vmask_from_bits(mask16, zm), vzero8, t)));
+        }
+        for (usize k = 0; k < 4096; k++)
+        invariant k <= 4096
+        decreases 4096 - k {
+            const usize off = LAZY_HT3_OFF + k * 4;
+            assert off + 4 <= ws.len;
+            const u16x8 h = vbitcast(u16x8, vload(u32x4, ws, off));
+            vstore(ws, off, vbitcast(u32x4, vsub_sat(h, kHt3SubLo8)));
+        }
     }
-    const u32 w4 = load_le32(src, pos);
-    ws[WS_HT3_OFF + usize(hash3_from_u32(w4))] = u32(pos + 1);
-    const usize h4 = usize(hash4_word(w4));
-    ws[LAZY_PREV4_OFF + (pos & 32767)] = ws[LAZY_HEAD4_OFF + h4];
-    ws[LAZY_HEAD4_OFF + h4] = u32(pos + 1);
 }
 
-inline usize fast_match_len3(const u8[] src, usize cand, usize pos)
-requires src.len <= MAX_STREAM_SIZE
-requires cand < pos && pos <= src.len && src.len - pos >= 3
-ensures result >= 3 && result <= MAX_MATCH && result <= src.len - pos
+// Modular rebase guard: establishes linear postcondition `pos <= result + 64_895`!
+usize maybe_rebase_s16_v2(noalias u32[] ws, usize pos, usize base_pos)
+requires ws.len >= WORKSPACE_U32_LEN
+requires pos <= MAX_STREAM_SIZE
+requires base_pos <= pos && pos <= base_pos + 65_200
+ensures result <= pos && pos <= result + 64_895
+modifies ws
 {
-    if (src.len - pos >= MAX_MATCH) {
-        return extend_match_fast(src, cand, pos, MAX_MATCH, 3);
+    if (unlikely(pos - base_pos >= 64_896)) {
+        rebase_s16_v2(ws);
+        return base_pos + 32_768;
     }
-    return extend_match_fast(src, cand, pos, src.len - pos, 3);
+    return base_pos;
 }
 
-inline void lazy_search_pos(
+// ZERO-STF register shift-insert helpers for 1-cache-line `S16` bucket.
+inline void s16_shift_tags(u32[] ws, usize b, u8x16 tv, u8 tag)
+requires b <= ws.len && ws.len - b >= 16
+modifies ws
+{
+    const u8x16 nt = vshuffle(tv, u8x16(tag), 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+    vstore(ws, b + 8, vbitcast(u32x4, nt));
+}
+
+inline void s16_shift_pos(u32[] ws, usize b, u16 rel)
+requires b <= ws.len && ws.len - b >= 16
+modifies ws
+{
+    if (target_has("avx2")) {
+        const u16x16 pv = vbitcast(u16x16, vload(u32x8, ws, b));
+        const u16x16 np = vshuffle(pv, u16x16(rel), 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+        vstore(ws, b, vbitcast(u32x8, np));
+    } else {
+        const u16x8 p0 = vbitcast(u16x8, vload(u32x4, ws, b));
+        const u16x8 p1 = vbitcast(u16x8, vload(u32x4, ws, b + 4));
+        const u16x8 n1 = vshuffle(p1, p0, 15, 0, 1, 2, 3, 4, 5, 6);
+        const u16x8 n0 = vshuffle(p0, u16x8(rel), 8, 0, 1, 2, 3, 4, 5, 6);
+        vstore(ws, b, vbitcast(u32x4, n0));
+        vstore(ws, b + 4, vbitcast(u32x4, n1));
+    }
+}
+
+inline void s16_shift_insert_loaded(u32[] ws, usize b, u8x16 tv, u8 tag, u16 rel)
+requires b <= ws.len && ws.len - b >= 16
+modifies ws
+{
+    s16_shift_tags(ws, b, tv, tag);
+    s16_shift_pos(ws, b, rel);
+}
+
+inline void s16_insert_one(u32[] ws, u32 w4, u16 rel)
+requires ws.len >= WORKSPACE_U32_LEN
+modifies ws
+{
+    u32 hv = 0u32;
+    wrapping {
+        hv = w4 * 0x1e35_a7bdu32;
+    }
+    const usize b = usize((hv >> 20u32) & 4095u32) * S16_STRIDE;
+    const u8 tag = u8(((hv >> 12u32) & 0xfeu32) | 1u32);
+    assert b + 16 <= ws.len;
+    const u8x16 tv = vbitcast(u8x16, vload(u32x4, ws, b + 8));
+    s16_shift_insert_loaded(ws, b, tv, tag, rel);
+}
+
+// Full interior match insertion (up to 258B) for `S16` + hoisted exact-16b-tagged `ht3`.
+void s16_insert_span_v2(noalias const u8[] src, noalias u32[] ws, usize start_p, usize end_p, usize base_pos)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+requires base_pos <= start_p && start_p <= end_p && end_p <= src.len && src.len - end_p >= 4
+requires end_p <= base_pos + 65_500
+modifies ws
+{
+    const usize span = end_p - start_p;
+    nounroll for (usize q = start_p; q < end_p; q++)
+    invariant q >= start_p && q <= end_p
+    decreases end_p - q {
+        const u32 w4 = load_le32(src, q);
+        const u32 rel = u32(q - base_pos + 1);
+        s16_insert_one(ws, w4, u16(rel));
+    }
+    if (span <= 4) {
+        nounroll for (usize q = start_p; q < end_p; q++)
+        invariant q >= start_p && q <= end_p
+        decreases end_p - q {
+            const u32 w4 = load_le32(src, q);
+            const u32 rel = u32(q - base_pos + 1);
+            ws[LAZY_HT3_OFF + usize(hash3_from_u32(w4))] = ((w4 & 0xffffu32) << 16u32) | rel;
+        }
+    } else {
+        const usize q0 = end_p - 2;
+        assert q0 >= start_p;
+        assert q0 + 4 <= src.len;
+        const u32 w0 = load_le32(src, q0);
+        ws[LAZY_HT3_OFF + usize(hash3_from_u32(w0))] = ((w0 & 0xffffu32) << 16u32) | u32(q0 - base_pos + 1);
+        const usize q1 = end_p - 1;
+        assert q1 >= start_p;
+        assert q1 + 4 <= src.len;
+        const u32 w1 = load_le32(src, q1);
+        ws[LAZY_HT3_OFF + usize(hash3_from_u32(w1))] = ((w1 & 0xffffu32) << 16u32) | u32(q1 - base_pos + 1);
+    }
+}
+
+// Evaluates exact net bit savings of a short match (`ml` in `3..5`) vs literal bytes.
+inline bool match_beats_literals(
     const u8[] src,
-    u32[] ws,
     usize pos,
-    usize prev_len,
-    usize max_chain,
-    usize nice_len,
-    out usize out_len,
-    out usize out_dist
+    usize ml,
+    usize dist,
+    const u32[] lit_cost,
+    const u32[] len_cost,
+    const u32[] dist_cost
+)
+requires pos <= src.len && src.len - pos >= 5
+requires ml >= 3 && ml <= 5
+requires dist >= 1 && dist <= MAX_DIST
+requires lit_cost.len == 256 && len_cost.len == 29 && dist_cost.len == 30
+{
+    const u32 mcost = (len_cost[usize(kLenCode[ml - 3])] & 63u32) + (dist_cost[dist_to_code(dist - 1)] & 63u32);
+    u32 lcost = (lit_cost[usize(src[pos])] & 31u32)
+        + (lit_cost[usize(src[pos + 1])] & 31u32)
+        + (lit_cost[usize(src[pos + 2])] & 31u32);
+    if (ml >= 4) {
+        lcost += (lit_cost[usize(src[pos + 3])] & 31u32);
+    }
+    if (ml >= 5) {
+        lcost += (lit_cost[usize(src[pos + 4])] & 31u32);
+    }
+    return mcost < lcost;
+}
+
+// Multi-hit bucket scan helpers (plain functions: verified modularly, 1-caller each so LLVM -O3
+// inlines them directly into `deflate_v2_lazy_core` with zero `callq`, zero `vzeroupper`, zero spills!).
+u64 s16_scan_multi_primary(
+    noalias const u8[] src,
+    noalias const u32[] ws,
+    usize b,
+    usize pos,
+    u32 rel,
+    u32 min_rel,
+    u32 w4,
+    u32 mask_in,
+    usize max_hits,
+    usize nice_len
 )
 requires src.len <= MAX_STREAM_SIZE
 requires ws.len >= WORKSPACE_U32_LEN
-ensures out_len <= MAX_MATCH
-ensures out_dist <= MAX_DIST
-modifies ws, out_len, out_dist
+requires b <= 65_520
+requires pos <= src.len
+requires src.len - pos >= 272
+requires rel >= 1u32
+requires usize(rel) <= pos + 1
+requires min_rel >= 1u32
+requires min_rel <= rel
+requires rel - min_rel <= 32_768u32
 {
-    out_len = 0;
-    out_dist = 0;
-    if (pos > src.len || src.len - pos < 3) {
-        return;
-    }
-    usize eff_chain = max_chain;
-    if (eff_chain > 64) {
-        eff_chain = 64;
-    }
-    const usize rem = src.len - pos;
-    usize max_len = rem;
-    if (max_len > MAX_MATCH) {
-        max_len = MAX_MATCH;
-    }
-
-    if (rem < 4) {
-        const usize h3 = usize(hash3(src, pos));
-        const usize r0 = usize(ws[WS_HT3_OFF + h3]);
-        ws[WS_HT3_OFF + h3] = u32(pos + 1);
-        if (prev_len < 3 && r0 > 0 && r0 <= pos) {
-            const usize c3 = r0 - 1;
-            const usize d3 = pos - c3;
-            if (d3 >= 1 && d3 <= 4096 && c3 + 3 <= src.len
-                && src[c3] == src[pos] && src[c3 + 1] == src[pos + 1] && src[c3 + 2] == src[pos + 2]) {
-                out_len = 3;
-                out_dist = d3;
-            }
-        }
-        return;
-    }
-
-    // Single 4-byte load feeds BOTH 1-way 16K 3-byte hash AND 32K 4-byte hash chain!
-    const u32 w4 = load_le32(src, pos);
-    const usize h3 = usize(hash3_from_u32(w4));
-    const usize r3_0 = usize(ws[WS_HT3_OFF + h3]);
-    ws[WS_HT3_OFF + h3] = u32(pos + 1);
-
-    const usize h4 = usize(hash4_word(w4));
-    usize cur_p1 = usize(ws[LAZY_HEAD4_OFF + h4]);
-    ws[LAZY_PREV4_OFF + (pos & 32767)] = u32(cur_p1);
-    ws[LAZY_HEAD4_OFF + h4] = u32(pos + 1);
-
-    if (prev_len >= rem || prev_len >= MAX_MATCH) {
-        return;
-    }
-
-    usize best_len = prev_len;
-    if (best_len < 2) {
-        best_len = 2;
-    }
+    u32 mask = mask_in & 65535u32;
+    usize best_len = 3;
     usize best_dist = 0;
+    usize to = 0;
+    u32 t32 = w4;
+    usize hits = 0;
+    nounroll while (mask != 0u32 && hits < max_hits)
+    invariant hits <= max_hits
+    invariant best_len >= 3 && best_len <= MAX_MATCH
+    invariant best_dist <= MAX_DIST
+    invariant to <= 255
+    decreases max_hits - hits {
+        const u32 bit = ctz32(mask) & 15u32;
+        mask = mask & (mask - 1u32);
+        const usize slot_idx = b + usize((bit >> 1u32) & 7u32);
+        assert slot_idx < ws.len;
+        const u32 cur = (ws[slot_idx] >> ((bit & 1u32) << 4u32)) & 65535u32;
+        if (cur < min_rel) {
+            break;
+        }
+        if (cur < rel) {
+            const usize dist = usize(rel - cur);
+            assert dist >= 1;
+            assert dist <= MAX_DIST;
+            assert dist <= pos;
+            const usize cand = pos - dist;
+            assert cand < pos;
+            assert cand + to + 4 <= src.len;
+            if (load_le32(src, cand + to) == t32 && load_le32(src, cand) == w4) {
+                const usize ml = extend_match_258_fast(src, cand, pos);
+                if (ml > best_len) {
+                    best_len = ml;
+                    best_dist = dist;
+                    if (best_len >= nice_len || best_len >= MAX_MATCH) {
+                        break;
+                    }
+                    to = best_len - 3;
+                    t32 = load_le32(src, pos + to);
+                }
+            }
+        }
+        hits += 1;
+    }
+    if (best_dist >= 1 && best_len >= 3 && best_len <= MAX_MATCH) {
+        return (u64(best_len) << 32u64) | u64(best_dist);
+    }
+    return 0u64;
+}
 
-    // 1. 4-byte hash chain walk FIRST (strictly increasing `dist`, so once `best_dist > 0`
-    //    only `ml > best_len` can win -> `load_le16(best_len - 1)` is 100% lossless!).
-    if (best_len < nice_len && cur_p1 > 0 && cur_p1 <= pos) {
-        if (best_len >= 32 && eff_chain > 12) {
-            eff_chain = 12;
+u64 s16_scan_multi_lazy(
+    noalias const u8[] src,
+    noalias const u32[] ws,
+    usize b,
+    usize pos,
+    u32 rel,
+    u32 min_rel,
+    u32 w4,
+    u32 mask_in,
+    usize best_len_in,
+    usize max_hits,
+    usize nice_len
+)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+requires b <= 65_520
+requires pos <= src.len
+requires src.len - pos >= 272
+requires rel >= 1u32
+requires usize(rel) <= pos + 1
+requires min_rel >= 1u32
+requires min_rel <= rel
+requires rel - min_rel <= 32_768u32
+requires best_len_in >= 3 && best_len_in <= MAX_MATCH
+{
+    u32 mask = mask_in & 65535u32;
+    usize best_len = best_len_in;
+    usize best_dist = 0;
+    usize to = best_len - 3;
+    assert to <= 255;
+    u32 t32 = load_le32(src, pos + to);
+    usize hits = 0;
+    nounroll while (mask != 0u32 && hits < max_hits)
+    invariant hits <= max_hits
+    invariant best_len >= 3 && best_len <= MAX_MATCH
+    invariant best_dist <= MAX_DIST
+    invariant to <= 255
+    decreases max_hits - hits {
+        const u32 bit = ctz32(mask) & 15u32;
+        mask = mask & (mask - 1u32);
+        const usize slot_idx = b + usize((bit >> 1u32) & 7u32);
+        assert slot_idx < ws.len;
+        const u32 cur = (ws[slot_idx] >> ((bit & 1u32) << 4u32)) & 65535u32;
+        if (cur < min_rel) {
+            break;
         }
-        u16 tail_w16 = 0u16;
-        bool has_tail16 = false;
-        usize tail_off = 0; // offset from `cand`/`pos` of the 2-byte tail check
-        if (best_len >= 4 && pos + best_len <= src.len) {
-            tail_off = best_len - 2; // when best_dist == 0 (lazy tie allowed!)
-            tail_w16 = load_le16(src, pos + tail_off);
-            has_tail16 = true;
+        if (cur < rel) {
+            const usize dist = usize(rel - cur);
+            assert dist >= 1;
+            assert dist <= MAX_DIST;
+            assert dist <= pos;
+            const usize cand = pos - dist;
+            assert cand < pos;
+            assert cand + to + 4 <= src.len;
+            if (load_le32(src, cand + to) == t32 && load_le32(src, cand) == w4) {
+                const usize ml = extend_match_258_fast(src, cand, pos);
+                if (ml > best_len) {
+                    best_len = ml;
+                    best_dist = dist;
+                    if (best_len >= nice_len || best_len >= MAX_MATCH) {
+                        break;
+                    }
+                    to = best_len - 3;
+                    t32 = load_le32(src, pos + to);
+                }
+            }
         }
-        for (usize step = 0; step < eff_chain; step++)
-        invariant step <= eff_chain
-        invariant best_len <= MAX_MATCH
-        invariant best_dist <= MAX_DIST
-        invariant tail_off <= MAX_MATCH
-        decreases eff_chain - step {
-            if (cur_p1 == 0 || cur_p1 > pos) {
-                break;
+        hits += 1;
+    }
+    if (best_dist >= 1 && best_len >= 3 && best_len <= MAX_MATCH) {
+        return (u64(best_len) << 32u64) | u64(best_dist);
+    }
+    return 0u64;
+}
+
+// Modular `min_rel` helper: establishes exact linear postconditions for `--minimal-tcb`; LLVM -O3 inlines to 1 cmov!
+u32 calc_min_rel(u32 rel)
+requires rel >= 1u32
+ensures result >= 1u32
+ensures result <= rel
+ensures rel - result <= 32_768u32
+{
+    if (rel > 32_768u32) {
+        return rel - 32_768u32;
+    }
+    return 1u32;
+}
+
+// Inline 0-hit / 1-hit primary match probe (`min_len == 3`, `to == 0` constant, deferred `ht3` update!).
+// Writes shifted `tags[16]` immediately so `tv`/`tag` die before any multi-hit scan!
+inline u64 s16_find_primary_v2(
+    noalias const u8[] src,
+    noalias u32[] ws,
+    usize pos,
+    usize base_pos,
+    usize max_hits,
+    usize nice_len,
+    bool probe_ht3
+)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+requires pos <= src.len
+requires src.len - pos >= 272
+requires base_pos <= pos
+requires pos <= base_pos + 65_200
+modifies ws
+{
+    const u32 w4 = load_le32(src, pos);
+    const u32 rel = u32(pos - base_pos + 1);
+    const u32 min_rel = calc_min_rel(rel);
+
+    u32 hv = 0u32;
+    wrapping {
+        hv = w4 * 0x1e35_a7bdu32;
+    }
+    const usize b = usize((hv >> 20u32) & 4095u32) * S16_STRIDE;
+    const u8 tag = u8(((hv >> 12u32) & 0xfeu32) | 1u32);
+    assert b + 16 <= ws.len;
+
+    const u8x16 tv = vbitcast(u8x16, vload(u32x4, ws, b + 8));
+    const u32 mask = u32(vmovemask(tv == u8x16(tag)) & 65535u64);
+    s16_shift_tags(ws, b, tv, tag);
+
+    u64 res = 0u64;
+    if (mask != 0u32) {
+        if ((mask & (mask - 1u32)) == 0u32) {
+            const u32 bit = ctz32(mask) & 15u32;
+            const u32 cur = (ws[b + usize(bit >> 1u32)] >> ((bit & 1u32) << 4u32)) & 65535u32;
+            if (cur >= min_rel && cur < rel) {
+                const usize dist = usize(rel - cur);
+                assert dist >= 1;
+            assert dist <= MAX_DIST;
+            assert dist <= pos;
+                const usize cand = pos - dist;
+                assert cand < pos;
+                if (load_le32(src, cand) == w4) {
+                    const usize ml = extend_match_258_fast(src, cand, pos);
+                    res = (u64(ml) << 32u64) | u64(dist);
+                }
             }
-            const usize cand = cur_p1 - 1;
-            const usize dist = pos - cand;
-            if (dist > MAX_DIST) {
-                break;
-            }
-            const usize next_p1 = usize(ws[LAZY_PREV4_OFF + (cand & 32767)]);
-            if (cand + 4 <= src.len) {
-                const bool tail_ok = (!has_tail16 || cand + tail_off + 2 > src.len)
-                    ? true
-                    : (load_le16(src, cand + tail_off) == tail_w16);
-                if (tail_ok && load_le32(src, cand) == w4) {
-                    const usize ml = fast_match_len(src, cand, pos);
-                    if (ml > best_len || (ml == best_len && best_dist == 0)) {
-                        best_len = ml;
-                        best_dist = dist;
-                        if (best_len >= nice_len || best_len >= max_len) {
-                            break;
-                        }
-                        if (best_len >= 4 && pos + best_len + 1 <= src.len) {
-                            tail_off = best_len - 1; // strictly > best_len required now!
-                            tail_w16 = load_le16(src, pos + tail_off);
-                            has_tail16 = true;
-                        } else {
-                            has_tail16 = false;
+        } else {
+            res = s16_scan_multi_primary(src, ws, b, pos, rel, min_rel, w4, mask, max_hits, nice_len);
+        }
+    }
+
+    s16_shift_pos(ws, b, u16(rel));
+
+    if (probe_ht3) {
+        const usize h3 = LAZY_HT3_OFF + usize(hash3_from_u32(w4));
+        const u32 tag3 = w4 & 0xffffu32;
+        if (res == 0u64) {
+            const u32 s3 = ws[h3];
+            ws[h3] = (tag3 << 16u32) | rel;
+            if ((s3 >> 16u32) == tag3) {
+                const u32 p3 = s3 & 65535u32;
+                if (p3 >= min_rel && p3 < rel) {
+                    const usize d3 = usize(rel - p3);
+                    if (d3 <= 16_384) {
+                        assert d3 >= 1;
+                        assert d3 <= pos;
+                        const usize c3 = pos - d3;
+                        if (((load_le32(src, c3) ^ w4) & 0x00ff_ffffu32) == 0u32) {
+                            return (3u64 << 32u64) | u64(d3);
                         }
                     }
                 }
             }
-            if (next_p1 >= cur_p1) {
-                break;
-            }
-            cur_p1 = next_p1;
+        } else {
+            ws[h3] = (tag3 << 16u32) | rel;
         }
     }
 
-    // 2. Fallback 1-way 3-byte close probe ONLY if 4-byte chain found no match!
-    if (best_dist == 0 && prev_len < 3 && r3_0 > 0 && r3_0 <= pos) {
-        const usize c3 = r3_0 - 1;
-        const usize d3 = pos - c3;
-        if (d3 >= 1 && d3 <= 4096 && c3 + 4 <= src.len && (load_le32(src, c3) & 0x00ff_ffffu32) == (w4 & 0x00ff_ffffu32)) {
-            best_len = 3;
-            best_dist = d3;
-        }
-    }
-
-    if (best_dist >= 1 && best_len >= 3 && best_len <= src.len - pos) {
-        out_len = best_len;
-        out_dist = best_dist;
-        return;
-    }
-    out_len = 0;
-    out_dist = 0;
+    return res;
 }
 
-u32 deflate_v2_lazy_core(
+// Inline 0-hit / 1-hit lazy match probe (`probe_ht3` statically absent -> zero `ht3` traffic!).
+inline u64 s16_find_lazy_v2(
+    noalias const u8[] src,
+    noalias u32[] ws,
+    usize pos,
+    usize base_pos,
+    usize min_len,
+    usize max_hits,
+    usize nice_len
+)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+requires pos <= src.len
+requires src.len - pos >= 272
+requires base_pos <= pos
+requires pos <= base_pos + 65_200
+modifies ws
+{
+    const u32 w4 = load_le32(src, pos);
+    const u32 rel = u32(pos - base_pos + 1);
+    const u32 min_rel = calc_min_rel(rel);
+
+    u32 hv = 0u32;
+    wrapping {
+        hv = w4 * 0x1e35_a7bdu32;
+    }
+    const usize b = usize((hv >> 20u32) & 4095u32) * S16_STRIDE;
+    const u8 tag = u8(((hv >> 12u32) & 0xfeu32) | 1u32);
+    assert b + 16 <= ws.len;
+
+    const u8x16 tv = vbitcast(u8x16, vload(u32x4, ws, b + 8));
+    const u32 mask = u32(vmovemask(tv == u8x16(tag)) & 65535u64);
+    s16_shift_tags(ws, b, tv, tag);
+
+    usize best_len = 3;
+    if (min_len >= 4 && min_len <= MAX_MATCH) {
+        best_len = min_len - 1;
+    }
+
+    u64 res = 0u64;
+    if (mask != 0u32 && min_len <= MAX_MATCH && best_len < nice_len) {
+        if ((mask & (mask - 1u32)) == 0u32) {
+            const usize to = best_len - 3;
+            assert to <= 255;
+            const u32 bit = ctz32(mask) & 15u32;
+            const u32 cur = (ws[b + usize(bit >> 1u32)] >> ((bit & 1u32) << 4u32)) & 65535u32;
+            if (cur >= min_rel && cur < rel) {
+                const usize dist = usize(rel - cur);
+                assert dist >= 1;
+            assert dist <= MAX_DIST;
+            assert dist <= pos;
+                const usize cand = pos - dist;
+                assert cand < pos;
+                assert cand + to + 4 <= src.len;
+                if (load_le32(src, cand + to) == load_le32(src, pos + to) && load_le32(src, cand) == w4) {
+                    const usize ml = extend_match_258_fast(src, cand, pos);
+                    if (ml > best_len) {
+                        res = (u64(ml) << 32u64) | u64(dist);
+                    }
+                }
+            }
+        } else {
+            res = s16_scan_multi_lazy(src, ws, b, pos, rel, min_rel, w4, mask, best_len, max_hits, nice_len);
+        }
+    }
+
+    s16_shift_pos(ws, b, u16(rel));
+    return res;
+}
+
+void add_freqs_into(u32[] dst_l, u32[] dst_d, const u32[] src_l, const u32[] src_d)
+requires dst_l.len == 286 && src_l.len == 286
+requires dst_d.len == 30 && src_d.len == 30
+modifies dst_l, dst_d
+{
+    for (usize i = 0; i < 286; i++)
+    invariant i <= 286
+    decreases 286 - i {
+        wrapping {
+            dst_l[i] += src_l[i];
+        }
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    decreases 30 - i {
+        wrapping {
+            dst_d[i] += src_d[i];
+        }
+    }
+}
+
+void copy_freqs(u32[] dst_l, u32[] dst_d, const u32[] src_l, const u32[] src_d)
+requires dst_l.len == 286 && src_l.len == 286
+requires dst_d.len == 30 && src_d.len == 30
+modifies dst_l, dst_d
+{
+    for (usize i = 0; i < 286; i++)
+    invariant i <= 286
+    decreases 286 - i {
+        dst_l[i] = src_l[i];
+    }
+    for (usize i = 0; i < 30; i++)
+    invariant i <= 30
+    decreases 30 - i {
+        dst_d[i] = src_d[i];
+    }
+}
+
+void shift_seq_buf(u32[] ws, usize commit_seqs, usize rem_seqs)
+requires ws.len >= WORKSPACE_U32_LEN
+requires commit_seqs <= SEQ_BUF_CAP && rem_seqs <= SEQ_BUF_CAP - commit_seqs
+modifies ws
+{
+    for (usize k = 0; k < rem_seqs; k++)
+    invariant k <= rem_seqs
+    decreases rem_seqs - k {
+        ws[SEQ_BUF_OFF + k * 2] = ws[SEQ_BUF_OFF + (commit_seqs + k) * 2];
+        ws[SEQ_BUF_OFF + k * 2 + 1] = ws[SEQ_BUF_OFF + (commit_seqs + k) * 2 + 1];
+    }
+}
+
+struct SplitState {
+    usize block_start;
+    usize commit_pos;
+    usize seq_count;
+    usize commit_seqs;
+}
+
+// Modular entropy-drift block-split step (pure value inputs + branch-merge-free `out SplitState`!).
+noinline bool maybe_split_block_v2(
+    noalias const u8[] src,
+    noalias u32[] ws,
+    usize pos,
+    usize bs_in,
+    usize cp_in,
+    usize sc_in,
+    usize cs_in,
+    out SplitState st,
+    u32[] h_lfreqs,
+    u32[] h_dfreqs,
+    u32[] w_lfreqs,
+    u32[] w_dfreqs,
+    u32[] lit_cost,
+    u32[] len_cost,
+    u32[] dist_cost,
+    out u32 avg_lit,
+    noalias u8[] dst,
+    out BitWriter bw
+)
+requires src.len <= MAX_STREAM_SIZE
+requires ws.len >= WORKSPACE_U32_LEN
+requires pos <= src.len
+requires bs_in <= cp_in
+requires cp_in <= pos
+requires cs_in <= sc_in
+requires sc_in <= SEQ_BUF_CAP
+requires h_lfreqs.len == 286 && h_dfreqs.len == 30
+requires w_lfreqs.len == 286 && w_dfreqs.len == 30
+requires lit_cost.len == 256 && len_cost.len == 29 && dist_cost.len == 30
+requires bw.pos <= dst.len
+ensures st.block_start <= st.commit_pos
+ensures st.commit_pos <= pos
+ensures st.commit_seqs <= st.seq_count
+ensures st.seq_count <= SEQ_BUF_CAP
+ensures avg_lit >= 3u32 && avg_lit <= 12u32
+ensures bw.pos <= dst.len && bw.bits <= 64
+modifies ws, st, h_lfreqs, h_dfreqs, w_lfreqs, w_dfreqs, lit_cost, len_cost, dist_cost, avg_lit, dst, bw
+{
+    if (avg_lit < 3u32 || avg_lit > 12u32) {
+        avg_lit = 8u32;
+    }
+    if (cs_in == 0) {
+        if (pos - bs_in >= 16_384) {
+            copy_freqs(h_lfreqs, h_dfreqs, w_lfreqs, w_dfreqs);
+            reset_freqs(w_lfreqs, w_dfreqs);
+            st.block_start = bs_in;
+            st.commit_pos = pos;
+            st.seq_count = sc_in;
+            st.commit_seqs = sc_in;
+            return true;
+        }
+        st.block_start = bs_in;
+        st.commit_pos = cp_in;
+        st.seq_count = sc_in;
+        st.commit_seqs = cs_in;
+        return true;
+    }
+    if (should_split_block_v2(h_lfreqs, h_dfreqs, w_lfreqs, w_dfreqs, 768u32)) {
+        if (!flush_seq_block_v2(
+            src[bs_in..cp_in],
+            ws[SEQ_BUF_OFF..(SEQ_BUF_OFF + SEQ_BUF_CAP * 2)],
+            cs_in, h_lfreqs, h_dfreqs, false, lit_cost, len_cost, dist_cost, avg_lit, dst, bw
+        )) {
+            st.block_start = bs_in;
+            st.commit_pos = cp_in;
+            st.seq_count = sc_in;
+            st.commit_seqs = cs_in;
+            return false;
+        }
+        const usize rem_seqs = sc_in - cs_in;
+        shift_seq_buf(ws, cs_in, rem_seqs);
+        if (pos - cp_in >= 16_384) {
+            copy_freqs(h_lfreqs, h_dfreqs, w_lfreqs, w_dfreqs);
+            reset_freqs(w_lfreqs, w_dfreqs);
+            st.block_start = cp_in;
+            st.commit_pos = pos;
+            st.seq_count = rem_seqs;
+            st.commit_seqs = rem_seqs;
+            return true;
+        }
+        reset_freqs(h_lfreqs, h_dfreqs);
+        st.block_start = cp_in;
+        st.commit_pos = cp_in;
+        st.seq_count = rem_seqs;
+        st.commit_seqs = 0;
+        return true;
+    }
+    add_freqs_into(h_lfreqs, h_dfreqs, w_lfreqs, w_dfreqs);
+    reset_freqs(w_lfreqs, w_dfreqs);
+    st.block_start = bs_in;
+    st.commit_pos = pos;
+    st.seq_count = sc_in;
+    st.commit_seqs = sc_in;
+    return true;
+}
+
+noinline u32 deflate_v2_lazy_core(
     noalias const u8[] src,
     noalias u8[] dst,
     noalias u32[] ws,
@@ -2197,64 +3737,66 @@ modifies dst, ws, out_written
         return ERR_OK;
     }
 
-    // Zero 16K ht3 (WS_HT3_OFF) + 32K head4 (LAZY_HEAD4_OFF) = 48K u32 (192 KiB)!
-    for (usize i = 0; i < 49_152; i++)
-    invariant i <= 49_152
-    decreases 49_152 - i {
+    // Zero 4K x 16 S16 buckets [0..65536) and 16K ht3 [98304..114688).
+    for (usize i = 0; i < 65_536; i++)
+    invariant i <= 65_536
+    decreases 65_536 - i {
         ws[i] = 0u32;
     }
+    for (usize i = 0; i < 16_384; i++)
+    invariant i <= 16_384
+    decreases 16_384 - i {
+        ws[LAZY_HT3_OFF + i] = 0u32;
+    }
 
-    u32[286] lfreqs;
-    u32[30] dfreqs;
-    reset_freqs(lfreqs, dfreqs);
+    u32[286] h_lfreqs;
+    u32[30] h_dfreqs;
+    u32[286] w_lfreqs;
+    u32[30] w_dfreqs;
+    reset_freqs(h_lfreqs, h_dfreqs);
+    reset_freqs(w_lfreqs, w_dfreqs);
+
     u32[256] lit_cost;
     u32[29] len_cost;
     u32[30] dist_cost;
-    for (usize i = 0; i < 256; i++)
-    invariant i <= 256
-    decreases 256 - i {
-        lit_cost[i] = 8u32;
-    }
-    for (usize i = 0; i < 29; i++)
-    invariant i <= 29
-    decreases 29 - i {
-        len_cost[i] = 5u32 + u32(kLenExtra[i]);
-    }
-    for (usize i = 0; i < 30; i++)
-    invariant i <= 30
-    decreases 30 - i {
-        dist_cost[i] = 5u32 + u32(kDistExtra[i]);
-    }
+    u32 avg_lit = 8u32;
+    seed_initial_costs(src, lit_cost, len_cost, dist_cost, avg_lit);
 
-    const usize max_chain = level >= 7u8 ? 64 : (level >= 6u8 ? 28 : 10);
-    const usize lazy_chain = level >= 7u8 ? 24 : (level >= 6u8 ? 12 : 5);
-    const usize nice_len = level >= 7u8 ? 192 : (level >= 6u8 ? 128 : 48);
-    const usize max_lazy = level >= 7u8 ? 64 : (level >= 6u8 ? 48 : 12);
-    const usize max_insert = level >= 7u8 ? 96 : (level >= 6u8 ? 64 : 12);
-    const usize blk_flush_toks = 24_576;
+    const usize max_hits = level >= 6u8 ? 16 : 6;
+    const usize lazy_hits = level >= 7u8 ? 12 : (level >= 6u8 ? 8 : 3);
+    const usize nice_len = level >= 6u8 ? 128 : 48;
+    const usize max_lazy = level >= 7u8 ? 48 : (level >= 6u8 ? 28 : 16);
 
     usize pos = 0;
-    usize block_start = 0;
-    usize tok_count = 0;
+    usize base_pos = 0;
+    SplitState st = { .block_start = 0, .commit_pos = 0, .seq_count = 0, .commit_seqs = 0 };
+    u32 litrun = 0u32;
     usize miss = 0;
 
     bool has_pend = false;
     usize pend_len = 0;
     usize pend_dist = 0;
 
-    while (pos < src.len)
+    while (src.len >= 272 && pos < src.len - 272)
     invariant pos <= src.len
-    invariant block_start <= pos
-    invariant tok_count <= WS_TOK_CAP
+    invariant base_pos <= pos && pos <= base_pos + 65_200
+    invariant st.block_start <= st.commit_pos && st.commit_pos <= pos
+    invariant st.commit_seqs <= st.seq_count && st.seq_count <= SEQ_BUF_CAP
     invariant miss <= 4096
     invariant pend_len <= MAX_MATCH
     invariant pend_dist <= MAX_DIST
+    invariant avg_lit >= 3u32 && avg_lit <= 12u32
     invariant bw.pos <= dst.len && bw.bits <= 64u32
     decreases src.len - pos {
+        assert src.len - pos >= 272;
+        base_pos = maybe_rebase_s16_v2(ws, pos, base_pos);
+        const usize p0 = pos;
+        assert base_pos <= p0 && p0 <= base_pos + 64_895;
+
         usize cur_len = 0;
         usize cur_dist = 0;
 
-        if (has_pend && pend_len >= 3 && pend_dist >= 1 && pend_len <= src.len - pos) {
+        if (has_pend && pend_len >= 3 && pend_dist >= 1) {
             cur_len = pend_len;
             cur_dist = pend_dist;
             has_pend = false;
@@ -2264,150 +3806,259 @@ modifies dst, ws, out_written
             has_pend = false;
             pend_len = 0;
             pend_dist = 0;
-            if (src.len - pos >= 3) {
-                const usize pchain = miss >= 160 ? 4 : (miss >= 64 ? 8 : max_chain);
-                lazy_search_pos(src, ws, pos, 2, pchain, nice_len, cur_len, cur_dist);
+            const usize phits = miss >= 32 ? 3 : (miss >= 16 ? 8 : max_hits);
+            const bool probe3 = miss < 24;
+            const u64 found = s16_find_primary_v2(src, ws, pos, base_pos, phits, nice_len, probe3);
+            const usize flen = usize(found >> 32u64);
+            const usize fdist = usize(found & 0xffff_ffffu64);
+            if (flen >= 3 && flen <= MAX_MATCH && fdist >= 1 && fdist <= MAX_DIST) {
+                if (flen > 5 || match_beats_literals(src, pos, flen, fdist, lit_cost, len_cost, dist_cost)) {
+                    cur_len = flen;
+                    cur_dist = fdist;
+                }
             }
         }
 
-        if (cur_len >= 3 && cur_dist >= 1 && cur_len <= src.len - pos) {
+        if (cur_len >= 3 && cur_dist >= 1) {
             miss = 0;
-            // Distance-aware lazy-1 evaluation: only defer when net bit-cost strictly improves!
-            if (cur_len < max_lazy && src.len - pos >= 4) {
-                const usize pos1 = pos + 1;
-                assert pos1 <= src.len;
-                assert src.len - pos1 >= 3;
-                usize next_len = 0;
-                usize next_dist = 0;
-                const usize lchain = cur_len >= 8 ? (lazy_chain / 2) : lazy_chain;
-                lazy_search_pos(src, ws, pos1, cur_len, lchain, nice_len, next_len, next_dist);
-                const bool take_lazy = next_len >= 4 && next_dist >= 1 && (
-                    next_len > cur_len + 1
-                    || (next_len == cur_len + 1 && (next_dist <= 4096 || cur_dist > 256 || cur_len == 3))
-                    || (next_len == cur_len && cur_len >= 4 && next_dist < (cur_dist >> 5))
-                );
-                if (take_lazy) {
-                    if (tok_count < WS_TOK_CAP) {
-                        const u8 lb = src[pos];
-                        ws[WS_TOK_OFF + tok_count] = u32(lb);
-                        wrapping {
-                            lfreqs[usize(lb)] += 1u32;
-                        }
-                        tok_count += 1;
+            bool lazy_probed = false;
+            if (cur_len < max_lazy && pos + 1 < src.len - 272) {
+                lazy_probed = true;
+                const usize lhits = cur_len >= 10 ? (lazy_hits / 2) : lazy_hits;
+                const u64 nfound = s16_find_lazy_v2(src, ws, pos + 1, base_pos, cur_len, lhits, nice_len);
+                const usize next_len = usize(nfound >> 32u64);
+                const usize next_dist = usize(nfound & 0xffff_ffffu64);
+                bool take_lazy = false;
+                if (next_len >= 4 && next_len <= MAX_MATCH && next_dist >= 1 && next_dist <= MAX_DIST && next_len + 1 >= cur_len) {
+                    const u32 cur_c = (len_cost[usize(kLenCode[cur_len - 3])] & 63u32)
+                        + (dist_cost[dist_to_code(cur_dist - 1)] & 63u32);
+                    const u32 next_c = (len_cost[usize(kLenCode[next_len - 3])] & 63u32)
+                        + (dist_cost[dist_to_code(next_dist - 1)] & 63u32);
+                    const u32 extra_b = u32(next_len + 1 - cur_len);
+                    u32 marg = (avg_lit * 5u32 + 4u32) >> 3u32;
+                    if (marg < 3u32) {
+                        marg = 3u32;
+                    }
+                    if (marg > 6u32) {
+                        marg = 6u32;
+                    }
+                    const u32 cur_eff = cur_c + extra_b * marg;
+                    const u32 next_eff = (lit_cost[usize(src[pos])] & 31u32) + next_c;
+                    if (next_eff < cur_eff) {
+                        take_lazy = true;
+                    }
+                }
+                if (take_lazy && next_len <= MAX_MATCH && next_dist <= MAX_DIST) {
+                    wrapping {
+                        w_lfreqs[usize(src[pos])] += 1u32;
+                        litrun += 1u32;
                     }
                     has_pend = true;
                     pend_len = next_len;
                     pend_dist = next_dist;
-                    const usize next_pos = pos + 1;
-                    assert next_pos <= src.len;
-                    assert block_start <= next_pos;
-                    pos = next_pos;
-                    if (tok_count >= blk_flush_toks && pos < src.len) {
-                        if (!flush_block_v2(
-                            src[block_start..pos],
-                            ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
-                            tok_count, lfreqs, dfreqs, false, lit_cost, len_cost, dist_cost, dst, bw
-                        )) {
-                            return ERR_OUTPUT_TOO_SMALL;
-                        }
-                        block_start = pos;
-                        tok_count = 0;
-                        reset_freqs(lfreqs, dfreqs);
-                    }
+                    pos += 1;
                     continue;
                 }
-                // Match at `pos` won; pos+1 was already inserted by `lazy_search_pos`!
-                if (tok_count < WS_TOK_CAP) {
-                    ws[WS_TOK_OFF + tok_count] = 0x8000_0000u32 | (u32(cur_len - 3) << 16u32) | u32(cur_dist - 1);
-                    const usize lsym = 257 + usize(kLenCode[cur_len - 3]);
-                    const usize dsym = dist_to_code(cur_dist - 1);
-                    wrapping {
-                        lfreqs[lsym] += 1u32;
-                        dfreqs[dsym] += 1u32;
-                    }
-                    tok_count += 1;
-                }
-                if (cur_len <= max_insert) {
-                    for (usize s = 2; s < cur_len; s++)
-                    invariant s >= 2 && s <= cur_len
-                    decreases cur_len - s {
-                        lazy_insert_pos(src, ws, pos + s);
-                    }
-                } else if (cur_len >= 4) {
-                    lazy_insert_pos(src, ws, pos + cur_len - 2);
-                    lazy_insert_pos(src, ws, pos + cur_len - 1);
-                }
-                const usize next_pos = pos + cur_len;
-                assert next_pos <= src.len;
-                assert next_pos > pos;
-                assert block_start <= next_pos;
-                pos = next_pos;
-            } else {
-                // Match >= max_lazy (or near end): emit directly and skip hashing middle of long runs!
-                if (tok_count < WS_TOK_CAP) {
-                    ws[WS_TOK_OFF + tok_count] = 0x8000_0000u32 | (u32(cur_len - 3) << 16u32) | u32(cur_dist - 1);
-                    const usize lsym = 257 + usize(kLenCode[cur_len - 3]);
-                    const usize dsym = dist_to_code(cur_dist - 1);
-                    wrapping {
-                        lfreqs[lsym] += 1u32;
-                        dfreqs[dsym] += 1u32;
-                    }
-                    tok_count += 1;
-                }
-                if (cur_len <= max_insert) {
-                    for (usize s = 1; s < cur_len; s++)
-                    invariant s >= 1 && s <= cur_len
-                    decreases cur_len - s {
-                        lazy_insert_pos(src, ws, pos + s);
-                    }
-                } else if (cur_len >= 4) {
-                    lazy_insert_pos(src, ws, pos + cur_len - 2);
-                    lazy_insert_pos(src, ws, pos + cur_len - 1);
-                }
-                const usize next_pos = pos + cur_len;
-                assert next_pos <= src.len;
-                assert next_pos > pos;
-                assert block_start <= next_pos;
-                pos = next_pos;
             }
-        } else {
-            // Exact 1-literal miss: keeps hashing every byte (zero loss on `x-ray`/`sao`!)
-            // while adaptive `pchain` (4 -> 2) slashes chain work 6x-12x on incompressible runs!
-            if (miss < 4096) {
-                miss += 1;
-            }
-            if (tok_count < WS_TOK_CAP) {
-                const u8 lb = src[pos];
-                ws[WS_TOK_OFF + tok_count] = u32(lb);
+            const usize dsym = dist_to_code(cur_dist - 1);
+            const usize lsym = 257 + usize(kLenCode[cur_len - 3]);
+            if (st.seq_count < SEQ_BUF_CAP) {
+                ws[SEQ_BUF_OFF + st.seq_count * 2] = litrun;
+                ws[SEQ_BUF_OFF + st.seq_count * 2 + 1] =
+                    0x8000u32 | (u32(cur_len - 3) << 24u32) | (u32(dsym) << 16u32) | u32(cur_dist - 1);
+                st.seq_count += 1;
+                litrun = 0u32;
                 wrapping {
-                    lfreqs[usize(lb)] += 1u32;
+                    w_lfreqs[lsym] += 1u32;
+                    w_dfreqs[dsym] += 1u32;
                 }
-                tok_count += 1;
             }
-            const usize next_pos = pos + 1;
-            assert next_pos <= src.len;
-            assert block_start <= next_pos;
-            pos = next_pos;
+            assert cur_len >= 3 && cur_len <= MAX_MATCH;
+            const usize ins_skip = lazy_probed ? 2 : 1;
+            if (cur_len > ins_skip) {
+                s16_insert_span_v2(src, ws, p0 + ins_skip, p0 + cur_len, base_pos);
+            }
+            pos = p0 + cur_len;
+            assert base_pos <= pos && pos <= base_pos + 65_200;
+
+            const usize win_seqs = st.seq_count - st.commit_seqs;
+            const usize win_raw = pos - st.commit_pos;
+            if (win_seqs >= 4096 || win_raw >= 16_384) {
+                if (!maybe_split_block_v2(
+                    src, ws, pos, st.block_start, st.commit_pos, st.seq_count, st.commit_seqs, st,
+                    h_lfreqs, h_dfreqs, w_lfreqs, w_dfreqs, lit_cost, len_cost, dist_cost, avg_lit, dst, bw
+                )) {
+                    return ERR_OUTPUT_TOO_SMALL;
+                }
+            }
+            if ((st.seq_count >= SEQ_BUF_CAP - 64 || (st.block_start <= pos && pos - st.block_start >= 262_144)) && pos < src.len) {
+                const usize bs_cur = st.block_start;
+                if (bs_cur <= pos) {
+                    add_freqs_into(h_lfreqs, h_dfreqs, w_lfreqs, w_dfreqs);
+                    if (!flush_seq_block_v2(
+                        src[bs_cur..pos],
+                        ws[SEQ_BUF_OFF..(SEQ_BUF_OFF + SEQ_BUF_CAP * 2)],
+                        st.seq_count, h_lfreqs, h_dfreqs, false, lit_cost, len_cost, dist_cost, avg_lit, dst, bw
+                    )) {
+                        return ERR_OUTPUT_TOO_SMALL;
+                    }
+                    st = { .block_start = pos, .commit_pos = pos, .seq_count = 0, .commit_seqs = 0 };
+                    litrun = 0u32;
+                    reset_freqs(h_lfreqs, h_dfreqs);
+                    reset_freqs(w_lfreqs, w_dfreqs);
+                }
+            }
+            continue;
         }
 
-        if (tok_count >= blk_flush_toks && pos < src.len) {
-            if (!flush_block_v2(
-                src[block_start..pos],
-                ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
-                tok_count, lfreqs, dfreqs, false, lit_cost, len_cost, dist_cost, dst, bw
-            )) {
-                return ERR_OUTPUT_TOO_SMALL;
+        if (miss < 4096) {
+            miss += 1;
+        }
+        usize miss_step = 1;
+        if (miss >= 96 && pos + 4 < src.len - 272) {
+            wrapping {
+                w_lfreqs[usize(src[pos])] += 1u32;
+                w_lfreqs[usize(src[pos + 1])] += 1u32;
+                w_lfreqs[usize(src[pos + 2])] += 1u32;
+                w_lfreqs[usize(src[pos + 3])] += 1u32;
+                litrun += 4u32;
             }
-            block_start = pos;
-            tok_count = 0;
-            reset_freqs(lfreqs, dfreqs);
+            miss_step = 4;
+        } else if (miss >= 32 && pos + 2 < src.len - 272) {
+            wrapping {
+                w_lfreqs[usize(src[pos])] += 1u32;
+                w_lfreqs[usize(src[pos + 1])] += 1u32;
+                litrun += 2u32;
+            }
+            miss_step = 2;
+        } else {
+            wrapping {
+                w_lfreqs[usize(src[pos])] += 1u32;
+                litrun += 1u32;
+            }
+        }
+        assert miss_step >= 1 && miss_step <= 4;
+        pos += miss_step;
+        assert base_pos <= pos && pos <= base_pos + 65_200;
+
+        if (st.block_start <= pos && pos - st.block_start >= 262_144 && pos < src.len) {
+            const usize bs_lit = st.block_start;
+            if (bs_lit <= pos) {
+                if (litrun > 0u32 && st.seq_count < SEQ_BUF_CAP) {
+                    ws[SEQ_BUF_OFF + st.seq_count * 2] = litrun;
+                    ws[SEQ_BUF_OFF + st.seq_count * 2 + 1] = 0u32;
+                    st.seq_count += 1;
+                    litrun = 0u32;
+                }
+                add_freqs_into(h_lfreqs, h_dfreqs, w_lfreqs, w_dfreqs);
+                if (!flush_seq_block_v2(
+                    src[bs_lit..pos],
+                    ws[SEQ_BUF_OFF..(SEQ_BUF_OFF + SEQ_BUF_CAP * 2)],
+                    st.seq_count, h_lfreqs, h_dfreqs, false, lit_cost, len_cost, dist_cost, avg_lit, dst, bw
+                )) {
+                    return ERR_OUTPUT_TOO_SMALL;
+                }
+                st = { .block_start = pos, .commit_pos = pos, .seq_count = 0, .commit_seqs = 0 };
+                litrun = 0u32;
+                reset_freqs(h_lfreqs, h_dfreqs);
+                reset_freqs(w_lfreqs, w_dfreqs);
+            }
         }
     }
 
-    if (!flush_block_v2(
+    usize block_start = st.block_start;
+    usize seq_count = st.seq_count;
+
+    // Commit any pending match that straddled `fast_end` or finish final <= 272 bytes cleanly.
+    if (has_pend && pend_len >= 3 && pend_dist >= 1 && pend_len <= src.len - pos && seq_count + 2 < SEQ_BUF_CAP) {
+        const usize dsym = dist_to_code(pend_dist - 1);
+        const usize lsym = 257 + usize(kLenCode[pend_len - 3]);
+        ws[SEQ_BUF_OFF + seq_count * 2] = litrun;
+        ws[SEQ_BUF_OFF + seq_count * 2 + 1] =
+            0x8000u32 | (u32(pend_len - 3) << 24u32) | (u32(dsym) << 16u32) | u32(pend_dist - 1);
+        seq_count += 1;
+        litrun = 0u32;
+        wrapping {
+            w_lfreqs[lsym] += 1u32;
+            w_dfreqs[dsym] += 1u32;
+        }
+        pos += pend_len;
+    }
+
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant base_pos <= pos
+    invariant block_start <= pos
+    invariant seq_count <= SEQ_BUF_CAP
+    decreases src.len - pos {
+        if (pos - base_pos >= 65_000) {
+            rebase_s16_v2(ws);
+            base_pos += 32_768;
+        }
+        const usize rem = src.len - pos;
+        if (rem >= 4 && pos - base_pos <= 65_000 && seq_count + 2 < SEQ_BUF_CAP) {
+            const u32 w4 = load_le32(src, pos);
+            const u32 rel = u32(pos - base_pos + 1);
+            const u32 min_rel = rel > 32_768u32 ? (rel - 32_768u32) : 1u32;
+            u32 hv = 0u32;
+            wrapping {
+                hv = w4 * 0x1e35_a7bdu32;
+            }
+            const usize b = usize((hv >> 20u32) & 4095u32) * S16_STRIDE;
+            const u8 tag = u8(((hv >> 12u32) & 0xfeu32) | 1u32);
+            const u8x16 tv = vbitcast(u8x16, vload(u32x4, ws, b + 8));
+            const u32 mask = u32(vmovemask(tv == u8x16(tag)) & 65535u64);
+            usize best_ml = 0;
+            usize best_dm1 = 0;
+            if (mask != 0u32) {
+                const u32 bit = ctz32(mask) & 15u32;
+                const u32 cur = (ws[b + usize(bit >> 1u32)] >> ((bit & 1u32) << 4u32)) & 65535u32;
+                if (cur >= min_rel && cur < rel) {
+                    const usize cand = base_pos + usize(cur) - 1;
+                    if (cand < pos && pos - cand <= MAX_DIST && cand + 4 <= src.len && load_le32(src, cand) == w4) {
+                        best_ml = fast_match_len(src, cand, pos);
+                        best_dm1 = pos - cand - 1;
+                    }
+                }
+            }
+            s16_shift_insert_loaded(ws, b, tv, tag, u16(rel));
+            if (best_ml >= 4 && best_ml <= rem && best_dm1 < MAX_DIST) {
+                const usize dsym = dist_to_code(best_dm1);
+                const usize lsym = 257 + usize(kLenCode[best_ml - 3]);
+                ws[SEQ_BUF_OFF + seq_count * 2] = litrun;
+                ws[SEQ_BUF_OFF + seq_count * 2 + 1] =
+                    0x8000u32 | (u32(best_ml - 3) << 24u32) | (u32(dsym) << 16u32) | u32(best_dm1);
+                seq_count += 1;
+                litrun = 0u32;
+                wrapping {
+                    w_lfreqs[lsym] += 1u32;
+                    w_dfreqs[dsym] += 1u32;
+                }
+                const usize next_pos = pos + best_ml;
+                assert next_pos <= src.len && next_pos > pos;
+                pos = next_pos;
+                continue;
+            }
+        }
+        wrapping {
+            w_lfreqs[usize(src[pos])] += 1u32;
+            litrun += 1u32;
+        }
+        const usize next_pos = pos + 1;
+        assert next_pos <= src.len;
+        pos = next_pos;
+    }
+
+    if (litrun > 0u32 && seq_count < SEQ_BUF_CAP) {
+        ws[SEQ_BUF_OFF + seq_count * 2] = litrun;
+        ws[SEQ_BUF_OFF + seq_count * 2 + 1] = 0u32;
+        seq_count += 1;
+    }
+    add_freqs_into(h_lfreqs, h_dfreqs, w_lfreqs, w_dfreqs);
+    if (!flush_seq_block_v2(
         src[block_start..src.len],
-        ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
-        tok_count, lfreqs, dfreqs, true, lit_cost, len_cost, dist_cost, dst, bw
+        ws[SEQ_BUF_OFF..(SEQ_BUF_OFF + SEQ_BUF_CAP * 2)],
+        seq_count, h_lfreqs, h_dfreqs, true, lit_cost, len_cost, dist_cost, avg_lit, dst, bw
     )) {
         return ERR_OUTPUT_TOO_SMALL;
     }
@@ -2418,7 +4069,7 @@ modifies dst, ws, out_written
     return ERR_OK;
 }
 
-/// Raw RFC 1951 Deflate v2 compressor (`0`: stored, `1..3`: fast, `4..7`: lazy hash-chain, `8..9`: 4 KiB optimal DP).
+/// Raw RFC 1951 Deflate v2 compressor (`0`: stored, `1..3`: fast, `4..7`: S16 lazy SIMD-tagged, `8..9`: 4 KiB optimal DP).
 pub u32 deflate_compress_v2_ws(
     noalias const u8[] src,
     noalias u8[] dst,
@@ -2483,7 +4134,7 @@ modifies dst, ws, out_written
         return rc;
     }
     const usize adler_pos = 2 + body_len;
-    const u32 adler = checksum.adler32(src);
+    const u32 adler = adler32_v2(src);
     store_le32(dst, adler_pos, bswap32(adler));
     out_written = adler_pos + 4;
     return ERR_OK;

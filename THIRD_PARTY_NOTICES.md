@@ -237,6 +237,7 @@ The following libraries implement public specifications or published algorithms 
 
 ```text
 Copyright 2016 Eric Biggers
+Copyright 2024 Google LLC
 
 Permission is hereby granted, free of charge, to any person
 obtaining a copy of this software and associated documentation

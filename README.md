@@ -2,7 +2,7 @@
 
 Statically verified, zero-`unsafe`, `--no-abort-alloc` codec, media, crypto, networking, and parsing libraries written in pure Rhenium. Each library compiles to a native static archive (`.a`), binary `.rhi` module interfaces, drop-in C ABI headers (`.h`), and offline-verifiable `.rhcert` v5 proof certificates certified under `--minimal-tcb` (`domain_step=0`, 100% elementary kernel-checked witnesses) and `--verify-translation`, with zero Rhenium runtime dependencies (42 of 44 libraries and `zlib` v2 / `png.filters` also have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`).
 
-All **44 standalone libraries (70 modules, 77,510 elementary `--minimal-tcb` obligations, `domain_step=0`)** are continuously built, certified, and tested on both `x86_64` and `aarch64`.
+All **44 standalone libraries (70 modules, 80,900 elementary `--minimal-tcb` obligations, `domain_step=0`)** are continuously built, certified, and tested on both `x86_64` and `aarch64`.
 
 ---
 
@@ -12,7 +12,7 @@ All **44 standalone libraries (70 modules, 77,510 elementary `--minimal-tcb` obl
 
 | Library | Modules | Description | `--minimal-tcb` Obligations |
 | --- | --- | --- | ---: |
-| [`zlib/`](zlib/README.md) | `zlib.checksum`, `zlib.inflate`, `zlib.deflate`, `zlib.inflate_v2`, `zlib.deflate_v2` | RFC 1950/1951 Zlib & Deflate (v1 bit-exact `zlib 1.2.11` port + v2 high-speed workspace-reusing Inflate v2 & Deflate v2 with L0 stored, L1–3 fast, L4–7 lazy, L8–9 bounded 4 KiB DP) with `--checked-exports` | 6,829 (442 + 1,146 + 1,592 + 1,338 + 2,311) |
+| [`zlib/`](zlib/README.md) | `zlib.checksum`, `zlib.inflate`, `zlib.deflate`, `zlib.inflate_v2`, `zlib.deflate_v2` | RFC 1950/1951 Zlib & Deflate (v1 bit-exact `zlib 1.2.11` port + v2 high-speed workspace-reusing 3-engine SIMD Inflate v2 & ZERO-STF SIMD-tagged bucketed Deflate v2 with L0 stored, L1–3 fast, L4–7 lazy, L8–9 bounded 4 KiB DP) with `--checked-exports` | 10,219 (442 + 1,146 + 1,592 + 3,008 + 4,031) |
 | [`lz4/`](lz4/README.md) | `lz4.block`, `lz4.frame` | High-speed SWAR/SIMD LZ4 block codec, LZ4 Frame v1.6.4 codec, and xxHash32 with caller-provided 16 KiB workspace and `--checked-exports` | 1,789 (1,440 + 349) |
 | [`snappy/`](snappy/README.md) | `snappy.codec` | Standalone pure-Rhenium Snappy raw block & Framing Format codec with 16 KiB caller `u16` hash workspace, Castagnoli CRC-32C masked chunk checksums, strict canonical varint & overlapping RLE copy verification, and `--checked-exports` | 1,107 |
 | [`bdelta/`](bdelta/README.md) | `bdelta.range`, `bdelta.codec` | Zero-allocation `BDLT` v1 binary delta codec (`Identical`, `Append`, `InPlaceXor`, `General`, `Auto`), `BDC1` buffer container, and Q11 adaptive binary range + LZMA-lite entropy coder composing `hash.xxh64` and `lz4.block` with `--checked-exports` | 5,466 (2,209 + 3,257) |
@@ -189,7 +189,7 @@ For reproducible same-LLVM head-to-head benchmarks against `fast_float`, `liblz4
 
 ### Language & Runtime Footprint
 
-All **44 libraries (70 modules, 77,510 elementary `--minimal-tcb` obligations, `domain_step=0`)** are written in pure Rhenium with zero `unsafe` blocks and zero external C/C++ codec runtime dependencies. **42 of 44 libraries** (plus `zlib` v2 and `png.filters`) have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`.
+All **44 libraries (70 modules, 80,900 elementary `--minimal-tcb` obligations, `domain_step=0`)** are written in pure Rhenium with zero `unsafe` blocks and zero external C/C++ codec runtime dependencies. **42 of 44 libraries** (plus `zlib` v2 and `png.filters`) have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`.
 
 ### Provenance & Defensive Attribution
 
