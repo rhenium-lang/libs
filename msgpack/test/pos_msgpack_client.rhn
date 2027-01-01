@@ -1,0 +1,110 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium `.rhi` client composition and runtime test for `msgpack.codec`:
+//! verifies streaming encode, pull decode, skip, validate, and `decode_timestamp_event`
+//! compose cleanly under `--minimal-tcb` and execute end-to-end.
+module msgpack.pos_client;
+
+import msgpack.codec as mp;
+
+pub u32 roundtrip_sample(noalias u8[] buf, out usize out_len)
+requires buf.len >= 64 && buf.len <= mp.MAX_INPUT_SIZE
+ensures out_len <= buf.len
+modifies buf, out_len
+{
+    out_len = 0;
+
+    mp.MsgPackWriter w;
+    mp.writer_init(w, buf.len);
+
+    if (mp.write_map_header(buf, w, 3u32) != mp.ERR_OK) {
+        return w.err;
+    }
+    if (mp.write_str_utf8(buf, w, b"id") != mp.ERR_OK) {
+        return w.err;
+    }
+    if (mp.write_i64(buf, w, -42i64) != mp.ERR_OK) {
+        return w.err;
+    }
+    if (mp.write_str_utf8(buf, w, b"ts") != mp.ERR_OK) {
+        return w.err;
+    }
+    mp.MsgPackTimestamp ts = { .sec = 1_700_000_000i64, .nsec = 123_456_789u32, .pad = 0u32 };
+    if (mp.write_timestamp(buf, w, ts) != mp.ERR_OK) {
+        return w.err;
+    }
+    if (mp.write_str_utf8(buf, w, b"tags") != mp.ERR_OK) {
+        return w.err;
+    }
+    if (mp.write_array_header(buf, w, 2u32) != mp.ERR_OK) {
+        return w.err;
+    }
+    if (mp.write_bool(buf, w, true) != mp.ERR_OK) {
+        return w.err;
+    }
+    if (mp.write_nil(buf, w) != mp.ERR_OK) {
+        return w.err;
+    }
+
+    const usize written = mp.writer_written(w);
+    out_len = written;
+
+    const u32 strict = mp.FLAG_STRICT_UTF8 | mp.FLAG_CANONICAL | mp.FLAG_STRICT_TIMESTAMP;
+    mp.MsgPackStats stats;
+    const u32 vrc = mp.validate(buf[0..written], strict, stats);
+    if (vrc != mp.ERR_OK || stats.maps != 1u64 || stats.arrays != 1u64 || stats.exts != 1u64) {
+        return vrc != mp.ERR_OK ? vrc : mp.ERR_INVALID_ARG;
+    }
+
+    usize skipped_to = 0;
+    const u32 src = mp.skip_value(buf[0..written], 0, strict, skipped_to);
+    if (src != mp.ERR_OK || skipped_to != written) {
+        return src != mp.ERR_OK ? src : mp.ERR_INVALID_ARG;
+    }
+
+    mp.MsgPackDecoder dec;
+    const u32 drc = mp.decoder_init(dec, strict);
+    if (drc != mp.ERR_OK) {
+        return drc;
+    }
+
+    bool saw_ts = false;
+    mp.MsgPackEvent ev;
+    usize m = 2 * (written - dec.pos) + usize(dec.depth);
+    while (true)
+    invariant dec.pos <= written
+    invariant dec.depth <= mp.MAX_DEPTH
+    decreases m {
+        const u32 prc = mp.pull_next(buf[0..written], dec, ev);
+        if (prc == mp.ERR_EOF) {
+            return saw_ts ? mp.ERR_OK : mp.ERR_INVALID_ARG;
+        }
+        if (prc != mp.ERR_OK) {
+            return prc;
+        }
+        const usize next_m = 2 * (written - dec.pos) + usize(dec.depth);
+        if (next_m >= m) {
+            return mp.ERR_INVALID_ARG;
+        }
+        m = next_m;
+        if (ev.kind == mp.EV_EXT && ev.ext_type == mp.EXT_TYPE_TIMESTAMP) {
+            mp.MsgPackTimestamp decoded_ts;
+            const u32 trc = mp.decode_timestamp_event(buf[0..written], ev, decoded_ts);
+            if (trc != mp.ERR_OK || decoded_ts.sec != ts.sec || decoded_ts.nsec != ts.nsec) {
+                return trc != mp.ERR_OK ? trc : mp.ERR_INVALID_TIMESTAMP;
+            }
+            saw_ts = true;
+        }
+    }
+    return mp.ERR_OK;
+}
+
+export c i32 main() {
+    u8[128] buf;
+    usize out_len = 0;
+    const u32 rc = roundtrip_sample(buf, out_len);
+    if (rc != mp.ERR_OK || out_len == 0) {
+        return 1;
+    }
+    return 0;
+}

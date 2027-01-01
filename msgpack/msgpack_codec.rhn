@@ -1,0 +1,2624 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room, zero-`unsafe`, zero-allocation MessagePack Specification
+//! streaming pull decoder, validator, skipper, and minimal-width canonical
+//! encoder (`msgpack.codec`).
+//!
+//! Features:
+//!   - Complete MessagePack format coverage across all 256 leading bytes
+//!     (`0x00..0xFF`): `nil`, `bool`, positive/negative fixint, `uint8/16/32/64`,
+//!     `int8/16/32/64`, `float32`, `float64`, `fixstr`/`str8/16/32`,
+//!     `bin8/16/32`, `fixarray`/`array16/32`, `fixmap`/`map16/32`,
+//!     `fixext1/2/4/8/16`/`ext8/16/32`, and strict rejection of reserved `0xC1`.
+//!   - Caller-owned non-recursive 64-level nesting stack (`MsgPackDecoder`),
+//!     sticky error state, cumulative pending-item OOM-trap rejection (rejects
+//!     inflated `array32`/`map32`/`str32`/`bin32`/`ext32` headers immediately),
+//!     and zero-copy spans for strings, binaries, and extensions.
+//!   - Optional strict RFC 3629 UTF-8 string validation (`FLAG_STRICT_UTF8`)
+//!     with 16-byte SIMD ASCII fast path, canonical minimal-width validation
+//!     (`FLAG_CANONICAL`), trailing-data control (`FLAG_ALLOW_TRAILING`), and
+//!     strict Timestamp extension `-1` validation (`FLAG_STRICT_TIMESTAMP`).
+//!   - Complete Timestamp extension (`ext_type == -1`) 32/64/96-bit decoding
+//!     and minimal-width canonical encoding with strict `nsec <= 999_999_999`.
+//!   - Streaming value/container skippers (`skip_value`, `decoder_skip_value`,
+//!     `decoder_skip_container`), full validator (`validate`), and atomic
+//!     sticky-failure minimal-width canonical `MsgPackWriter`.
+//!
+//! Certified under `--minimal-tcb` (`domain_step=0`), `--no-abort-alloc`,
+//! `--verify-translation`, and `--checked-exports`, with zero external runtime
+//! or allocator dependencies.
+module msgpack.codec;
+
+// ============================================================================
+// Public Constants: Error Codes, Event Kinds, Flags, and Spec Limits
+// ============================================================================
+
+pub const u32 ERR_OK                = 0u32;
+pub const u32 ERR_EOF               = 1u32;
+pub const u32 ERR_UNEXPECTED_EOF    = 2u32;
+pub const u32 ERR_RESERVED_TAG      = 3u32;
+pub const u32 ERR_DEPTH_LIMIT       = 4u32;
+pub const u32 ERR_INVALID_UTF8      = 5u32;
+pub const u32 ERR_NON_CANONICAL     = 6u32;
+pub const u32 ERR_TRAILING_DATA     = 7u32;
+pub const u32 ERR_INVALID_TIMESTAMP = 8u32;
+pub const u32 ERR_BUFFER_TOO_SMALL  = 9u32;
+pub const u32 ERR_INVALID_ARG       = 10u32;
+
+pub const u32 EV_EOF         = 0u32;
+pub const u32 EV_NIL         = 1u32;
+pub const u32 EV_BOOL        = 2u32;
+pub const u32 EV_UINT        = 3u32;
+pub const u32 EV_INT         = 4u32;
+pub const u32 EV_FLOAT32     = 5u32;
+pub const u32 EV_FLOAT64     = 6u32;
+pub const u32 EV_STR         = 7u32;
+pub const u32 EV_BIN         = 8u32;
+pub const u32 EV_EXT         = 9u32;
+pub const u32 EV_ARRAY_BEGIN = 10u32;
+pub const u32 EV_ARRAY_END   = 11u32;
+pub const u32 EV_MAP_BEGIN   = 12u32;
+pub const u32 EV_MAP_END     = 13u32;
+
+pub const u32 EV_FLAG_BOOL_TRUE = 1u32;
+pub const u32 EV_FLAG_MAP_KEY   = 2u32;
+pub const u32 EV_FLAG_MAP_VAL   = 4u32;
+
+pub const u32 FLAG_NONE             = 0u32;
+pub const u32 FLAG_STRICT_UTF8      = 1u32;
+pub const u32 FLAG_CANONICAL        = 2u32;
+pub const u32 FLAG_ALLOW_TRAILING   = 4u32;
+pub const u32 FLAG_STRICT_TIMESTAMP = 8u32;
+pub const u32 VALID_FLAGS_MASK      = 15u32;
+
+pub const u32 MAX_DEPTH             = 64u32;
+pub const usize MAX_INPUT_SIZE      = 536_870_912; // 512 MiB per buffer
+pub const i8 EXT_TYPE_TIMESTAMP     = -1i8;
+pub const u32 TIMESTAMP_MAX_NSEC    = 999_999_999u32;
+pub const i64 TIMESTAMP32_MAX_SEC   = 4_294_967_295i64;
+pub const i64 TIMESTAMP64_MAX_SEC   = 17_179_869_183i64; // 2^34 - 1
+
+const u32 DEC_EXPECT_ROOT  = 0u32;
+const u32 DEC_ROOT_STARTED = 1u32;
+
+// ============================================================================
+// Public C-ABI Structs (plain integer/float/array fields; zero heap alloc)
+// ============================================================================
+
+/// Caller-owned streaming pull decoder state with non-recursive 64-level stack.
+pub struct MsgPackDecoder {
+    usize pos;
+    u64[64] stack_rem;
+    u64 map_bits;
+    u64 pending_items;
+    u32 depth;
+    u32 flags;
+    u32 err;
+    u32 state;
+}
+
+/// Decoded pull event.
+///
+/// - `EV_UINT`: non-negative integer `0..UINT64_MAX` in `u64_val` (also mirrored
+///   in `i64_val` whenever `u64_val <= INT64_MAX`).
+/// - `EV_INT`: negative integer `INT64_MIN..-1` in `i64_val`.
+/// - `EV_FLOAT32`: `f32_val` plus raw IEEE-754 bits in `u64_val`.
+/// - `EV_FLOAT64`: `f64_val` plus raw IEEE-754 bits in `u64_val`.
+/// - `EV_STR` / `EV_BIN` / `EV_EXT`: zero-copy payload slice
+///   `src[span_start .. span_start + span_len]` (`ext_type` holds signed type on `EV_EXT`).
+/// - `EV_ARRAY_BEGIN` / `EV_MAP_BEGIN`: element/pair count in `count`.
+/// - `tag`: exact MessagePack format byte (`0x00..0xFF`) from the wire (`0` on synthetic END/EOF).
+pub struct MsgPackEvent {
+    u32 kind;
+    u32 event_flags;
+    u32 count;
+    u8 tag;
+    i8 ext_type;
+    u8 pad0;
+    u8 pad1;
+    usize span_start;
+    usize span_len;
+    u64 u64_val;
+    i64 i64_val;
+    float64 f64_val;
+    float32 f32_val;
+    u32 pad2;
+}
+
+/// MessagePack Timestamp extension (`ext_type == -1`) value.
+pub struct MsgPackTimestamp {
+    i64 sec;
+    u32 nsec;
+    u32 pad;
+}
+
+/// Summary statistics produced by `validate`.
+pub struct MsgPackStats {
+    u64 total_values;
+    u64 nils;
+    u64 bools;
+    u64 uints;
+    u64 ints;
+    u64 float32s;
+    u64 float64s;
+    u64 strings;
+    u64 binaries;
+    u64 exts;
+    u64 arrays;
+    u64 maps;
+    u64 string_bytes;
+    u64 binary_bytes;
+    u64 ext_bytes;
+    u32 max_depth_seen;
+    u32 pad;
+    usize bytes_consumed;
+    usize error_offset;
+}
+
+/// Caller-owned atomic, sticky-failure minimal-width canonical MessagePack writer.
+pub struct MsgPackWriter {
+    usize pos;
+    usize cap;
+    u32 err;
+    u32 pad;
+}
+
+// ============================================================================
+// Pure Bitcast, Two's-Complement, and Zero-Libc Copy Helpers
+// ============================================================================
+
+inline float32 f32_from_bits(u32 bits) {
+    const u32x4 v = u32x4{ bits, 0u32, 0u32, 0u32 };
+    return vbitcast(f32x4, v)[0];
+}
+
+inline u32 f32_to_bits(float32 x) {
+    const f32x4 v = f32x4{ x, 0.0, 0.0, 0.0 };
+    return vbitcast(u32x4, v)[0];
+}
+
+inline float64 f64_from_bits(u64 bits) {
+    const u64x2 v = u64x2{ bits, 0u64 };
+    return vbitcast(f64x2, v)[0];
+}
+
+inline u64 f64_to_bits(float64 x) {
+    const f64x2 v = f64x2{ x, 0.0 };
+    return vbitcast(u64x2, v)[0];
+}
+
+inline i8 u8_to_i8_bits(u8 b) {
+    if (b < 128u8) {
+        return i8(b);
+    }
+    return i8(i32(b) - 256i32);
+}
+
+inline u8 i8_to_u8_bits(i8 v) {
+    if (v >= 0i8) {
+        return u8(v);
+    }
+    return u8(i32(v) + 256i32);
+}
+
+inline i64 u8_to_i64_signed(u8 b) {
+    if (b < 128u8) {
+        return i64(b);
+    }
+    return i64(b) - 256i64;
+}
+
+inline i64 u16_to_i64_signed(u16 v) {
+    if (v < 32768u16) {
+        return i64(v);
+    }
+    return i64(v) - 65536i64;
+}
+
+inline i64 u32_to_i64_signed(u32 v) {
+    if (v < 0x8000_0000u32) {
+        return i64(v);
+    }
+    return i64(v) - 4_294_967_296i64;
+}
+
+inline i64 u64_to_i64_signed(u64 v) {
+    if (v < 0x8000_0000_0000_0000u64) {
+        return i64(v);
+    }
+    const u64 low = v - 0x8000_0000_0000_0000u64;
+    return i64.min + i64(low);
+}
+
+inline u64 i64_to_u64_bits(i64 v) {
+    if (v >= 0i64) {
+        return u64(v);
+    }
+    const i64 offset = v - i64.min;
+    return 0x8000_0000_0000_0000u64 + u64(offset);
+}
+
+inline void reset_event(out MsgPackEvent ev)
+ensures ev.span_start == 0
+ensures ev.span_len == 0
+modifies ev
+{
+    ev.kind = EV_EOF;
+    ev.event_flags = 0u32;
+    ev.count = 0u32;
+    ev.tag = 0u8;
+    ev.ext_type = 0i8;
+    ev.pad0 = 0u8;
+    ev.pad1 = 0u8;
+    ev.span_start = 0;
+    ev.span_len = 0;
+    ev.u64_val = 0u64;
+    ev.i64_val = 0i64;
+    ev.f64_val = 0.0;
+    ev.f32_val = 0.0;
+    ev.pad2 = 0u32;
+}
+
+// Exact non-overlapping copy with negative stride so LLVM LoopIdiomRecognize
+// never emits an external `memcpy` call.
+inline void copy_bytes_exact(noalias u8[] dst, usize dst_off, noalias const u8[] src)
+requires dst_off <= dst.len && src.len <= dst.len - dst_off
+modifies dst
+{
+    usize n = src.len;
+    while (n >= 16)
+    invariant n <= src.len
+    decreases n {
+        n -= 16;
+        assert dst_off + n + 16 <= dst.len;
+        vstore(dst, dst_off + n, vload(u8x16, src, n));
+    }
+    while (n > 0)
+    invariant n <= src.len
+    decreases n {
+        n -= 1;
+        assert dst_off + n < dst.len;
+        dst[dst_off + n] = src[n];
+    }
+}
+
+// ============================================================================
+// Strict RFC 3629 UTF-8 Validator (16-byte SIMD ASCII fast path)
+// ============================================================================
+
+/// Returns `true` iff `s` is strictly valid RFC 3629 UTF-8.
+/// Rejects overlong sequences, UTF-16 surrogates (`U+D800..U+DFFF`),
+/// code points above `U+10FFFF`, lone continuations, and truncated sequences.
+/// Permits ASCII control characters including NUL (`0x00`) per RFC 3629.
+pub bool validate_utf8(const u8[] s) {
+    usize p = 0;
+    while (p < s.len)
+    invariant p <= s.len
+    decreases s.len - p {
+        if (s.len - p >= 16) {
+            const u8x16 v = vload(u8x16, s, p);
+            const mask16 non_ascii = vbitcast(i8x16, v) < i8x16(0i8);
+            const u32 m = u32(vmovemask(non_ascii));
+            if (m == 0u32) {
+                p += 16;
+                continue;
+            }
+            const u32 off = ctz32(m);
+            if (off > 0u32 && off < 16u32) {
+                const usize next_p = p + usize(off);
+                assert next_p > p && next_p <= s.len;
+                p = next_p;
+                continue;
+            }
+        }
+        const u8 b0 = s[p];
+        if (b0 < 0x80u8) {
+            p += 1;
+            continue;
+        }
+        const usize rem = s.len - p;
+        if (b0 >= 0xC2u8 && b0 <= 0xDFu8) {
+            if (rem < 2) {
+                return false;
+            }
+            const u8 b1 = s[p + 1];
+            if (b1 < 0x80u8 || b1 > 0xBFu8) {
+                return false;
+            }
+            p += 2;
+            continue;
+        }
+        if (b0 >= 0xE0u8 && b0 <= 0xEFu8) {
+            if (rem < 3) {
+                return false;
+            }
+            const u8 b1 = s[p + 1];
+            const u8 b2 = s[p + 2];
+            if (b2 < 0x80u8 || b2 > 0xBFu8) {
+                return false;
+            }
+            if (b0 == 0xE0u8) {
+                if (b1 < 0xA0u8 || b1 > 0xBFu8) {
+                    return false;
+                }
+            } else if (b0 == 0xEDu8) {
+                if (b1 < 0x80u8 || b1 > 0x9Fu8) {
+                    return false;
+                }
+            } else {
+                if (b1 < 0x80u8 || b1 > 0xBFu8) {
+                    return false;
+                }
+            }
+            p += 3;
+            continue;
+        }
+        if (b0 >= 0xF0u8 && b0 <= 0xF4u8) {
+            if (rem < 4) {
+                return false;
+            }
+            const u8 b1 = s[p + 1];
+            const u8 b2 = s[p + 2];
+            const u8 b3 = s[p + 3];
+            if (b2 < 0x80u8 || b2 > 0xBFu8 || b3 < 0x80u8 || b3 > 0xBFu8) {
+                return false;
+            }
+            if (b0 == 0xF0u8) {
+                if (b1 < 0x90u8 || b1 > 0xBFu8) {
+                    return false;
+                }
+            } else if (b0 == 0xF4u8) {
+                if (b1 < 0x80u8 || b1 > 0x8Fu8) {
+                    return false;
+                }
+            } else {
+                if (b1 < 0x80u8 || b1 > 0xBFu8) {
+                    return false;
+                }
+            }
+            p += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// Timestamp Extension (`ext_type == -1`) Decoding & Validation
+// ============================================================================
+
+/// Decode a MessagePack Timestamp extension payload (4, 8, or 12 bytes).
+/// Rejects any other payload length or `nsec > 999_999_999` with `ERR_INVALID_TIMESTAMP`.
+pub u32 decode_timestamp(const u8[] payload, out MsgPackTimestamp out_ts)
+ensures out_ts.nsec <= TIMESTAMP_MAX_NSEC
+modifies out_ts
+{
+    out_ts.sec = 0i64;
+    out_ts.nsec = 0u32;
+    out_ts.pad = 0u32;
+
+    if (payload.len == 4) {
+        const u32 sec32 = load_be32(payload, 0);
+        out_ts.sec = i64(sec32);
+        out_ts.nsec = 0u32;
+        return ERR_OK;
+    }
+    if (payload.len == 8) {
+        const u64 data64 = load_be64(payload, 0);
+        const u32 nsec = u32(data64 >> 34u64);
+        if (nsec > TIMESTAMP_MAX_NSEC) {
+            return ERR_INVALID_TIMESTAMP;
+        }
+        const u64 sec34 = data64 & 0x0000_0003_FFFF_FFFFu64;
+        out_ts.sec = i64(sec34);
+        out_ts.nsec = nsec;
+        return ERR_OK;
+    }
+    if (payload.len == 12) {
+        const u32 nsec = load_be32(payload, 0);
+        if (nsec > TIMESTAMP_MAX_NSEC) {
+            return ERR_INVALID_TIMESTAMP;
+        }
+        const u64 sec_raw = load_be64(payload, 4);
+        out_ts.sec = u64_to_i64_signed(sec_raw);
+        out_ts.nsec = nsec;
+        return ERR_OK;
+    }
+    return ERR_INVALID_TIMESTAMP;
+}
+
+/// Decode a Timestamp directly from a previously pulled `EV_EXT` event.
+pub u32 decode_timestamp_event(
+    const u8[] src,
+    MsgPackEvent ev,
+    out MsgPackTimestamp out_ts
+)
+modifies out_ts
+{
+    out_ts.sec = 0i64;
+    out_ts.nsec = 0u32;
+    out_ts.pad = 0u32;
+
+    if (ev.kind != EV_EXT || ev.ext_type != EXT_TYPE_TIMESTAMP) {
+        return ERR_INVALID_TIMESTAMP;
+    }
+    if (ev.span_start > src.len || ev.span_len > src.len - ev.span_start) {
+        return ERR_INVALID_ARG;
+    }
+    return decode_timestamp(src[ev.span_start..ev.span_start + ev.span_len], out_ts);
+}
+
+inline u32 validate_timestamp_payload(const u8[] payload, bool canonical) {
+    MsgPackTimestamp ts;
+    const u32 rc = decode_timestamp(payload, ts);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (canonical) {
+        if (payload.len == 8) {
+            if (ts.nsec == 0u32 && ts.sec <= TIMESTAMP32_MAX_SEC) {
+                return ERR_NON_CANONICAL;
+            }
+        } else if (payload.len == 12) {
+            if (ts.sec >= 0i64 && ts.sec <= TIMESTAMP64_MAX_SEC) {
+                return ERR_NON_CANONICAL;
+            }
+        }
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Streaming Pull Decoder (`MsgPackDecoder`)
+// ============================================================================
+
+/// Initialize a `MsgPackDecoder` with option flags (`FLAG_*`).
+/// If unknown flag bits are set, records sticky `ERR_INVALID_ARG` and returns it.
+pub u32 decoder_init(out MsgPackDecoder dec, u32 flags)
+ensures dec.pos == 0
+ensures dec.depth == 0u32
+ensures dec.pending_items == 0u64
+ensures dec.state == 0u32
+ensures dec.flags <= VALID_FLAGS_MASK
+modifies dec
+{
+    dec.pos = 0;
+    usize i = 64;
+    while (i > 0)
+    invariant i <= 64
+    decreases i {
+        i -= 1;
+        dec.stack_rem[i] = 0u64;
+    }
+    dec.map_bits = 0u64;
+    dec.pending_items = 0u64;
+    dec.depth = 0u32;
+    dec.state = DEC_EXPECT_ROOT;
+    if (flags > VALID_FLAGS_MASK) {
+        dec.flags = 0u32;
+        dec.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    dec.flags = flags;
+    dec.err = ERR_OK;
+    return ERR_OK;
+}
+
+/// Reset root-completion state after a clean `ERR_EOF` in `FLAG_ALLOW_TRAILING`
+/// mode so the caller can stream the next concatenated MessagePack object
+/// starting at `dec.pos`.
+pub u32 decoder_next_root(out MsgPackDecoder dec)
+ensures dec.depth == old(dec.depth)
+ensures dec.pos == old(dec.pos)
+modifies dec
+{
+    if (dec.err != ERR_OK) {
+        return dec.err;
+    }
+    if (dec.depth != 0u32 || dec.pending_items != 0u64 || dec.flags > VALID_FLAGS_MASK) {
+        dec.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    if (dec.state != DEC_ROOT_STARTED || (dec.flags & FLAG_ALLOW_TRAILING) == 0u32) {
+        dec.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    dec.state = DEC_EXPECT_ROOT;
+    return ERR_OK;
+}
+
+inline bool frame_is_map(u64 map_bits, u32 idx)
+requires idx < MAX_DEPTH
+{
+    const u64 bit = 1u64 << u64(idx);
+    return (map_bits & bit) != 0u64;
+}
+
+inline u64 set_frame_kind(u64 map_bits, u32 idx, bool is_map)
+requires idx < MAX_DEPTH
+{
+    const u64 bit = 1u64 << u64(idx);
+    if (is_map) {
+        return map_bits | bit;
+    }
+    return map_bits & ~bit;
+}
+
+// Decode a single MessagePack token starting at `src[p]` (with `p < src.len`).
+// For container headers (`array`/`map`), sets `out_is_container = true`,
+// `out_is_map`, and `out_child_items`; the caller validates depth & pending budget
+// before mutating the nesting stack.
+u32 decode_item(
+    const u8[] src,
+    usize p,
+    u32 flags,
+    u32 base_event_flags,
+    out MsgPackEvent ev,
+    out usize out_next_pos,
+    out bool out_is_container,
+    out bool out_is_map,
+    out u64 out_child_items,
+    out bool out_container_canonical_ok
+)
+requires p < src.len
+ensures out_next_pos >= p && out_next_pos <= src.len
+ensures ev.span_start <= src.len && ev.span_len <= src.len - ev.span_start
+modifies ev, out_next_pos, out_is_container, out_is_map, out_child_items, out_container_canonical_ok
+{
+    reset_event(ev);
+    out_next_pos = p;
+    out_is_container = false;
+    out_is_map = false;
+    out_child_items = 0u64;
+    out_container_canonical_ok = true;
+
+    const u8 tag = src[p];
+    const usize rem = src.len - p;
+    const bool canonical = (flags & FLAG_CANONICAL) != 0u32;
+    const bool strict_utf8 = (flags & FLAG_STRICT_UTF8) != 0u32;
+    const bool strict_ts = (flags & FLAG_STRICT_TIMESTAMP) != 0u32;
+
+    ev.tag = tag;
+    ev.event_flags = base_event_flags;
+
+    // 0x00..0x7F: positive fixint
+    if (tag <= 0x7Fu8) {
+        ev.kind = EV_UINT;
+        ev.u64_val = u64(tag);
+        ev.i64_val = i64(tag);
+        out_next_pos = p + 1;
+        return ERR_OK;
+    }
+
+    // 0xE0..0xFF: negative fixint (-32..-1)
+    if (tag >= 0xE0u8) {
+        ev.kind = EV_INT;
+        ev.i64_val = i64(tag) - 256i64;
+        out_next_pos = p + 1;
+        return ERR_OK;
+    }
+
+    // 0x80..0x8F: fixmap (0..15 pairs)
+    if (tag <= 0x8Fu8) {
+        const u32 count = u32(tag & 0x0Fu8);
+        ev.kind = EV_MAP_BEGIN;
+        ev.count = count;
+        out_next_pos = p + 1;
+        out_is_container = true;
+        out_is_map = true;
+        out_child_items = u64(count) * 2u64;
+        return ERR_OK;
+    }
+
+    // 0x90..0x9F: fixarray (0..15 elements)
+    if (tag <= 0x9Fu8) {
+        const u32 count = u32(tag & 0x0Fu8);
+        ev.kind = EV_ARRAY_BEGIN;
+        ev.count = count;
+        out_next_pos = p + 1;
+        out_is_container = true;
+        out_is_map = false;
+        out_child_items = u64(count);
+        return ERR_OK;
+    }
+
+    // 0xA0..0xBF: fixstr (0..31 bytes)
+    if (tag <= 0xBFu8) {
+        const usize slen = usize(tag & 0x1Fu8);
+        if (rem - 1 < slen) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const usize start = p + 1;
+        const usize end = start + slen;
+        if (strict_utf8 && !validate_utf8(src[start..end])) {
+            return ERR_INVALID_UTF8;
+        }
+        ev.kind = EV_STR;
+        ev.span_start = start;
+        ev.span_len = slen;
+        out_next_pos = end;
+        return ERR_OK;
+    }
+
+    // 0xC0: nil
+    if (tag == 0xC0u8) {
+        ev.kind = EV_NIL;
+        out_next_pos = p + 1;
+        return ERR_OK;
+    }
+
+    // 0xC1: never used (reserved)
+    if (tag == 0xC1u8) {
+        return ERR_RESERVED_TAG;
+    }
+
+    // 0xC2: false
+    if (tag == 0xC2u8) {
+        ev.kind = EV_BOOL;
+        out_next_pos = p + 1;
+        return ERR_OK;
+    }
+
+    // 0xC3: true
+    if (tag == 0xC3u8) {
+        ev.kind = EV_BOOL;
+        ev.event_flags = base_event_flags | EV_FLAG_BOOL_TRUE;
+        out_next_pos = p + 1;
+        return ERR_OK;
+    }
+
+    // 0xC4: bin 8
+    if (tag == 0xC4u8) {
+        if (rem < 2) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const usize blen = usize(src[p + 1]);
+        if (rem - 2 < blen) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        ev.kind = EV_BIN;
+        ev.span_start = p + 2;
+        ev.span_len = blen;
+        out_next_pos = p + 2 + blen;
+        return ERR_OK;
+    }
+
+    // 0xC5: bin 16
+    if (tag == 0xC5u8) {
+        if (rem < 3) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u16 blen16 = load_be16(src, p + 1);
+        const usize blen = usize(blen16);
+        if (rem - 3 < blen) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (canonical && blen16 <= 255u16) {
+            return ERR_NON_CANONICAL;
+        }
+        ev.kind = EV_BIN;
+        ev.span_start = p + 3;
+        ev.span_len = blen;
+        out_next_pos = p + 3 + blen;
+        return ERR_OK;
+    }
+
+    // 0xC6: bin 32
+    if (tag == 0xC6u8) {
+        if (rem < 5) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u32 blen32 = load_be32(src, p + 1);
+        if (u64(blen32) > u64(rem - 5)) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (canonical && blen32 <= 65535u32) {
+            return ERR_NON_CANONICAL;
+        }
+        const usize blen = usize(blen32);
+        ev.kind = EV_BIN;
+        ev.span_start = p + 5;
+        ev.span_len = blen;
+        out_next_pos = p + 5 + blen;
+        return ERR_OK;
+    }
+
+    // 0xC7: ext 8
+    if (tag == 0xC7u8) {
+        if (rem < 3) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const usize elen = usize(src[p + 1]);
+        const i8 et = u8_to_i8_bits(src[p + 2]);
+        if (rem - 3 < elen) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (canonical && (elen == 1 || elen == 2 || elen == 4 || elen == 8 || elen == 16)) {
+            return ERR_NON_CANONICAL;
+        }
+        const usize start = p + 3;
+        const usize end = start + elen;
+        if (strict_ts && et == EXT_TYPE_TIMESTAMP) {
+            if (elen != 12) {
+                return ERR_INVALID_TIMESTAMP;
+            }
+            const u32 tsrc = validate_timestamp_payload(src[start..end], canonical);
+            if (tsrc != ERR_OK) {
+                return tsrc;
+            }
+        }
+        ev.kind = EV_EXT;
+        ev.ext_type = et;
+        ev.span_start = start;
+        ev.span_len = elen;
+        out_next_pos = end;
+        return ERR_OK;
+    }
+
+    // 0xC8: ext 16
+    if (tag == 0xC8u8) {
+        if (rem < 4) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u16 elen16 = load_be16(src, p + 1);
+        const i8 et = u8_to_i8_bits(src[p + 3]);
+        const usize elen = usize(elen16);
+        if (rem - 4 < elen) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (canonical && elen16 <= 255u16) {
+            return ERR_NON_CANONICAL;
+        }
+        if (strict_ts && et == EXT_TYPE_TIMESTAMP) {
+            return ERR_INVALID_TIMESTAMP;
+        }
+        const usize start = p + 4;
+        const usize end = start + elen;
+        ev.kind = EV_EXT;
+        ev.ext_type = et;
+        ev.span_start = start;
+        ev.span_len = elen;
+        out_next_pos = end;
+        return ERR_OK;
+    }
+
+    // 0xC9: ext 32
+    if (tag == 0xC9u8) {
+        if (rem < 6) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u32 elen32 = load_be32(src, p + 1);
+        const i8 et = u8_to_i8_bits(src[p + 5]);
+        if (u64(elen32) > u64(rem - 6)) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (canonical && elen32 <= 65535u32) {
+            return ERR_NON_CANONICAL;
+        }
+        if (strict_ts && et == EXT_TYPE_TIMESTAMP) {
+            return ERR_INVALID_TIMESTAMP;
+        }
+        const usize elen = usize(elen32);
+        const usize start = p + 6;
+        const usize end = start + elen;
+        ev.kind = EV_EXT;
+        ev.ext_type = et;
+        ev.span_start = start;
+        ev.span_len = elen;
+        out_next_pos = end;
+        return ERR_OK;
+    }
+
+    // 0xCA: float 32
+    if (tag == 0xCAu8) {
+        if (rem < 5) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u32 bits = load_be32(src, p + 1);
+        ev.kind = EV_FLOAT32;
+        ev.f32_val = f32_from_bits(bits);
+        ev.u64_val = u64(bits);
+        out_next_pos = p + 5;
+        return ERR_OK;
+    }
+
+    // 0xCB: float 64
+    if (tag == 0xCBu8) {
+        if (rem < 9) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u64 bits = load_be64(src, p + 1);
+        ev.kind = EV_FLOAT64;
+        ev.f64_val = f64_from_bits(bits);
+        ev.u64_val = bits;
+        out_next_pos = p + 9;
+        return ERR_OK;
+    }
+
+    // 0xCC: uint 8
+    if (tag == 0xCCu8) {
+        if (rem < 2) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u8 v = src[p + 1];
+        if (canonical && v < 128u8) {
+            return ERR_NON_CANONICAL;
+        }
+        ev.kind = EV_UINT;
+        ev.u64_val = u64(v);
+        ev.i64_val = i64(v);
+        out_next_pos = p + 2;
+        return ERR_OK;
+    }
+
+    // 0xCD: uint 16
+    if (tag == 0xCDu8) {
+        if (rem < 3) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u16 v = load_be16(src, p + 1);
+        if (canonical && v < 256u16) {
+            return ERR_NON_CANONICAL;
+        }
+        ev.kind = EV_UINT;
+        ev.u64_val = u64(v);
+        ev.i64_val = i64(v);
+        out_next_pos = p + 3;
+        return ERR_OK;
+    }
+
+    // 0xCE: uint 32
+    if (tag == 0xCEu8) {
+        if (rem < 5) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u32 v = load_be32(src, p + 1);
+        if (canonical && v < 65536u32) {
+            return ERR_NON_CANONICAL;
+        }
+        ev.kind = EV_UINT;
+        ev.u64_val = u64(v);
+        ev.i64_val = i64(v);
+        out_next_pos = p + 5;
+        return ERR_OK;
+    }
+
+    // 0xCF: uint 64
+    if (tag == 0xCFu8) {
+        if (rem < 9) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u64 v = load_be64(src, p + 1);
+        if (canonical && v <= 0xFFFF_FFFFu64) {
+            return ERR_NON_CANONICAL;
+        }
+        ev.kind = EV_UINT;
+        ev.u64_val = v;
+        if (v <= 0x7FFF_FFFF_FFFF_FFFFu64) {
+            ev.i64_val = i64(v);
+        }
+        out_next_pos = p + 9;
+        return ERR_OK;
+    }
+
+    // 0xD0: int 8
+    if (tag == 0xD0u8) {
+        if (rem < 2) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const i64 v = u8_to_i64_signed(src[p + 1]);
+        if (canonical && v >= -32i64) {
+            return ERR_NON_CANONICAL;
+        }
+        if (v >= 0i64) {
+            ev.kind = EV_UINT;
+            ev.u64_val = u64(v);
+            ev.i64_val = v;
+        } else {
+            ev.kind = EV_INT;
+            ev.i64_val = v;
+        }
+        out_next_pos = p + 2;
+        return ERR_OK;
+    }
+
+    // 0xD1: int 16
+    if (tag == 0xD1u8) {
+        if (rem < 3) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const i64 v = u16_to_i64_signed(load_be16(src, p + 1));
+        if (canonical && v >= -128i64) {
+            return ERR_NON_CANONICAL;
+        }
+        if (v >= 0i64) {
+            ev.kind = EV_UINT;
+            ev.u64_val = u64(v);
+            ev.i64_val = v;
+        } else {
+            ev.kind = EV_INT;
+            ev.i64_val = v;
+        }
+        out_next_pos = p + 3;
+        return ERR_OK;
+    }
+
+    // 0xD2: int 32
+    if (tag == 0xD2u8) {
+        if (rem < 5) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const i64 v = u32_to_i64_signed(load_be32(src, p + 1));
+        if (canonical && v >= -32768i64) {
+            return ERR_NON_CANONICAL;
+        }
+        if (v >= 0i64) {
+            ev.kind = EV_UINT;
+            ev.u64_val = u64(v);
+            ev.i64_val = v;
+        } else {
+            ev.kind = EV_INT;
+            ev.i64_val = v;
+        }
+        out_next_pos = p + 5;
+        return ERR_OK;
+    }
+
+    // 0xD3: int 64
+    if (tag == 0xD3u8) {
+        if (rem < 9) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const i64 v = u64_to_i64_signed(load_be64(src, p + 1));
+        if (canonical && v >= -2_147_483_648i64) {
+            return ERR_NON_CANONICAL;
+        }
+        if (v >= 0i64) {
+            ev.kind = EV_UINT;
+            ev.u64_val = u64(v);
+            ev.i64_val = v;
+        } else {
+            ev.kind = EV_INT;
+            ev.i64_val = v;
+        }
+        out_next_pos = p + 9;
+        return ERR_OK;
+    }
+
+    // 0xD4..0xD8: fixext 1, 2, 4, 8, 16
+    if (tag >= 0xD4u8 && tag <= 0xD8u8) {
+        usize flen = 1;
+        if (tag == 0xD5u8) {
+            flen = 2;
+        } else if (tag == 0xD6u8) {
+            flen = 4;
+        } else if (tag == 0xD7u8) {
+            flen = 8;
+        } else if (tag == 0xD8u8) {
+            flen = 16;
+        }
+        if (rem < 2 + flen) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const i8 et = u8_to_i8_bits(src[p + 1]);
+        const usize start = p + 2;
+        const usize end = start + flen;
+        if (strict_ts && et == EXT_TYPE_TIMESTAMP) {
+            const u32 tsrc = validate_timestamp_payload(src[start..end], canonical);
+            if (tsrc != ERR_OK) {
+                return tsrc;
+            }
+        }
+        ev.kind = EV_EXT;
+        ev.ext_type = et;
+        ev.span_start = start;
+        ev.span_len = flen;
+        out_next_pos = end;
+        return ERR_OK;
+    }
+
+    // 0xD9: str 8
+    if (tag == 0xD9u8) {
+        if (rem < 2) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const usize slen = usize(src[p + 1]);
+        if (rem - 2 < slen) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (canonical && slen <= 31) {
+            return ERR_NON_CANONICAL;
+        }
+        const usize start = p + 2;
+        const usize end = start + slen;
+        if (strict_utf8 && !validate_utf8(src[start..end])) {
+            return ERR_INVALID_UTF8;
+        }
+        ev.kind = EV_STR;
+        ev.span_start = start;
+        ev.span_len = slen;
+        out_next_pos = end;
+        return ERR_OK;
+    }
+
+    // 0xDA: str 16
+    if (tag == 0xDAu8) {
+        if (rem < 3) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u16 slen16 = load_be16(src, p + 1);
+        const usize slen = usize(slen16);
+        if (rem - 3 < slen) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (canonical && slen16 <= 255u16) {
+            return ERR_NON_CANONICAL;
+        }
+        const usize start = p + 3;
+        const usize end = start + slen;
+        if (strict_utf8 && !validate_utf8(src[start..end])) {
+            return ERR_INVALID_UTF8;
+        }
+        ev.kind = EV_STR;
+        ev.span_start = start;
+        ev.span_len = slen;
+        out_next_pos = end;
+        return ERR_OK;
+    }
+
+    // 0xDB: str 32
+    if (tag == 0xDBu8) {
+        if (rem < 5) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u32 slen32 = load_be32(src, p + 1);
+        if (u64(slen32) > u64(rem - 5)) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (canonical && slen32 <= 65535u32) {
+            return ERR_NON_CANONICAL;
+        }
+        const usize slen = usize(slen32);
+        const usize start = p + 5;
+        const usize end = start + slen;
+        if (strict_utf8 && !validate_utf8(src[start..end])) {
+            return ERR_INVALID_UTF8;
+        }
+        ev.kind = EV_STR;
+        ev.span_start = start;
+        ev.span_len = slen;
+        out_next_pos = end;
+        return ERR_OK;
+    }
+
+    // 0xDC: array 16
+    if (tag == 0xDCu8) {
+        if (rem < 3) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u16 cnt16 = load_be16(src, p + 1);
+        ev.kind = EV_ARRAY_BEGIN;
+        ev.count = u32(cnt16);
+        out_next_pos = p + 3;
+        out_is_container = true;
+        out_is_map = false;
+        out_child_items = u64(cnt16);
+        out_container_canonical_ok = !canonical || cnt16 >= 16u16;
+        return ERR_OK;
+    }
+
+    // 0xDD: array 32
+    if (tag == 0xDDu8) {
+        if (rem < 5) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u32 cnt32 = load_be32(src, p + 1);
+        ev.kind = EV_ARRAY_BEGIN;
+        ev.count = cnt32;
+        out_next_pos = p + 5;
+        out_is_container = true;
+        out_is_map = false;
+        out_child_items = u64(cnt32);
+        out_container_canonical_ok = !canonical || cnt32 >= 65536u32;
+        return ERR_OK;
+    }
+
+    // 0xDE: map 16
+    if (tag == 0xDEu8) {
+        if (rem < 3) {
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u16 cnt16 = load_be16(src, p + 1);
+        ev.kind = EV_MAP_BEGIN;
+        ev.count = u32(cnt16);
+        out_next_pos = p + 3;
+        out_is_container = true;
+        out_is_map = true;
+        out_child_items = u64(cnt16) * 2u64;
+        out_container_canonical_ok = !canonical || cnt16 >= 16u16;
+        return ERR_OK;
+    }
+
+    // 0xDF: map 32 (only remaining byte in 0x00..0xFF)
+    if (rem < 5) {
+        return ERR_UNEXPECTED_EOF;
+    }
+    const u32 cnt32 = load_be32(src, p + 1);
+    ev.kind = EV_MAP_BEGIN;
+    ev.count = cnt32;
+    out_next_pos = p + 5;
+    out_is_container = true;
+    out_is_map = true;
+    out_child_items = u64(cnt32) * 2u64;
+    out_container_canonical_ok = !canonical || cnt32 >= 65536u32;
+    return ERR_OK;
+}
+
+/// Pull the next event from `src` using caller-owned `dec`.
+///
+/// Returns `ERR_OK` with a populated `ev`, `ERR_EOF` on clean end-of-value, or
+/// a sticky `ERR_*` code (leaving `dec.pos` at the offending byte offset).
+pub u32 pull_next(const u8[] src, out MsgPackDecoder dec, out MsgPackEvent ev)
+requires src.len <= MAX_INPUT_SIZE
+requires dec.pos <= src.len
+requires dec.depth <= MAX_DEPTH
+ensures dec.pos >= old(dec.pos)
+ensures dec.pos <= src.len
+ensures dec.depth <= MAX_DEPTH
+ensures ev.span_start <= src.len && ev.span_len <= src.len - ev.span_start
+modifies dec, ev
+{
+    reset_event(ev);
+
+    if (dec.err != ERR_OK) {
+        return dec.err;
+    }
+    if (dec.flags > VALID_FLAGS_MASK || dec.state > DEC_ROOT_STARTED) {
+        dec.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+
+    u32 base_flags = 0u32;
+    bool has_parent = false;
+    u32 top_idx = 0u32;
+    u64 parent_rem_after = 0u64;
+    u64 pending_after_self = 0u64;
+
+    if (dec.depth > 0u32) {
+        if (dec.state != DEC_ROOT_STARTED) {
+            dec.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        top_idx = dec.depth - 1u32;
+        const bool top_is_map = frame_is_map(dec.map_bits, top_idx);
+        const u64 rem_items = dec.stack_rem[top_idx];
+        if (rem_items == 0u64) {
+            dec.depth = top_idx;
+            ev.kind = top_is_map ? EV_MAP_END : EV_ARRAY_END;
+            return ERR_OK;
+        }
+        if (dec.pending_items == 0u64) {
+            dec.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        if (top_is_map) {
+            if ((rem_items & 1u64) == 0u64) {
+                base_flags = EV_FLAG_MAP_KEY;
+            } else {
+                base_flags = EV_FLAG_MAP_VAL;
+            }
+        }
+        has_parent = true;
+        parent_rem_after = rem_items - 1u64;
+        pending_after_self = dec.pending_items - 1u64;
+    } else {
+        if (dec.pending_items != 0u64) {
+            dec.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        if (dec.state == DEC_ROOT_STARTED) {
+            if (dec.pos < src.len && (dec.flags & FLAG_ALLOW_TRAILING) == 0u32) {
+                dec.err = ERR_TRAILING_DATA;
+                return ERR_TRAILING_DATA;
+            }
+            ev.kind = EV_EOF;
+            return ERR_EOF;
+        }
+    }
+
+    // Need at least 1 byte to decode the next value tag.
+    if (dec.pos >= src.len) {
+        dec.err = ERR_UNEXPECTED_EOF;
+        return ERR_UNEXPECTED_EOF;
+    }
+
+    usize next_pos = dec.pos;
+    bool is_container = false;
+    bool is_map = false;
+    u64 child_items = 0u64;
+    bool container_canonical_ok = true;
+
+    const u32 rc = decode_item(
+        src, dec.pos, dec.flags, base_flags,
+        ev, next_pos, is_container, is_map, child_items, container_canonical_ok
+    );
+    if (rc != ERR_OK) {
+        reset_event(ev);
+        dec.err = rc;
+        return rc;
+    }
+
+    if (is_container) {
+        if (dec.depth >= MAX_DEPTH) {
+            reset_event(ev);
+            dec.err = ERR_DEPTH_LIMIT;
+            return ERR_DEPTH_LIMIT;
+        }
+        const u64 rem_after = u64(src.len - next_pos);
+        // Reject any container whose child count (plus remaining parent items)
+        // exceeds remaining input bytes, preventing huge array32/map32 OOM traps.
+        if (child_items > rem_after || pending_after_self > rem_after - child_items) {
+            reset_event(ev);
+            dec.err = ERR_UNEXPECTED_EOF;
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (!container_canonical_ok) {
+            reset_event(ev);
+            dec.err = ERR_NON_CANONICAL;
+            return ERR_NON_CANONICAL;
+        }
+        if (has_parent) {
+            dec.stack_rem[top_idx] = parent_rem_after;
+        } else {
+            dec.state = DEC_ROOT_STARTED;
+        }
+        const u32 new_slot = dec.depth;
+        dec.stack_rem[new_slot] = child_items;
+        dec.map_bits = set_frame_kind(dec.map_bits, new_slot, is_map);
+        dec.depth = new_slot + 1u32;
+        dec.pending_items = pending_after_self + child_items;
+        dec.pos = next_pos;
+        return ERR_OK;
+    }
+
+    // Scalar value: commit parent consumption and advance position.
+    if (has_parent) {
+        dec.stack_rem[top_idx] = parent_rem_after;
+        dec.pending_items = pending_after_self;
+    } else {
+        dec.state = DEC_ROOT_STARTED;
+    }
+    dec.pos = next_pos;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Streaming Value/Container Skippers & Full Document Validator
+// ============================================================================
+
+/// Skip the next complete MessagePack value expected by `dec` (scalar or
+/// arbitrarily nested array/map within the remaining 64-level nesting budget).
+///
+/// Fails with `ERR_INVALID_ARG` if `dec` is at a container end (`stack_rem == 0`)
+/// and with `ERR_EOF` if cleanly at top-level EOF.
+pub u32 decoder_skip_value(const u8[] src, out MsgPackDecoder dec)
+requires src.len <= MAX_INPUT_SIZE
+requires dec.pos <= src.len
+requires dec.depth <= MAX_DEPTH
+ensures dec.pos <= src.len
+ensures dec.depth <= MAX_DEPTH
+modifies dec
+{
+    if (dec.err != ERR_OK) {
+        return dec.err;
+    }
+    if (dec.flags > VALID_FLAGS_MASK || dec.state > DEC_ROOT_STARTED) {
+        dec.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    if (dec.depth > 0u32) {
+        if (dec.state != DEC_ROOT_STARTED || dec.stack_rem[dec.depth - 1u32] == 0u64) {
+            dec.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+    } else {
+        if (dec.pending_items != 0u64) {
+            dec.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        if (dec.state == DEC_ROOT_STARTED) {
+            if (dec.pos < src.len && (dec.flags & FLAG_ALLOW_TRAILING) == 0u32) {
+                dec.err = ERR_TRAILING_DATA;
+                return ERR_TRAILING_DATA;
+            }
+            return ERR_EOF;
+        }
+    }
+
+    const u32 target_depth = dec.depth;
+    MsgPackEvent ev;
+    const u32 first_rc = pull_next(src, dec, ev);
+    if (first_rc != ERR_OK) {
+        return first_rc;
+    }
+    if (dec.depth <= target_depth) {
+        return ERR_OK;
+    }
+
+    usize m = 2 * (src.len - dec.pos) + usize(dec.depth);
+    while (dec.depth > target_depth)
+    invariant dec.pos <= src.len
+    invariant dec.depth <= MAX_DEPTH
+    decreases m {
+        const u32 rc = pull_next(src, dec, ev);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        const usize next_m = 2 * (src.len - dec.pos) + usize(dec.depth);
+        if (next_m >= m) {
+            dec.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        m = next_m;
+    }
+    return ERR_OK;
+}
+
+/// Skip all remaining items in the innermost open container of `dec` and close
+/// (pop) that container frame. Requires `dec.depth > 0`.
+pub u32 decoder_skip_container(const u8[] src, out MsgPackDecoder dec)
+requires src.len <= MAX_INPUT_SIZE
+requires dec.pos <= src.len
+requires dec.depth <= MAX_DEPTH
+ensures dec.pos <= src.len
+ensures dec.depth <= MAX_DEPTH
+modifies dec
+{
+    if (dec.err != ERR_OK) {
+        return dec.err;
+    }
+    if (dec.depth == 0u32 || dec.state != DEC_ROOT_STARTED || dec.flags > VALID_FLAGS_MASK) {
+        dec.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const u32 target_depth = dec.depth - 1u32;
+    MsgPackEvent ev;
+    usize m = 2 * (src.len - dec.pos) + usize(dec.depth);
+    while (dec.depth > target_depth)
+    invariant dec.pos <= src.len
+    invariant dec.depth <= MAX_DEPTH
+    decreases m {
+        const u32 rc = pull_next(src, dec, ev);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        const usize next_m = 2 * (src.len - dec.pos) + usize(dec.depth);
+        if (next_m >= m) {
+            dec.err = ERR_INVALID_ARG;
+            return ERR_INVALID_ARG;
+        }
+        m = next_m;
+    }
+    return ERR_OK;
+}
+
+/// Stateless non-recursive skip of one complete MessagePack value starting at
+/// `src[start_pos]`. Respects `FLAG_STRICT_UTF8`, `FLAG_CANONICAL`, and
+/// `FLAG_STRICT_TIMESTAMP` (trailing bytes after the skipped value are permitted).
+///
+/// On `ERR_OK`, `out_next_pos` is the byte offset immediately after the value.
+/// On error, `out_next_pos` is the byte offset where validation failed.
+pub u32 skip_value(
+    const u8[] src,
+    usize start_pos,
+    u32 flags,
+    out usize out_next_pos
+)
+requires src.len <= MAX_INPUT_SIZE
+requires start_pos <= src.len
+ensures out_next_pos >= start_pos && out_next_pos <= src.len
+modifies out_next_pos
+{
+    out_next_pos = start_pos;
+    if (flags > VALID_FLAGS_MASK) {
+        return ERR_INVALID_ARG;
+    }
+    MsgPackDecoder dec;
+    const u32 init_rc = decoder_init(dec, flags | FLAG_ALLOW_TRAILING);
+    if (init_rc != ERR_OK) {
+        return init_rc;
+    }
+    dec.pos = start_pos;
+    const u32 rc = decoder_skip_value(src, dec);
+    if (dec.pos < start_pos) {
+        out_next_pos = start_pos;
+        return ERR_INVALID_ARG;
+    }
+    out_next_pos = dec.pos;
+    return rc;
+}
+
+/// Validate a MessagePack payload and collect structural statistics.
+///
+/// By default (`FLAG_NONE`), validates complete syntax, bounds, reserved `0xC1`
+/// rejection, 64-level nesting limit, OOM-trap header bounds, and rejects
+/// trailing bytes. Combine `FLAG_STRICT_UTF8`, `FLAG_CANONICAL`,
+/// `FLAG_ALLOW_TRAILING`, and `FLAG_STRICT_TIMESTAMP` as needed.
+pub u32 validate(const u8[] src, u32 flags, out MsgPackStats out_stats)
+requires src.len <= MAX_INPUT_SIZE
+ensures out_stats.bytes_consumed <= src.len
+ensures out_stats.error_offset <= src.len
+modifies out_stats
+{
+    out_stats.total_values = 0u64;
+    out_stats.nils = 0u64;
+    out_stats.bools = 0u64;
+    out_stats.uints = 0u64;
+    out_stats.ints = 0u64;
+    out_stats.float32s = 0u64;
+    out_stats.float64s = 0u64;
+    out_stats.strings = 0u64;
+    out_stats.binaries = 0u64;
+    out_stats.exts = 0u64;
+    out_stats.arrays = 0u64;
+    out_stats.maps = 0u64;
+    out_stats.string_bytes = 0u64;
+    out_stats.binary_bytes = 0u64;
+    out_stats.ext_bytes = 0u64;
+    out_stats.max_depth_seen = 0u32;
+    out_stats.pad = 0u32;
+    out_stats.bytes_consumed = 0;
+    out_stats.error_offset = 0;
+
+    if (flags > VALID_FLAGS_MASK) {
+        return ERR_INVALID_ARG;
+    }
+
+    MsgPackDecoder dec;
+    const u32 init_rc = decoder_init(dec, flags);
+    if (init_rc != ERR_OK) {
+        return init_rc;
+    }
+
+    MsgPackEvent ev;
+    usize m = 2 * (src.len - dec.pos) + usize(dec.depth);
+    while (true)
+    invariant dec.pos <= src.len
+    invariant dec.depth <= MAX_DEPTH
+    decreases m {
+        const u32 rc = pull_next(src, dec, ev);
+        if (rc == ERR_EOF) {
+            out_stats.bytes_consumed = dec.pos;
+            return ERR_OK;
+        }
+        if (rc != ERR_OK) {
+            out_stats.bytes_consumed = dec.pos;
+            out_stats.error_offset = dec.pos;
+            return rc;
+        }
+        const usize next_m = 2 * (src.len - dec.pos) + usize(dec.depth);
+        if (next_m >= m) {
+            out_stats.bytes_consumed = dec.pos;
+            out_stats.error_offset = dec.pos;
+            return ERR_INVALID_ARG;
+        }
+        m = next_m;
+        if (dec.depth > out_stats.max_depth_seen) {
+            out_stats.max_depth_seen = dec.depth;
+        }
+        wrapping {
+            if (ev.kind == EV_NIL) {
+                out_stats.total_values += 1u64;
+                out_stats.nils += 1u64;
+            } else if (ev.kind == EV_BOOL) {
+                out_stats.total_values += 1u64;
+                out_stats.bools += 1u64;
+            } else if (ev.kind == EV_UINT) {
+                out_stats.total_values += 1u64;
+                out_stats.uints += 1u64;
+            } else if (ev.kind == EV_INT) {
+                out_stats.total_values += 1u64;
+                out_stats.ints += 1u64;
+            } else if (ev.kind == EV_FLOAT32) {
+                out_stats.total_values += 1u64;
+                out_stats.float32s += 1u64;
+            } else if (ev.kind == EV_FLOAT64) {
+                out_stats.total_values += 1u64;
+                out_stats.float64s += 1u64;
+            } else if (ev.kind == EV_STR) {
+                out_stats.total_values += 1u64;
+                out_stats.strings += 1u64;
+                out_stats.string_bytes += u64(ev.span_len);
+            } else if (ev.kind == EV_BIN) {
+                out_stats.total_values += 1u64;
+                out_stats.binaries += 1u64;
+                out_stats.binary_bytes += u64(ev.span_len);
+            } else if (ev.kind == EV_EXT) {
+                out_stats.total_values += 1u64;
+                out_stats.exts += 1u64;
+                out_stats.ext_bytes += u64(ev.span_len);
+            } else if (ev.kind == EV_ARRAY_BEGIN) {
+                out_stats.total_values += 1u64;
+                out_stats.arrays += 1u64;
+            } else if (ev.kind == EV_MAP_BEGIN) {
+                out_stats.total_values += 1u64;
+                out_stats.maps += 1u64;
+            }
+        }
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Minimal-Width Canonical MessagePack Writer (`MsgPackWriter`)
+// ============================================================================
+
+/// Initialize `w` for an output buffer of capacity `cap`.
+pub void writer_init(out MsgPackWriter w, usize cap)
+ensures w.pos == 0
+ensures w.cap == cap
+ensures w.err == ERR_OK
+modifies w
+{
+    w.pos = 0;
+    w.cap = cap;
+    w.err = ERR_OK;
+    w.pad = 0u32;
+}
+
+/// Number of bytes written to `w` so far.
+pub usize writer_written(MsgPackWriter w)
+ensures result == w.pos
+{
+    return w.pos;
+}
+
+/// Number of unwritten bytes remaining in `w`.
+pub usize writer_remaining(MsgPackWriter w)
+requires w.pos <= w.cap
+ensures result == w.cap - w.pos
+{
+    return w.cap - w.pos;
+}
+
+/// Write MessagePack `nil` (`0xC0`).
+pub u32 write_nil(u8[] dst, out MsgPackWriter w)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    if (dst.len - p < 1) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xC0u8;
+    w.pos = p + 1;
+    return ERR_OK;
+}
+
+/// Write MessagePack boolean (`0xC3` for true, `0xC2` for false).
+pub u32 write_bool(u8[] dst, out MsgPackWriter w, bool val)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    if (dst.len - p < 1) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = val ? 0xC3u8 : 0xC2u8;
+    w.pos = p + 1;
+    return ERR_OK;
+}
+
+/// Write an unsigned 64-bit integer in canonical minimal-width MessagePack format.
+pub u32 write_u64(u8[] dst, out MsgPackWriter w, u64 val)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    const usize rem = dst.len - p;
+    if (val <= 127u64) {
+        if (rem < 1) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = u8(val);
+        w.pos = p + 1;
+        return ERR_OK;
+    }
+    if (val <= 255u64) {
+        if (rem < 2) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xCCu8;
+        dst[p + 1] = u8(val);
+        w.pos = p + 2;
+        return ERR_OK;
+    }
+    if (val <= 65535u64) {
+        if (rem < 3) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xCDu8;
+        store_be16(dst, p + 1, u16(val));
+        w.pos = p + 3;
+        return ERR_OK;
+    }
+    if (val <= 0xFFFF_FFFFu64) {
+        if (rem < 5) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xCEu8;
+        store_be32(dst, p + 1, u32(val));
+        w.pos = p + 5;
+        return ERR_OK;
+    }
+    if (rem < 9) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xCFu8;
+    store_be64(dst, p + 1, val);
+    w.pos = p + 9;
+    return ERR_OK;
+}
+
+/// Write a signed 64-bit integer in canonical minimal-width MessagePack format.
+/// Non-negative values delegate to `write_u64` (positive fixint / uint8..64).
+pub u32 write_i64(u8[] dst, out MsgPackWriter w, i64 val)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (val >= 0i64) {
+        return write_u64(dst, w, u64(val));
+    }
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    const usize rem = dst.len - p;
+    if (val >= -32i64) {
+        if (rem < 1) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = u8(val + 256i64);
+        w.pos = p + 1;
+        return ERR_OK;
+    }
+    if (val >= -128i64) {
+        if (rem < 2) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xD0u8;
+        dst[p + 1] = u8(val + 256i64);
+        w.pos = p + 2;
+        return ERR_OK;
+    }
+    if (val >= -32768i64) {
+        if (rem < 3) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xD1u8;
+        store_be16(dst, p + 1, u16(val + 65536i64));
+        w.pos = p + 3;
+        return ERR_OK;
+    }
+    if (val >= -2_147_483_648i64) {
+        if (rem < 5) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xD2u8;
+        store_be32(dst, p + 1, u32(val + 4_294_967_296i64));
+        w.pos = p + 5;
+        return ERR_OK;
+    }
+    if (rem < 9) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xD3u8;
+    store_be64(dst, p + 1, i64_to_u64_bits(val));
+    w.pos = p + 9;
+    return ERR_OK;
+}
+
+/// Write an IEEE-754 binary32 float (`0xCA` + 4 big-endian bytes).
+pub u32 write_f32(u8[] dst, out MsgPackWriter w, float32 val)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    if (dst.len - p < 5) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xCAu8;
+    store_be32(dst, p + 1, f32_to_bits(val));
+    w.pos = p + 5;
+    return ERR_OK;
+}
+
+/// Write an IEEE-754 binary64 float (`0xCB` + 8 big-endian bytes).
+pub u32 write_f64(u8[] dst, out MsgPackWriter w, float64 val)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    if (dst.len - p < 9) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xCBu8;
+    store_be64(dst, p + 1, f64_to_bits(val));
+    w.pos = p + 9;
+    return ERR_OK;
+}
+
+/// Write raw string bytes in canonical minimal-width `fixstr`/`str8`/`str16`/`str32`.
+pub u32 write_str(noalias u8[] dst, out MsgPackWriter w, noalias const u8[] s)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    if (u64(s.len) > 0xFFFF_FFFFu64) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    if (s.len <= 31) {
+        if (dst.len - p < 1 || dst.len - p - 1 < s.len) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xA0u8 | u8(s.len);
+        copy_bytes_exact(dst, p + 1, s);
+        w.pos = p + 1 + s.len;
+        return ERR_OK;
+    }
+    if (s.len <= 255) {
+        if (dst.len - p < 2 || dst.len - p - 2 < s.len) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xD9u8;
+        dst[p + 1] = u8(s.len);
+        copy_bytes_exact(dst, p + 2, s);
+        w.pos = p + 2 + s.len;
+        return ERR_OK;
+    }
+    if (s.len <= 65535) {
+        if (dst.len - p < 3 || dst.len - p - 3 < s.len) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xDAu8;
+        store_be16(dst, p + 1, u16(s.len));
+        copy_bytes_exact(dst, p + 3, s);
+        w.pos = p + 3 + s.len;
+        return ERR_OK;
+    }
+    if (dst.len - p < 5 || dst.len - p - 5 < s.len) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xDBu8;
+    store_be32(dst, p + 1, u32(s.len));
+    copy_bytes_exact(dst, p + 5, s);
+    w.pos = p + 5 + s.len;
+    return ERR_OK;
+}
+
+/// Validate `s` as strict RFC 3629 UTF-8 first, then write it in canonical minimal-width `str`.
+pub u32 write_str_utf8(noalias u8[] dst, out MsgPackWriter w, noalias const u8[] s)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    if (!validate_utf8(s)) {
+        w.err = ERR_INVALID_UTF8;
+        return ERR_INVALID_UTF8;
+    }
+    return write_str(dst, w, s);
+}
+
+/// Write binary bytes in canonical minimal-width `bin8`/`bin16`/`bin32`.
+pub u32 write_bin(noalias u8[] dst, out MsgPackWriter w, noalias const u8[] b)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    if (u64(b.len) > 0xFFFF_FFFFu64) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    if (b.len <= 255) {
+        if (dst.len - p < 2 || dst.len - p - 2 < b.len) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xC4u8;
+        dst[p + 1] = u8(b.len);
+        copy_bytes_exact(dst, p + 2, b);
+        w.pos = p + 2 + b.len;
+        return ERR_OK;
+    }
+    if (b.len <= 65535) {
+        if (dst.len - p < 3 || dst.len - p - 3 < b.len) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xC5u8;
+        store_be16(dst, p + 1, u16(b.len));
+        copy_bytes_exact(dst, p + 3, b);
+        w.pos = p + 3 + b.len;
+        return ERR_OK;
+    }
+    if (dst.len - p < 5 || dst.len - p - 5 < b.len) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xC6u8;
+    store_be32(dst, p + 1, u32(b.len));
+    copy_bytes_exact(dst, p + 5, b);
+    w.pos = p + 5 + b.len;
+    return ERR_OK;
+}
+
+/// Write an array header in canonical minimal-width `fixarray`/`array16`/`array32`.
+pub u32 write_array_header(u8[] dst, out MsgPackWriter w, u32 count)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    const usize rem = dst.len - p;
+    if (count <= 15u32) {
+        if (rem < 1) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0x90u8 | u8(count);
+        w.pos = p + 1;
+        return ERR_OK;
+    }
+    if (count <= 65535u32) {
+        if (rem < 3) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xDCu8;
+        store_be16(dst, p + 1, u16(count));
+        w.pos = p + 3;
+        return ERR_OK;
+    }
+    if (rem < 5) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xDDu8;
+    store_be32(dst, p + 1, count);
+    w.pos = p + 5;
+    return ERR_OK;
+}
+
+/// Write a map header in canonical minimal-width `fixmap`/`map16`/`map32`.
+pub u32 write_map_header(u8[] dst, out MsgPackWriter w, u32 count)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    const usize rem = dst.len - p;
+    if (count <= 15u32) {
+        if (rem < 1) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0x80u8 | u8(count);
+        w.pos = p + 1;
+        return ERR_OK;
+    }
+    if (count <= 65535u32) {
+        if (rem < 3) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xDEu8;
+        store_be16(dst, p + 1, u16(count));
+        w.pos = p + 3;
+        return ERR_OK;
+    }
+    if (rem < 5) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xDFu8;
+    store_be32(dst, p + 1, count);
+    w.pos = p + 5;
+    return ERR_OK;
+}
+
+/// Write an extension header in canonical minimal-width `fixext1..16`/`ext8`/`ext16`/`ext32`.
+pub u32 write_ext_header(u8[] dst, out MsgPackWriter w, i8 ext_type, u32 payload_len)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    const usize rem = dst.len - p;
+    const u8 tb = i8_to_u8_bits(ext_type);
+    if (payload_len == 1u32 || payload_len == 2u32 || payload_len == 4u32
+        || payload_len == 8u32 || payload_len == 16u32) {
+        if (rem < 2) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        u8 tag = 0xD4u8;
+        if (payload_len == 2u32) {
+            tag = 0xD5u8;
+        } else if (payload_len == 4u32) {
+            tag = 0xD6u8;
+        } else if (payload_len == 8u32) {
+            tag = 0xD7u8;
+        } else if (payload_len == 16u32) {
+            tag = 0xD8u8;
+        }
+        dst[p] = tag;
+        dst[p + 1] = tb;
+        w.pos = p + 2;
+        return ERR_OK;
+    }
+    if (payload_len <= 255u32) {
+        if (rem < 3) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xC7u8;
+        dst[p + 1] = u8(payload_len);
+        dst[p + 2] = tb;
+        w.pos = p + 3;
+        return ERR_OK;
+    }
+    if (payload_len <= 65535u32) {
+        if (rem < 4) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xC8u8;
+        store_be16(dst, p + 1, u16(payload_len));
+        dst[p + 3] = tb;
+        w.pos = p + 4;
+        return ERR_OK;
+    }
+    if (rem < 6) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xC9u8;
+    store_be32(dst, p + 1, payload_len);
+    dst[p + 5] = tb;
+    w.pos = p + 6;
+    return ERR_OK;
+}
+
+/// Atomically write an extension header + payload in canonical minimal-width format.
+pub u32 write_ext(noalias u8[] dst, out MsgPackWriter w, i8 ext_type, noalias const u8[] payload)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    if (u64(payload.len) > 0xFFFF_FFFFu64) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const u32 plen32 = u32(payload.len);
+    const usize p = w.pos;
+    const u8 tb = i8_to_u8_bits(ext_type);
+    if (plen32 == 1u32 || plen32 == 2u32 || plen32 == 4u32 || plen32 == 8u32 || plen32 == 16u32) {
+        if (dst.len - p < 2 || dst.len - p - 2 < payload.len) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        u8 tag = 0xD4u8;
+        if (plen32 == 2u32) {
+            tag = 0xD5u8;
+        } else if (plen32 == 4u32) {
+            tag = 0xD6u8;
+        } else if (plen32 == 8u32) {
+            tag = 0xD7u8;
+        } else if (plen32 == 16u32) {
+            tag = 0xD8u8;
+        }
+        dst[p] = tag;
+        dst[p + 1] = tb;
+        copy_bytes_exact(dst, p + 2, payload);
+        w.pos = p + 2 + payload.len;
+        return ERR_OK;
+    }
+    if (plen32 <= 255u32) {
+        if (dst.len - p < 3 || dst.len - p - 3 < payload.len) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xC7u8;
+        dst[p + 1] = u8(plen32);
+        dst[p + 2] = tb;
+        copy_bytes_exact(dst, p + 3, payload);
+        w.pos = p + 3 + payload.len;
+        return ERR_OK;
+    }
+    if (plen32 <= 65535u32) {
+        if (dst.len - p < 4 || dst.len - p - 4 < payload.len) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xC8u8;
+        store_be16(dst, p + 1, u16(plen32));
+        dst[p + 3] = tb;
+        copy_bytes_exact(dst, p + 4, payload);
+        w.pos = p + 4 + payload.len;
+        return ERR_OK;
+    }
+    if (dst.len - p < 6 || dst.len - p - 6 < payload.len) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xC9u8;
+    store_be32(dst, p + 1, plen32);
+    dst[p + 5] = tb;
+    copy_bytes_exact(dst, p + 6, payload);
+    w.pos = p + 6 + payload.len;
+    return ERR_OK;
+}
+
+/// Write a MessagePack Timestamp (`ext_type == -1`) in minimal-width canonical
+/// 32-bit (`fixext4`), 64-bit (`fixext8`), or 96-bit (`ext8(12)`) format.
+/// Rejects `nsec > 999_999_999` with sticky `ERR_INVALID_TIMESTAMP`.
+pub u32 write_timestamp_parts(u8[] dst, out MsgPackWriter w, i64 sec, u32 nsec)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    if (nsec > TIMESTAMP_MAX_NSEC) {
+        w.err = ERR_INVALID_TIMESTAMP;
+        return ERR_INVALID_TIMESTAMP;
+    }
+    const usize p = w.pos;
+    const usize rem = dst.len - p;
+    // Timestamp 32: fixext4 (6 bytes total)
+    if (nsec == 0u32 && sec >= 0i64 && sec <= TIMESTAMP32_MAX_SEC) {
+        if (rem < 6) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[p] = 0xD6u8;
+        dst[p + 1] = 0xFFu8;
+        store_be32(dst, p + 2, u32(sec));
+        w.pos = p + 6;
+        return ERR_OK;
+    }
+    // Timestamp 64: fixext8 (10 bytes total)
+    if (sec >= 0i64 && sec <= TIMESTAMP64_MAX_SEC) {
+        if (rem < 10) {
+            w.err = ERR_BUFFER_TOO_SMALL;
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        const u64 data64 = (u64(nsec) << 34u64) | u64(sec);
+        dst[p] = 0xD7u8;
+        dst[p + 1] = 0xFFu8;
+        store_be64(dst, p + 2, data64);
+        w.pos = p + 10;
+        return ERR_OK;
+    }
+    // Timestamp 96: ext8(12) (15 bytes total)
+    if (rem < 15) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[p] = 0xC7u8;
+    dst[p + 1] = 12u8;
+    dst[p + 2] = 0xFFu8;
+    store_be32(dst, p + 3, nsec);
+    store_be64(dst, p + 7, i64_to_u64_bits(sec));
+    w.pos = p + 15;
+    return ERR_OK;
+}
+
+/// Write a `MsgPackTimestamp` struct in minimal-width canonical 32/64/96-bit format.
+pub u32 write_timestamp(u8[] dst, out MsgPackWriter w, MsgPackTimestamp ts)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    return write_timestamp_parts(dst, w, ts.sec, ts.nsec);
+}
+
+/// Atomically append raw pre-encoded bytes (e.g. streamed ext payload or spliced value).
+pub u32 write_raw_bytes(noalias u8[] dst, out MsgPackWriter w, noalias const u8[] raw)
+ensures w.pos <= w.cap
+modifies dst, w
+{
+    if (w.pos > w.cap) {
+        w.pos = 0;
+        if (w.err == ERR_OK) {
+            w.err = ERR_INVALID_ARG;
+        }
+        return w.err;
+    }
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.cap != dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize p = w.pos;
+    if (dst.len - p < raw.len) {
+        w.err = ERR_BUFFER_TOO_SMALL;
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    copy_bytes_exact(dst, p, raw);
+    w.pos = p + raw.len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Drop-in C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+/// C ABI: Initialize a `MsgPackDecoder` with option flags (`FLAG_*`).
+export c u32 rhn_msgpack_decoder_init(out MsgPackDecoder dec, u32 flags)
+modifies dec
+{
+    return decoder_init(dec, flags);
+}
+
+/// C ABI: Advance a completed `FLAG_ALLOW_TRAILING` decoder to the next root value.
+export c u32 rhn_msgpack_decoder_next_root(out MsgPackDecoder dec)
+modifies dec
+{
+    return decoder_next_root(dec);
+}
+
+/// C ABI: Pull the next MessagePack event from `src`.
+export c u32 rhn_msgpack_pull_next(
+    noalias const u8[] src,
+    out MsgPackDecoder dec,
+    out MsgPackEvent ev
+)
+modifies dec, ev
+{
+    if (dec.err != ERR_OK) {
+        reset_event(ev);
+        return dec.err;
+    }
+    if (src.len > MAX_INPUT_SIZE || dec.pos > src.len || dec.depth > MAX_DEPTH) {
+        reset_event(ev);
+        dec.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    return pull_next(src, dec, ev);
+}
+
+/// C ABI: Skip the next complete MessagePack value expected by `dec`.
+export c u32 rhn_msgpack_decoder_skip_value(
+    noalias const u8[] src,
+    out MsgPackDecoder dec
+)
+modifies dec
+{
+    if (dec.err != ERR_OK) {
+        return dec.err;
+    }
+    if (src.len > MAX_INPUT_SIZE || dec.pos > src.len || dec.depth > MAX_DEPTH) {
+        dec.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    return decoder_skip_value(src, dec);
+}
+
+/// C ABI: Skip all remaining items in the innermost open container of `dec` and close it.
+export c u32 rhn_msgpack_decoder_skip_container(
+    noalias const u8[] src,
+    out MsgPackDecoder dec
+)
+modifies dec
+{
+    if (dec.err != ERR_OK) {
+        return dec.err;
+    }
+    if (src.len > MAX_INPUT_SIZE || dec.pos > src.len || dec.depth > MAX_DEPTH) {
+        dec.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    return decoder_skip_container(src, dec);
+}
+
+/// C ABI: Stateless non-recursive skip of one complete value starting at `start_pos`.
+export c u32 rhn_msgpack_skip_value(
+    noalias const u8[] src,
+    usize start_pos,
+    u32 flags,
+    out usize out_next_pos
+)
+modifies out_next_pos
+{
+    if (src.len > MAX_INPUT_SIZE || start_pos > src.len) {
+        out_next_pos = src.len;
+        return ERR_INVALID_ARG;
+    }
+    return skip_value(src, start_pos, flags, out_next_pos);
+}
+
+/// C ABI: Validate a MessagePack payload and populate `out_stats`.
+export c u32 rhn_msgpack_validate(
+    noalias const u8[] src,
+    u32 flags,
+    out MsgPackStats out_stats
+)
+modifies out_stats
+{
+    if (src.len > MAX_INPUT_SIZE) {
+        out_stats.total_values = 0u64;
+        out_stats.nils = 0u64;
+        out_stats.bools = 0u64;
+        out_stats.uints = 0u64;
+        out_stats.ints = 0u64;
+        out_stats.float32s = 0u64;
+        out_stats.float64s = 0u64;
+        out_stats.strings = 0u64;
+        out_stats.binaries = 0u64;
+        out_stats.exts = 0u64;
+        out_stats.arrays = 0u64;
+        out_stats.maps = 0u64;
+        out_stats.string_bytes = 0u64;
+        out_stats.binary_bytes = 0u64;
+        out_stats.ext_bytes = 0u64;
+        out_stats.max_depth_seen = 0u32;
+        out_stats.pad = 0u32;
+        out_stats.bytes_consumed = 0;
+        out_stats.error_offset = 0;
+        return ERR_INVALID_ARG;
+    }
+    return validate(src, flags, out_stats);
+}
+
+/// C ABI: Validate strict RFC 3629 UTF-8 over a byte slice.
+export c bool rhn_msgpack_validate_utf8(noalias const u8[] src) {
+    return validate_utf8(src);
+}
+
+/// C ABI: Decode a MessagePack Timestamp extension (`ext_type == -1`) payload (4/8/12 bytes).
+export c u32 rhn_msgpack_decode_timestamp(
+    noalias const u8[] payload,
+    out MsgPackTimestamp out_ts
+)
+modifies out_ts
+{
+    return decode_timestamp(payload, out_ts);
+}
+
+/// C ABI: Initialize a minimal-width canonical `MsgPackWriter`.
+export c void rhn_msgpack_writer_init(out MsgPackWriter w, usize cap)
+modifies w
+{
+    writer_init(w, cap);
+}
+
+/// C ABI: Write MessagePack `nil`.
+export c u32 rhn_msgpack_write_nil(noalias u8[] dst, out MsgPackWriter w)
+modifies dst, w
+{
+    return write_nil(dst, w);
+}
+
+/// C ABI: Write MessagePack `bool`.
+export c u32 rhn_msgpack_write_bool(noalias u8[] dst, out MsgPackWriter w, bool val)
+modifies dst, w
+{
+    return write_bool(dst, w, val);
+}
+
+/// C ABI: Write unsigned 64-bit integer in minimal-width canonical format.
+export c u32 rhn_msgpack_write_u64(noalias u8[] dst, out MsgPackWriter w, u64 val)
+modifies dst, w
+{
+    return write_u64(dst, w, val);
+}
+
+/// C ABI: Write signed 64-bit integer in minimal-width canonical format.
+export c u32 rhn_msgpack_write_i64(noalias u8[] dst, out MsgPackWriter w, i64 val)
+modifies dst, w
+{
+    return write_i64(dst, w, val);
+}
+
+/// C ABI: Write IEEE-754 binary32 float.
+export c u32 rhn_msgpack_write_f32(noalias u8[] dst, out MsgPackWriter w, float32 val)
+modifies dst, w
+{
+    return write_f32(dst, w, val);
+}
+
+/// C ABI: Write IEEE-754 binary64 float.
+export c u32 rhn_msgpack_write_f64(noalias u8[] dst, out MsgPackWriter w, float64 val)
+modifies dst, w
+{
+    return write_f64(dst, w, val);
+}
+
+/// C ABI: Write MessagePack string in minimal-width canonical format.
+export c u32 rhn_msgpack_write_str(noalias u8[] dst, out MsgPackWriter w, noalias const u8[] s)
+modifies dst, w
+{
+    return write_str(dst, w, s);
+}
+
+/// C ABI: Validate RFC 3629 UTF-8 and write MessagePack string in minimal-width canonical format.
+export c u32 rhn_msgpack_write_str_utf8(noalias u8[] dst, out MsgPackWriter w, noalias const u8[] s)
+modifies dst, w
+{
+    return write_str_utf8(dst, w, s);
+}
+
+/// C ABI: Write MessagePack binary slice in minimal-width canonical format.
+export c u32 rhn_msgpack_write_bin(noalias u8[] dst, out MsgPackWriter w, noalias const u8[] b)
+modifies dst, w
+{
+    return write_bin(dst, w, b);
+}
+
+/// C ABI: Write MessagePack array header in minimal-width canonical format.
+export c u32 rhn_msgpack_write_array_header(noalias u8[] dst, out MsgPackWriter w, u32 count)
+modifies dst, w
+{
+    return write_array_header(dst, w, count);
+}
+
+/// C ABI: Write MessagePack map header in minimal-width canonical format.
+export c u32 rhn_msgpack_write_map_header(noalias u8[] dst, out MsgPackWriter w, u32 count)
+modifies dst, w
+{
+    return write_map_header(dst, w, count);
+}
+
+/// C ABI: Write MessagePack extension header in minimal-width canonical format.
+export c u32 rhn_msgpack_write_ext_header(
+    noalias u8[] dst,
+    out MsgPackWriter w,
+    i8 ext_type,
+    u32 payload_len
+)
+modifies dst, w
+{
+    return write_ext_header(dst, w, ext_type, payload_len);
+}
+
+/// C ABI: Atomically write MessagePack extension header + payload in minimal-width canonical format.
+export c u32 rhn_msgpack_write_ext(
+    noalias u8[] dst,
+    out MsgPackWriter w,
+    i8 ext_type,
+    noalias const u8[] payload
+)
+modifies dst, w
+{
+    return write_ext(dst, w, ext_type, payload);
+}
+
+/// C ABI: Write MessagePack Timestamp (`ext_type == -1`) in minimal-width canonical 32/64/96-bit format.
+export c u32 rhn_msgpack_write_timestamp(
+    noalias u8[] dst,
+    out MsgPackWriter w,
+    i64 sec,
+    u32 nsec
+)
+modifies dst, w
+{
+    return write_timestamp_parts(dst, w, sec, nsec);
+}
+
+/// C ABI: Atomically append raw bytes into `MsgPackWriter`.
+export c u32 rhn_msgpack_write_raw_bytes(
+    noalias u8[] dst,
+    out MsgPackWriter w,
+    noalias const u8[] raw
+)
+modifies dst, w
+{
+    return write_raw_bytes(dst, w, raw);
+}
