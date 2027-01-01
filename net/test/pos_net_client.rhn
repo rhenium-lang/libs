@@ -1,0 +1,205 @@
+//! Native Rhenium client composition test for `net.packet`:
+//! verifies Ethernet + VLAN + IPv4/IPv6 (with extension walker) + TCP/UDP/ICMP +
+//! RFC 1071 streaming checksum contracts compose cleanly under `--check --minimal-tcb`
+//! using the generated `.rhi` module interface.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module net.pos_net_client;
+
+import net.packet as np;
+
+pub i32 parse_tcp_over_ipv4_segment(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] l4,
+    out u16 out_dst_port,
+    out usize out_payload_len
+)
+requires src_ip.len == 4
+requires dst_ip.len == 4
+requires l4.len <= np.MAX_PACKET_SIZE
+modifies out_dst_port, out_payload_len
+{
+    out_dst_port = 0u16;
+    out_payload_len = 0;
+
+    np.TcpHeader tcp;
+    const i32 rc_tcp = np.tcp_parse(l4, tcp);
+    if (rc_tcp != np.ERR_OK) {
+        return rc_tcp;
+    }
+    if (tcp.header_len < 20u8) {
+        return np.ERR_MALFORMED;
+    }
+
+    const i32 rc_opts = np.tcp_validate_options(l4[np.TCP_MIN_HEADER_LEN..usize(tcp.header_len)]);
+    if (rc_opts != np.ERR_OK) {
+        return rc_opts;
+    }
+
+    const i32 rc_tcsum = np.tcp_verify_checksum_ipv4(src_ip, dst_ip, l4);
+    if (rc_tcsum != np.ERR_OK) {
+        return rc_tcsum;
+    }
+
+    out_dst_port = tcp.dst_port;
+    out_payload_len = tcp.payload_len;
+    return np.ERR_OK;
+}
+
+pub i32 parse_ipv4_tcp_packet(
+    noalias const u8[] l3,
+    out u16 out_dst_port,
+    out usize out_payload_len
+)
+requires l3.len <= np.MAX_PACKET_SIZE
+modifies out_dst_port, out_payload_len
+{
+    out_dst_port = 0u16;
+    out_payload_len = 0;
+
+    np.Ipv4Header ip4;
+    const i32 rc_ip = np.ipv4_parse(l3, ip4);
+    if (rc_ip != np.ERR_OK) {
+        return rc_ip;
+    }
+    if (ip4.protocol != np.IPPROTO_TCP) {
+        return np.ERR_MALFORMED;
+    }
+    if (ip4.frag_offset != 0u16 || (ip4.flags & np.IPV4_FLAG_MF) != 0u8) {
+        return np.ERR_MALFORMED;
+    }
+
+    const i32 rc_csum = np.ipv4_verify_checksum(l3);
+    if (rc_csum != np.ERR_OK) {
+        return rc_csum;
+    }
+
+    return parse_tcp_over_ipv4_segment(
+        ip4.src_ip,
+        ip4.dst_ip,
+        l3[usize(ip4.header_len)..usize(ip4.total_len)],
+        out_dst_port,
+        out_payload_len
+    );
+}
+
+pub i32 parse_eth_ipv4_tcp(noalias const u8[] frame, out u16 out_dst_port, out usize out_payload_len)
+requires frame.len <= np.MAX_PACKET_SIZE
+modifies out_dst_port, out_payload_len
+{
+    out_dst_port = 0u16;
+    out_payload_len = 0;
+
+    np.EthernetHeader eth;
+    const i32 rc_eth = np.ethernet_parse(frame, eth);
+    if (rc_eth != np.ERR_OK) {
+        return rc_eth;
+    }
+    if (eth.ethertype != np.ETHERTYPE_IPV4) {
+        return np.ERR_MALFORMED;
+    }
+
+    return parse_ipv4_tcp_packet(
+        frame[usize(eth.header_len)..frame.len],
+        out_dst_port,
+        out_payload_len
+    );
+}
+
+pub i32 parse_ipv6_upper_packet(
+    noalias const u8[] l3,
+    out u8 out_proto,
+    out usize out_payload_len
+)
+requires l3.len <= np.MAX_PACKET_SIZE
+modifies out_proto, out_payload_len
+{
+    out_proto = 0u8;
+    out_payload_len = 0;
+
+    np.Ipv6Header ip6;
+    np.Ipv6ExtWalkResult walk;
+    const i32 rc_walk = np.ipv6_walk_extensions(l3, ip6, walk);
+    if (rc_walk != np.ERR_OK) {
+        return rc_walk;
+    }
+
+    const usize u_start = walk.payload_offset;
+    const usize u_end = u_start + walk.payload_len;
+    out_proto = walk.upper_protocol;
+
+    if (walk.is_non_first_frag != 0u8 || walk.frag_more != 0u8) {
+        out_payload_len = walk.payload_len;
+        return np.ERR_OK;
+    }
+
+    if (walk.upper_protocol == np.IPPROTO_UDP) {
+        np.UdpHeader udp;
+        const i32 rc_u = np.udp_parse(l3[u_start..u_end], udp);
+        if (rc_u != np.ERR_OK) {
+            return rc_u;
+        }
+        const i32 rc_vc = np.udp_verify_checksum_ipv6(ip6.src_ip, ip6.dst_ip, l3[u_start..u_end]);
+        if (rc_vc != np.ERR_OK) {
+            return rc_vc;
+        }
+        out_payload_len = usize(udp.payload_len);
+        return np.ERR_OK;
+    }
+
+    if (walk.upper_protocol == np.IPPROTO_ICMPV6) {
+        np.IcmpHeader icmp;
+        const i32 rc_i = np.icmp_parse(l3[u_start..u_end], icmp);
+        if (rc_i != np.ERR_OK) {
+            return rc_i;
+        }
+        const i32 rc_vc = np.icmpv6_verify_checksum(ip6.src_ip, ip6.dst_ip, l3[u_start..u_end]);
+        if (rc_vc != np.ERR_OK) {
+            return rc_vc;
+        }
+        out_payload_len = icmp.payload_len;
+        return np.ERR_OK;
+    }
+
+    out_payload_len = walk.payload_len;
+    return np.ERR_OK;
+}
+
+pub i32 parse_eth_ipv6_udp_or_icmp6(
+    noalias const u8[] frame,
+    out u8 out_proto,
+    out usize out_payload_len
+)
+requires frame.len <= np.MAX_PACKET_SIZE
+modifies out_proto, out_payload_len
+{
+    out_proto = 0u8;
+    out_payload_len = 0;
+
+    np.EthernetHeader eth;
+    const i32 rc_eth = np.ethernet_parse(frame, eth);
+    if (rc_eth != np.ERR_OK) {
+        return rc_eth;
+    }
+    if (eth.ethertype != np.ETHERTYPE_IPV6) {
+        return np.ERR_MALFORMED;
+    }
+
+    return parse_ipv6_upper_packet(
+        frame[usize(eth.header_len)..frame.len],
+        out_proto,
+        out_payload_len
+    );
+}
+
+pub u16 checksum_two_chunks(const u8[] a, const u8[] b)
+requires a.len <= np.MAX_CHECKSUM_SIZE
+requires b.len <= np.MAX_CHECKSUM_SIZE
+{
+    np.InetChecksumState st;
+    np.inet_checksum_init(st);
+    np.inet_checksum_update(st, a);
+    np.inet_checksum_update(st, b);
+    return np.inet_checksum_finish(st);
+}

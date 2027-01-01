@@ -1,0 +1,2622 @@
+//! Clean-room, zero-allocation, statically verified network packet parser,
+//! builder, and RFC 1071 Internet Checksum library (`net.packet`).
+//!
+//! Supported wire formats & standards:
+//!   - RFC 1071 Internet Checksum (one-shot, even-aligned accumulate, arbitrary
+//!     odd-boundary streaming `InetChecksumState`, RFC 1624 incremental u16
+//!     update, and IPv4/IPv6 pseudo-header helpers).
+//!   - Ethernet II (IEEE 802.3 §3.2.6) + IEEE 802.1Q (C-TAG `0x8100`) and
+//!     IEEE 802.1ad (S-TAG `0x88A8`, QinQ) up to 2 stacked VLAN tags with
+//!     explicit tag-stack overflow rejection (`ERR_TOO_MANY_HEADERS`).
+//!   - ARP (RFC 826, IPv4-over-Ethernet).
+//!   - IPv4 (RFC 791, RFC 2474 DSCP, RFC 3168 ECN): strict `version == 4`,
+//!     `IHL >= 5`, `total_len >= IHL * 4`, `total_len <= buf.len`, Ping-of-Death
+//!     fragment offset guard (`frag_offset * 8 + total_len <= 65535`), non-final
+//!     fragment 8-byte alignment (`MF=1 ==> payload_len % 8 == 0`), header
+//!     checksum verify & compute, and options/payload builder.
+//!   - IPv6 (RFC 8200): fixed 40-byte header parser/builder plus safe bounded
+//!     extension-header walker (Hop-by-Hop at index 0 only, Routing with
+//!     `routing_type` / `segments_left` reporting, Fragment with non-initial
+//!     fragment stop, non-final 8-byte alignment, and full-payload Ping-of-Death
+//!     guard `frag_offset * 8 + payload_len <= 65543`, Destination Options) with
+//!     proved termination (`<= 16` headers) and zero OOB.
+//!   - TCP (RFC 9293): strict `data_offset >= 5`, options slice + bounded TLV
+//!     option validator, flags, IPv4 & IPv6 pseudo-header checksums & builders.
+//!   - UDP (RFC 768 & RFC 8200 §8.1): strict `length >= 8`, `length <= buf.len`,
+//!     IPv4 optional zero-checksum semantics, strict IPv6 zero-checksum
+//!     rejection, `0x0000 -> 0xffff` transmit encoding, and builders.
+//!   - ICMPv4 (RFC 792) & ICMPv6 (RFC 4443): header parser/builder, ICMPv4
+//!     direct checksum, and ICMPv6 IPv6-pseudo-header checksum.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved
+//! under `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and
+//! `--checked-exports`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module net.packet;
+
+// ============================================================================
+// Status Codes & Protocol Constants
+// ============================================================================
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_TRUNCATED = -2;
+pub const i32 ERR_MALFORMED = -3;
+pub const i32 ERR_BAD_CHECKSUM = -4;
+pub const i32 ERR_BUF_TOO_SMALL = -5;
+pub const i32 ERR_TOO_MANY_HEADERS = -6;
+
+pub const usize MAX_PACKET_SIZE = 16_777_216;    // 16 MiB
+pub const usize MAX_CHECKSUM_SIZE = 268_435_456; // 256 MiB
+pub const usize MAX_VLAN_TAGS = 2;
+pub const usize MAX_IPV6_EXT_HEADERS = 16;
+
+pub const usize ETH_HEADER_LEN = 14;
+pub const usize VLAN_TAG_LEN = 4;
+pub const usize ETH_MAX_HEADER_LEN = 22;
+pub const usize ARP_IPV4_LEN = 28;
+pub const usize IPV4_MIN_HEADER_LEN = 20;
+pub const usize IPV4_MAX_HEADER_LEN = 60;
+pub const usize IPV4_MAX_OPTIONS_LEN = 40;
+pub const usize IPV4_MAX_PAYLOAD_LEN = 65515; // 65535 - IPV4_MIN_HEADER_LEN
+pub const usize IPV6_HEADER_LEN = 40;
+pub const usize IPV6_FRAG_HEADER_LEN = 8;
+pub const usize TCP_MIN_HEADER_LEN = 20;
+pub const usize TCP_MAX_HEADER_LEN = 60;
+pub const usize TCP_MAX_OPTIONS_LEN = 40;
+pub const usize UDP_HEADER_LEN = 8;
+pub const usize ICMP_HEADER_LEN = 8;
+
+// IEEE 802.3 / Ethernet II EtherTypes
+pub const u16 ETHERTYPE_MIN_II = 0x0600u16;
+pub const u16 ETHERTYPE_IPV4 = 0x0800u16;
+pub const u16 ETHERTYPE_ARP = 0x0806u16;
+pub const u16 ETHERTYPE_VLAN = 0x8100u16; // IEEE 802.1Q C-TAG
+pub const u16 ETHERTYPE_IPV6 = 0x86ddu16;
+pub const u16 ETHERTYPE_QINQ = 0x88a8u16; // IEEE 802.1ad S-TAG
+
+// ARP (RFC 826)
+pub const u16 ARP_HTYPE_ETHERNET = 1u16;
+pub const u16 ARP_PTYPE_IPV4 = 0x0800u16;
+pub const u8 ARP_HLEN_ETHERNET = 6u8;
+pub const u8 ARP_PLEN_IPV4 = 4u8;
+pub const u16 ARP_OP_REQUEST = 1u16;
+pub const u16 ARP_OP_REPLY = 2u16;
+
+// IP Protocols / IPv6 Next Header values
+pub const u8 IPPROTO_HOPOPTS = 0u8;
+pub const u8 IPPROTO_ICMP = 1u8;
+pub const u8 IPPROTO_TCP = 6u8;
+pub const u8 IPPROTO_UDP = 17u8;
+pub const u8 IPPROTO_ROUTING = 43u8;
+pub const u8 IPPROTO_FRAGMENT = 44u8;
+pub const u8 IPPROTO_ESP = 50u8;
+pub const u8 IPPROTO_AH = 51u8;
+pub const u8 IPPROTO_ICMPV6 = 58u8;
+pub const u8 IPPROTO_NONE = 59u8;
+pub const u8 IPPROTO_DSTOPTS = 60u8;
+
+// IPv4 Flags (3-bit field extracted from bits 15..13)
+pub const u8 IPV4_FLAG_MF = 0x01u8; // More Fragments (bit 13)
+pub const u8 IPV4_FLAG_DF = 0x02u8; // Don't Fragment (bit 14)
+pub const u8 IPV4_FLAG_RF = 0x04u8; // Reserved / Evil bit (bit 15)
+
+// TCP Flags (RFC 9293 byte 13)
+pub const u8 TCP_FIN = 0x01u8;
+pub const u8 TCP_SYN = 0x02u8;
+pub const u8 TCP_RST = 0x04u8;
+pub const u8 TCP_PSH = 0x08u8;
+pub const u8 TCP_ACK = 0x10u8;
+pub const u8 TCP_URG = 0x20u8;
+pub const u8 TCP_ECE = 0x40u8;
+pub const u8 TCP_CWR = 0x80u8;
+
+// ICMPv4 & ICMPv6 Common Message Types
+pub const u8 ICMPV4_ECHO_REPLY = 0u8;
+pub const u8 ICMPV4_DEST_UNREACH = 3u8;
+pub const u8 ICMPV4_ECHO_REQUEST = 8u8;
+pub const u8 ICMPV4_TIME_EXCEEDED = 11u8;
+
+pub const u8 ICMPV6_DEST_UNREACH = 1u8;
+pub const u8 ICMPV6_PACKET_TOO_BIG = 2u8;
+pub const u8 ICMPV6_TIME_EXCEEDED = 3u8;
+pub const u8 ICMPV6_ECHO_REQUEST = 128u8;
+pub const u8 ICMPV6_ECHO_REPLY = 129u8;
+pub const u8 ICMPV6_NEIGHBOR_SOLICIT = 135u8;
+pub const u8 ICMPV6_NEIGHBOR_ADVERT = 136u8;
+
+// ============================================================================
+// Public C-ABI Structs (Explicitly Packed / Zero Implicit Padding)
+// ============================================================================
+
+pub struct InetChecksumState {
+    u64 acc;
+    u8 odd_byte;
+    u8 has_odd;
+    u16 pad0;
+    u32 pad1;
+}
+
+pub struct EthernetHeader {
+    u8[6] dst_mac;
+    u8[6] src_mac;
+    u16 ethertype;
+    u16[2] vlan_tpid;
+    u16[2] vlan_tci;
+    u8 vlan_count;
+    u8 header_len;
+}
+
+pub struct ArpPacket {
+    u16 htype;
+    u16 ptype;
+    u8 hlen;
+    u8 plen;
+    u16 oper;
+    u8[6] sender_mac;
+    u8[6] target_mac;
+    u8[4] sender_ip;
+    u8[4] target_ip;
+}
+
+pub struct Ipv4Header {
+    u8 version;
+    u8 ihl;
+    u8 dscp;
+    u8 ecn;
+    u16 total_len;
+    u16 identification;
+    u8 flags;
+    u8 ttl;
+    u8 protocol;
+    u8 header_len;
+    u16 frag_offset;
+    u16 checksum;
+    u16 options_len;
+    u16 payload_len;
+    u8[4] src_ip;
+    u8[4] dst_ip;
+}
+
+pub struct Ipv6Header {
+    u32 flow_label;
+    u16 payload_len;
+    u8 version;
+    u8 traffic_class;
+    u8 next_header;
+    u8 hop_limit;
+    u16 pad0;
+    u8[16] src_ip;
+    u8[16] dst_ip;
+}
+
+pub struct Ipv6ExtWalkResult {
+    usize payload_offset;
+    usize payload_len;
+    u32 frag_id;
+    u16 frag_offset;
+    u8 upper_protocol;
+    u8 ext_count;
+    u8 has_fragment;
+    u8 frag_more;
+    u8 is_non_first_frag;
+    u8 has_routing;
+    u8 routing_type;
+    u8 routing_segments_left;
+    u8 routing_count;
+    u8 pad0;
+}
+
+pub struct TcpHeader {
+    u32 seq_num;
+    u32 ack_num;
+    usize payload_len;
+    u16 src_port;
+    u16 dst_port;
+    u16 window;
+    u16 checksum;
+    u16 urgent_ptr;
+    u8 data_offset;
+    u8 reserved;
+    u8 flags;
+    u8 header_len;
+    u8 options_len;
+    u8 pad0;
+}
+
+pub struct UdpHeader {
+    u16 src_port;
+    u16 dst_port;
+    u16 length;
+    u16 checksum;
+    u16 payload_len;
+    u16 pad0;
+}
+
+pub struct IcmpHeader {
+    usize payload_len;
+    u32 rest_of_header;
+    u16 checksum;
+    u16 echo_id;
+    u16 echo_seq;
+    u8 icmp_type;
+    u8 code;
+    u32 pad0;
+}
+
+// ============================================================================
+// Internal Byte Copy & Zero-Initialization Helpers
+// ============================================================================
+
+inline void copy_bytes(u8[] dst, usize dst_off, const u8[] src, usize src_off, usize count)
+requires dst_off <= dst.len && count <= dst.len - dst_off
+requires src_off <= src.len && count <= src.len - src_off
+modifies dst
+{
+    usize i = 0;
+    while (count - i >= 8)
+    invariant i <= count
+    decreases count - i {
+        assert dst_off + i + 8 <= dst.len && src_off + i + 8 <= src.len;
+        store_le64(dst, dst_off + i, load_le64(src, src_off + i));
+        i += 8;
+    }
+    while (i < count)
+    invariant i <= count
+    decreases count - i {
+        assert dst_off + i < dst.len && src_off + i < src.len;
+        dst[dst_off + i] = src[src_off + i];
+        i++;
+    }
+}
+
+inline void zero_eth_hdr(out EthernetHeader hdr)
+ensures hdr.vlan_count == 0u8
+ensures hdr.header_len == 0u8
+modifies hdr
+{
+    for (usize i = 0; i < 6; i++)
+    invariant i <= 6
+    decreases 6 - i {
+        hdr.dst_mac[i] = 0u8;
+        hdr.src_mac[i] = 0u8;
+    }
+    hdr.ethertype = 0u16;
+    hdr.vlan_tpid[0] = 0u16;
+    hdr.vlan_tpid[1] = 0u16;
+    hdr.vlan_tci[0] = 0u16;
+    hdr.vlan_tci[1] = 0u16;
+    hdr.vlan_count = 0u8;
+    hdr.header_len = 0u8;
+}
+
+inline void zero_arp_pkt(out ArpPacket pkt)
+ensures pkt.oper == 0u16
+modifies pkt
+{
+    for (usize i = 0; i < 6; i++)
+    invariant i <= 6
+    decreases 6 - i {
+        pkt.sender_mac[i] = 0u8;
+        pkt.target_mac[i] = 0u8;
+    }
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        pkt.sender_ip[i] = 0u8;
+        pkt.target_ip[i] = 0u8;
+    }
+    pkt.htype = 0u16;
+    pkt.ptype = 0u16;
+    pkt.hlen = 0u8;
+    pkt.plen = 0u8;
+    pkt.oper = 0u16;
+}
+
+inline void zero_ipv4_hdr(out Ipv4Header hdr)
+ensures hdr.header_len == 0u8
+ensures hdr.options_len == 0u16
+ensures hdr.total_len == 0u16
+ensures hdr.payload_len == 0u16
+modifies hdr
+{
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        hdr.src_ip[i] = 0u8;
+        hdr.dst_ip[i] = 0u8;
+    }
+    hdr.version = 0u8;
+    hdr.ihl = 0u8;
+    hdr.dscp = 0u8;
+    hdr.ecn = 0u8;
+    hdr.total_len = 0u16;
+    hdr.identification = 0u16;
+    hdr.flags = 0u8;
+    hdr.ttl = 0u8;
+    hdr.protocol = 0u8;
+    hdr.header_len = 0u8;
+    hdr.frag_offset = 0u16;
+    hdr.checksum = 0u16;
+    hdr.options_len = 0u16;
+    hdr.payload_len = 0u16;
+}
+
+inline void zero_ipv6_hdr(out Ipv6Header hdr)
+ensures hdr.payload_len == 0u16
+modifies hdr
+{
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        hdr.src_ip[i] = 0u8;
+        hdr.dst_ip[i] = 0u8;
+    }
+    hdr.flow_label = 0u32;
+    hdr.payload_len = 0u16;
+    hdr.version = 0u8;
+    hdr.traffic_class = 0u8;
+    hdr.next_header = 0u8;
+    hdr.hop_limit = 0u8;
+    hdr.pad0 = 0u16;
+}
+
+inline void zero_ipv6_ext_res(out Ipv6ExtWalkResult res)
+ensures res.payload_offset == 0
+ensures res.payload_len == 0
+ensures res.ext_count == 0u8
+modifies res
+{
+    res.payload_offset = 0;
+    res.payload_len = 0;
+    res.frag_id = 0u32;
+    res.frag_offset = 0u16;
+    res.upper_protocol = 0u8;
+    res.ext_count = 0u8;
+    res.has_fragment = 0u8;
+    res.frag_more = 0u8;
+    res.is_non_first_frag = 0u8;
+    res.has_routing = 0u8;
+    res.routing_type = 0u8;
+    res.routing_segments_left = 0u8;
+    res.routing_count = 0u8;
+    res.pad0 = 0u8;
+}
+
+inline void zero_tcp_hdr(out TcpHeader hdr)
+ensures hdr.header_len == 0u8
+ensures hdr.options_len == 0u8
+ensures hdr.payload_len == 0
+modifies hdr
+{
+    hdr.seq_num = 0u32;
+    hdr.ack_num = 0u32;
+    hdr.payload_len = 0;
+    hdr.src_port = 0u16;
+    hdr.dst_port = 0u16;
+    hdr.window = 0u16;
+    hdr.checksum = 0u16;
+    hdr.urgent_ptr = 0u16;
+    hdr.data_offset = 0u8;
+    hdr.reserved = 0u8;
+    hdr.flags = 0u8;
+    hdr.header_len = 0u8;
+    hdr.options_len = 0u8;
+    hdr.pad0 = 0u8;
+}
+
+inline void zero_udp_hdr(out UdpHeader hdr)
+ensures hdr.length == 0u16
+ensures hdr.payload_len == 0u16
+modifies hdr
+{
+    hdr.src_port = 0u16;
+    hdr.dst_port = 0u16;
+    hdr.length = 0u16;
+    hdr.checksum = 0u16;
+    hdr.payload_len = 0u16;
+    hdr.pad0 = 0u16;
+}
+
+inline void zero_icmp_hdr(out IcmpHeader hdr)
+ensures hdr.payload_len == 0
+modifies hdr
+{
+    hdr.payload_len = 0;
+    hdr.rest_of_header = 0u32;
+    hdr.checksum = 0u16;
+    hdr.echo_id = 0u16;
+    hdr.echo_seq = 0u16;
+    hdr.icmp_type = 0u8;
+    hdr.code = 0u8;
+    hdr.pad0 = 0u32;
+}
+
+// ============================================================================
+// 1. RFC 1071 Internet Checksum + Streaming + RFC 1624 + Pseudo-Headers
+// ============================================================================
+
+/// Fold any 64-bit unsigned sum into its 16-bit one's-complement sum (`0..=0xffff`).
+inline u16 fold_u64_to_u16(u64 acc) {
+    // (acc & 0xffffffff) + (acc >> 32) <= 0x1_fffffffe (33 bits, no overflow)
+    const u64 s0 = (acc & 0xffffffffu64) + (acc >> 32u64);
+    // (s0 & 0xffff) + (s0 >> 16) <= 0xffff + 0x1ffff = 0x2fffe
+    const u64 s1 = (s0 & 0xffffu64) + (s0 >> 16u64);
+    // (s1 & 0xffff) + (s1 >> 16) <= 0x10000
+    const u64 s2 = (s1 & 0xffffu64) + (s1 >> 16u64);
+    // (s2 & 0xffff) + (s2 >> 16) <= 0xffff
+    const u64 s3 = (s2 & 0xffffu64) + (s2 >> 16u64);
+    return u16(s3 & 0xffffu64);
+}
+
+/// Accumulate `data[start..end]` (starting at an even byte offset in the RFC 1071
+/// stream) into a `u64` one's-complement sum and return the folded `u32` (`<= 0xffff`).
+inline u32 checksum_add_slice_range(u32 partial, const u8[] data, usize start, usize end)
+requires start <= end
+requires end <= data.len
+requires end - start <= MAX_CHECKSUM_SIZE
+ensures result <= 0xffffu32
+{
+    u64 acc = u64(fold_u64_to_u16(u64(partial)));
+    const usize n = end - start;
+    const usize words = n / 4;
+    for (usize w = 0; w < words; w++)
+    invariant w <= words
+    invariant acc <= 0xffffu64 + u64(w) * 0xffffffffu64
+    decreases words - w {
+        const usize idx = start + w * 4;
+        assert idx + 4 <= data.len;
+        acc += u64(load_be32(data, idx));
+    }
+    usize i = start + words * 4;
+    if (end - i >= 2) {
+        assert i + 2 <= data.len;
+        acc += u64(load_be16(data, i));
+        i += 2;
+    }
+    if (i < end) {
+        assert i < data.len;
+        acc += u64(data[i]) << 8u64;
+    }
+    return u32(fold_u64_to_u16(acc));
+}
+
+/// Fold a partial RFC 1071 sum and return its one's-complement 16-bit checksum.
+pub u16 inet_checksum_fold(u32 sum) {
+    const u16 folded = fold_u64_to_u16(u64(sum));
+    return (~folded) & 0xffffu16;
+}
+
+/// Accumulate an even-aligned byte slice into `partial` and return the folded
+/// intermediate sum (`0..=0xffff`, NOT yet inverted).
+pub u32 inet_checksum_add(u32 partial, const u8[] data)
+requires data.len <= MAX_CHECKSUM_SIZE
+ensures result <= 0xffffu32
+{
+    return checksum_add_slice_range(partial, data, 0, data.len);
+}
+
+/// One-shot RFC 1071 Internet Checksum over `data`.
+pub u16 inet_checksum(const u8[] data)
+requires data.len <= MAX_CHECKSUM_SIZE
+{
+    return inet_checksum_fold(checksum_add_slice_range(0u32, data, 0, data.len));
+}
+
+/// Initialize a streaming RFC 1071 checksum state (handles arbitrary odd chunk splits).
+pub void inet_checksum_init(out InetChecksumState st)
+ensures st.acc == 0u64 && st.odd_byte == 0u8 && st.has_odd == 0u8
+modifies st
+{
+    st.acc = 0u64;
+    st.odd_byte = 0u8;
+    st.has_odd = 0u8;
+    st.pad0 = 0u16;
+    st.pad1 = 0u32;
+}
+
+/// Stream arbitrary-length bytes (including odd-length chunks) into `st`.
+pub void inet_checksum_update(out InetChecksumState st, const u8[] data)
+requires data.len <= MAX_CHECKSUM_SIZE
+requires st.has_odd <= 1u8
+ensures st.acc <= 0xffffu64
+ensures st.has_odd <= 1u8
+modifies st
+{
+    u64 acc = u64(fold_u64_to_u16(st.acc));
+    if (data.len == 0) {
+        st.acc = acc;
+        return;
+    }
+    usize start = 0;
+    if (st.has_odd != 0u8) {
+        acc += (u64(st.odd_byte) << 8u64) | u64(data[0]);
+        st.odd_byte = 0u8;
+        st.has_odd = 0u8;
+        start = 1;
+    }
+    const usize rem = data.len - start;
+    const usize even_len = (rem / 2) * 2;
+    const usize even_end = start + even_len;
+    const u32 partial = u32(fold_u64_to_u16(acc));
+    const u32 summed = checksum_add_slice_range(partial, data, start, even_end);
+    if (even_end < data.len) {
+        st.odd_byte = data[even_end];
+        st.has_odd = 1u8;
+    }
+    st.acc = u64(summed);
+}
+
+/// Finalize `st` and return the 16-bit RFC 1071 checksum without mutating `st`
+/// (caller may continue inspecting or re-initialize `st`).
+pub u16 inet_checksum_finish(out InetChecksumState st)
+requires st.has_odd <= 1u8
+{
+    u64 acc = u64(fold_u64_to_u16(st.acc));
+    if (st.has_odd != 0u8) {
+        acc += u64(st.odd_byte) << 8u64;
+    }
+    const u16 folded = fold_u64_to_u16(acc);
+    return (~folded) & 0xffffu16;
+}
+
+/// RFC 1624 Equation 3 incremental 16-bit checksum update (`HC' = ~(~HC + ~m + m')`)
+/// for IPv4, TCP, and ICMP checksums. For UDP, use `inet_checksum_update_u16_udp`.
+pub u16 inet_checksum_update_u16(u16 old_csum, u16 old_val, u16 new_val) {
+    if (old_val == new_val) {
+        return old_csum;
+    }
+    const u64 s = u64((~old_csum) & 0xffffu16)
+        + u64((~old_val) & 0xffffu16)
+        + u64(new_val);
+    const u16 folded = fold_u64_to_u16(s);
+    return (~folded) & 0xffffu16;
+}
+
+/// RFC 1624 / RFC 768 / RFC 8200 §8.1 incremental 16-bit UDP checksum update:
+/// preserves `0x0000` (UDP/IPv4 "no checksum") and encodes a `0x0000` result as `0xffff`.
+pub u16 inet_checksum_update_u16_udp(u16 old_csum, u16 old_val, u16 new_val) {
+    if (old_csum == 0u16) {
+        return 0u16;
+    }
+    const u16 updated = inet_checksum_update_u16(old_csum, old_val, new_val);
+    return (updated == 0u16) ? 0xffffu16 : updated;
+}
+
+/// Folded RFC 791/768/9293 IPv4 pseudo-header partial sum (`0..=0xffff`).
+pub u32 inet_pseudo_header_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    u8 protocol,
+    u16 upper_len
+)
+requires src_ip.len == 4 && dst_ip.len == 4
+ensures result <= 0xffffu32
+{
+    const u64 acc = u64(load_be32(src_ip, 0))
+        + u64(load_be32(dst_ip, 0))
+        + u64(protocol)
+        + u64(upper_len);
+    return u32(fold_u64_to_u16(acc));
+}
+
+/// Folded RFC 8200 §8.1 IPv6 pseudo-header partial sum (`0..=0xffff`).
+pub u32 inet_pseudo_header_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    u8 next_hdr,
+    u32 upper_len
+)
+requires src_ip.len == 16 && dst_ip.len == 16
+ensures result <= 0xffffu32
+{
+    u64 acc = u64(upper_len) + u64(next_hdr);
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    invariant acc <= 0x1_0000_0100u64 + u64(i) * 0x2_0000_0000u64
+    decreases 4 - i {
+        assert i * 4 + 4 <= 16;
+        acc += u64(load_be32(src_ip, i * 4));
+        acc += u64(load_be32(dst_ip, i * 4));
+    }
+    return u32(fold_u64_to_u16(acc));
+}
+
+// ============================================================================
+// 2. Ethernet II + IEEE 802.1Q / IEEE 802.1ad (QinQ) VLAN Tags
+// ============================================================================
+
+inline bool is_vlan_tpid(u16 tpid) {
+    return tpid == ETHERTYPE_VLAN || tpid == ETHERTYPE_QINQ;
+}
+
+/// Pack IEEE 802.1Q / 802.1ad TCI fields: PCP (3 bits), DEI (1 bit), VID (12 bits).
+pub u16 vlan_tci_pack(u8 pcp, bool dei, u16 vid) {
+    const u16 p = u16(pcp & 0x07u8) << 13u16;
+    const u16 d = dei ? 0x1000u16 : 0u16;
+    const u16 v = vid & 0x0fffu16;
+    return p | d | v;
+}
+
+pub u8 vlan_tci_pcp(u16 tci) {
+    return u8((tci >> 13u16) & 0x07u16);
+}
+
+pub bool vlan_tci_dei(u16 tci) {
+    return ((tci >> 12u16) & 0x01u16) != 0u16;
+}
+
+pub u16 vlan_tci_vid(u16 tci) {
+    return tci & 0x0fffu16;
+}
+
+/// Parse an Ethernet II header with 0, 1 (802.1Q / 802.1ad), or 2 (QinQ) VLAN tags.
+/// Rejects truncated frames, IEEE 802.3 length values `< 0x0600`, and > 2 stacked VLAN tags.
+pub i32 ethernet_parse(const u8[] buf, out EthernetHeader hdr)
+requires buf.len <= MAX_PACKET_SIZE
+ensures hdr.vlan_count <= 2u8
+ensures hdr.header_len <= 22u8
+ensures usize(hdr.header_len) <= buf.len
+modifies hdr
+{
+    zero_eth_hdr(hdr);
+    if (buf.len < ETH_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    for (usize i = 0; i < 6; i++)
+    invariant i <= 6
+    decreases 6 - i {
+        hdr.dst_mac[i] = buf[i];
+        hdr.src_mac[i] = buf[6 + i];
+    }
+    u16 et = load_be16(buf, 12);
+    usize off = ETH_HEADER_LEN;
+    u8 vcount = 0u8;
+
+    while (vcount < 2u8 && (et == ETHERTYPE_VLAN || et == ETHERTYPE_QINQ))
+    invariant vcount <= 2u8
+    invariant off == ETH_HEADER_LEN + usize(vcount) * VLAN_TAG_LEN
+    invariant off <= buf.len
+    decreases 2u8 - vcount {
+        if (buf.len - off < VLAN_TAG_LEN) {
+            zero_eth_hdr(hdr);
+            return ERR_TRUNCATED;
+        }
+        assert off + 4 <= buf.len;
+        const u16 tci = load_be16(buf, off);
+        const u16 next_et = load_be16(buf, off + 2);
+        hdr.vlan_tpid[usize(vcount)] = et;
+        hdr.vlan_tci[usize(vcount)] = tci;
+        vcount += 1u8;
+        off += VLAN_TAG_LEN;
+        et = next_et;
+    }
+
+    if (et == ETHERTYPE_VLAN) {
+        zero_eth_hdr(hdr);
+        return ERR_TOO_MANY_HEADERS;
+    }
+    if (et == ETHERTYPE_QINQ) {
+        zero_eth_hdr(hdr);
+        return ERR_TOO_MANY_HEADERS;
+    }
+    if (et < ETHERTYPE_MIN_II) {
+        zero_eth_hdr(hdr);
+        return ERR_MALFORMED;
+    }
+    hdr.ethertype = et;
+    hdr.vlan_count = vcount;
+    hdr.header_len = u8(off);
+    return ERR_OK;
+}
+
+/// Serialize an Ethernet II header (14, 18, or 22 bytes) into `dst`.
+pub i32 ethernet_build_header(out EthernetHeader hdr, noalias u8[] dst, out usize out_len)
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= ETH_MAX_HEADER_LEN
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (hdr.vlan_count > 2u8) {
+        return ERR_INVALID_ARG;
+    }
+    if (hdr.ethertype < ETHERTYPE_MIN_II || is_vlan_tpid(hdr.ethertype)) {
+        return ERR_INVALID_ARG;
+    }
+    for (usize i = 0; i < usize(hdr.vlan_count); i++)
+    invariant i <= usize(hdr.vlan_count)
+    decreases usize(hdr.vlan_count) - i {
+        if (!is_vlan_tpid(hdr.vlan_tpid[i])) {
+            return ERR_INVALID_ARG;
+        }
+    }
+    const usize needed = ETH_HEADER_LEN + usize(hdr.vlan_count) * VLAN_TAG_LEN;
+    if (dst.len < needed) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    for (usize i = 0; i < 6; i++)
+    invariant i <= 6
+    decreases 6 - i {
+        dst[i] = hdr.dst_mac[i];
+        dst[6 + i] = hdr.src_mac[i];
+    }
+    usize off = 12;
+    for (usize i = 0; i < usize(hdr.vlan_count); i++)
+    invariant i <= usize(hdr.vlan_count)
+    invariant off == 12 + i * 4
+    invariant off + 2 <= needed
+    decreases usize(hdr.vlan_count) - i {
+        assert off + 4 <= dst.len;
+        store_be16(dst, off, hdr.vlan_tpid[i]);
+        store_be16(dst, off + 2, hdr.vlan_tci[i]);
+        off += 4;
+    }
+    assert off + 2 <= dst.len;
+    store_be16(dst, off, hdr.ethertype);
+    out_len = needed;
+    return ERR_OK;
+}
+
+/// Serialize an Ethernet II header + payload into `dst` (checks full capacity before writing).
+pub i32 ethernet_build(
+    out EthernetHeader hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires payload.len <= MAX_PACKET_SIZE
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (hdr.vlan_count > 2u8) {
+        return ERR_INVALID_ARG;
+    }
+    const usize needed_hdr = ETH_HEADER_LEN + usize(hdr.vlan_count) * VLAN_TAG_LEN;
+    if (dst.len < needed_hdr || dst.len - needed_hdr < payload.len) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    usize hlen = 0;
+    const i32 rc = ethernet_build_header(hdr, dst, hlen);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (dst.len - hlen < payload.len) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    copy_bytes(dst, hlen, payload, 0, payload.len);
+    out_len = hlen + payload.len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 3. ARP (RFC 826 — IPv4 over Ethernet)
+// ============================================================================
+
+/// Parse an RFC 826 IPv4-over-Ethernet ARP packet (28 bytes; trailing L2 padding allowed).
+pub i32 arp_parse(const u8[] buf, out ArpPacket pkt)
+requires buf.len <= MAX_PACKET_SIZE
+ensures pkt.oper <= ARP_OP_REPLY
+modifies pkt
+{
+    zero_arp_pkt(pkt);
+    if (buf.len < ARP_IPV4_LEN) {
+        return ERR_TRUNCATED;
+    }
+    const u16 htype = load_be16(buf, 0);
+    const u16 ptype = load_be16(buf, 2);
+    const u8 hlen = buf[4];
+    const u8 plen = buf[5];
+    const u16 oper = load_be16(buf, 6);
+    if (htype != ARP_HTYPE_ETHERNET) {
+        return ERR_MALFORMED;
+    }
+    if (ptype != ARP_PTYPE_IPV4) {
+        return ERR_MALFORMED;
+    }
+    if (hlen != ARP_HLEN_ETHERNET) {
+        return ERR_MALFORMED;
+    }
+    if (plen != ARP_PLEN_IPV4) {
+        return ERR_MALFORMED;
+    }
+    if (oper < ARP_OP_REQUEST || oper > ARP_OP_REPLY) {
+        return ERR_MALFORMED;
+    }
+    for (usize i = 0; i < 6; i++)
+    invariant i <= 6
+    decreases 6 - i {
+        pkt.sender_mac[i] = buf[8 + i];
+        pkt.target_mac[i] = buf[18 + i];
+    }
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        pkt.sender_ip[i] = buf[14 + i];
+        pkt.target_ip[i] = buf[24 + i];
+    }
+    pkt.htype = ARP_HTYPE_ETHERNET;
+    pkt.ptype = ARP_PTYPE_IPV4;
+    pkt.hlen = ARP_HLEN_ETHERNET;
+    pkt.plen = ARP_PLEN_IPV4;
+    pkt.oper = oper;
+    return ERR_OK;
+}
+
+/// Serialize an RFC 826 IPv4-over-Ethernet ARP packet (28 bytes) into `dst`.
+/// Accepts zero-defaulted or standard Ethernet/IPv4 `htype`/`ptype`/`hlen`/`plen`
+/// fields and rejects non-standard values.
+pub i32 arp_build(out ArpPacket pkt, noalias u8[] dst, out usize out_len)
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= ARP_IPV4_LEN
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if ((pkt.htype != 0u16 && pkt.htype != ARP_HTYPE_ETHERNET)
+        || (pkt.ptype != 0u16 && pkt.ptype != ARP_PTYPE_IPV4)
+        || (pkt.hlen != 0u8 && pkt.hlen != ARP_HLEN_ETHERNET)
+        || (pkt.plen != 0u8 && pkt.plen != ARP_PLEN_IPV4)) {
+        return ERR_INVALID_ARG;
+    }
+    if (pkt.oper != ARP_OP_REQUEST && pkt.oper != ARP_OP_REPLY) {
+        return ERR_INVALID_ARG;
+    }
+    if (dst.len < ARP_IPV4_LEN) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    store_be16(dst, 0, ARP_HTYPE_ETHERNET);
+    store_be16(dst, 2, ARP_PTYPE_IPV4);
+    dst[4] = ARP_HLEN_ETHERNET;
+    dst[5] = ARP_PLEN_IPV4;
+    store_be16(dst, 6, pkt.oper);
+    for (usize i = 0; i < 6; i++)
+    invariant i <= 6
+    decreases 6 - i {
+        dst[8 + i] = pkt.sender_mac[i];
+        dst[18 + i] = pkt.target_mac[i];
+    }
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        dst[14 + i] = pkt.sender_ip[i];
+        dst[24 + i] = pkt.target_ip[i];
+    }
+    out_len = ARP_IPV4_LEN;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 4. IPv4 (RFC 791, RFC 2474, RFC 3168)
+// ============================================================================
+
+/// Parse an IPv4 packet header with strict invariant checks:
+///   - `version == 4`
+///   - `ihl >= 5` (`header_len = ihl * 4` in `20..=60`)
+///   - `total_len >= header_len` and `total_len <= buf.len`
+///   - `frag_offset * 8 + total_len <= 65535` (RFC 791 Ping-of-Death guard including header;
+///     note a downstream reassembler must still re-check with fragment 0's header length)
+///   - `(flags & IPV4_FLAG_MF) != 0 ==> payload_len % 8 == 0` (RFC 791 §3.2)
+pub i32 ipv4_parse(const u8[] buf, out Ipv4Header hdr)
+requires buf.len <= MAX_PACKET_SIZE
+ensures hdr.header_len <= 60u8
+ensures hdr.options_len <= 40u16
+ensures usize(hdr.header_len) <= usize(hdr.total_len)
+ensures usize(hdr.total_len) <= buf.len
+ensures usize(hdr.header_len) + usize(hdr.payload_len) == usize(hdr.total_len)
+modifies hdr
+{
+    zero_ipv4_hdr(hdr);
+    if (buf.len < IPV4_MIN_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    const u8 ver_ihl = buf[0];
+    const u8 version = ver_ihl >> 4u8;
+    const u8 ihl = ver_ihl & 0x0fu8;
+    if (version != 4u8 || ihl < 5u8) {
+        return ERR_MALFORMED;
+    }
+    const u8 hlen = ihl * 4u8;
+    const u16 total_len = load_be16(buf, 2);
+    if (total_len < u16(hlen)) {
+        return ERR_MALFORMED;
+    }
+    if (usize(total_len) > buf.len) {
+        return ERR_TRUNCATED;
+    }
+    const u8 tos = buf[1];
+    const u16 ident = load_be16(buf, 4);
+    const u16 flags_frag = load_be16(buf, 6);
+    const u8 flags = u8((flags_frag >> 13u16) & 0x07u16);
+    const u16 frag_offset = flags_frag & 0x1fffu16;
+    const u16 payload_len = total_len - u16(hlen);
+    // RFC 791 / Ping-of-Death guard: reassembled datagram (including header) cannot exceed 65535 bytes.
+    if (u32(frag_offset) * 8u32 + u32(total_len) > 65535u32) {
+        return ERR_MALFORMED;
+    }
+    // RFC 791 §3.2: non-final fragments (MF=1) must carry a payload multiple of 8 octets.
+    if ((flags & IPV4_FLAG_MF) != 0u8 && (payload_len % 8u16) != 0u16) {
+        return ERR_MALFORMED;
+    }
+
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        hdr.src_ip[i] = buf[12 + i];
+        hdr.dst_ip[i] = buf[16 + i];
+    }
+    hdr.version = version;
+    hdr.ihl = ihl;
+    hdr.dscp = tos >> 2u8;
+    hdr.ecn = tos & 0x03u8;
+    hdr.total_len = total_len;
+    hdr.identification = ident;
+    hdr.flags = flags;
+    hdr.ttl = buf[8];
+    hdr.protocol = buf[9];
+    hdr.header_len = hlen;
+    hdr.frag_offset = frag_offset;
+    hdr.checksum = load_be16(buf, 10);
+    hdr.options_len = u16(hlen) - 20u16;
+    hdr.payload_len = payload_len;
+    return ERR_OK;
+}
+
+/// Compute the expected RFC 1071 IPv4 header checksum (ignoring bytes `[10..12]`).
+pub i32 ipv4_compute_checksum(const u8[] buf, out u16 out_csum)
+requires buf.len <= MAX_PACKET_SIZE
+modifies out_csum
+{
+    out_csum = 0u16;
+    Ipv4Header hdr;
+    const i32 rc = ipv4_parse(buf, hdr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const usize hlen = usize(hdr.header_len);
+    if (hlen < IPV4_MIN_HEADER_LEN || hlen > buf.len) {
+        return ERR_MALFORMED;
+    }
+    // Bytes [0..10] and [12..hlen] are both even-aligned!
+    const u32 s0 = checksum_add_slice_range(0u32, buf, 0, 10);
+    const u32 s1 = checksum_add_slice_range(s0, buf, 12, hlen);
+    out_csum = inet_checksum_fold(s1);
+    return ERR_OK;
+}
+
+/// Validate IPv4 header structure and verify its RFC 1071 header checksum.
+pub i32 ipv4_verify_checksum(const u8[] buf)
+requires buf.len <= MAX_PACKET_SIZE
+{
+    Ipv4Header hdr;
+    const i32 rc = ipv4_parse(buf, hdr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const usize hlen = usize(hdr.header_len);
+    if (hlen < IPV4_MIN_HEADER_LEN || hlen > buf.len) {
+        return ERR_MALFORMED;
+    }
+    const u32 sum = checksum_add_slice_range(0u32, buf, 0, hlen);
+    return (sum == 0xffffu32) ? ERR_OK : ERR_BAD_CHECKSUM;
+}
+
+/// Serialize an IPv4 header (20..60 bytes) with computed RFC 1071 header checksum.
+pub i32 ipv4_build_header(
+    out Ipv4Header hdr,
+    const u8[] options,
+    u16 payload_len,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires options.len <= MAX_PACKET_SIZE
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= IPV4_MAX_HEADER_LEN
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (options.len > IPV4_MAX_OPTIONS_LEN || (options.len % 4) != 0) {
+        return ERR_INVALID_ARG;
+    }
+    if (hdr.dscp > 63u8 || hdr.ecn > 3u8 || hdr.flags > 7u8 || hdr.frag_offset > 8191u16) {
+        return ERR_INVALID_ARG;
+    }
+    const usize hlen = IPV4_MIN_HEADER_LEN + options.len;
+    if (u32(hlen) + u32(payload_len) > 65535u32) {
+        return ERR_INVALID_ARG;
+    }
+    if (u32(hdr.frag_offset) * 8u32 + u32(hlen) + u32(payload_len) > 65535u32) {
+        return ERR_INVALID_ARG;
+    }
+    if ((hdr.flags & IPV4_FLAG_MF) != 0u8 && (payload_len % 8u16) != 0u16) {
+        return ERR_INVALID_ARG;
+    }
+    if (dst.len < hlen) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    const u8 ihl = u8(hlen / 4);
+    const u16 total_len = u16(hlen) + payload_len;
+    const u8 tos = (hdr.dscp << 2u8) | hdr.ecn;
+    const u16 flags_frag = (u16(hdr.flags) << 13u16) | hdr.frag_offset;
+
+    dst[0] = (4u8 << 4u8) | ihl;
+    dst[1] = tos;
+    store_be16(dst, 2, total_len);
+    store_be16(dst, 4, hdr.identification);
+    store_be16(dst, 6, flags_frag);
+    dst[8] = hdr.ttl;
+    dst[9] = hdr.protocol;
+    store_be16(dst, 10, 0u16);
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        dst[12 + i] = hdr.src_ip[i];
+        dst[16 + i] = hdr.dst_ip[i];
+    }
+    if (options.len > 0) {
+        copy_bytes(dst, 20, options, 0, options.len);
+    }
+    const u32 sum = checksum_add_slice_range(0u32, dst, 0, hlen);
+    store_be16(dst, 10, inet_checksum_fold(sum));
+    out_len = hlen;
+    return ERR_OK;
+}
+
+/// Serialize a complete IPv4 packet (header with computed checksum + options + payload).
+/// Checks full output capacity before writing any bytes to `dst`.
+pub i32 ipv4_build(
+    out Ipv4Header hdr,
+    const u8[] options,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires options.len <= MAX_PACKET_SIZE
+requires payload.len <= MAX_PACKET_SIZE
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (options.len > IPV4_MAX_OPTIONS_LEN || (options.len % 4) != 0 || payload.len > IPV4_MAX_PAYLOAD_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    const usize needed_hdr = IPV4_MIN_HEADER_LEN + options.len;
+    if (needed_hdr + payload.len > 65535) {
+        return ERR_INVALID_ARG;
+    }
+    if (dst.len < needed_hdr + payload.len) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    usize hlen = 0;
+    const i32 rc = ipv4_build_header(hdr, options, u16(payload.len), dst, hlen);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (dst.len - hlen < payload.len) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    copy_bytes(dst, hlen, payload, 0, payload.len);
+    out_len = hlen + payload.len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 5. IPv6 Fixed Header + Bounded Extension-Header Walker (RFC 8200)
+// ============================================================================
+
+inline bool is_walked_ipv6_ext(u8 nh) {
+    return nh == IPPROTO_HOPOPTS
+        || nh == IPPROTO_ROUTING
+        || nh == IPPROTO_FRAGMENT
+        || nh == IPPROTO_DSTOPTS;
+}
+
+/// Parse an RFC 8200 40-byte IPv6 fixed header (`version == 6`, `40 + payload_len <= buf.len`).
+pub i32 ipv6_parse(const u8[] buf, out Ipv6Header hdr)
+requires buf.len <= MAX_PACKET_SIZE
+ensures usize(hdr.payload_len) <= buf.len
+modifies hdr
+{
+    zero_ipv6_hdr(hdr);
+    if (buf.len < IPV6_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    const u32 vtf = load_be32(buf, 0);
+    const u8 version = u8(vtf >> 28u32);
+    if (version != 6u8) {
+        return ERR_MALFORMED;
+    }
+    const u16 payload_len = load_be16(buf, 4);
+    if (usize(payload_len) > buf.len - IPV6_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        hdr.src_ip[i] = buf[8 + i];
+        hdr.dst_ip[i] = buf[24 + i];
+    }
+    hdr.version = version;
+    hdr.traffic_class = u8((vtf >> 20u32) & 0xffu32);
+    hdr.flow_label = vtf & 0x000fffffu32;
+    hdr.payload_len = payload_len;
+    hdr.next_header = buf[6];
+    hdr.hop_limit = buf[7];
+    return ERR_OK;
+}
+
+/// Parse an IPv6 fixed header and safely walk Hop-by-Hop (index 0 only), Routing,
+/// Fragment, and Destination Options extension headers with proved termination
+/// (`<= MAX_IPV6_EXT_HEADERS = 16`) and zero OOB access.
+pub i32 ipv6_walk_extensions(
+    const u8[] buf,
+    out Ipv6Header hdr,
+    out Ipv6ExtWalkResult res
+)
+requires buf.len <= MAX_PACKET_SIZE
+ensures res.payload_offset <= buf.len
+ensures res.payload_len <= buf.len - res.payload_offset
+ensures usize(res.ext_count) <= MAX_IPV6_EXT_HEADERS
+modifies hdr, res
+{
+    zero_ipv6_ext_res(res);
+    const i32 rc = ipv6_parse(buf, hdr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (buf.len < IPV6_HEADER_LEN || usize(hdr.payload_len) > buf.len - IPV6_HEADER_LEN) {
+        zero_ipv6_hdr(hdr);
+        return ERR_TRUNCATED;
+    }
+    const usize end_off = IPV6_HEADER_LEN + usize(hdr.payload_len);
+
+    usize off = IPV6_HEADER_LEN;
+    u8 nh = hdr.next_header;
+    usize count = 0;
+    u8 has_frag = 0u8;
+    u8 frag_more = 0u8;
+    u8 is_non_first = 0u8;
+    u16 frag_off = 0u16;
+    u32 frag_id = 0u32;
+    u8 has_routing = 0u8;
+    u8 routing_type = 0u8;
+    u8 routing_segments_left = 0u8;
+    usize routing_count = 0;
+
+    while (count < MAX_IPV6_EXT_HEADERS && is_walked_ipv6_ext(nh))
+    invariant off >= IPV6_HEADER_LEN && off <= end_off
+    invariant count <= MAX_IPV6_EXT_HEADERS
+    invariant routing_count <= MAX_IPV6_EXT_HEADERS
+    decreases MAX_IPV6_EXT_HEADERS - count {
+        if (nh == IPPROTO_HOPOPTS && count > 0) {
+            // RFC 8200 §4.1: Hop-by-Hop Options MUST only immediately follow the IPv6 header.
+            zero_ipv6_hdr(hdr);
+            zero_ipv6_ext_res(res);
+            return ERR_MALFORMED;
+        }
+        if (nh == IPPROTO_FRAGMENT) {
+            if (has_frag != 0u8) {
+                // Reject nested Fragment headers.
+                zero_ipv6_hdr(hdr);
+                zero_ipv6_ext_res(res);
+                return ERR_MALFORMED;
+            }
+            if (end_off - off < IPV6_FRAG_HEADER_LEN) {
+                zero_ipv6_hdr(hdr);
+                zero_ipv6_ext_res(res);
+                return ERR_TRUNCATED;
+            }
+            assert off + 8 <= buf.len;
+            const u8 next_nh = buf[off];
+            const u16 off_m = load_be16(buf, off + 2);
+            const u16 foff = off_m >> 3u16;
+            const u8 fm = u8(off_m & 0x0001u16);
+            const u32 fid = load_be32(buf, off + 4);
+            off += IPV6_FRAG_HEADER_LEN;
+            count += 1;
+
+            const usize rem = end_off - off;
+            // RFC 8200 §4.5: non-final fragments (M=1) must have fragment payload multiple of 8 octets.
+            if (fm != 0u8 && (rem % 8) != 0) {
+                zero_ipv6_hdr(hdr);
+                zero_ipv6_ext_res(res);
+                return ERR_MALFORMED;
+            }
+            // RFC 8200 §4.5: reassembled Payload Length (including preceding unfragmentable
+            // extension headers, excluding the 8-byte Fragment header) cannot exceed 65535 octets.
+            if (u32(foff) * 8u32 + u32(hdr.payload_len) > 65535u32 + 8u32) {
+                zero_ipv6_hdr(hdr);
+                zero_ipv6_ext_res(res);
+                return ERR_MALFORMED;
+            }
+            has_frag = 1u8;
+            frag_off = foff;
+            frag_more = fm;
+            frag_id = fid;
+            nh = next_nh;
+            if (foff > 0u16) {
+                // Non-initial fragment: bytes after Fragment header are a raw fragment slice.
+                is_non_first = 1u8;
+                break;
+            }
+        } else {
+            // Hop-by-Hop (0), Routing (43), or Destination Options (60):
+            // length = (hdr_ext_len + 1) * 8 bytes (minimum 8, maximum 2048).
+            const usize rem = end_off - off;
+            if (rem < 8) {
+                zero_ipv6_hdr(hdr);
+                zero_ipv6_ext_res(res);
+                return ERR_TRUNCATED;
+            }
+            assert off + 4 <= buf.len;
+            const u8 next_nh = buf[off];
+            const usize ext_len = (usize(buf[off + 1]) + 1) * 8;
+            if (rem < ext_len) {
+                zero_ipv6_hdr(hdr);
+                zero_ipv6_ext_res(res);
+                return ERR_TRUNCATED;
+            }
+            if (nh == IPPROTO_ROUTING) {
+                const u8 rtype = buf[off + 2];
+                const u8 rseg = buf[off + 3];
+                if (has_routing == 0u8 || (routing_segments_left == 0u8 && rseg != 0u8)) {
+                    routing_type = rtype;
+                    routing_segments_left = rseg;
+                }
+                has_routing = 1u8;
+                if (routing_count < MAX_IPV6_EXT_HEADERS) {
+                    routing_count += 1;
+                }
+            }
+            assert off + ext_len <= end_off;
+            off += ext_len;
+            count += 1;
+            nh = next_nh;
+        }
+    }
+
+    if (is_non_first == 0u8 && is_walked_ipv6_ext(nh)) {
+        zero_ipv6_hdr(hdr);
+        zero_ipv6_ext_res(res);
+        return ERR_TOO_MANY_HEADERS;
+    }
+
+    res.payload_offset = off;
+    res.payload_len = end_off - off;
+    res.frag_id = frag_id;
+    res.frag_offset = frag_off;
+    res.upper_protocol = nh;
+    res.ext_count = u8(count);
+    res.has_fragment = has_frag;
+    res.frag_more = frag_more;
+    res.is_non_first_frag = is_non_first;
+    res.has_routing = has_routing;
+    res.routing_type = routing_type;
+    res.routing_segments_left = routing_segments_left;
+    res.routing_count = u8(routing_count);
+    res.pad0 = 0u8;
+    return ERR_OK;
+}
+
+/// Serialize a 40-byte RFC 8200 IPv6 fixed header into `dst`.
+pub i32 ipv6_build_header(out Ipv6Header hdr, noalias u8[] dst, out usize out_len)
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= IPV6_HEADER_LEN
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (hdr.flow_label > 0x000fffffu32) {
+        return ERR_INVALID_ARG;
+    }
+    if (dst.len < IPV6_HEADER_LEN) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    const u32 vtf = (6u32 << 28u32) | (u32(hdr.traffic_class) << 20u32) | hdr.flow_label;
+    store_be32(dst, 0, vtf);
+    store_be16(dst, 4, hdr.payload_len);
+    dst[6] = hdr.next_header;
+    dst[7] = hdr.hop_limit;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        dst[8 + i] = hdr.src_ip[i];
+        dst[24 + i] = hdr.dst_ip[i];
+    }
+    out_len = IPV6_HEADER_LEN;
+    return ERR_OK;
+}
+
+/// Serialize an IPv6 fixed header (with `payload_len` set to `payload.len`) + payload.
+pub i32 ipv6_build(
+    out Ipv6Header hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires payload.len <= MAX_PACKET_SIZE
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (hdr.flow_label > 0x000fffffu32 || payload.len > 65535) {
+        return ERR_INVALID_ARG;
+    }
+    if (dst.len < IPV6_HEADER_LEN || dst.len - IPV6_HEADER_LEN < payload.len) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    const u32 vtf = (6u32 << 28u32) | (u32(hdr.traffic_class) << 20u32) | hdr.flow_label;
+    store_be32(dst, 0, vtf);
+    store_be16(dst, 4, u16(payload.len));
+    dst[6] = hdr.next_header;
+    dst[7] = hdr.hop_limit;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        dst[8 + i] = hdr.src_ip[i];
+        dst[24 + i] = hdr.dst_ip[i];
+    }
+    copy_bytes(dst, IPV6_HEADER_LEN, payload, 0, payload.len);
+    out_len = IPV6_HEADER_LEN + payload.len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 6. TCP (RFC 9293)
+// ============================================================================
+
+/// Parse a TCP header (`data_offset >= 5`, `data_offset * 4 <= buf.len`).
+pub i32 tcp_parse(const u8[] buf, out TcpHeader hdr)
+requires buf.len <= MAX_PACKET_SIZE
+ensures hdr.header_len <= 60u8
+ensures hdr.options_len <= 40u8
+ensures usize(hdr.header_len) <= buf.len
+ensures hdr.payload_len <= buf.len - usize(hdr.header_len)
+modifies hdr
+{
+    zero_tcp_hdr(hdr);
+    if (buf.len < TCP_MIN_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    const u8 off_res = buf[12];
+    const u8 data_offset = off_res >> 4u8;
+    if (data_offset < 5u8) {
+        return ERR_MALFORMED;
+    }
+    const u8 hlen = data_offset * 4u8;
+    if (buf.len < usize(hlen)) {
+        return ERR_TRUNCATED;
+    }
+    hdr.src_port = load_be16(buf, 0);
+    hdr.dst_port = load_be16(buf, 2);
+    hdr.seq_num = load_be32(buf, 4);
+    hdr.ack_num = load_be32(buf, 8);
+    hdr.data_offset = data_offset;
+    hdr.reserved = off_res & 0x0fu8;
+    hdr.flags = buf[13];
+    hdr.window = load_be16(buf, 14);
+    hdr.checksum = load_be16(buf, 16);
+    hdr.urgent_ptr = load_be16(buf, 18);
+    hdr.header_len = hlen;
+    hdr.options_len = hlen - 20u8;
+    hdr.payload_len = buf.len - usize(hlen);
+    return ERR_OK;
+}
+
+/// Validate a TCP options slice (`<= 40` bytes) against RFC 9293 §3.1 TLV framing:
+/// kind 0 = EOL (stops), kind 1 = NOP (1 byte), kind >= 2 = `[kind, len, ...]`
+/// requiring `len >= 2` and `pos + len <= opts.len`.
+pub i32 tcp_validate_options(const u8[] opts)
+requires opts.len <= MAX_PACKET_SIZE
+{
+    if (opts.len > TCP_MAX_OPTIONS_LEN || (opts.len % 4) != 0) {
+        return ERR_MALFORMED;
+    }
+    usize pos = 0;
+    while (pos < opts.len)
+    invariant pos <= opts.len
+    decreases opts.len - pos {
+        const u8 kind = opts[pos];
+        if (kind == 0u8) {
+            return ERR_OK; // End of Option List
+        }
+        if (kind == 1u8) {
+            pos += 1;
+            continue;
+        }
+        const usize rem = opts.len - pos;
+        if (rem < 2) {
+            return ERR_TRUNCATED;
+        }
+        const usize olen = usize(opts[pos + 1]);
+        if (olen < 2) {
+            return ERR_MALFORMED;
+        }
+        if (pos + olen > opts.len) {
+            return ERR_TRUNCATED;
+        }
+        pos += olen;
+    }
+    return ERR_OK;
+}
+
+/// Compute TCP checksum over IPv4 pseudo-header + `tcp_seg` (ignoring bytes `[16..18]`).
+pub i32 tcp_checksum_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] tcp_seg,
+    out u16 out_csum
+)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires tcp_seg.len <= MAX_PACKET_SIZE
+modifies out_csum
+{
+    out_csum = 0u16;
+    if (src_ip.len != 4 || dst_ip.len != 4 || tcp_seg.len > IPV4_MAX_PAYLOAD_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (tcp_seg.len < TCP_MIN_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    TcpHeader hdr;
+    const i32 rc = tcp_parse(tcp_seg, hdr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const u32 p = inet_pseudo_header_ipv4(src_ip, dst_ip, IPPROTO_TCP, u16(tcp_seg.len));
+    // Bytes [0..16] and [18..tcp_seg.len] are both even-aligned.
+    const u32 s0 = checksum_add_slice_range(p, tcp_seg, 0, 16);
+    const u32 s1 = checksum_add_slice_range(s0, tcp_seg, 18, tcp_seg.len);
+    out_csum = inet_checksum_fold(s1);
+    return ERR_OK;
+}
+
+/// Verify TCP segment header structure and IPv4 pseudo-header checksum.
+pub i32 tcp_verify_checksum_ipv4(const u8[] src_ip, const u8[] dst_ip, const u8[] tcp_seg)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires tcp_seg.len <= MAX_PACKET_SIZE
+{
+    if (src_ip.len != 4 || dst_ip.len != 4 || tcp_seg.len > IPV4_MAX_PAYLOAD_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (tcp_seg.len < TCP_MIN_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    TcpHeader hdr;
+    const i32 rc = tcp_parse(tcp_seg, hdr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const u32 p = inet_pseudo_header_ipv4(src_ip, dst_ip, IPPROTO_TCP, u16(tcp_seg.len));
+    const u32 sum = checksum_add_slice_range(p, tcp_seg, 0, tcp_seg.len);
+    return (sum == 0xffffu32) ? ERR_OK : ERR_BAD_CHECKSUM;
+}
+
+/// Compute TCP checksum over IPv6 pseudo-header + `tcp_seg` (ignoring bytes `[16..18]`).
+pub i32 tcp_checksum_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] tcp_seg,
+    out u16 out_csum
+)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires tcp_seg.len <= MAX_PACKET_SIZE
+modifies out_csum
+{
+    out_csum = 0u16;
+    if (src_ip.len != 16 || dst_ip.len != 16) {
+        return ERR_INVALID_ARG;
+    }
+    if (tcp_seg.len < TCP_MIN_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    TcpHeader hdr;
+    const i32 rc = tcp_parse(tcp_seg, hdr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const u32 p = inet_pseudo_header_ipv6(src_ip, dst_ip, IPPROTO_TCP, u32(tcp_seg.len));
+    const u32 s0 = checksum_add_slice_range(p, tcp_seg, 0, 16);
+    const u32 s1 = checksum_add_slice_range(s0, tcp_seg, 18, tcp_seg.len);
+    out_csum = inet_checksum_fold(s1);
+    return ERR_OK;
+}
+
+/// Verify TCP segment header structure and IPv6 pseudo-header checksum.
+pub i32 tcp_verify_checksum_ipv6(const u8[] src_ip, const u8[] dst_ip, const u8[] tcp_seg)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires tcp_seg.len <= MAX_PACKET_SIZE
+{
+    if (src_ip.len != 16 || dst_ip.len != 16) {
+        return ERR_INVALID_ARG;
+    }
+    if (tcp_seg.len < TCP_MIN_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    TcpHeader hdr;
+    const i32 rc = tcp_parse(tcp_seg, hdr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const u32 p = inet_pseudo_header_ipv6(src_ip, dst_ip, IPPROTO_TCP, u32(tcp_seg.len));
+    const u32 sum = checksum_add_slice_range(p, tcp_seg, 0, tcp_seg.len);
+    return (sum == 0xffffu32) ? ERR_OK : ERR_BAD_CHECKSUM;
+}
+
+inline i32 tcp_write_body(
+    out TcpHeader hdr,
+    const u8[] options,
+    const u8[] payload,
+    u8[] dst,
+    usize total_len
+)
+requires options.len <= TCP_MAX_OPTIONS_LEN
+requires payload.len <= MAX_PACKET_SIZE
+requires hdr.reserved <= 15u8
+requires total_len == TCP_MIN_HEADER_LEN + options.len + payload.len
+requires total_len <= dst.len
+modifies dst
+{
+    const usize hlen = TCP_MIN_HEADER_LEN + options.len;
+    const u8 doff = u8(hlen / 4);
+    store_be16(dst, 0, hdr.src_port);
+    store_be16(dst, 2, hdr.dst_port);
+    store_be32(dst, 4, hdr.seq_num);
+    store_be32(dst, 8, hdr.ack_num);
+    dst[12] = (doff << 4u8) | hdr.reserved;
+    dst[13] = hdr.flags;
+    store_be16(dst, 14, hdr.window);
+    store_be16(dst, 16, 0u16);
+    store_be16(dst, 18, hdr.urgent_ptr);
+    if (options.len > 0) {
+        copy_bytes(dst, TCP_MIN_HEADER_LEN, options, 0, options.len);
+    }
+    if (payload.len > 0) {
+        copy_bytes(dst, hlen, payload, 0, payload.len);
+    }
+    return ERR_OK;
+}
+
+/// Build a TCP segment (header + options + payload) with computed IPv4 pseudo-header checksum.
+pub i32 tcp_build_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    out TcpHeader hdr,
+    const u8[] options,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires options.len <= MAX_PACKET_SIZE
+requires payload.len <= MAX_PACKET_SIZE
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (src_ip.len != 4 || dst_ip.len != 4) {
+        return ERR_INVALID_ARG;
+    }
+    if (options.len > TCP_MAX_OPTIONS_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if ((options.len % 4) != 0) {
+        return ERR_INVALID_ARG;
+    }
+    if (hdr.reserved > 15u8) {
+        return ERR_INVALID_ARG;
+    }
+    if (options.len > 0 && tcp_validate_options(options) != ERR_OK) {
+        return ERR_INVALID_ARG;
+    }
+    const usize hlen = TCP_MIN_HEADER_LEN + options.len;
+    if (payload.len > IPV4_MAX_PAYLOAD_LEN - hlen) {
+        return ERR_INVALID_ARG;
+    }
+    const usize total_len = hlen + payload.len;
+    if (dst.len < total_len) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    _ = tcp_write_body(hdr, options, payload, dst, total_len);
+    const u32 p = inet_pseudo_header_ipv4(src_ip, dst_ip, IPPROTO_TCP, u16(total_len));
+    const u32 sum = checksum_add_slice_range(p, dst, 0, total_len);
+    store_be16(dst, 16, inet_checksum_fold(sum));
+    out_len = total_len;
+    return ERR_OK;
+}
+
+/// Build a TCP segment (header + options + payload) with computed IPv6 pseudo-header checksum.
+pub i32 tcp_build_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    out TcpHeader hdr,
+    const u8[] options,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires options.len <= MAX_PACKET_SIZE
+requires payload.len <= MAX_PACKET_SIZE
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (src_ip.len != 16 || dst_ip.len != 16) {
+        return ERR_INVALID_ARG;
+    }
+    if (options.len > TCP_MAX_OPTIONS_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if ((options.len % 4) != 0) {
+        return ERR_INVALID_ARG;
+    }
+    if (hdr.reserved > 15u8) {
+        return ERR_INVALID_ARG;
+    }
+    if (options.len > 0 && tcp_validate_options(options) != ERR_OK) {
+        return ERR_INVALID_ARG;
+    }
+    const usize hlen = TCP_MIN_HEADER_LEN + options.len;
+    if (payload.len > MAX_PACKET_SIZE - hlen) {
+        return ERR_INVALID_ARG;
+    }
+    const usize total_len = hlen + payload.len;
+    if (dst.len < total_len) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    _ = tcp_write_body(hdr, options, payload, dst, total_len);
+    const u32 p = inet_pseudo_header_ipv6(src_ip, dst_ip, IPPROTO_TCP, u32(total_len));
+    const u32 sum = checksum_add_slice_range(p, dst, 0, total_len);
+    store_be16(dst, 16, inet_checksum_fold(sum));
+    out_len = total_len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 7. UDP (RFC 768 & RFC 8200 §8.1)
+// ============================================================================
+
+/// Parse a UDP header (`length >= 8` and `length <= buf.len`).
+pub i32 udp_parse(const u8[] buf, out UdpHeader hdr)
+requires buf.len <= MAX_PACKET_SIZE
+ensures usize(hdr.length) <= buf.len
+ensures hdr.payload_len <= hdr.length
+modifies hdr
+{
+    zero_udp_hdr(hdr);
+    if (buf.len < UDP_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    const u16 ulen = load_be16(buf, 4);
+    if (ulen < 8u16) {
+        return ERR_MALFORMED;
+    }
+    if (usize(ulen) > buf.len) {
+        return ERR_TRUNCATED;
+    }
+    hdr.src_port = load_be16(buf, 0);
+    hdr.dst_port = load_be16(buf, 2);
+    hdr.length = ulen;
+    hdr.checksum = load_be16(buf, 6);
+    hdr.payload_len = ulen - 8u16;
+    return ERR_OK;
+}
+
+/// Compute UDP checksum over IPv4 pseudo-header + `udp_pkt[0..udp_len]` (ignoring `[6..8]`).
+/// Per RFC 768, a computed checksum of `0x0000` is encoded as `0xffff`.
+pub i32 udp_checksum_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] udp_pkt,
+    out u16 out_csum
+)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires udp_pkt.len <= MAX_PACKET_SIZE
+modifies out_csum
+{
+    out_csum = 0u16;
+    if (src_ip.len != 4 || dst_ip.len != 4) {
+        return ERR_INVALID_ARG;
+    }
+    UdpHeader hdr;
+    const i32 rc = udp_parse(udp_pkt, hdr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const usize ulen = usize(hdr.length);
+    if (ulen < UDP_HEADER_LEN || ulen > udp_pkt.len) {
+        return ERR_MALFORMED;
+    }
+    if (ulen > IPV4_MAX_PAYLOAD_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    const u32 p = inet_pseudo_header_ipv4(src_ip, dst_ip, IPPROTO_UDP, hdr.length);
+    // Bytes [0..6] and [8..ulen] are both even-aligned.
+    const u32 s0 = checksum_add_slice_range(p, udp_pkt, 0, 6);
+    const u32 s1 = checksum_add_slice_range(s0, udp_pkt, 8, ulen);
+    const u16 csum = inet_checksum_fold(s1);
+    out_csum = (csum == 0u16) ? 0xffffu16 : csum;
+    return ERR_OK;
+}
+
+/// Verify UDP datagram checksum over IPv4. Per RFC 768, a transmitted checksum
+/// of `0x0000` indicates no checksum was computed and returns `ERR_OK`; callers
+/// requiring checksummed UDP/IPv4 should additionally check `hdr.checksum != 0`.
+pub i32 udp_verify_checksum_ipv4(const u8[] src_ip, const u8[] dst_ip, const u8[] udp_pkt)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires udp_pkt.len <= MAX_PACKET_SIZE
+{
+    if (src_ip.len != 4 || dst_ip.len != 4) {
+        return ERR_INVALID_ARG;
+    }
+    UdpHeader hdr;
+    const i32 rc = udp_parse(udp_pkt, hdr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const usize ulen = usize(hdr.length);
+    if (ulen < UDP_HEADER_LEN || ulen > udp_pkt.len) {
+        return ERR_MALFORMED;
+    }
+    if (ulen > IPV4_MAX_PAYLOAD_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (hdr.checksum == 0u16) {
+        return ERR_OK;
+    }
+    const u32 p = inet_pseudo_header_ipv4(src_ip, dst_ip, IPPROTO_UDP, hdr.length);
+    const u32 sum = checksum_add_slice_range(p, udp_pkt, 0, ulen);
+    return (sum == 0xffffu32) ? ERR_OK : ERR_BAD_CHECKSUM;
+}
+
+/// Compute UDP checksum over IPv6 pseudo-header + `udp_pkt[0..udp_len]` (ignoring `[6..8]`).
+/// Per RFC 8200 §8.1, a computed checksum of `0x0000` is encoded as `0xffff`.
+pub i32 udp_checksum_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] udp_pkt,
+    out u16 out_csum
+)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires udp_pkt.len <= MAX_PACKET_SIZE
+modifies out_csum
+{
+    out_csum = 0u16;
+    if (src_ip.len != 16 || dst_ip.len != 16) {
+        return ERR_INVALID_ARG;
+    }
+    UdpHeader hdr;
+    const i32 rc = udp_parse(udp_pkt, hdr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const usize ulen = usize(hdr.length);
+    if (ulen < UDP_HEADER_LEN || ulen > udp_pkt.len) {
+        return ERR_MALFORMED;
+    }
+    const u32 p = inet_pseudo_header_ipv6(src_ip, dst_ip, IPPROTO_UDP, u32(hdr.length));
+    const u32 s0 = checksum_add_slice_range(p, udp_pkt, 0, 6);
+    const u32 s1 = checksum_add_slice_range(s0, udp_pkt, 8, ulen);
+    const u16 csum = inet_checksum_fold(s1);
+    out_csum = (csum == 0u16) ? 0xffffu16 : csum;
+    return ERR_OK;
+}
+
+/// Verify UDP datagram checksum over IPv6. Per RFC 8200 §8.1, a zero checksum
+/// (`0x0000`) is mandatory-rejected with `ERR_BAD_CHECKSUM`.
+pub i32 udp_verify_checksum_ipv6(const u8[] src_ip, const u8[] dst_ip, const u8[] udp_pkt)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires udp_pkt.len <= MAX_PACKET_SIZE
+{
+    if (src_ip.len != 16 || dst_ip.len != 16) {
+        return ERR_INVALID_ARG;
+    }
+    UdpHeader hdr;
+    const i32 rc = udp_parse(udp_pkt, hdr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (hdr.checksum == 0u16) {
+        return ERR_BAD_CHECKSUM;
+    }
+    const usize ulen = usize(hdr.length);
+    if (ulen < UDP_HEADER_LEN || ulen > udp_pkt.len) {
+        return ERR_MALFORMED;
+    }
+    const u32 p = inet_pseudo_header_ipv6(src_ip, dst_ip, IPPROTO_UDP, u32(hdr.length));
+    const u32 sum = checksum_add_slice_range(p, udp_pkt, 0, ulen);
+    return (sum == 0xffffu32) ? ERR_OK : ERR_BAD_CHECKSUM;
+}
+
+/// Build a UDP datagram (header + payload) with computed IPv4 pseudo-header checksum.
+pub i32 udp_build_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    out UdpHeader hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires payload.len <= MAX_PACKET_SIZE
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (src_ip.len != 4 || dst_ip.len != 4 || payload.len > IPV4_MAX_PAYLOAD_LEN - UDP_HEADER_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    const usize total_len = UDP_HEADER_LEN + payload.len;
+    if (dst.len < total_len) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    store_be16(dst, 0, hdr.src_port);
+    store_be16(dst, 2, hdr.dst_port);
+    store_be16(dst, 4, u16(total_len));
+    store_be16(dst, 6, 0u16);
+    if (payload.len > 0) {
+        copy_bytes(dst, UDP_HEADER_LEN, payload, 0, payload.len);
+    }
+    const u32 p = inet_pseudo_header_ipv4(src_ip, dst_ip, IPPROTO_UDP, u16(total_len));
+    const u32 sum = checksum_add_slice_range(p, dst, 0, total_len);
+    const u16 csum = inet_checksum_fold(sum);
+    store_be16(dst, 6, (csum == 0u16) ? 0xffffu16 : csum);
+    out_len = total_len;
+    return ERR_OK;
+}
+
+/// Build a UDP datagram (header + payload) with computed IPv6 pseudo-header checksum.
+pub i32 udp_build_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    out UdpHeader hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires payload.len <= MAX_PACKET_SIZE
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (src_ip.len != 16 || dst_ip.len != 16 || payload.len > 65535 - UDP_HEADER_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    const usize total_len = UDP_HEADER_LEN + payload.len;
+    if (dst.len < total_len) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    store_be16(dst, 0, hdr.src_port);
+    store_be16(dst, 2, hdr.dst_port);
+    store_be16(dst, 4, u16(total_len));
+    store_be16(dst, 6, 0u16);
+    if (payload.len > 0) {
+        copy_bytes(dst, UDP_HEADER_LEN, payload, 0, payload.len);
+    }
+    const u32 p = inet_pseudo_header_ipv6(src_ip, dst_ip, IPPROTO_UDP, u32(total_len));
+    const u32 sum = checksum_add_slice_range(p, dst, 0, total_len);
+    const u16 csum = inet_checksum_fold(sum);
+    store_be16(dst, 6, (csum == 0u16) ? 0xffffu16 : csum);
+    out_len = total_len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 8. ICMPv4 (RFC 792) & ICMPv6 (RFC 4443)
+// ============================================================================
+
+/// Pack Echo Request/Reply `(identifier, sequence)` into the 32-bit `rest_of_header` field.
+pub u32 icmp_pack_echo_rest(u16 echo_id, u16 echo_seq) {
+    return (u32(echo_id) << 16u32) | u32(echo_seq);
+}
+
+/// Parse an 8-byte ICMPv4 or ICMPv6 common header.
+pub i32 icmp_parse(const u8[] buf, out IcmpHeader hdr)
+requires buf.len <= MAX_PACKET_SIZE
+ensures hdr.payload_len <= buf.len
+modifies hdr
+{
+    zero_icmp_hdr(hdr);
+    if (buf.len < ICMP_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    const u32 rest = load_be32(buf, 4);
+    hdr.icmp_type = buf[0];
+    hdr.code = buf[1];
+    hdr.checksum = load_be16(buf, 2);
+    hdr.rest_of_header = rest;
+    hdr.echo_id = u16(rest >> 16u32);
+    hdr.echo_seq = u16(rest & 0xffffu32);
+    hdr.payload_len = buf.len - ICMP_HEADER_LEN;
+    return ERR_OK;
+}
+
+/// Compute RFC 792 ICMPv4 checksum over `msg` (ignoring bytes `[2..4]`; no pseudo-header).
+pub i32 icmpv4_checksum(const u8[] msg, out u16 out_csum)
+requires msg.len <= MAX_PACKET_SIZE
+modifies out_csum
+{
+    out_csum = 0u16;
+    if (msg.len < ICMP_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    // Bytes [0..2] and [4..msg.len] are both even-aligned.
+    const u32 s0 = checksum_add_slice_range(0u32, msg, 0, 2);
+    const u32 s1 = checksum_add_slice_range(s0, msg, 4, msg.len);
+    out_csum = inet_checksum_fold(s1);
+    return ERR_OK;
+}
+
+/// Verify RFC 792 ICMPv4 checksum over `msg` (rejects forged all-zero checksums).
+pub i32 icmpv4_verify_checksum(const u8[] msg)
+requires msg.len <= MAX_PACKET_SIZE
+{
+    if (msg.len < ICMP_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    const u32 sum = checksum_add_slice_range(0u32, msg, 0, msg.len);
+    return (sum == 0xffffu32) ? ERR_OK : ERR_BAD_CHECKSUM;
+}
+
+/// Compute RFC 4443 §2.3 ICMPv6 checksum over IPv6 pseudo-header + `msg` (ignoring `[2..4]`).
+pub i32 icmpv6_checksum(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] msg,
+    out u16 out_csum
+)
+requires src_ip.len <= MAX_PACKET_SIZE && dst_ip.len <= MAX_PACKET_SIZE && msg.len <= MAX_PACKET_SIZE
+modifies out_csum
+{
+    out_csum = 0u16;
+    if (src_ip.len != 16 || dst_ip.len != 16) {
+        return ERR_INVALID_ARG;
+    }
+    if (msg.len < ICMP_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    const u32 p = inet_pseudo_header_ipv6(src_ip, dst_ip, IPPROTO_ICMPV6, u32(msg.len));
+    const u32 s0 = checksum_add_slice_range(p, msg, 0, 2);
+    const u32 s1 = checksum_add_slice_range(s0, msg, 4, msg.len);
+    out_csum = inet_checksum_fold(s1);
+    return ERR_OK;
+}
+
+/// Verify RFC 4443 §2.3 ICMPv6 checksum over IPv6 pseudo-header + `msg`.
+pub i32 icmpv6_verify_checksum(const u8[] src_ip, const u8[] dst_ip, const u8[] msg)
+requires src_ip.len <= MAX_PACKET_SIZE && dst_ip.len <= MAX_PACKET_SIZE && msg.len <= MAX_PACKET_SIZE
+{
+    if (src_ip.len != 16 || dst_ip.len != 16) {
+        return ERR_INVALID_ARG;
+    }
+    if (msg.len < ICMP_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    const u32 p = inet_pseudo_header_ipv6(src_ip, dst_ip, IPPROTO_ICMPV6, u32(msg.len));
+    const u32 sum = checksum_add_slice_range(p, msg, 0, msg.len);
+    return (sum == 0xffffu32) ? ERR_OK : ERR_BAD_CHECKSUM;
+}
+
+/// Build an ICMPv4 message (`hdr.icmp_type`, `hdr.code`, `hdr.rest_of_header` + payload)
+/// with computed RFC 792 checksum.
+pub i32 icmpv4_build(
+    out IcmpHeader hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires payload.len <= MAX_PACKET_SIZE
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (payload.len > IPV4_MAX_PAYLOAD_LEN - ICMP_HEADER_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    const usize total_len = ICMP_HEADER_LEN + payload.len;
+    if (dst.len < total_len) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    dst[0] = hdr.icmp_type;
+    dst[1] = hdr.code;
+    store_be16(dst, 2, 0u16);
+    store_be32(dst, 4, hdr.rest_of_header);
+    if (payload.len > 0) {
+        copy_bytes(dst, ICMP_HEADER_LEN, payload, 0, payload.len);
+    }
+    const u32 sum = checksum_add_slice_range(0u32, dst, 0, total_len);
+    store_be16(dst, 2, inet_checksum_fold(sum));
+    out_len = total_len;
+    return ERR_OK;
+}
+
+/// Build an ICMPv6 message (`hdr.icmp_type`, `hdr.code`, `hdr.rest_of_header` + payload)
+/// with computed RFC 4443 §2.3 IPv6 pseudo-header checksum.
+pub i32 icmpv6_build(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    out IcmpHeader hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+requires src_ip.len <= MAX_PACKET_SIZE
+requires dst_ip.len <= MAX_PACKET_SIZE
+requires payload.len <= MAX_PACKET_SIZE
+requires dst.len <= MAX_PACKET_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (src_ip.len != 16 || dst_ip.len != 16 || payload.len > MAX_PACKET_SIZE - ICMP_HEADER_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    const usize total_len = ICMP_HEADER_LEN + payload.len;
+    if (dst.len < total_len) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    dst[0] = hdr.icmp_type;
+    dst[1] = hdr.code;
+    store_be16(dst, 2, 0u16);
+    store_be32(dst, 4, hdr.rest_of_header);
+    if (payload.len > 0) {
+        copy_bytes(dst, ICMP_HEADER_LEN, payload, 0, payload.len);
+    }
+    const u32 p = inet_pseudo_header_ipv6(src_ip, dst_ip, IPPROTO_ICMPV6, u32(total_len));
+    const u32 sum = checksum_add_slice_range(p, dst, 0, total_len);
+    store_be16(dst, 2, inet_checksum_fold(sum));
+    out_len = total_len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c u16 rhn_inet_checksum_fold(u32 sum) {
+    return inet_checksum_fold(sum);
+}
+
+export c i32 rhn_inet_checksum_add(u32 partial, const u8[] data, out u32 out_sum) {
+    out_sum = 0u32;
+    if (data.len > MAX_CHECKSUM_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    out_sum = inet_checksum_add(partial, data);
+    return ERR_OK;
+}
+
+export c i32 rhn_inet_checksum(const u8[] data, out u16 out_csum) {
+    out_csum = 0u16;
+    if (data.len > MAX_CHECKSUM_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    out_csum = inet_checksum(data);
+    return ERR_OK;
+}
+
+export c void rhn_inet_checksum_init(out InetChecksumState st) {
+    inet_checksum_init(st);
+}
+
+export c i32 rhn_inet_checksum_update(out InetChecksumState st, const u8[] data) {
+    if (data.len > MAX_CHECKSUM_SIZE || st.has_odd > 1u8) {
+        return ERR_INVALID_ARG;
+    }
+    inet_checksum_update(st, data);
+    return ERR_OK;
+}
+
+export c i32 rhn_inet_checksum_finish(out InetChecksumState st, out u16 out_csum) {
+    out_csum = 0u16;
+    if (st.has_odd > 1u8) {
+        return ERR_INVALID_ARG;
+    }
+    out_csum = inet_checksum_finish(st);
+    return ERR_OK;
+}
+
+export c u16 rhn_inet_checksum_update_u16(u16 old_csum, u16 old_val, u16 new_val) {
+    return inet_checksum_update_u16(old_csum, old_val, new_val);
+}
+
+export c u16 rhn_inet_checksum_update_u16_udp(u16 old_csum, u16 old_val, u16 new_val) {
+    return inet_checksum_update_u16_udp(old_csum, old_val, new_val);
+}
+
+export c i32 rhn_inet_pseudo_header_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    u8 protocol,
+    u16 upper_len,
+    out u32 out_sum
+)
+{
+    out_sum = 0u32;
+    if (src_ip.len != 4 || dst_ip.len != 4) {
+        return ERR_INVALID_ARG;
+    }
+    out_sum = inet_pseudo_header_ipv4(src_ip, dst_ip, protocol, upper_len);
+    return ERR_OK;
+}
+
+export c i32 rhn_inet_pseudo_header_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    u8 next_hdr,
+    u32 upper_len,
+    out u32 out_sum
+)
+{
+    out_sum = 0u32;
+    if (src_ip.len != 16 || dst_ip.len != 16) {
+        return ERR_INVALID_ARG;
+    }
+    out_sum = inet_pseudo_header_ipv6(src_ip, dst_ip, next_hdr, upper_len);
+    return ERR_OK;
+}
+
+export c u16 rhn_vlan_tci_pack(u8 pcp, bool dei, u16 vid) {
+    return vlan_tci_pack(pcp, dei, vid);
+}
+
+export c u8 rhn_vlan_tci_pcp(u16 tci) {
+    return vlan_tci_pcp(tci);
+}
+
+export c bool rhn_vlan_tci_dei(u16 tci) {
+    return vlan_tci_dei(tci);
+}
+
+export c u16 rhn_vlan_tci_vid(u16 tci) {
+    return vlan_tci_vid(tci);
+}
+
+export c i32 rhn_ethernet_parse(const u8[] buf, out EthernetHeader hdr) {
+    if (buf.len > MAX_PACKET_SIZE) {
+        zero_eth_hdr(hdr);
+        return ERR_INVALID_ARG;
+    }
+    return ethernet_parse(buf, hdr);
+}
+
+export c i32 rhn_ethernet_build_header(out EthernetHeader hdr, noalias u8[] dst, out usize out_len) {
+    if (dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return ethernet_build_header(hdr, dst, out_len);
+}
+
+export c i32 rhn_ethernet_build(
+    out EthernetHeader hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+{
+    if (payload.len > MAX_PACKET_SIZE || dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return ethernet_build(hdr, payload, dst, out_len);
+}
+
+export c i32 rhn_arp_parse(const u8[] buf, out ArpPacket pkt) {
+    if (buf.len > MAX_PACKET_SIZE) {
+        zero_arp_pkt(pkt);
+        return ERR_INVALID_ARG;
+    }
+    return arp_parse(buf, pkt);
+}
+
+export c i32 rhn_arp_build(out ArpPacket pkt, noalias u8[] dst, out usize out_len) {
+    if (dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return arp_build(pkt, dst, out_len);
+}
+
+export c i32 rhn_ipv4_parse(const u8[] buf, out Ipv4Header hdr) {
+    if (buf.len > MAX_PACKET_SIZE) {
+        zero_ipv4_hdr(hdr);
+        return ERR_INVALID_ARG;
+    }
+    return ipv4_parse(buf, hdr);
+}
+
+export c i32 rhn_ipv4_compute_checksum(const u8[] buf, out u16 out_csum) {
+    if (buf.len > MAX_PACKET_SIZE) {
+        out_csum = 0u16;
+        return ERR_INVALID_ARG;
+    }
+    return ipv4_compute_checksum(buf, out_csum);
+}
+
+export c i32 rhn_ipv4_verify_checksum(const u8[] buf) {
+    if (buf.len > MAX_PACKET_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return ipv4_verify_checksum(buf);
+}
+
+export c i32 rhn_ipv4_build_header(
+    out Ipv4Header hdr,
+    const u8[] options,
+    u16 payload_len,
+    noalias u8[] dst,
+    out usize out_len
+)
+{
+    if (options.len > MAX_PACKET_SIZE || dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return ipv4_build_header(hdr, options, payload_len, dst, out_len);
+}
+
+export c i32 rhn_ipv4_build(
+    out Ipv4Header hdr,
+    const u8[] options,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+{
+    if (options.len > MAX_PACKET_SIZE || payload.len > MAX_PACKET_SIZE || dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return ipv4_build(hdr, options, payload, dst, out_len);
+}
+
+export c i32 rhn_ipv6_parse(const u8[] buf, out Ipv6Header hdr) {
+    if (buf.len > MAX_PACKET_SIZE) {
+        zero_ipv6_hdr(hdr);
+        return ERR_INVALID_ARG;
+    }
+    return ipv6_parse(buf, hdr);
+}
+
+export c i32 rhn_ipv6_walk_extensions(
+    const u8[] buf,
+    out Ipv6Header hdr,
+    out Ipv6ExtWalkResult res
+)
+{
+    if (buf.len > MAX_PACKET_SIZE) {
+        zero_ipv6_hdr(hdr);
+        zero_ipv6_ext_res(res);
+        return ERR_INVALID_ARG;
+    }
+    return ipv6_walk_extensions(buf, hdr, res);
+}
+
+export c i32 rhn_ipv6_build_header(out Ipv6Header hdr, noalias u8[] dst, out usize out_len) {
+    if (dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return ipv6_build_header(hdr, dst, out_len);
+}
+
+export c i32 rhn_ipv6_build(
+    out Ipv6Header hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+{
+    if (payload.len > MAX_PACKET_SIZE || dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return ipv6_build(hdr, payload, dst, out_len);
+}
+
+export c i32 rhn_tcp_parse(const u8[] buf, out TcpHeader hdr) {
+    if (buf.len > MAX_PACKET_SIZE) {
+        zero_tcp_hdr(hdr);
+        return ERR_INVALID_ARG;
+    }
+    return tcp_parse(buf, hdr);
+}
+
+export c i32 rhn_tcp_validate_options(const u8[] opts) {
+    if (opts.len > MAX_PACKET_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return tcp_validate_options(opts);
+}
+
+export c i32 rhn_tcp_checksum_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] tcp_seg,
+    out u16 out_csum
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE || tcp_seg.len > MAX_PACKET_SIZE) {
+        out_csum = 0u16;
+        return ERR_INVALID_ARG;
+    }
+    return tcp_checksum_ipv4(src_ip, dst_ip, tcp_seg, out_csum);
+}
+
+export c i32 rhn_tcp_verify_checksum_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] tcp_seg
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE || tcp_seg.len > MAX_PACKET_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return tcp_verify_checksum_ipv4(src_ip, dst_ip, tcp_seg);
+}
+
+export c i32 rhn_tcp_checksum_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] tcp_seg,
+    out u16 out_csum
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE || tcp_seg.len > MAX_PACKET_SIZE) {
+        out_csum = 0u16;
+        return ERR_INVALID_ARG;
+    }
+    return tcp_checksum_ipv6(src_ip, dst_ip, tcp_seg, out_csum);
+}
+
+export c i32 rhn_tcp_verify_checksum_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] tcp_seg
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE || tcp_seg.len > MAX_PACKET_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return tcp_verify_checksum_ipv6(src_ip, dst_ip, tcp_seg);
+}
+
+export c i32 rhn_tcp_build_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    out TcpHeader hdr,
+    const u8[] options,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE
+        || options.len > MAX_PACKET_SIZE || payload.len > MAX_PACKET_SIZE || dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return tcp_build_ipv4(src_ip, dst_ip, hdr, options, payload, dst, out_len);
+}
+
+export c i32 rhn_tcp_build_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    out TcpHeader hdr,
+    const u8[] options,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE
+        || options.len > MAX_PACKET_SIZE || payload.len > MAX_PACKET_SIZE || dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return tcp_build_ipv6(src_ip, dst_ip, hdr, options, payload, dst, out_len);
+}
+
+export c i32 rhn_udp_parse(const u8[] buf, out UdpHeader hdr) {
+    if (buf.len > MAX_PACKET_SIZE) {
+        zero_udp_hdr(hdr);
+        return ERR_INVALID_ARG;
+    }
+    return udp_parse(buf, hdr);
+}
+
+export c i32 rhn_udp_checksum_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] udp_pkt,
+    out u16 out_csum
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE || udp_pkt.len > MAX_PACKET_SIZE) {
+        out_csum = 0u16;
+        return ERR_INVALID_ARG;
+    }
+    return udp_checksum_ipv4(src_ip, dst_ip, udp_pkt, out_csum);
+}
+
+export c i32 rhn_udp_verify_checksum_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] udp_pkt
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE || udp_pkt.len > MAX_PACKET_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return udp_verify_checksum_ipv4(src_ip, dst_ip, udp_pkt);
+}
+
+export c i32 rhn_udp_checksum_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] udp_pkt,
+    out u16 out_csum
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE || udp_pkt.len > MAX_PACKET_SIZE) {
+        out_csum = 0u16;
+        return ERR_INVALID_ARG;
+    }
+    return udp_checksum_ipv6(src_ip, dst_ip, udp_pkt, out_csum);
+}
+
+export c i32 rhn_udp_verify_checksum_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] udp_pkt
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE || udp_pkt.len > MAX_PACKET_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return udp_verify_checksum_ipv6(src_ip, dst_ip, udp_pkt);
+}
+
+export c i32 rhn_udp_build_ipv4(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    out UdpHeader hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE
+        || payload.len > MAX_PACKET_SIZE || dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return udp_build_ipv4(src_ip, dst_ip, hdr, payload, dst, out_len);
+}
+
+export c i32 rhn_udp_build_ipv6(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    out UdpHeader hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE
+        || payload.len > MAX_PACKET_SIZE || dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return udp_build_ipv6(src_ip, dst_ip, hdr, payload, dst, out_len);
+}
+
+export c u32 rhn_icmp_pack_echo_rest(u16 echo_id, u16 echo_seq) {
+    return icmp_pack_echo_rest(echo_id, echo_seq);
+}
+
+export c i32 rhn_icmp_parse(const u8[] buf, out IcmpHeader hdr) {
+    if (buf.len > MAX_PACKET_SIZE) {
+        zero_icmp_hdr(hdr);
+        return ERR_INVALID_ARG;
+    }
+    return icmp_parse(buf, hdr);
+}
+
+export c i32 rhn_icmpv4_checksum(const u8[] msg, out u16 out_csum) {
+    if (msg.len > MAX_PACKET_SIZE) {
+        out_csum = 0u16;
+        return ERR_INVALID_ARG;
+    }
+    return icmpv4_checksum(msg, out_csum);
+}
+
+export c i32 rhn_icmpv4_verify_checksum(const u8[] msg) {
+    if (msg.len > MAX_PACKET_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return icmpv4_verify_checksum(msg);
+}
+
+export c i32 rhn_icmpv6_checksum(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] msg,
+    out u16 out_csum
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE || msg.len > MAX_PACKET_SIZE) {
+        out_csum = 0u16;
+        return ERR_INVALID_ARG;
+    }
+    return icmpv6_checksum(src_ip, dst_ip, msg, out_csum);
+}
+
+export c i32 rhn_icmpv6_verify_checksum(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    const u8[] msg
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE || msg.len > MAX_PACKET_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return icmpv6_verify_checksum(src_ip, dst_ip, msg);
+}
+
+export c i32 rhn_icmpv4_build(
+    out IcmpHeader hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+{
+    if (payload.len > MAX_PACKET_SIZE || dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return icmpv4_build(hdr, payload, dst, out_len);
+}
+
+export c i32 rhn_icmpv6_build(
+    const u8[] src_ip,
+    const u8[] dst_ip,
+    out IcmpHeader hdr,
+    const u8[] payload,
+    noalias u8[] dst,
+    out usize out_len
+)
+{
+    if (src_ip.len > MAX_PACKET_SIZE || dst_ip.len > MAX_PACKET_SIZE
+        || payload.len > MAX_PACKET_SIZE || dst.len > MAX_PACKET_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    return icmpv6_build(src_ip, dst_ip, hdr, payload, dst, out_len);
+}
