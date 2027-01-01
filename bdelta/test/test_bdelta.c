@@ -799,12 +799,15 @@ static void test_golden_vectors_and_regressions(TestWorkspace* tw) {
         uint32_t rng = 0x2468ACE1u;
         for (size_t i = 0; i < 64u; ++i) {
             rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-            float v0 = 128.0f + (float)(rng & 0xFFFFu) * 0.002f;
+            /* Avoid FMA contraction (e.g. aarch64 fmadd under -ffp-contract=on) so golden inputs stay bit-exact across architectures. */
+            volatile float d0 = (float)(rng & 0xFFFFu) * 0.002f;
+            float v0 = 128.0f + d0;
             rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
             float v1 = v0;
             if ((rng & 3u) == 0u) {
                 rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-                v1 = v0 + (float)((int32_t)(rng & 0x7Fu) - 64) * 0.0004f;
+                volatile float d1 = (float)((int32_t)(rng & 0x7Fu) - 64) * 0.0004f;
+                v1 = v0 + d1;
             }
             memcpy(x0 + i * 4u, &v0, 4u);
             memcpy(x1 + i * 4u, &v1, 4u);
