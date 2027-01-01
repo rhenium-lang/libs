@@ -1,4 +1,4 @@
-//! Clean-room zero-allocation fixed-capacity Intrusive LRU Cache (`collections.lru`).
+//! Standalone pure-Rhenium zero-allocation fixed-capacity Intrusive LRU Cache (`collections.lru`).
 //!
 //! Features:
 //!   - Caller-provided slot table (`LruSlot[cap]`) and power-of-2 open-addressed hash

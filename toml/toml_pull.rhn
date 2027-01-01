@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room, zero-`unsafe`, zero-allocation TOML v1.0.0 streaming pull parser,
+//! Standalone pure-Rhenium, zero-`unsafe`, zero-allocation TOML v1.0.0 streaming pull parser,
 //! validator, value skipper, and string unescaper (`toml.pull`), integrating
 //! `decimal.f64` for bit-exact IEEE-754 binary64 float decoding.
 //!

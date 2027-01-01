@@ -1,4 +1,4 @@
-//! Clean-room zero-allocation verified caller-slice `u64[]` Bloom Filter (`collections.bloom`).
+//! Verified zero-allocation caller-slice `u64[]` Bloom Filter (`collections.bloom`).
 //!
 //! Features:
 //!   - Caller-owned `u64[]` bit array (`1 .. 268,435,456` bits, `1 .. 32` hash probes).

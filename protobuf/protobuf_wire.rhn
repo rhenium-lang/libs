@@ -1,4 +1,4 @@
-//! Clean-room Protocol Buffers v2/v3 Binary Wire Format streaming decoder (`PbReader`),
+//! Verified pure-Rhenium Protocol Buffers v2/v3 Binary Wire Format streaming decoder (`PbReader`),
 //! encoder (`PbWriter`), and exact wire-size calculation suite in Rhenium.
 //!
 //! Features:

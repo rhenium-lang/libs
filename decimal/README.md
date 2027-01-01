@@ -1,6 +1,6 @@
 # Verified Decimal-to-`float64` Parser (`decimal.f64`)
 
-Clean-room (`Apache-2.0 OR MIT`), zero-`unsafe`, zero-allocation IEEE-754 binary64 decimal parser written in Rhenium.
+Standalone pure-Rhenium (`Apache-2.0 OR MIT`), zero-`unsafe`, zero-allocation IEEE-754 binary64 decimal parser written in Rhenium.
 
 ## Verification Scope & Guarantees
 

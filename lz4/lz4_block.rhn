@@ -1,5 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room verified LZ4 block compressor and decompressor.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-2-Clause
+//
+// Defensive upstream attribution:
+//   Implements Yann Collet's LZ4 Block Format specification (`lz4`,
+//   https://github.com/lz4/lz4, Copyright (c) 2011-2024 Yann Collet, BSD-2-Clause).
+//   See `../THIRD_PARTY_NOTICES.md` for the full BSD-2-Clause notice.
+//! Verified pure-Rhenium LZ4 block compressor and decompressor.
 //!
 //! Features:
 //!   - 16 KiB L1-resident 8192-entry `u16` wrapped-offset hash table with shift-free

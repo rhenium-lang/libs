@@ -1,6 +1,6 @@
 # Verified RFC 4180 Streaming CSV Pull Parser & Writer (`csv.pull`)
 
-Clean-room, zero-`unsafe`, zero-allocation RFC 4180 pull parser (`CsvReader`), quoted-field unescaper (`unescape_field`), and escaping writer (`CsvWriter`) written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 4180 pull parser (`CsvReader`), quoted-field unescaper (`unescape_field`), and escaping writer (`CsvWriter`) written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`).
 
 ## Features & Contracts
 

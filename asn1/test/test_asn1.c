@@ -34,7 +34,7 @@ static int g_fail = 0;
     } while (0)
 
 // ============================================================================
-// Minimal DER Builder Helpers (for clean-room adversarial test construction)
+// Minimal DER Builder Helpers (for self-contained adversarial test construction)
 // ============================================================================
 
 typedef struct Buf {

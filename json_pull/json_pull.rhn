@@ -1,5 +1,13 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room verified SIMD streaming RFC 8259 JSON pull parser (`json.pull`)
+//
+// Defensive upstream attribution:
+//   Two-stage 64-byte AVX2+PCLMUL structural-tape indexing and 3-table `vpshufb`
+//   UTF-8 validation draw on the algorithms published by Daniel Lemire, Geoff
+//   Langdale, and John Keiser in `simdjson` (https://github.com/simdjson/simdjson,
+//   Copyright (c) Daniel Lemire, Geoff Langdale, and contributors, Apache-2.0 OR MIT).
+//   See `../THIRD_PARTY_NOTICES.md`.
+//! Verified pure-Rhenium SIMD streaming RFC 8259 JSON pull parser (`json.pull`)
 //! with integrated `decimal.f64` IEEE-754 floating-point decoding.
 //!
 //! Features:
@@ -1013,7 +1021,8 @@ modifies out_val, out_end
 }
 
 // ============================================================================
-// Clean-Room 64B AVX2+PCLMUL Two-Stage Structural-Tape & 40B Coordinate-Ring Engine
+// 64B AVX2+PCLMUL Two-Stage Structural-Tape & 40B Coordinate-Ring Engine
+// (Langdale & Lemire, VLDB 2019 / simdjson-inspired two-stage indexing)
 // ============================================================================
 
 // Exact 3-property 2-nibble classifier LUTs (verified across all 256 byte values!):
@@ -1050,7 +1059,8 @@ const u8x32 kEscHi32 = u8x32{
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
 
-// Clean-room 8-bit 3-table+XOR RFC 3629 UTF-8 DFA lookup tables:
+// 8-bit 3-table+XOR RFC 3629 UTF-8 DFA lookup tables
+// (Keiser & Lemire 2020 3-table vpshufb approach with custom bitmask layout):
 //   0x01=TOO_SHORT, 0x02=OVERLONG2, 0x04=OVERLONG3, 0x08=SURROGATE,
 //   0x10=OVERLONG4, 0x20=F4_HIGH,   0x40=F5_PLUS,   0x80=CONT_PARITY
 const u8x32 kUtf8B1Hi32 = u8x32{

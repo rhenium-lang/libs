@@ -1,6 +1,6 @@
 # Verified Network Packet Parser, Builder & RFC 1071 Checksum (`net.packet`)
 
-Clean-room, zero-`unsafe`, zero-allocation network wire-framing and RFC 1071 checksum library written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, `const=0`, zero Rhenium runtime or heap-allocator symbols).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation network wire-framing and RFC 1071 checksum library written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, `const=0`, zero Rhenium runtime or heap-allocator symbols).
 
 ## Scope & Standards
 

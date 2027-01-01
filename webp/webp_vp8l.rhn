@@ -1,4 +1,4 @@
-//! Clean-room RFC 9649 WebP Lossless (`VP8L`) decoder & encoder in verified Rhenium.
+//! Verified pure-Rhenium RFC 9649 WebP Lossless (`VP8L`) decoder & encoder in verified Rhenium.
 //!
 //! Full RFC 9649 VP8L specification support:
 //!   - 5-byte VP8L header (`0x2F`, 14-bit width/height up to `16384 x 16384`, alpha flag,
@@ -17,14 +17,22 @@
 //!     executes *before* any 1st- or 2nd-level lookup table allocation in
 //!     `build_huffman_table`, and every write into the caller-owned `scratch` arena is
 //!     statically proved in-bounds under `--minimal-tcb` (`domain_step=0`).
-//!   - Clean-room RFC 9649 VP8L lossless encoder (`vp8l_encode_rgba`) with Subtract-Green,
+//!   - Verified RFC 9649 VP8L lossless encoder (`vp8l_encode_rgba`) with Subtract-Green,
 //!     deterministic LZ77 + 2D plane distance codes, and length-limited `<= 15`-bit
 //!     canonical Huffman coding.
 //!
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
 //! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+//!   - Implements IETF RFC 9649 ("WebP Image Format", J. Zern, P. Massimino,
+//!     J. Alakuijala, November 2024), including §3.4.1's normative 120-entry 2D
+//!     plane-code distance map and spatial transforms.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
+//
+// Defensive upstream attribution (RFC 9649 & Google `libwebp`):
+//   Implements the WebP Lossless (`VP8L`) specification (RFC 9649) and aligns
+//   with Google Inc.'s `libwebp` reference behavior (Copyright (c) 2010-2024
+//   Google Inc., BSD-3-Clause). See `webp/README.md` and `../THIRD_PARTY_NOTICES.md`.
 module webp.vp8l;
 
 pub const i32 ERR_OK = 0;
@@ -2379,7 +2387,7 @@ modifies dst_rgba, scratch, out_written, info
 }
 
 // ============================================================================
-// Clean-Room RFC 9649 VP8L Lossless Encoder (Subtract-Green + LZ77 + Huffman)
+// RFC 9649 VP8L Lossless Encoder (Subtract-Green + LZ77 + Huffman)
 // ============================================================================
 
 bool bw_flush(u8[] dst, out BitWriter bw)

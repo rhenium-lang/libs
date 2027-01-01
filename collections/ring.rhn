@@ -1,4 +1,4 @@
-//! Clean-room zero-allocation verified byte and u64 ring buffers (`ByteRing`, `U64Ring`).
+//! Verified zero-allocation byte and u64 ring buffers (`ByteRing`, `U64Ring`).
 //!
 //! Features:
 //!   - Supports both power-of-2 and arbitrary capacities up to 256 MiB with

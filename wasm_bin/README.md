@@ -1,6 +1,6 @@
 # Verified WebAssembly Binary Validator & Inspector (`wasm_bin.parser`)
 
-Clean-room, zero-`unsafe`, zero-allocation WebAssembly Core 2.0 (plus selected standardized extensions) binary (`.wasm`) structural validator and streaming inspector written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,585/1,585** elementary proof obligations, `domain_step=0`, zero undefined external symbols in `nm -u`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation WebAssembly Core 2.0 (plus selected standardized extensions) binary (`.wasm`) structural validator and streaming inspector written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,585/1,585** elementary proof obligations, `domain_step=0`, zero undefined external symbols in `nm -u`).
 
 ## Validation Scope (Structural vs. Execution)
 

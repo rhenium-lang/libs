@@ -1,4 +1,4 @@
-//! Clean-room POSIX `ustar` / PAX / GNU Tar archive reader, writer, and Tar-Slip sanitizer.
+//! Verified pure-Rhenium POSIX `ustar` / PAX / GNU Tar archive reader, writer, and Tar-Slip sanitizer.
 //!
 //! Features:
 //!   - Zero-allocation streaming `TarReader` iterating 512-byte header blocks with:

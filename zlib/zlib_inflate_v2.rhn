@@ -1,5 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room high-speed RFC 1951 Deflate + RFC 1950 Zlib Decoder (Inflate v2).
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND MIT AND Zlib
+//
+// Defensive upstream attribution:
+//   Predecoded 32-bit primary + subtable Huffman dispatch and fast-loop techniques
+//   draw on Eric Biggers' `libdeflate` (Copyright (c) Eric Biggers, MIT) alongside
+//   Jean-loup Gailly & Mark Adler's `zlib` (Zlib License) and RFC 1950/1951.
+//   See `../THIRD_PARTY_NOTICES.md` for full upstream license notices.
+//! Verified pure-Rhenium high-speed RFC 1951 Deflate + RFC 1950 Zlib Decoder (Inflate v2).
 //!
 //! Architecture:
 //!   - Predecoded 32-bit fused Huffman tables (10-bit primary + subtables for litlen and

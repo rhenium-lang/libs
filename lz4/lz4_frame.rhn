@@ -1,5 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room verified LZ4 Frame Format (v1.6.4) encoder/decoder and xxHash32.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-2-Clause
+//
+// Defensive upstream attribution:
+//   Implements Yann Collet's LZ4 Frame Format (v1.6.4) and xxHash32 specifications
+//   (`lz4` & `xxHash`, Copyright (c) 2011-2024 Yann Collet, BSD-2-Clause).
+//   See `../THIRD_PARTY_NOTICES.md` for the full BSD-2-Clause notice.
+//! Verified pure-Rhenium LZ4 Frame Format (v1.6.4) encoder/decoder and xxHash32.
 //!
 //! Features:
 //!   - Pure-Rhenium verified hybrid SSE2-portable xxHash32 (2 scalar lanes + 2 `u64x2`
@@ -226,7 +232,7 @@ requires hashed <= total_len && total_len <= data.len
     return h32;
 }
 
-/// Clean-room verified xxHash32 (seed-parameterized, RFC/LZ4-Frame standard).
+/// Verified pure-Rhenium xxHash32 (seed-parameterized, Yann Collet xxHash32 / LZ4 Frame spec).
 pub u32 xxh32(const u8[] data, u32 seed) {
     u32 v1 = 0;
     u32 v2 = 0;

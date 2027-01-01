@@ -1,6 +1,6 @@
 # Verified Base64, Hex, and Percent-Encoding (`base.base64`, `base.hex`, `base.percent`)
 
-Clean-room, zero-`unsafe`, zero-allocation RFC 4648 (Base64 & Base16/Hex) and RFC 3986 (Percent-Encoding) codecs written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, zero undefined external symbols `nm -u`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 4648 (Base64 & Base16/Hex) and RFC 3986 (Percent-Encoding) codecs written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, zero undefined external symbols `nm -u`).
 
 ## Modules
 

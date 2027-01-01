@@ -1,6 +1,6 @@
 # `webp` — Verified Pure-Rhenium RFC 9649 & RFC 6386 WebP Library
 
-A 3-module, clean-room, zero-`unsafe`, zero-heap-allocation (`--no-abort-alloc`) WebP library covering **both** lossless (`VP8L`, RFC 9649) and lossy (`VP8 `, RFC 6386) still images, plus extended `VP8X` containers and `ALPH` alpha planes.
+A 3-module, standalone pure-Rhenium, zero-`unsafe`, zero-heap-allocation (`--no-abort-alloc`) WebP library covering **both** lossless (`VP8L`, RFC 9649) and lossy (`VP8 `, RFC 6386) still images, plus extended `VP8X` containers and `ALPH` alpha planes.
 
 ## Modules
 
@@ -16,11 +16,11 @@ Total across `webp.*`: **6,462 / 6,462** elementary proof obligations (**`domain
 
 > **CVE-2023-4863** (CVSS 8.8, actively exploited in the wild in 2023) was a heap buffer overflow in `libwebp`'s VP8L two-level canonical Huffman table builder (`BuildHuffmanTable`): an attacker-crafted **deep incomplete** code-length tree with lengths `9..15` passed per-length over-subscription checks and wrote second-level subtables past the fixed 5-tree group buffer (`kTableSize`, 2,954 entries for an 8-bit root) *before* the completeness check detected the invalid tree.
 >
-> In `webp_vp8l.rhn`, that entire vulnerability class is **eliminated statically** by a three-stage verified pipeline inside `build_huffman_table` ([`webp_vp8l.rhn:698-761`](webp_vp8l.rhn)) backed by **3,151 / 3,151** elementary `--minimal-tcb` proof obligations (`domain_step=0`, zero `unsafe`, zero heap allocation):
+> In `webp_vp8l.rhn`, that entire vulnerability class is **eliminated statically** by a three-stage verified pipeline inside `build_huffman_table` ([`webp_vp8l.rhn:706-769`](webp_vp8l.rhn)) backed by **3,151 / 3,151** elementary `--minimal-tcb` proof obligations (`domain_step=0`, zero `unsafe`, zero heap allocation):
 >
-> 1. **Pre-Allocation Kraft-Sum Completeness (`huff_validate_kraft`, `webp_vp8l.rhn:410-508`):** Before any lookup table slot is measured or written, `huff_validate_kraft` enforces `count[len] <= left << 1` at every bit length `1..15` *and* exact canonical completeness (`left == 0` for `>= 2` symbols), immediately rejecting over-subscribed, deep incomplete, under-subscribed, and all-zero trees with `ERR_INVALID_HUFFMAN (-6)`. The 19-symbol code-length-of-code-lengths tree enforces the same strict check in `build_cl_huff_table`.
-> 2. **Exact Two-Level Sizing & Capacity Check Before Write (`huff_measure_subtables`, `webp_vp8l.rhn:511-580`, checked at `build_huffman_table`, `webp_vp8l.rhn:745`):** Computes the exact 2nd-level subtable width for every root entry (`sub_bits_req[0..255]`) and sums `total_needed <= 33_024`, then verifies `total_needed <= scratch.len - pool_pos` against the caller-owned `scratch` arena before writing a single word.
-> 3. **Statically Proved In-Bounds Table Writes (`huff_fill_table`, `webp_vp8l.rhn:583-689`):** Every 1st-level (`scratch[tbl_base + usize(slot)]`) and 2nd-level (`scratch[tbl_base + rel_off + usize(slot)]`) write is statically proved in-bounds by the elementary Farkas/interval kernel (`domain_step=0`, zero runtime traps, zero heap allocations).
+> 1. **Pre-Allocation Kraft-Sum Completeness (`huff_validate_kraft`, `webp_vp8l.rhn:418-516`):** Before any lookup table slot is measured or written, `huff_validate_kraft` enforces `count[len] <= left << 1` at every bit length `1..15` *and* exact canonical completeness (`left == 0` for `>= 2` symbols), immediately rejecting over-subscribed, deep incomplete, under-subscribed, and all-zero trees with `ERR_INVALID_HUFFMAN (-6)`. The 19-symbol code-length-of-code-lengths tree enforces the same strict check in `build_cl_huff_table`.
+> 2. **Exact Two-Level Sizing & Capacity Check Before Write (`huff_measure_subtables`, `webp_vp8l.rhn:519-588`, checked at `build_huffman_table`, `webp_vp8l.rhn:753`):** Computes the exact 2nd-level subtable width for every root entry (`sub_bits_req[0..255]`) and sums `total_needed <= 33_024`, then verifies `total_needed <= scratch.len - pool_pos` against the caller-owned `scratch` arena before writing a single word.
+> 3. **Statically Proved In-Bounds Table Writes (`huff_fill_table`, `webp_vp8l.rhn:591-697`):** Every 1st-level (`scratch[tbl_base + usize(slot)]`) and 2nd-level (`scratch[tbl_base + rel_off + usize(slot)]`) write is statically proved in-bounds by the elementary Farkas/interval kernel (`domain_step=0`, zero runtime traps, zero heap allocations).
 >
 > Verified empirically in `test/test_webp.c` (`test_cve_2023_4863_oversubscribed_huffman`) with `PROT_NONE` guard pages (and verified under Clang `-fsanitize=address,undefined`) on both the exact deep-incomplete 280-symbol 2nd-level overflow trigger (`5:2, 8:2, 9:3, 10:108, 13:107, 14:3, 15:55`, 718 vs 654 slots in `libwebp 1.2.0`), over-subscribed 280-symbol and 11-bit color-cache 2,328-symbol meta-Huffman trees, over-subscribed CL trees, and bombs embedded inside `VP8X` + `ALPH` lossless alpha chunks.
 
@@ -70,6 +70,7 @@ make check CC=clang CFLAGS="-O2 -g -fsanitize=address,undefined -Wall -Wextra -W
 
 ## License & Provenance
 
-100% clean-room implementation authored from public IETF RFC 9649 (WebP) and RFC 6386 (VP8) specifications.
-Copyright (c) 2026 Stanislav Pidhorskyi `<stpidhorskyi@gmail.com>`.
-Dual-licensed under **Apache-2.0 OR MIT**.
+Original Rhenium code is dual-licensed under **Apache-2.0 OR MIT** (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`), with overall effective SPDX `(Apache-2.0 OR MIT) AND BSD-3-Clause`.
+
+- `webp_vp8.rhn` implements IETF RFC 6386 (*VP8 Data Format and Decoding Guide*, November 2011) and incorporates RFC 6386's normative VP8 probability, dequantization, and zigzag tables (`Copyright (c) 2011 IETF Trust and Google Inc.`, Revised BSD License per RFC 6386 §20.26).
+- `webp_vp8l.rhn` and `webp_codec.rhn` implement IETF RFC 9649 (*WebP Image Format*, including the §3.4.1 120-entry 2D distance map and spatial/alpha transform specifications) and defensively preserve the Google Inc. `libwebp` BSD-3-Clause notice. See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for full notices.

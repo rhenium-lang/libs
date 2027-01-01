@@ -1,4 +1,4 @@
-//! Clean-room RFC 8949 CBOR zero-allocation streaming pull decoder (`CborCursor`)
+//! Verified pure-Rhenium RFC 8949 CBOR zero-allocation streaming pull decoder (`CborCursor`)
 //! and streaming encoder (`CborWriter`) in Rhenium.
 //!
 //! Features:

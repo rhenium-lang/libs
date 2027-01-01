@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room, zero-`unsafe`, zero-allocation streaming INI / `.env` /
+//! Standalone pure-Rhenium, zero-`unsafe`, zero-allocation streaming INI / `.env` /
 //! gitconfig-style section parser, validator, value unescaper, and atomic
 //! escaping writer (`ini.parser`).
 //!

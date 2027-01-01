@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room verified strict RFC 3986 URI / URI-Reference parser, strict IPv4 & IPv6
+//! Verified pure-Rhenium strict RFC 3986 URI / URI-Reference parser, strict IPv4 & IPv6
 //! address parsers, RFC 3986 §5.2.4 `remove_dot_segments` path normalizer, and
 //! RFC 3986 §2.1 percent-encoding / decoding utilities.
 //!

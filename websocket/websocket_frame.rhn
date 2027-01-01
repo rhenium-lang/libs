@@ -1,4 +1,4 @@
-//! Clean-room, zero-allocation, statically verified RFC 6455 WebSocket wire
+//! Standalone pure-Rhenium, zero-allocation, statically verified RFC 6455 WebSocket wire
 //! framing library (`websocket.frame`).
 //!
 //! Features:

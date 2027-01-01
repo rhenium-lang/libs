@@ -1,6 +1,6 @@
 # Verified Hashing & Keyed PRF (`hash.crc32c`, `hash.xxh64`, `hash.siphash`)
 
-Clean-room, zero-`unsafe`, zero-allocation (`--no-abort-alloc`) non-cryptographic checksum, high-speed hash, and constant-time keyed PRF modules written in Rhenium and certified under `--minimal-tcb --verify-translation --checked-exports` (`domain_step=0`, zero Rhenium runtime dependencies).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation (`--no-abort-alloc`) non-cryptographic checksum, high-speed hash, and constant-time keyed PRF modules written in Rhenium and certified under `--minimal-tcb --verify-translation --checked-exports` (`domain_step=0`, zero Rhenium runtime dependencies).
 
 ## Modules
 

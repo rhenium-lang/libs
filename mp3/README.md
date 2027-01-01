@@ -30,6 +30,6 @@ make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verif
 
 ## License & Attribution
 
-`mp3` is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`).
+Original Rhenium code is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`), with effective SPDX expression `(Apache-2.0 OR MIT) AND CC0-1.0`.
 
 Compact ISO/IEC 11172-3 / 13818-3 Layer III Huffman lookup tables, scalefactor band width tables, factored Lee IMDCT36/12 transforms, and 32-band polyphase QMF synthesis coefficients in `mp3_decoder.rhn` are adapted from [`minimp3`](https://github.com/lieff/minimp3) (dedicated to the public domain under [CC0-1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/)).

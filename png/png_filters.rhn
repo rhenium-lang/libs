@@ -1,4 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND libpng-2.0
+//
+// Defensive upstream attribution (PNG Reference Library `libpng`):
+//   Implements ISO 15948 / RFC 2083 PNG scanline filters and `libpng`-compatible
+//   adaptive minimum-SAD filter selection (`png_write_find_filter` heuristic;
+//   PNG Reference Library, libpng-2.0 License). See `../THIRD_PARTY_NOTICES.md`.
 //! ISO 15948 / RFC 2083 PNG scanline filters and adaptive minimum-SAD filter selection.
 //!
 //! Implements all five PNG scanline filters (`None = 0`, `Sub = 1`, `Up = 2`, `Average = 3`,

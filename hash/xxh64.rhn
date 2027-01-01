@@ -1,6 +1,6 @@
-//! Clean-room verified xxHash64 (one-shot and streaming) in Rhenium.
+//! Verified pure-Rhenium xxHash64 (one-shot and streaming) in Rhenium.
 //!
-//! Matches the official xxHash64 specification across arbitrary chunk boundaries
+//! Matches Yann Collet's official xxHash64 specification across arbitrary chunk boundaries
 //! and 64-bit seeds:
 //!   - 4-stripe 32-byte parallel accumulator loop (`v1`, `v2`, `v3`, `v4`)
 //!   - 8-byte, 4-byte, and 1-byte tail mixing
@@ -11,7 +11,12 @@
 //! symbols (`nm -u` empty), statically proved under `--minimal-tcb` (`domain_step=0`)
 //! and `--verify-translation`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-2-Clause
+//
+// Defensive upstream attribution:
+//   Implements Yann Collet's xxHash64 algorithm and specification
+//   (`xxHash`, https://github.com/Cyan4973/xxHash, Copyright (c) 2012-2024
+//   Yann Collet, BSD-2-Clause). See `../THIRD_PARTY_NOTICES.md`.
 module hash.xxh64;
 
 pub const i32 ERR_OK = 0;

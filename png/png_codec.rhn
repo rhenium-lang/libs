@@ -1,4 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND libpng-2.0
+//
+// Defensive upstream attribution (PNG Reference Library `libpng`):
+//   Implements ISO 15948 / RFC 2083 PNG framing and `libpng`-compatible 8192-byte
+//   IDAT chunking & strategy selection conventions (PNG Reference Library,
+//   libpng-2.0 License). See `../THIRD_PARTY_NOTICES.md`.
 //! Complete ISO 15948 / RFC 2083 PNG encoder and decoder in verified Rhenium.
 //!
 //! Supports all five PNG color types (`0` Gray, `2` RGB, `3` Indexed, `4` Gray+Alpha, `6` RGBA),

@@ -1,4 +1,4 @@
-//! Clean-room RFC 4648 Base64 codec (Standard & URL-safe, Padded & Unpadded) in Rhenium.
+//! Verified pure-Rhenium RFC 4648 Base64 codec (Standard & URL-safe, Padded & Unpadded) in Rhenium.
 //!
 //! Features:
 //!   - Strict canonical RFC 4648 §3.5 decoding: rejects non-alphabet bytes, misplaced or
@@ -12,7 +12,12 @@
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb`,
 //!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-2-Clause
+//
+// Defensive attribution: SIMD Base64 lane-reordering formulation draws from
+// Wojciech Muła & Daniel Lemire (`fastbase64`, Copyright (c) 2015-2018
+// Wojciech Muła and Daniel Lemire, BSD-2-Clause). Full notice in
+// THIRD_PARTY_NOTICES.md.
 module base.base64;
 
 pub const i32 ERR_OK = 0;
@@ -216,8 +221,8 @@ requires s < 64u8
 }
 
 inline u8x16 encode_12_to_16_pub(u8x16 raw, u8 off62, u8 off63) {
-    // Clean-room portable shift-and-mask `u32x4` + `vselect` formulation using the
-    // classic 12->16 lane reordering `[1,0,2,1,...]` (Muła-style layout) to unpack
+    // Portable shift-and-mask `u32x4` + `vselect` formulation using the
+    // classic 12->16 lane reordering `[1,0,2,1,...]` (Muła & Lemire 2018 layout) to unpack
     // four 24-bit triplets into sixteen 6-bit indices without target-specific multiply/pshufb.
     const u8x16 shuf = vshuffle(
         raw, raw,

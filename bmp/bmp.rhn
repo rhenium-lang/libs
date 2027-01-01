@@ -1,4 +1,4 @@
-//! Clean-room hardened Windows BMP decoder (v1/v3/v4/v5) in verified Rhenium.
+//! Hardened pure-Rhenium Windows BMP decoder (v1/v3/v4/v5) in verified Rhenium.
 //!
 //! Supported formats:
 //!   - DIB headers: v1 (`BITMAPCOREHEADER` 12B), v3 (`BITMAPINFOHEADER` 40B),

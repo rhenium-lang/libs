@@ -1,4 +1,4 @@
-//! Clean-room hardened GIF87a / GIF89a multi-frame decoder with verified LZW in Rhenium.
+//! Hardened pure-Rhenium GIF87a / GIF89a multi-frame decoder with verified LZW in Rhenium.
 //!
 //! Full GIF87a / GIF89a specification support:
 //!   - Header & Logical Screen Descriptor validation (`GIF87a` / `GIF89a`), Global Color

@@ -1,6 +1,6 @@
 # Verified RFC 9639 FLAC Lossless Audio Decoder (`flac`)
 
-Clean-room, zero-`unsafe`, zero-allocation RFC 9639 FLAC container validator and bit-exact lossless audio decoder in verified Rhenium (`flac.meta` and `flac.decoder`). Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, zero external libc/libm/runtime symbols in `librhenium_flac.a`, zero trap instructions, `<= 4 KiB` call-graph stack budget), with 100% bit-exact sample-for-sample conformance verified against `ffmpeg -c:a flac` across compression levels 0, 5, and 8, 8/16/24-bit depths, 1/2/6 channels, 32-bit FIXED/LPC/VERBATIM & variable-blocksize streams, adversarial CVE payloads, and `PROT_NONE` guard-page truncation tests.
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 9639 FLAC container validator and bit-exact lossless audio decoder in verified Rhenium (`flac.meta` and `flac.decoder`). Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, zero external libc/libm/runtime symbols in `librhenium_flac.a`, zero trap instructions, `<= 4 KiB` call-graph stack budget), with 100% bit-exact sample-for-sample conformance verified against `ffmpeg -c:a flac` across compression levels 0, 5, and 8, 8/16/24-bit depths, 1/2/6 channels, 32-bit FIXED/LPC/VERBATIM & variable-blocksize streams, adversarial CVE payloads, and `PROT_NONE` guard-page truncation tests.
 
 ## Modules
 
@@ -34,3 +34,7 @@ Requires GNU Make 4.3+ (grouped targets `&:`).
 ```bash
 make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verify-cert
 ```
+
+## License & Attribution
+
+Original Rhenium code is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`), with overall effective SPDX `(Apache-2.0 OR MIT) AND BSD-3-Clause`. Implements IETF RFC 9639 (*Free Lossless Audio Codec (FLAC)*) and defensively preserves the Xiph.Org Foundation `libFLAC` BSD-3-Clause notice in [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).

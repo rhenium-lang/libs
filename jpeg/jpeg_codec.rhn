@@ -1,4 +1,4 @@
-//! Clean-room hardened zero-allocation ITU-T T.81 / JFIF JPEG Codec (`jpeg.codec`).
+//! Hardened pure-Rhenium zero-allocation ITU-T T.81 / JFIF JPEG Codec (`jpeg.codec`).
 //!
 //! Full Baseline (`SOF0`), Extended Sequential (`SOF1`), and Progressive (`SOF2`)
 //! JPEG decoder + JFIF Baseline RGB24 encoder with portable 128-bit (`i32x4`) and
@@ -33,7 +33,16 @@
 //! (`nm -u` empty), zero trap instructions, statically proved under `--minimal-tcb`
 //! (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND IJG AND BSD-3-Clause AND Zlib
+//
+// Defensive upstream attribution (IJG `libjpeg` & `libjpeg-turbo`):
+//   This software is based in part on the work of the Independent JPEG Group.
+//   The 13-bit fixed-point Loeffler 8x8 integer IDCT/FDCT scaling constants,
+//   butterfly structure (`idct_1d_4`/`idct_1d_8_avx2`, `fdct_1d_4`/`fdct_1d_8_avx2`),
+//   column-first pass order, colorspace precedence, and fancy upsampling conventions
+//   follow IJG `libjpeg` (`jidctint.c`/`jfdctint.c`, IJG License) and `libjpeg-turbo`
+//   (BSD-3-Clause / Zlib). Standard quantization and Huffman tables follow ITU-T T.81
+//   Annex K. See `jpeg/README.md` and `../THIRD_PARTY_NOTICES.md`.
 module jpeg.codec;
 
 pub const i32 ERR_OK = 0;

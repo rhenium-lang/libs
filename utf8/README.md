@@ -1,6 +1,6 @@
 # Verified SIMD RFC 3629 UTF-8 Validator & UTF-16 Transcoder (`utf8.simd`)
 
-Clean-room, zero-`unsafe`, zero-allocation RFC 3629 UTF-8 validation, codepoint iteration, SIMD continuation-masked codepoint counting, and UTF-8 ↔ UTF-16LE/BE transcoding library written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, empty `nm -u`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 3629 UTF-8 validation, codepoint iteration, SIMD continuation-masked codepoint counting, and UTF-8 ↔ UTF-16LE/BE transcoding library written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, empty `nm -u`).
 
 ## Features
 

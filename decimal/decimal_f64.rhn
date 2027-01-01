@@ -1,5 +1,13 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room verified fast decimal-to-IEEE-754 binary64 (`float64`) parser.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND (Apache-2.0 OR MIT OR BSL-1.0)
+//
+// Defensive upstream attribution:
+//   Implements the Eisel-Lemire 128-bit fast float-parsing algorithm and
+//   5^q power-of-five table design popularized by Daniel Lemire's `fast_float`
+//   (https://github.com/fastfloat/fast_float, Copyright (c) Daniel Lemire and
+//   contributors, Apache-2.0 OR MIT OR BSL-1.0), alongside Clinger's exact
+//   binary64 fast path (PLDI 1990). See `../THIRD_PARTY_NOTICES.md`.
+//! Verified pure-Rhenium fast decimal-to-IEEE-754 binary64 (`float64`) parser.
 module decimal.f64;
 
 pub const u32 ERR_OK = 0;

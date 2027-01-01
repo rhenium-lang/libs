@@ -1,6 +1,6 @@
 # Verified Smuggling-Proof HTTP/1.1 Parser (`http1.parser`)
 
-Clean-room, zero-`unsafe`, zero-allocation RFC 9110 / RFC 9112 HTTP/1.1 streaming parser and chunked transfer-encoding decoder written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, freestanding object file with zero external runtime dependencies).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 9110 / RFC 9112 HTTP/1.1 streaming parser and chunked transfer-encoding decoder written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, freestanding object file with zero external runtime dependencies).
 
 ## Features & Security Invariants
 

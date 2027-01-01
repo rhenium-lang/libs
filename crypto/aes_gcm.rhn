@@ -1,10 +1,11 @@
-//! Clean-room NIST FIPS 197 AES-128 / AES-256 and NIST SP 800-38D AES-128-GCM / AES-256-GCM
+//! Verified pure-Rhenium NIST FIPS 197 AES-128 / AES-256 and NIST SP 800-38D AES-128-GCM / AES-256-GCM
 //! in Rhenium.
 //!
 //! Security & constant-time architecture:
 //!   - 100% table-free, bitsliced AES-128 and AES-256 (`secret`-typed end-to-end):
 //!     NO S-box lookup tables or T-tables indexed by secret bytes. SubBytes uses a
-//!     clean-room GF(((2^2)^2)^2) tower-field algebraic circuit operating simultaneously
+//!     standalone GF(((2^2)^2)^2) tower-field algebraic circuit (Canright / Boyar-Peralta
+//!     / Käsper-Schwabe style) operating simultaneously
 //!     across 8 blocks (`secret u64x2`, portable SSE2/NEON) or 4 blocks (`secret u64`).
 //!   - 100% table-free, constant-time Karatsuba GF(2^128) GHASH with runtime
 //!     `cpu_has("pclmul")` (x86-64 `clmul_u64x2` -> PCLMULQDQ) and `cpu_has("pmull")`

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room RFC 1035 + EDNS0 (RFC 6891) DNS wire parser and encoder (`dns.wire`).
+//! Verified pure-Rhenium RFC 1035 + EDNS0 (RFC 6891) DNS wire parser and encoder (`dns.wire`).
 //!
 //! Features & Security Invariants:
 //!   - Parses 12-byte DNS headers + Question / Answer / Authority / Additional sections

@@ -1,6 +1,6 @@
 # Verified SemVer 2.0.0 Parser, Comparator, Formatter & Range Matcher (`semver.v2`)
 
-Clean-room, zero-`unsafe`, zero-allocation SemVer 2.0.0 parser, exact §11 precedence comparator, atomic formatter, and streaming version-requirement matcher written in pure Rhenium, with memory, bounds, arithmetic-overflow, span-bounds, and termination safety certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**764/764** elementary proof obligations: `interval=194, farkas=570, const=0, domain_step=0`; `nm -u` empty).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation SemVer 2.0.0 parser, exact §11 precedence comparator, atomic formatter, and streaming version-requirement matcher written in pure Rhenium, with memory, bounds, arithmetic-overflow, span-bounds, and termination safety certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**764/764** elementary proof obligations: `interval=194, farkas=570, const=0, domain_step=0`; `nm -u` empty).
 
 ## Features & Contracts
 

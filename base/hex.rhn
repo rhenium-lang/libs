@@ -1,4 +1,4 @@
-//! Clean-room RFC 4648 Section 8 Hex (Base16) codec in Rhenium.
+//! Verified pure-Rhenium RFC 4648 Section 8 Hex (Base16) codec in Rhenium.
 //!
 //! Features:
 //!   - Lowercase and uppercase encoding with portable 16-byte SIMD (`u8x16`) fast path.

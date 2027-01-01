@@ -1,6 +1,7 @@
-//! Clean-room BLAKE3 cryptographic hash, keyed MAC, KDF, and XOF in Rhenium.
+//! Verified pure-Rhenium BLAKE3 cryptographic hash, keyed MAC, KDF, and XOF in Rhenium.
 //!
-//! Implements the full public BLAKE3 specification: single-chunk and arbitrary-depth
+//! Implements the full public BLAKE3 specification (Jack O'Connor, Jean-Philippe Aumasson,
+//! Samuel Neves, Zooko Wilcox-O'Hearn): single-chunk and arbitrary-depth
 //! multi-chunk Merkle tree hashing with a stack-only 54-CV stack (`secret u32[432]`,
 //! supporting streams up to 2^64 - 1 bytes with zero heap allocation under
 //! `--no-abort-alloc`), keyed hashing with `secret` 32-byte keys, derive-key mode,
@@ -27,8 +28,13 @@
 //!   - Runtime `cpu_has` dispatch automatically upgrades multi-chunk hashing to 16-chunk
 //!     AVX-512 (`u32x16`, 16 KiB/call) and 8-chunk AVX2 (`u32x8`, 8 KiB/call) on capable
 //!     x86-64 CPUs; cross-architecture feature checks fold to `false` at codegen.
-// Copyright (c) 2026 Stanislav Pidhorskyi
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND (CC0-1.0 OR Apache-2.0)
+//
+// Defensive attribution: implements the BLAKE3 specification and Merkle-tree
+// SIMD architecture of the BLAKE3 team (Jack O'Connor, Jean-Philippe Aumasson,
+// Samuel Neves, Zooko Wilcox-O'Hearn; CC0-1.0 OR Apache-2.0). Full notice in
+// THIRD_PARTY_NOTICES.md.
 module crypto.blake3;
 
 pub const i32 ERR_OK = 0;

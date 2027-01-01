@@ -1,8 +1,9 @@
-//! Clean-room RFC 7748 X25519 Diffie-Hellman and constant-time GF(2^255 - 19) field arithmetic
+//! Verified pure-Rhenium RFC 7748 X25519 Diffie-Hellman and constant-time GF(2^255 - 19) field arithmetic
 //! in Rhenium.
 //!
 //! Security & constant-time architecture:
-//!   - 5-limb radix-2^51 (`secret u64[5]`) field arithmetic modulo p = 2^255 - 19 using
+//!   - 5-limb radix-2^51 (`secret u64[5]`) field arithmetic modulo p = 2^255 - 19
+//!     (Daniel J. Bernstein Curve25519 / RFC 7748 representation) using
 //!     `mul_wide_u64`, `addc_u64`, and branchless `ct_select`.
 //!   - Every field arithmetic operation maintains limb bounds `< 2^52`, preventing intermediate
 //!     carry overflow across arbitrary operation sequences.
@@ -17,6 +18,10 @@
 //!     `memset`/`memcpy` symbols (`nm -u` empty).
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
+//
+// Defensive attribution: implements Daniel J. Bernstein's Curve25519 / X25519
+// Montgomery-ladder key exchange and radix-2^51 GF(2^255 - 19) field arithmetic
+// (public domain; IETF RFC 7748). See THIRD_PARTY_NOTICES.md.
 module crypto.x25519;
 
 pub const i32 ERR_OK = 0;

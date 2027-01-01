@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room strict RFC 5280 X.509v3 certificate inspector (`asn1.x509`)
+//! Verified pure-Rhenium strict RFC 5280 X.509v3 certificate inspector (`asn1.x509`)
 //! built directly on verified `asn1.der`.
 //!
 //! Zero-allocation slice-span inspector enforcing strict DER & RFC 5280 invariants:

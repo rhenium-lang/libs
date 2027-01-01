@@ -1,6 +1,6 @@
 # Verified Streaming INI / `.env` / Gitconfig-Style Parser & Escaping Writer (`ini.parser`)
 
-Clean-room, zero-`unsafe`, zero-allocation streaming INI, `.env`, and gitconfig-style section pull parser, validator, value unescaper, and atomic escaping writer written in pure Rhenium, certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,429/1,429** elementary kernel-verified proof obligations, `domain_step=0`, zero undefined external object symbols verified via `nm -u`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation streaming INI, `.env`, and gitconfig-style section pull parser, validator, value unescaper, and atomic escaping writer written in pure Rhenium, certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,429/1,429** elementary kernel-verified proof obligations, `domain_step=0`, zero undefined external object symbols verified via `nm -u`).
 
 ## Features
 

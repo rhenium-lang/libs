@@ -1,6 +1,6 @@
 # Verified RFC 9562 UUID & ULID Codec (`uuid.rfc9562`)
 
-Clean-room, zero-`unsafe`, zero-allocation RFC 9562 UUID (v1/v4/v5/v6/v7/v8 + Nil/Max; v3 parse/inspect only) and ULID codec written in pure Rhenium, with memory, bounds, arithmetic-overflow, and termination safety certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,193/1,193** elementary proof obligations: `interval=935, farkas=256, rup=2, const=0, domain_step=0`; `nm -u` empty).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 9562 UUID (v1/v4/v5/v6/v7/v8 + Nil/Max; v3 parse/inspect only) and ULID codec written in pure Rhenium, with memory, bounds, arithmetic-overflow, and termination safety certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,193/1,193** elementary proof obligations: `interval=935, farkas=256, rup=2, const=0, domain_step=0`; `nm -u` empty).
 
 ## Features & Contracts
 

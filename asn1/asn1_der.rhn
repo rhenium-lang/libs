@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room strict ITU-T X.690 ASN.1 DER parser (`asn1.der`).
+//! Verified pure-Rhenium strict ITU-T X.690 ASN.1 DER parser (`asn1.der`).
 //!
 //! Zero-allocation cursor-based TLV parser enforcing strict DER canonicality:
 //!   - Rejects BER indefinite lengths (`0x80`) and reserved length byte (`0xFF`).

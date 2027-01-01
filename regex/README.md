@@ -1,6 +1,6 @@
 # Verified ReDoS-Proof Linear-Time Thompson NFA / PikeVM Regex Engine (`regex.nfa`)
 
-Clean-room, zero-`unsafe`, zero-allocation, guaranteed linear-time $O(n \cdot m)$ Thompson NFA / PikeVM regular expression engine written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation, guaranteed linear-time $O(n \cdot m)$ Thompson NFA / PikeVM regular expression engine written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`).
 
 ## Features & Complexity Guarantee
 

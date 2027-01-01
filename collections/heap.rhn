@@ -1,4 +1,4 @@
-//! Clean-room zero-allocation verified binary Min-Heap and Max-Heap (`collections.heap`).
+//! Verified zero-allocation binary Min-Heap and Max-Heap (`collections.heap`).
 //!
 //! Features:
 //!   - Caller-slice binary heaps for both scalar `u64` (`U64Heap`) and `(u64 key, u64 val)`

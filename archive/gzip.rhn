@@ -1,4 +1,4 @@
-//! Clean-room RFC 1952 Gzip encoder and decoder in verified Rhenium.
+//! Verified pure-Rhenium RFC 1952 Gzip encoder and decoder in verified Rhenium.
 //!
 //! Wraps `zlib.deflate_v2`, `zlib.inflate_v2`, and `zlib.checksum` (`-I ../zlib/ifaces`)
 //! with full RFC 1952 framing:

@@ -1,4 +1,4 @@
-//! Clean-room high-speed slice-by-8 CRC-32C (Castagnoli, RFC 3720 / iSCSI / NVMe / gRPC).
+//! Verified pure-Rhenium high-speed slice-by-8 CRC-32C (Castagnoli, RFC 3720 / iSCSI / NVMe / gRPC).
 //!
 //! Implements the reflected Castagnoli polynomial `0x82F63B78` (normal `0x1EDC6F41`)
 //! using an 8-table slice-by-8 inner loop (8 bytes per iteration with unaligned

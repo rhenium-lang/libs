@@ -1,6 +1,6 @@
 # Verified DNS Wire Parser & Encoder (`dns.wire`)
 
-Clean-room, zero-`unsafe`, zero-allocation RFC 1035 + EDNS0 (RFC 6891) DNS wire parser and encoder written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, freestanding object file with zero external runtime dependencies).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 1035 + EDNS0 (RFC 6891) DNS wire parser and encoder written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, freestanding object file with zero external runtime dependencies).
 
 ## Features & Security Invariants
 

@@ -1,5 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room high-speed RFC 1951 Deflate + RFC 1950 Zlib Encoder (Deflate v2).
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND MIT AND Zlib
+//
+// Defensive upstream attribution:
+//   Fast/lazy hash-chain and near-optimal DP deflate techniques draw on Eric
+//   Biggers' `libdeflate` (Copyright (c) Eric Biggers, MIT) and Jean-loup Gailly
+//   & Mark Adler's `zlib` (Zlib License) alongside RFC 1950/1951.
+//   See `../THIRD_PARTY_NOTICES.md` for full upstream license notices.
+//! Verified pure-Rhenium high-speed RFC 1951 Deflate + RFC 1950 Zlib Encoder (Deflate v2).
 //!
 //! Architecture:
 //!   - Level 0: RFC 1951 stored blocks (`emit_stored_blocks`).
@@ -268,7 +275,7 @@ modifies dst, bw
 }
 
 // ============================================================================
-// Clean-Room Length-Limited Canonical Huffman Tree Builder (Kraft-Verified)
+// Length-Limited Canonical Huffman Tree Builder (Kraft-Verified)
 // ============================================================================
 
 inline bool heap_less(const u32[] freq, const u16[] depth, usize a, usize b)

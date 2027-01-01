@@ -1,6 +1,6 @@
 # Verified ASN.1 DER & X.509v3 Certificate Inspector (`asn1.der`, `asn1.x509`)
 
-Clean-room, zero-`unsafe`, zero-allocation ITU-T X.690 DER parser and RFC 5280 X.509v3 certificate inspector written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, freestanding object files with zero external runtime dependencies).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation ITU-T X.690 DER parser and RFC 5280 X.509v3 certificate inspector written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, freestanding object files with zero external runtime dependencies).
 
 ## Modules
 

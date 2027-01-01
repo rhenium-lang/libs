@@ -1,6 +1,6 @@
 # Verified ITU-T T.81 / JFIF JPEG Codec (`jpeg`)
 
-Clean-room, zero-`unsafe`, zero-allocation ITU-T T.81 / JFIF JPEG decoder (Baseline `SOF0`, Extended Sequential `SOF1`, Progressive `SOF2`) and Baseline RGB24 encoder (`jpeg.codec`) written in statically verified Rhenium. Memory, bounds, arithmetic, aliasing, and loop-termination safety are certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**4,708/4,708** elementary kernel-checked obligations: `2,364` interval + `2,344` Farkas, `domain_step=0`, empty `nm -u`, zero trap instructions, clean C++20 headers, `<= 32 KiB` static call-graph stack budget).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation ITU-T T.81 / JFIF JPEG decoder (Baseline `SOF0`, Extended Sequential `SOF1`, Progressive `SOF2`) and Baseline RGB24 encoder (`jpeg.codec`) written in statically verified Rhenium. Memory, bounds, arithmetic, aliasing, and loop-termination safety are certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**4,708/4,708** elementary kernel-checked obligations: `2,364` interval + `2,344` Farkas, `domain_step=0`, empty `nm -u`, zero trap instructions, clean C++20 headers, `<= 32 KiB` static call-graph stack budget).
 
 ## Features (`jpeg.codec` — `jpeg_codec.rhn`)
 
@@ -48,6 +48,8 @@ Requires GNU Make 4.3+ (grouped targets `&:`). Differential tests dynamically lo
 make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verify-cert
 ```
 
-## License
+## License & Attribution
 
-Dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`). 100% clean-room implementation.
+Original Rhenium code is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`), with overall effective SPDX `(Apache-2.0 OR MIT) AND IJG AND BSD-3-Clause AND Zlib`.
+
+This software is based in part on the work of the Independent JPEG Group: the 13-bit fixed-point Loeffler 8×8 integer IDCT/FDCT scaling constants and butterfly structure (`idct_1d_4`/`idct_1d_8_avx2`, `fdct_1d_4`/`fdct_1d_8_avx2`) follow IJG's `jidctint.c` / `jfdctint.c` reference formulation, and `libjpeg-turbo` BSD-3-Clause / Zlib notices are preserved defensively alongside ITU-T T.81 Annex K standard tables. See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for full notices.

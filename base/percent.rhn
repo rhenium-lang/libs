@@ -1,4 +1,4 @@
-//! Clean-room RFC 3986 Percent-Encoding codec (strict unreserved & form-query modes) in Rhenium.
+//! Verified pure-Rhenium RFC 3986 Percent-Encoding codec (strict unreserved & form-query modes) in Rhenium.
 //!
 //! Features:
 //!   - Strict RFC 3986 §2.3 unreserved set (`ALPHA / DIGIT / "-" / "." / "_" / "~"`):

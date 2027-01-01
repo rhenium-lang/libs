@@ -1,6 +1,6 @@
 # Verified Constant-Time Cryptography (`crypto.*`)
 
-Clean-room, zero-`unsafe`, zero-allocation cryptographic primitives written in Rhenium using the compile-time `secret` constant-time type system and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, `const=0`, zero trap instructions).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation cryptographic primitives written in Rhenium using the compile-time `secret` constant-time type system and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, `const=0`, zero trap instructions).
 
 ## Modules
 

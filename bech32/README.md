@@ -1,6 +1,6 @@
 # Verified Bech32 / Bech32m, Base32 & Base58Check Codecs (`bech32.codec`)
 
-Clean-room, zero-`unsafe`, zero-allocation checksummed address and binary-to-text codecs written in pure Rhenium — implementing **BIP-173 Bech32**, **BIP-350 Bech32m** (including **SegWit v0..v16**), **RFC 4648 Base32 / Base32hex / Crockford Base32**, and **Bitcoin Base58 / Base58Check** (delegating double-SHA256 to the certified constant-time `crypto.sha256` module) — certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, no libc dependency beyond compiler-emitted freestanding `memcpy`/`memset`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation checksummed address and binary-to-text codecs written in pure Rhenium — implementing **BIP-173 Bech32**, **BIP-350 Bech32m** (including **SegWit v0..v16**), **RFC 4648 Base32 / Base32hex / Crockford Base32**, and **Bitcoin Base58 / Base58Check** (delegating double-SHA256 to the certified constant-time `crypto.sha256` module) — certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, no libc dependency beyond compiler-emitted freestanding `memcpy`/`memset`).
 
 ## Features & Contracts
 

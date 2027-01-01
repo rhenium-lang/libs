@@ -1,6 +1,6 @@
 # `bmp` — Verified Hardened Windows BMP v1/v3/v4/v5 Decoder
 
-Clean-room, zero-`unsafe`, zero-allocation (`--no-abort-alloc`) hardened Windows BMP v1/v3/v4/v5 decoder written in pure Rhenium and certified under `--minimal-tcb --verify-translation --checked-exports` (`domain_step=0`, freestanding `memset` only).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation (`--no-abort-alloc`) hardened Windows BMP v1/v3/v4/v5 decoder written in pure Rhenium and certified under `--minimal-tcb --verify-translation --checked-exports` (`domain_step=0`, freestanding `memset` only).
 
 ## Features
 

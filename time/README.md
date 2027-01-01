@@ -1,6 +1,6 @@
 # Verified Overflow-Free Calendar, RFC 3339 & RFC 9110 HTTP-Date (`time.rfc3339`)
 
-Clean-room, zero-`unsafe`, zero-allocation proleptic Gregorian calendar, RFC 3339 / ISO-8601 timestamp parser & formatter, and RFC 9110 §5.6.7 IMF-fixdate HTTP-date parser & formatter written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,026/1,026** elementary proof obligations: `interval=584, farkas=442, const=0, domain_step=0`; `nm -u` empty).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation proleptic Gregorian calendar, RFC 3339 / ISO-8601 timestamp parser & formatter, and RFC 9110 §5.6.7 IMF-fixdate HTTP-date parser & formatter written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,026/1,026** elementary proof obligations: `interval=584, farkas=442, const=0, domain_step=0`; `nm -u` empty).
 
 ## Features & Contracts
 

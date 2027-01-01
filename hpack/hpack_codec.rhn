@@ -1,4 +1,4 @@
-//! Clean-room, zero-allocation, statically verified RFC 7541 HTTP/2 HPACK
+//! Standalone pure-Rhenium, zero-allocation, statically verified RFC 7541 HTTP/2 HPACK
 //! header compression decoder & encoder (`hpack.codec`).
 //!
 //! Features:

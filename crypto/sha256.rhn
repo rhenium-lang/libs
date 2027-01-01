@@ -1,4 +1,4 @@
-//! Clean-room FIPS 180-4 SHA-256 and RFC 2104 / RFC 4231 HMAC-SHA256 in Rhenium.
+//! Verified pure-Rhenium FIPS 180-4 SHA-256 and RFC 2104 / RFC 4231 HMAC-SHA256 in Rhenium.
 //!
 //! All hash state words, block buffers, HMAC key material, and MAC accumulators carry
 //! the `secret` qualifier so Rhenium's constant-time type system statically forbids
@@ -18,7 +18,7 @@
 //!     and constant-time `rhn_hmac_sha256_verify`).
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime
 //!     or `memset`/`memcpy` symbols (`nm -u` empty).
-// Copyright (c) 2026 Stanislav Pidhorskyi
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module crypto.sha256;
 

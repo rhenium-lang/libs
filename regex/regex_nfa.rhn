@@ -1,6 +1,11 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room verified linear-time O(n * m) ReDoS-proof Thompson NFA / PikeVM regex engine.
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
+//
+// Defensive attribution: linear-time Thompson NFA / PikeVM regex architecture
+// draws from Ken Thompson (1968) and Russ Cox / Google `RE2` (Copyright (c)
+// 2009 The RE2 Authors, BSD-3-Clause). Full notice in THIRD_PARTY_NOTICES.md.
+//! Verified pure-Rhenium linear-time O(n * m) ReDoS-proof Thompson NFA / PikeVM regex engine
+//! (Ken Thompson 1968 NFA construction; Russ Cox 2007-2009 PikeVM / RE2 matching architecture).
 //!
 //! Architecture & Complexity Guarantee:
 //!   - Iterative, zero-recursion regex compiler targeting a compact Thompson NFA bytecode

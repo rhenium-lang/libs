@@ -1,6 +1,6 @@
 # Verified Streaming TOML v1.0.0 Pull Parser (`toml.pull`)
 
-Clean-room, zero-`unsafe`, zero-allocation TOML v1.0.0 streaming pull parser, validator, value skipper, and string unescaper written in pure Rhenium, integrating `decimal.f64` for bit-exact IEEE-754 binary64 float decoding and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,787/1,787** elementary kernel-verified proof obligations, `domain_step=0`, `const=0`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation TOML v1.0.0 streaming pull parser, validator, value skipper, and string unescaper written in pure Rhenium, integrating `decimal.f64` for bit-exact IEEE-754 binary64 float decoding and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,787/1,787** elementary kernel-verified proof obligations, `domain_step=0`, `const=0`).
 
 ## Specification Coverage (TOML v1.0.0)
 

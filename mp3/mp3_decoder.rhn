@@ -29,7 +29,7 @@
 //!   adapted from `minimp3` (https://github.com/lieff/minimp3), dedicated to the public
 //!   domain under CC0-1.0 Universal (<https://creativecommons.org/publicdomain/zero/1.0/>).
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND CC0-1.0
 module mp3.decoder;
 pub const i32 ERR_EOF = 1; // Positive status: clean end-of-stream
 pub const i32 ERR_OK = 0;

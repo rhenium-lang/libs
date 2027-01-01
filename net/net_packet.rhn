@@ -1,4 +1,4 @@
-//! Clean-room, zero-allocation, statically verified network packet parser,
+//! Standalone pure-Rhenium, zero-allocation, statically verified network packet parser,
 //! builder, and RFC 1071 Internet Checksum library (`net.packet`).
 //!
 //! Supported wire formats & standards:

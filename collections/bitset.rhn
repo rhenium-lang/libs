@@ -1,4 +1,4 @@
-//! Clean-room zero-allocation verified caller-slice `u64[]` BitSet (`collections.bitset`).
+//! Verified zero-allocation caller-slice `u64[]` BitSet (`collections.bitset`).
 //!
 //! Features:
 //!   - Caller-owned `u64[]` storage supporting `0 .. 268,435,456` bits (32 MiB).

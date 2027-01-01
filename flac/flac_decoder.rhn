@@ -1,4 +1,4 @@
-//! Clean-room hardened zero-allocation bit-exact RFC 9639 FLAC lossless audio decoder
+//! Hardened pure-Rhenium zero-allocation bit-exact RFC 9639 FLAC lossless audio decoder
 //! (`flac.decoder`).
 //!
 //! Features:
@@ -24,7 +24,13 @@
 //!     `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`), `--verify-translation`,
 //!     `--checked-exports`, and zero libc/libm/runtime external symbols.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
+//
+// Defensive upstream attribution (RFC 9639 & Xiph.Org Foundation `libFLAC`):
+//   Implements the IETF RFC 9639 FLAC lossless audio decoding specification
+//   originating from Xiph.Org Foundation's `libFLAC` (Copyright (c) 2000-2024
+//   Josh Coalson & Xiph.Org Foundation, BSD-3-Clause).
+//   See `../THIRD_PARTY_NOTICES.md`.
 module flac.decoder;
 import flac.meta as fm;
 pub const i32 ERR_EOF = 1; // Positive status: clean end-of-stream

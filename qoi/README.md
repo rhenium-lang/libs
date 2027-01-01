@@ -1,6 +1,6 @@
 # `qoi` — Verified QOI (Quite OK Image v1.0) Lossless Encoder & Decoder
 
-Clean-room, zero-`unsafe`, zero-allocation (`--no-abort-alloc`) QOI v1.0 lossless RGB/RGBA encoder and decoder written in pure Rhenium and certified under `--minimal-tcb --verify-translation --checked-exports` (`domain_step=0`, empty `nm -u`, zero trap instructions).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation (`--no-abort-alloc`) QOI v1.0 lossless RGB/RGBA encoder and decoder written in pure Rhenium and certified under `--minimal-tcb --verify-translation --checked-exports` (`domain_step=0`, empty `nm -u`, zero trap instructions).
 
 ## Features
 

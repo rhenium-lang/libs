@@ -14,7 +14,7 @@ All **44 standalone libraries (70 modules, 77,510 elementary `--minimal-tcb` obl
 | --- | --- | --- | ---: |
 | [`zlib/`](zlib/README.md) | `zlib.checksum`, `zlib.inflate`, `zlib.deflate`, `zlib.inflate_v2`, `zlib.deflate_v2` | RFC 1950/1951 Zlib & Deflate (v1 bit-exact `zlib 1.2.11` port + v2 high-speed workspace-reusing Inflate v2 & Deflate v2 with L0 stored, L1–3 fast, L4–7 lazy, L8–9 bounded 4 KiB DP) with `--checked-exports` | 6,829 (442 + 1,146 + 1,592 + 1,338 + 2,311) |
 | [`lz4/`](lz4/README.md) | `lz4.block`, `lz4.frame` | High-speed SWAR/SIMD LZ4 block codec, LZ4 Frame v1.6.4 codec, and xxHash32 with caller-provided 16 KiB workspace and `--checked-exports` | 1,789 (1,440 + 349) |
-| [`snappy/`](snappy/README.md) | `snappy.codec` | Clean-room Snappy raw block & Framing Format codec with 16 KiB caller `u16` hash workspace, Castagnoli CRC-32C masked chunk checksums, strict canonical varint & overlapping RLE copy verification, and `--checked-exports` | 1,107 |
+| [`snappy/`](snappy/README.md) | `snappy.codec` | Standalone pure-Rhenium Snappy raw block & Framing Format codec with 16 KiB caller `u16` hash workspace, Castagnoli CRC-32C masked chunk checksums, strict canonical varint & overlapping RLE copy verification, and `--checked-exports` | 1,107 |
 | [`bdelta/`](bdelta/README.md) | `bdelta.range`, `bdelta.codec` | Zero-allocation `BDLT` v1 binary delta codec (`Identical`, `Append`, `InPlaceXor`, `General`, `Auto`), `BDC1` buffer container, and Q11 adaptive binary range + LZMA-lite entropy coder composing `hash.xxh64` and `lz4.block` with `--checked-exports` | 5,466 (2,209 + 3,257) |
 | [`archive/`](archive/README.md) | `archive.gzip`, `archive.tar` | RFC 1952 multi-member Gzip over `zlib.*` (FEXTRA/FNAME/FCOMMENT/FHCRC + strict CRC-32/ISIZE) and streaming POSIX `ustar`/PAX/GNU Tar reader/writer with Tar-Slip path & link sanitizer and `--checked-exports` | 1,604 (265 + 1,339) |
 | [`zip/`](zip/README.md) | `zip.reader` | Hardened zero-allocation PKWARE ZIP archive validator & authenticated Stored/Deflate extractor over `zlib.inflate_v2`/`zlib.checksum` with unambiguous EOCD, CD↔LFH parity, Zip-Slip/symlink, duplicate-name, and overlapping-LFH zip-bomb defenses plus `--checked-exports` | 1,392 |
@@ -24,7 +24,7 @@ All **44 standalone libraries (70 modules, 77,510 elementary `--minimal-tcb` obl
 | Library | Modules | Description | `--minimal-tcb` Obligations |
 | --- | --- | --- | ---: |
 | [`png/`](png/README.md) | `png.filters`, `png.codec` | ISO 15948 / RFC 2083 PNG encoder & decoder (all 15 color/depth modes, 12-bit `sBIT=12`, PLTE/tRNS, 7-pass Adam7, AVX2 adaptive filters) with `--checked-exports` | 2,476 (1,255 + 1,221) |
-| [`jpeg/`](jpeg/README.md) | `jpeg.codec` | Clean-room zero-allocation freestanding (`nm -u` empty) ITU-T T.81 / JFIF Baseline (`SOF0`), Extended (`SOF1`), and Progressive (`SOF2`) JPEG decoder & Baseline RGB24 encoder with AVX2/portable SIMD Loeffler IDCT/FDCT, in-place fancy & SIMD box upsampling, and `--checked-exports` | 4,708 |
+| [`jpeg/`](jpeg/README.md) | `jpeg.codec` | Zero-allocation freestanding (`nm -u` empty) ITU-T T.81 / JFIF Baseline (`SOF0`), Extended (`SOF1`), and Progressive (`SOF2`) JPEG decoder & Baseline RGB24 encoder with AVX2/portable SIMD Loeffler IDCT/FDCT (IJG-compatible fixed-point), in-place fancy & SIMD box upsampling, and `--checked-exports` | 4,708 |
 | [`webp/`](webp/README.md) | `webp.vp8l`, `webp.vp8`, `webp.codec` | RFC 9649 lossless `VP8L` decoder & encoder (**statically proved immune to CVE-2023-4863** via pre-allocation Kraft-sum completeness & 2-level table-bounds proofs), RFC 6386 lossy `VP8 ` keyframe decoder (bool coder, multi-partition, 16×16/8×8/4×4 prediction, WHT/IDCT, Normal/Simple loop filters, BT.601 YUV420→RGBA), and unified `RIFF/WEBP` + `VP8X` + `ALPH` container codec with `--checked-exports` | 6,462 (3,151 + 2,733 + 578) |
 | [`qoi/`](qoi/README.md) | `qoi.codec` | Zero-allocation, freestanding (`nm -u` empty) lossless QOI v1.0 RGB/RGBA encoder & decoder implementing all 6 opcodes with strict bounds and end-marker validation plus `--checked-exports` | 348 |
 | [`gif/`](gif/README.md) | `gif.decoder` | Zero-allocation GIF87a/89a multi-frame decoder with caller-owned verified 2..12-bit LZW dictionary, 4-pass interlacing, RGBA8888 disposal `0..3` compositing, anti-LZW-bomb caps, and `--checked-exports` | 891 |
@@ -35,7 +35,7 @@ All **44 standalone libraries (70 modules, 77,510 elementary `--minimal-tcb` obl
 | Library | Modules | Description | `--minimal-tcb` Obligations |
 | --- | --- | --- | ---: |
 | [`wav/`](wav/README.md) | `wav.codec` | Zero-allocation, freestanding (`nm -u` empty) RIFF/WAVE PCM/IEEE-float/Extensible reader, zero-`libm` PCM16/PCM24/F32 sample codec, and atomic writer with `--checked-exports` | 469 |
-| [`flac/`](flac/README.md) | `flac.meta`, `flac.decoder` | Clean-room zero-allocation, freestanding (`nm -u` empty) RFC 9639 FLAC metadata validator and bit-exact lossless decoder (`CONSTANT`/`VERBATIM`/`FIXED 0..4`/`LPC 1..32`, `RICE`/`RICE2` + escape, wasted bits, 4..32-bit, all stereo decorrelation modes, frame continuity & CRC-8/CRC-16) with `--checked-exports` | 1,669 (401 + 1,268) |
+| [`flac/`](flac/README.md) | `flac.meta`, `flac.decoder` | Zero-allocation, freestanding (`nm -u` empty) RFC 9639 FLAC metadata validator and bit-exact lossless decoder (`CONSTANT`/`VERBATIM`/`FIXED 0..4`/`LPC 1..32`, `RICE`/`RICE2` + escape, wasted bits, 4..32-bit, all stereo decorrelation modes, frame continuity & CRC-8/CRC-16) with `--checked-exports` | 1,669 (401 + 1,268) |
 | [`mp3/`](mp3/README.md) | `mp3.decoder` | Zero-allocation, freestanding (`nm -u` empty) ISO/IEC 11172-3 / 13818-3 MPEG-1/2/2.5 Layer III decoder (ID3v2/v1, Xing/VBRI/LAME, CRC-16, bounds-proved bit reservoir, all 32 Huffman tables, zero-`libm` requantization, MS/IS stereo, 36/12-pt IMDCT, 32-band QMF F32 & PCM16) with `--checked-exports` | 2,785 |
 | [`ogg/`](ogg/README.md) | `ogg.stream` | Zero-allocation, freestanding (`nm -u` empty) RFC 3533 Ogg container demuxer, atomic page writer, unreflected `0x04c11db7` CRC-32, and stream header inspectors (`OpusHead`/`OpusTags`, Vorbis I, Ogg FLAC 1.0) with `--checked-exports` | 621 |
 | [`vorbis/`](vorbis/README.md) | `vorbis.decoder` | Zero-allocation, zero-`libm` Xiph Ogg Vorbis I audio decoder over `ogg.stream` (1..8 channels, Floor 1, Residue 0/1/2, polar coupling, pure-Rhenium `float64` radix-2 FFT-IMDCT, Appendix A.2 granule trimming & chaining) with `--checked-exports` | 3,223 |
@@ -185,11 +185,33 @@ For reproducible same-LLVM head-to-head benchmarks against `fast_float`, `liblz4
 
 ---
 
-## License & Attribution
+## Provenance & Licensing
+
+### Language & Runtime Footprint
+
+All **44 libraries (70 modules, 77,510 elementary `--minimal-tcb` obligations, `domain_step=0`)** are written in pure Rhenium with zero `unsafe` blocks and zero external C/C++ codec runtime dependencies. **42 of 44 libraries** (plus `zlib` v2 and `png.filters`) have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`.
+
+### Provenance & Defensive Attribution
+
+Original Rhenium code in this repository is dual-licensed under **Apache-2.0 OR MIT** (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`). Where modules port upstream code, carry lineage from an earlier codebase, adapt reference tables/routines, or draw from the algorithms or designs of permissive upstream reference implementations, their copyright and license notices are preserved defensively inline in the `.rhn` headers and in full in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md):
+
+- **Direct ports, lineage & adapted reference tables:**
+  - `zlib/zlib_deflate.rhn` (v1) — altered Rhenium port of `zlib 1.2.11` (`deflate.c` / `trees.c`, Zlib License).
+  - `bdelta/` (`bdelta_codec.rhn`, `bdelta_range.rhn`) — verified pure-Rhenium port of Stanislav Pidhorskyi's modified C++ `bdelta` carrying lineage from Joseph Adams' original 2011 MIT-licensed `bdelta`.
+  - `jpeg/jpeg_codec.rhn` — 13-bit fixed-point Loeffler IDCT/FDCT formulation following the Independent JPEG Group (`jidctint.c`/`jfdctint.c`, IJG License) and `libjpeg-turbo` (BSD-3-Clause / Zlib).
+  - `ogg/ogg_stream.rhn`, `vorbis/vorbis_decoder.rhn`, `flac/` — RFC 3533 / Vorbis I / RFC 9639 implementations preserving Xiph.Org Foundation `libogg`, `libvorbis` (including `FLOOR1_fromdB_LOOKUP`), and `libFLAC` notices (BSD-3-Clause).
+  - `webp/` — RFC 6386 normative VP8 tables (`webp_vp8.rhn`, IETF Trust & Google Inc. BSD-3-Clause) and RFC 9649 VP8L / container (`webp_vp8l.rhn`, `webp_codec.rhn`) preserving Google Inc. `libwebp` notices (BSD-3-Clause).
+  - `mp3/mp3_decoder.rhn` — compact ISO/IEC 11172-3 / 13818-3 Layer III tables and transforms adapted from `minimp3` (CC0-1.0).
+- **Defensively attributed algorithm- & specification-inspired implementations:**
+  - `zlib` inflate v1/v2 & deflate v2 (`libdeflate`, MIT + `zlib`, Zlib); `decimal` (`fast_float`, Apache-2.0 / MIT / BSL-1.0); `json_pull` (`simdjson`, Apache-2.0 / MIT); `lz4` & `hash/xxh64` (Yann Collet `lz4`/`xxHash`, BSD-2-Clause); `png` (`libpng`, `libpng-2.0`); `snappy` (Google `snappy`, BSD-3-Clause); `qoi` (Dominic Szablewski `qoi`, MIT); `regex` (Google/Russ Cox `RE2` & Thompson NFA, BSD-3-Clause); `crypto` (BLAKE3, CC0-1.0 / Apache-2.0; Daniel J. Bernstein Curve25519/Ed25519/ChaCha20/Poly1305); `hash/siphash` (Aumasson & Bernstein, CC0-1.0); `base/base64` (Muła & Lemire `fastbase64`, BSD-2-Clause); and `time/time_rfc3339` (Howard Hinnant civil-calendar algorithms, Public Domain / MIT).
+- **Public-specification modules:**
+  - Remaining modules implement public IETF RFC, ISO/IEC, ITU-T, NIST FIPS/SP, W3C, System V gABI, PKWARE APPNOTE, BIP-173/350, SemVer, TOML, MessagePack, GIF/BMP/WAV, and CSV/INI standards, differentially cross-verified against system reference binaries in test suites.
+
+### Licensing
 
 Original Rhenium code in this repository is dual-licensed under:
 
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. `ogg/ogg_stream.rhn` and `vorbis/vorbis_decoder.rhn` follow the Xiph.Org Foundation RFC 3533 / Vorbis I specifications and BSD-3-Clause `libogg`/`libvorbis` reference algorithms (including the 256-entry `FLOOR1_fromdB_LOOKUP` table). `mp3/mp3_decoder.rhn` adapts compact ISO/IEC 11172-3 / 13818-3 Layer III tables and transforms from CC0-1.0 `minimp3`. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `jpeg`, `webp`, `qoi`, `gif`, `bmp`, `wav`, `flac`, `bdelta`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `snappy`, `msgpack`, `elf`, `time`, `net`, `toml`, `collections`, `websocket`, `uuid`, `wasm_bin`, `semver`, `hpack`, `ini`, `zip`, `bech32`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.
+at your option (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`). All preserved upstream licenses (`Zlib`, `MIT`, `Apache-2.0`, `BSL-1.0`, `BSD-2-Clause`, `BSD-3-Clause`, `IJG`, `libpng-2.0`, `CC0-1.0`) are permissive, compatible with `Apache-2.0 OR MIT`, and collected in full in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

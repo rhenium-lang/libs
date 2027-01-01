@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Clean-room verified SIMD RFC 3629 UTF-8 validator, codepoint iterator,
+//! Verified pure-Rhenium SIMD RFC 3629 UTF-8 validator, codepoint iterator,
 //! continuation-masked codepoint counter, and UTF-8 <-> UTF-16LE/BE transcoders.
 //!
 //! Architecture:

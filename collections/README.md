@@ -1,6 +1,6 @@
 # Verified Zero-Allocation Core Data Structures (`collections`)
 
-Clean-room, zero-`unsafe`, zero-allocation, caller-buffer-backed core data structures written in pure Rhenium. Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,409/1,409** elementary kernel-checked obligations across 5 modules, `domain_step=0`, empty `nm -u`, zero `ud2`/`int3` trap instructions, `<= 4 KiB` call-graph stack budget), and functional correctness is verified by reference-model differential fuzzing across all 5 modules.
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation, caller-buffer-backed core data structures written in pure Rhenium. Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,409/1,409** elementary kernel-checked obligations across 5 modules, `domain_step=0`, empty `nm -u`, zero `ud2`/`int3` trap instructions, `<= 4 KiB` call-graph stack budget), and functional correctness is verified by reference-model differential fuzzing across all 5 modules.
 
 ## Modules & Verification Summary
 

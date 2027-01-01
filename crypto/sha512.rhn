@@ -1,4 +1,4 @@
-//! Clean-room FIPS 180-4 SHA-512 & SHA-384, RFC 2104 / RFC 4231 HMAC-SHA512 & HMAC-SHA384,
+//! Verified pure-Rhenium FIPS 180-4 SHA-512 & SHA-384, RFC 2104 / RFC 4231 HMAC-SHA512 & HMAC-SHA384,
 //! and RFC 5869 HKDF-SHA256 & HKDF-SHA512 in Rhenium.
 //!
 //! All hash state words, block buffers, HMAC key material, PRKs, OKMs, and MAC accumulators

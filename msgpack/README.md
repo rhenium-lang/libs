@@ -1,6 +1,6 @@
 # Verified MessagePack Streaming Codec (`msgpack.codec`)
 
-Clean-room, zero-`unsafe`, zero-allocation MessagePack Specification streaming pull decoder, validator, skipper, and minimal-width canonical encoder written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,259/1,259** elementary kernel-verified proof obligations, `domain_step=0`, `const=0`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation MessagePack Specification streaming pull decoder, validator, skipper, and minimal-width canonical encoder written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,259/1,259** elementary kernel-verified proof obligations, `domain_step=0`, `const=0`).
 
 ## Specification Coverage
 
