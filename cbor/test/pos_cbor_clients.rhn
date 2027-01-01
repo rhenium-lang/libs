@@ -1,0 +1,30 @@
+//! Native Rhenium client composition test for `cbor.codec`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module cbor.pos_cbor_clients;
+
+import cbor.codec as cb;
+
+pub i32 encode_and_validate_record(noalias u8[] buf, out usize written)
+modifies buf, written
+{
+    cb.CborWriter w;
+    if (cb.cbor_writer_init(w, cb.CBOR_FLAG_PREFERRED) != cb.ERR_OK) { written = 0; return w.err; }
+    if (cb.cbor_write_map_begin(w, buf, 2u64) != cb.ERR_OK) { written = 0; return w.err; }
+    if (cb.cbor_write_uint(w, buf, 1u64) != cb.ERR_OK) { written = 0; return w.err; }
+    if (cb.cbor_write_float_preferred(w, buf, 1.5) != cb.ERR_OK) { written = 0; return w.err; }
+    if (cb.cbor_write_uint(w, buf, 2u64) != cb.ERR_OK) { written = 0; return w.err; }
+    if (cb.cbor_write_int(w, buf, -42i64) != cb.ERR_OK) { written = 0; return w.err; }
+    if (w.pos > buf.len) {
+        written = 0;
+        return cb.ERR_INVALID_ARG;
+    }
+    cb.CborStats stats;
+    const i32 vrc = cb.cbor_validate(buf[0..w.pos], cb.CBOR_FLAG_CANONICAL, stats);
+    if (vrc != cb.ERR_OK) {
+        written = 0;
+        return vrc;
+    }
+    written = w.pos;
+    return cb.ERR_OK;
+}

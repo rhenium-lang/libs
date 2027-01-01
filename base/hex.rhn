@@ -1,0 +1,534 @@
+//! Clean-room RFC 4648 Section 8 Hex (Base16) codec in Rhenium.
+//!
+//! Features:
+//!   - Lowercase and uppercase encoding with portable 16-byte SIMD (`u8x16`) fast path.
+//!   - Strict case-insensitive decoding rejecting odd lengths and non-hex characters.
+//!   - Constant-time `secret`-typed encode and decode APIs (`hex_encode_secret`,
+//!     `hex_decode_secret`, `rhn_hex_encode_secret`, `rhn_hex_decode_secret`) with
+//!     zero table lookups, zero secret branches, and full output zeroization on failure.
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb`,
+//!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module base.hex;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -2;
+pub const i32 ERR_INVALID_LENGTH = -3;
+pub const i32 ERR_INVALID_CHAR = -4;
+
+pub const usize MAX_INPUT_SIZE = 268_435_456;   // 256 MiB raw input
+pub const usize MAX_ENCODED_SIZE = 536_870_912; // 512 MiB hex text
+
+// ============================================================================
+// Constant-Time Helpers (zero libc calls)
+// ============================================================================
+
+inline secret u8 ct_opaque_zero_u8() {
+    const secret bool f = false;
+    return ct_select(f, 1u8, 0u8);
+}
+
+inline secret u8x16 ct_opaque_zero_u8x16() {
+    const secret bool f = false;
+    return ct_select(f, u8x16(1u8), u8x16(0u8));
+}
+
+inline void wipe_secret_slice(secret u8[] buf)
+modifies buf
+{
+    usize i = 0;
+    while (buf.len - i >= 16)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        assert i + 16 <= buf.len;
+        vstore_bytes(buf, i, ct_opaque_zero_u8x16());
+        i += 16;
+    }
+    while (i < buf.len)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        buf[i] = ct_opaque_zero_u8();
+        i += 1;
+    }
+}
+
+inline bool ct_declassify_bool(secret bool v) {
+    return declassify(ct_select(v, 1u8, 0u8)) != 0u8;
+}
+
+// ============================================================================
+// Exact Sizing Helpers
+// ============================================================================
+
+/// Compute exact Hex encoded byte length (`2 * input_len`).
+pub i32 hex_encoded_len(usize input_len, out usize out_len)
+modifies out_len
+{
+    if (input_len > MAX_INPUT_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    out_len = input_len * 2;
+    return ERR_OK;
+}
+
+/// Compute exact Hex decoded byte length (`encoded_len / 2`), rejecting odd lengths.
+pub i32 hex_decoded_len(usize encoded_len, out usize out_len)
+modifies out_len
+{
+    if (encoded_len > MAX_ENCODED_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    if ((encoded_len & 1) != 0) {
+        out_len = 0;
+        return ERR_INVALID_LENGTH;
+    }
+    out_len = encoded_len / 2;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Public SIMD & Scalar Hex Encode / Decode
+// ============================================================================
+
+inline u8 encode_nibble_pub(u8 nib, bool uppercase)
+requires nib < 16u8
+{
+    if (nib < 10u8) {
+        return b'0' + nib;
+    }
+    return uppercase ? (b'A' + (nib - 10u8)) : (b'a' + (nib - 10u8));
+}
+
+inline i32 decode_nibble_pub(u8 c, out u8 val)
+ensures val < 16u8
+modifies val
+{
+    val = 0u8;
+    if (c >= b'0' && c <= b'9') {
+        val = c - b'0';
+        return ERR_OK;
+    }
+    if (c >= b'a' && c <= b'f') {
+        val = (c - b'a') + 10u8;
+        return ERR_OK;
+    }
+    if (c >= b'A' && c <= b'F') {
+        val = (c - b'A') + 10u8;
+        return ERR_OK;
+    }
+    return ERR_INVALID_CHAR;
+}
+
+/// Public RFC 4648 Hex encoder (`uppercase = false` -> lowercase, `true` -> uppercase).
+pub i32 hex_encode(const u8[] src, bool uppercase, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    if (src.len > MAX_INPUT_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    const usize needed = src.len * 2;
+    if (dst.len < needed) {
+        out_len = 0;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (src.len == 0) {
+        out_len = 0;
+        return ERR_OK;
+    }
+
+    const u8 alpha_base = uppercase ? b'A' : b'a';
+    const u8 alpha_off = alpha_base - 10u8;
+    const usize simd_chunks = src.len / 8;
+
+    for (usize c = 0; c < simd_chunks; c++)
+    invariant c <= simd_chunks
+    decreases simd_chunks - c {
+        const usize in_off = c * 8;
+        const usize out_off = c * 16;
+        assert in_off + 8 <= src.len;
+        assert out_off + 16 <= needed && out_off + 16 <= dst.len;
+
+        const u64 w = load_le64(src, in_off);
+        const u8x16 raw = vbitcast(u8x16, u64x2{ w, 0u64 });
+        const u8x16 hi = (raw >> u8x16(4u8)) & u8x16(0x0Fu8);
+        const u8x16 lo = raw & u8x16(0x0Fu8);
+        const u8x16 nibs = vzip_lo(hi, lo);
+        const u8x16 off = vselect(nibs < u8x16(10u8), u8x16(b'0'), u8x16(alpha_off));
+        wrapping {
+            const u8x16 ascii = nibs + off;
+            vstore_bytes(dst, out_off, ascii);
+        }
+    }
+
+    for (usize i = simd_chunks * 8; i < src.len; i++)
+    invariant i >= simd_chunks * 8 && i <= src.len
+    decreases src.len - i {
+        const usize out_off = i * 2;
+        assert out_off + 2 <= needed && out_off + 2 <= dst.len;
+        const u8 b = src[i];
+        dst[out_off] = encode_nibble_pub(b >> 4u8, uppercase);
+        dst[out_off + 1] = encode_nibble_pub(b & 0x0Fu8, uppercase);
+    }
+
+    out_len = needed;
+    return ERR_OK;
+}
+
+/// Public strict case-insensitive RFC 4648 Hex decoder.
+pub i32 hex_decode(const u8[] src, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    if (src.len > MAX_ENCODED_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    if ((src.len & 1) != 0) {
+        out_len = 0;
+        return ERR_INVALID_LENGTH;
+    }
+    const usize exact_len = src.len / 2;
+    if (dst.len < exact_len) {
+        out_len = 0;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (src.len == 0) {
+        out_len = 0;
+        return ERR_OK;
+    }
+
+    const usize simd_chunks = src.len / 16;
+    for (usize c = 0; c < simd_chunks; c++)
+    invariant c <= simd_chunks
+    decreases simd_chunks - c {
+        const usize in_off = c * 16;
+        const usize out_off = c * 8;
+        assert in_off + 16 <= src.len;
+        assert out_off + 8 <= exact_len && out_off + 8 <= dst.len;
+
+        const u8x16 v = vload_bytes(u8x16, src, in_off);
+        const mask16 is_d = (v >= u8x16(b'0')) & (v <= u8x16(b'9'));
+        const mask16 is_lo = (v >= u8x16(b'a')) & (v <= u8x16(b'f'));
+        const mask16 is_hi = (v >= u8x16(b'A')) & (v <= u8x16(b'F'));
+        const mask16 valid = is_d | is_lo | is_hi;
+        if (!vall(valid)) {
+            out_len = 0;
+            return ERR_INVALID_CHAR;
+        }
+
+        u8x16 nib = u8x16(0u8);
+        wrapping {
+            nib = vselect(is_d, v - u8x16(b'0'), nib);
+            nib = vselect(is_lo, v - u8x16(b'a' - 10u8), nib);
+            nib = vselect(is_hi, v - u8x16(b'A' - 10u8), nib);
+        }
+        const u8x16 hi = vshuffle(
+            nib, nib,
+            0, 2, 4, 6, 8, 10, 12, 14,
+            0, 2, 4, 6, 8, 10, 12, 14
+        );
+        const u8x16 lo = vshuffle(
+            nib, nib,
+            1, 3, 5, 7, 9, 11, 13, 15,
+            1, 3, 5, 7, 9, 11, 13, 15
+        );
+        u8x16 packed = u8x16(0u8);
+        wrapping {
+            packed = (hi << u8x16(4u8)) | lo;
+        }
+        store_le64(dst, out_off, vbitcast(u64x2, packed)[0]);
+    }
+
+    for (usize i = simd_chunks * 8; i < exact_len; i++)
+    invariant i >= simd_chunks * 8 && i <= exact_len
+    decreases exact_len - i {
+        const usize in_off = i * 2;
+        assert in_off + 2 <= src.len;
+        assert i < dst.len;
+        u8 hi = 0u8;
+        u8 lo = 0u8;
+        if (decode_nibble_pub(src[in_off], hi) != ERR_OK) {
+            out_len = 0;
+            return ERR_INVALID_CHAR;
+        }
+        if (decode_nibble_pub(src[in_off + 1], lo) != ERR_OK) {
+            out_len = 0;
+            return ERR_INVALID_CHAR;
+        }
+        wrapping {
+            dst[i] = (hi << 4u8) | lo;
+        }
+    }
+
+    out_len = exact_len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Constant-Time `secret` Hex Encode / Decode
+// ============================================================================
+
+inline secret u8 ct_encode_nibble(secret u8 nib, u8 alpha_off) {
+    const secret u8 n = nib & 0x0Fu8;
+    const secret u8 off = ct_select(n < 10u8, b'0', alpha_off);
+    wrapping {
+        return n + off;
+    }
+}
+
+inline secret bool ct_decode_nibble(secret u8 c, out secret u8 val)
+modifies val
+{
+    const secret bool is_d = (c >= b'0') & (c <= b'9');
+    const secret bool is_lo = (c >= b'a') & (c <= b'f');
+    const secret bool is_hi = (c >= b'A') & (c <= b'F');
+    secret u8 v = 0u8;
+    wrapping {
+        v = ct_select(is_d, c - b'0', v);
+        v = ct_select(is_lo, c - (b'a' - 10u8), v);
+        v = ct_select(is_hi, c - (b'A' - 10u8), v);
+    }
+    val = v;
+    return is_d | is_lo | is_hi;
+}
+
+/// Constant-time `secret`-typed RFC 4648 Hex encoder (SIMD + branchless tail).
+/// Zeroizes `dst` on every error path.
+pub i32 hex_encode_secret(
+    const secret u8[] src,
+    bool uppercase,
+    noalias secret u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    if (src.len > MAX_INPUT_SIZE) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    const usize needed = src.len * 2;
+    if (dst.len < needed) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (src.len == 0) {
+        out_len = 0;
+        return ERR_OK;
+    }
+
+    const u8 alpha_off = uppercase ? (b'A' - 10u8) : (b'a' - 10u8);
+    const usize simd_chunks = src.len / 8;
+
+    for (usize c = 0; c < simd_chunks; c++)
+    invariant c <= simd_chunks
+    decreases simd_chunks - c {
+        const usize in_off = c * 8;
+        const usize out_off = c * 16;
+        assert in_off + 8 <= src.len;
+        assert out_off + 16 <= needed && out_off + 16 <= dst.len;
+
+        const secret u64 w = load_le64(src, in_off);
+        const secret u8x16 raw = vbitcast(u8x16, u64x2{ w, 0u64 });
+        const secret u8x16 hi = (raw >> u8x16(4u8)) & u8x16(0x0Fu8);
+        const secret u8x16 lo = raw & u8x16(0x0Fu8);
+        const secret u8x16 nibs = vzip_lo(hi, lo);
+        const secret u8x16 off = vselect(nibs < u8x16(10u8), u8x16(b'0'), u8x16(alpha_off));
+        wrapping {
+            const secret u8x16 ascii = nibs + off;
+            vstore_bytes(dst, out_off, ascii);
+        }
+    }
+
+    for (usize i = simd_chunks * 8; i < src.len; i++)
+    invariant i >= simd_chunks * 8 && i <= src.len
+    decreases src.len - i {
+        const usize out_off = i * 2;
+        assert out_off + 2 <= needed && out_off + 2 <= dst.len;
+        const secret u8 b = src[i];
+        dst[out_off] = ct_encode_nibble(b >> 4u8, alpha_off);
+        dst[out_off + 1] = ct_encode_nibble(b & 0x0Fu8, alpha_off);
+    }
+
+    out_len = needed;
+    return ERR_OK;
+}
+
+/// Constant-time `secret`-typed strict case-insensitive RFC 4648 Hex decoder.
+/// Processes all bytes without secret branches or table lookups; wipes `dst` on error.
+pub i32 hex_decode_secret(
+    const secret u8[] src,
+    noalias secret u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    if (src.len > MAX_ENCODED_SIZE) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    if ((src.len & 1) != 0) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_INVALID_LENGTH;
+    }
+    const usize exact_len = src.len / 2;
+    if (dst.len < exact_len) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (src.len == 0) {
+        out_len = 0;
+        return ERR_OK;
+    }
+
+    const usize simd_chunks = src.len / 16;
+    secret bool all_ok = true;
+
+    for (usize c = 0; c < simd_chunks; c++)
+    invariant c <= simd_chunks
+    decreases simd_chunks - c {
+        const usize in_off = c * 16;
+        const usize out_off = c * 8;
+        assert in_off + 16 <= src.len;
+        assert out_off + 8 <= exact_len && out_off + 8 <= dst.len;
+
+        const secret u8x16 v = vload_bytes(u8x16, src, in_off);
+        const secret mask16 is_d = (v >= u8x16(b'0')) & (v <= u8x16(b'9'));
+        const secret mask16 is_lo = (v >= u8x16(b'a')) & (v <= u8x16(b'f'));
+        const secret mask16 is_hi = (v >= u8x16(b'A')) & (v <= u8x16(b'F'));
+        const secret mask16 valid = is_d | is_lo | is_hi;
+        all_ok = all_ok & vall(valid);
+
+        secret u8x16 nib = u8x16(0u8);
+        wrapping {
+            nib = vselect(is_d, v - u8x16(b'0'), nib);
+            nib = vselect(is_lo, v - u8x16(b'a' - 10u8), nib);
+            nib = vselect(is_hi, v - u8x16(b'A' - 10u8), nib);
+        }
+        const secret u8x16 hi = vshuffle(
+            nib, nib,
+            0, 2, 4, 6, 8, 10, 12, 14,
+            0, 2, 4, 6, 8, 10, 12, 14
+        );
+        const secret u8x16 lo = vshuffle(
+            nib, nib,
+            1, 3, 5, 7, 9, 11, 13, 15,
+            1, 3, 5, 7, 9, 11, 13, 15
+        );
+        secret u8x16 packed = u8x16(0u8);
+        wrapping {
+            packed = (hi << u8x16(4u8)) | lo;
+        }
+        store_le64(dst, out_off, vbitcast(u64x2, packed)[0]);
+    }
+
+    for (usize i = simd_chunks * 8; i < exact_len; i++)
+    invariant i >= simd_chunks * 8 && i <= exact_len
+    decreases exact_len - i {
+        const usize in_off = i * 2;
+        assert in_off + 2 <= src.len;
+        assert i < dst.len;
+        secret u8 hi = 0u8;
+        secret u8 lo = 0u8;
+        all_ok = all_ok & ct_decode_nibble(src[in_off], hi);
+        all_ok = all_ok & ct_decode_nibble(src[in_off + 1], lo);
+        wrapping {
+            dst[i] = (hi << 4u8) | lo;
+        }
+    }
+
+    if (!ct_declassify_bool(all_ok)) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_INVALID_CHAR;
+    }
+
+    out_len = exact_len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports
+// ============================================================================
+
+export c i32 rhn_hex_encoded_len(usize input_len, out usize out_len)
+modifies out_len
+{
+    return hex_encoded_len(input_len, out_len);
+}
+
+export c i32 rhn_hex_decoded_len(usize encoded_len, out usize out_len)
+modifies out_len
+{
+    return hex_decoded_len(encoded_len, out_len);
+}
+
+export c i32 rhn_hex_encode(
+    noalias const u8[] src,
+    bool uppercase,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return hex_encode(src, uppercase, dst, out_len);
+}
+
+export c i32 rhn_hex_encode_lower(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return hex_encode(src, false, dst, out_len);
+}
+
+export c i32 rhn_hex_encode_upper(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return hex_encode(src, true, dst, out_len);
+}
+
+export c i32 rhn_hex_decode(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return hex_decode(src, dst, out_len);
+}
+
+export c i32 rhn_hex_encode_secret(
+    noalias const secret u8[] src,
+    bool uppercase,
+    noalias secret u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return hex_encode_secret(src, uppercase, dst, out_len);
+}
+
+export c i32 rhn_hex_decode_secret(
+    noalias const secret u8[] src,
+    noalias secret u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return hex_decode_secret(src, dst, out_len);
+}

@@ -1,0 +1,39 @@
+//! Native Rhenium client composition test for `protobuf.wire`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module protobuf.pos_protobuf_clients;
+
+import protobuf.wire as pb;
+
+pub i32 encode_and_validate_msg(noalias u8[] buf, out usize written)
+modifies buf, written
+{
+    const usize child_sz = pb.pb_size_field_sint64(1u32, -123456i64)
+        + pb.pb_size_field_fixed64(2u32);
+    const usize total_sz = pb.pb_size_field_u32(1u32, 42u32)
+        + pb.pb_size_field_bytes(2u32, child_sz);
+    if (total_sz == 0 || buf.len < total_sz) {
+        written = 0;
+        return pb.ERR_OUTPUT_TOO_SMALL;
+    }
+
+    pb.PbWriter w;
+    pb.pb_writer_init(w, pb.PB_FLAG_STRICT);
+    if (pb.pb_write_field_u32(w, buf, 1u32, 42u32) != pb.ERR_OK) { written = 0; return w.err; }
+    if (pb.pb_write_submessage_header(w, buf, 2u32, child_sz) != pb.ERR_OK) { written = 0; return w.err; }
+    if (pb.pb_write_field_sint64(w, buf, 1u32, -123456i64) != pb.ERR_OK) { written = 0; return w.err; }
+    if (pb.pb_write_field_fixed64(w, buf, 2u32, 0x0102030405060708u64) != pb.ERR_OK) { written = 0; return w.err; }
+
+    if (w.pos > buf.len) {
+        written = 0;
+        return pb.ERR_INVALID_ARG;
+    }
+    pb.PbMessageStats stats;
+    const i32 vrc = pb.pb_validate_message(buf[0..w.pos], pb.PB_FLAG_STRICT, stats);
+    if (vrc != pb.ERR_OK) {
+        written = 0;
+        return vrc;
+    }
+    written = w.pos;
+    return pb.ERR_OK;
+}

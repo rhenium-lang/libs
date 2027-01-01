@@ -1,0 +1,1815 @@
+//! Clean-room RFC 8949 CBOR zero-allocation streaming pull decoder (`CborCursor`)
+//! and streaming encoder (`CborWriter`) in Rhenium.
+//!
+//! Features:
+//!   - Full coverage of all 8 CBOR major types (0..7): unsigned int, negative int
+//!     (full `-2^64..-1` range via canonical `u64` argument `-1 - n`, plus `i64` helper),
+//!     definite & indefinite byte strings, definite & indefinite text strings with strict
+//!     RFC 3629 UTF-8 validation, definite & indefinite arrays and maps, semantic tags,
+//!     simple values (`false`, `true`, `null`, `undefined`, simple `0..19` & `32..255`,
+//!     strictly rejecting reserved `24..31` per RFC 8949 §3.3), and IEEE-754 binary16 /
+//!     binary32 / binary64 floats with exact binary16 -> binary64 decoding (including all
+//!     subnormals, `-0.0`, `±Inf`, and NaN).
+//!   - Strict RFC 8949 §4.2.1 Deterministic / Canonical mode (`CBOR_FLAG_DETERMINISTIC`,
+//!     `CBOR_FLAG_SORTED_KEYS`, `CBOR_FLAG_CANONICAL`): rejects non-minimal integer/length
+//!     encodings, rejects indefinite-length items, rejects non-preferred float widths and
+//!     non-canonical NaNs (requiring `0xf97e00`), and enforces strictly increasing unique
+//!     bytewise-lexicographic map keys across arbitrary nested/tagged keys.
+//!   - Bounded nesting depth (`MAX_DEPTH = 64`, including chained tags), strict break
+//!     matching (rejecting odd-item indefinite maps, dangling tags, and invalid chunks),
+//!     non-recursive iterative `cbor_skip_next` / `cbor_skip_rest`, and optional RFC 8742
+//!     CBOR Sequence mode (`CBOR_FLAG_SEQUENCE`).
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb`,
+//!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module cbor.codec;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -2;
+pub const i32 ERR_UNEXPECTED_EOF = -3;
+pub const i32 ERR_TRAILING_DATA = -4;
+pub const i32 ERR_DEPTH_LIMIT = -5;
+pub const i32 ERR_MALFORMED_HEAD = -6;
+pub const i32 ERR_MALFORMED_SIMPLE = -7;
+pub const i32 ERR_UNEXPECTED_BREAK = -8;
+pub const i32 ERR_INVALID_CHUNK = -9;
+pub const i32 ERR_INVALID_UTF8 = -10;
+pub const i32 ERR_NON_CANONICAL = -11;
+pub const i32 ERR_INDEF_IN_DETERMINISTIC = -12;
+pub const i32 ERR_DUPLICATE_MAP_KEY = -13;
+pub const i32 ERR_UNSORTED_MAP_KEY = -14;
+pub const i32 ERR_NO_VALUE = -15;
+pub const i32 ERR_INT_OVERFLOW = -16;
+
+pub const u32 CBOR_FLAG_PREFERRED = 1u32;
+pub const u32 CBOR_FLAG_SORTED_KEYS = 2u32;
+pub const u32 CBOR_FLAG_DETERMINISTIC = 3u32; // RFC 8949 §4.2.1: PREFERRED | SORTED_KEYS
+pub const u32 CBOR_FLAG_CANONICAL = 3u32;
+pub const u32 CBOR_FLAG_SEQUENCE = 4u32;
+
+pub const u32 EV_EOF = 0u32;
+pub const u32 EV_UINT = 1u32;
+pub const u32 EV_NEGINT = 2u32;
+pub const u32 EV_BYTES = 3u32;
+pub const u32 EV_BYTES_BEGIN = 4u32;
+pub const u32 EV_BYTES_END = 5u32;
+pub const u32 EV_TEXT = 6u32;
+pub const u32 EV_TEXT_BEGIN = 7u32;
+pub const u32 EV_TEXT_END = 8u32;
+pub const u32 EV_ARRAY_BEGIN = 9u32;
+pub const u32 EV_ARRAY_END = 10u32;
+pub const u32 EV_MAP_BEGIN = 11u32;
+pub const u32 EV_MAP_END = 12u32;
+pub const u32 EV_TAG = 13u32;
+pub const u32 EV_BOOL = 14u32;
+pub const u32 EV_NULL = 15u32;
+pub const u32 EV_UNDEFINED = 16u32;
+pub const u32 EV_SIMPLE = 17u32;
+pub const u32 EV_FLOAT = 18u32;
+pub const u32 EV_ERROR = 19u32;
+
+pub const u32 FLAG_INDEF = 1u32;
+pub const u32 FLAG_CHUNK = 2u32;
+pub const u32 FLAG_FLOAT16 = 4u32;
+pub const u32 FLAG_FLOAT32 = 8u32;
+pub const u32 FLAG_FLOAT64 = 16u32;
+pub const u32 FLAG_BOOL_TRUE = 32u32;
+pub const u32 FLAG_MAP_KEY = 64u32;
+
+pub const u32 MAX_DEPTH = 64u32;
+pub const usize MAX_INPUT_SIZE = 268_435_456; // 256 MiB
+
+const u8 FRAME_NONE = 0u8;
+const u8 FRAME_ARRAY_DEF = 1u8;
+const u8 FRAME_ARRAY_INDEF = 2u8;
+const u8 FRAME_MAP_DEF = 3u8;
+const u8 FRAME_MAP_INDEF = 4u8;
+const u8 FRAME_BYTES_INDEF = 5u8;
+const u8 FRAME_TEXT_INDEF = 6u8;
+const u8 FRAME_TAG = 7u8;
+
+const u8 ROOT_EXPECT = 0u8;
+const u8 ROOT_DONE = 1u8;
+
+pub struct CborCursor {
+    usize pos;
+    u64 map_val_bits;
+    u64 has_prev_key_bits;
+    u32 depth;
+    u32 flags;
+    i32 err;
+    u8 root_state;
+    u8 pad0;
+    u16 pad1;
+    u8[64] frame_kind;
+    u32[64] frame_rem;
+    u32[64] prev_key_start;
+    u32[64] prev_key_len;
+    u32[64] cur_key_start;
+}
+
+pub struct CborEvent {
+    u32 kind;
+    u32 flags;
+    u64 u64_val;
+    usize span_start;
+    usize span_len;
+    float64 f64_val;
+}
+
+pub struct CborWriter {
+    usize pos;
+    u32 flags;
+    i32 err;
+}
+
+pub struct CborStats {
+    u64 items;
+    u64 uints;
+    u64 negints;
+    u64 bytes_items;
+    u64 text_items;
+    u64 arrays;
+    u64 maps;
+    u64 tags;
+    u64 simples;
+    u64 floats;
+    u32 max_depth_seen;
+    u32 pad0;
+    usize error_offset;
+}
+
+// ============================================================================
+// Freestanding Zero Helpers (avoid LLVM memset/memcpy LoopIdiomRecognize)
+// ============================================================================
+
+inline u8 opaque_zero_u8() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u8, 0u8));
+}
+
+inline u32 opaque_zero_u32() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u32, 0u32));
+}
+
+inline void copy_bytes_freestanding(
+    noalias u8[] dst,
+    usize dst_off,
+    const u8[] src,
+    usize src_off,
+    usize count
+)
+requires dst_off <= dst.len && count <= dst.len - dst_off
+requires src_off <= src.len && count <= src.len - src_off
+modifies dst
+{
+    const u8 z = opaque_zero_u8();
+    const u8x16 z16 = u8x16(z);
+    usize i = 0;
+    while (count - i >= 16)
+    invariant i <= count
+    decreases count - i {
+        assert dst_off + i + 16 <= dst.len;
+        assert src_off + i + 16 <= src.len;
+        vstore_bytes(dst, dst_off + i, vload_bytes(u8x16, src, src_off + i) ^ z16);
+        i += 16;
+    }
+    while (i < count)
+    invariant i <= count
+    decreases count - i {
+        assert dst_off + i < dst.len && src_off + i < src.len;
+        dst[dst_off + i] = src[src_off + i] ^ z;
+        i += 1;
+    }
+}
+
+// ============================================================================
+// IEEE-754 Binary16 / Binary32 / Binary64 Exact Bit Conversions
+// ============================================================================
+
+inline u64 f64_to_bits(float64 x) {
+    const f64x2 v = f64x2{ x, 0.0 };
+    return vbitcast(u64x2, v)[0];
+}
+
+inline float64 bits_to_f64(u64 bits) {
+    const u64x2 v = u64x2{ bits, 0u64 };
+    return vbitcast(f64x2, v)[0];
+}
+
+inline u32 f32_to_bits(float32 x) {
+    const f32x4 v = f32x4{ x, 0.0float32, 0.0float32, 0.0float32 };
+    return vbitcast(u32x4, v)[0];
+}
+
+inline float32 bits_to_f32(u32 bits) {
+    const u32x4 v = u32x4{ bits, 0u32, 0u32, 0u32 };
+    return vbitcast(f32x4, v)[0];
+}
+
+/// Exact IEEE-754 binary16 -> binary64 bit conversion (all normals, subnormals, ±0, ±Inf, NaN).
+pub u64 cbor_f16_bits_to_f64_bits(u16 h) {
+    const u64 sign = (u64(h) & 0x8000u64) << 48u64;
+    const u32 exp = (u32(h) >> 10u32) & 0x1Fu32;
+    const u32 mant = u32(h) & 0x03FFu32;
+
+    if (exp == 0u32) {
+        if (mant == 0u32) {
+            return sign;
+        }
+        // Subnormal binary16: value = (-1)^sign * mant * 2^-24, mant in [1, 1023].
+        // Normalize via loop (1..10 shifts) for clean elementary bounds.
+        u32 m = mant;
+        u32 e = 1009u32; // 1023 - 14
+        while ((m & 0x0400u32) == 0u32 && e > 998u32)
+        invariant m <= 0x07FFu32
+        invariant e >= 998u32 && e <= 1009u32
+        decreases e - 998u32 {
+            wrapping {
+                m = (m << 1u32) & 0x07FFu32;
+            }
+            e -= 1u32;
+        }
+        const u64 f64_mant = u64(m & 0x03FFu32) << 42u64;
+        return sign | (u64(e) << 52u64) | f64_mant;
+    }
+    if (exp == 31u32) {
+        if (mant == 0u32) {
+            return sign | 0x7FF0000000000000u64;
+        }
+        // Quiet NaN preserving sign and 10-bit payload.
+        return sign | 0x7FF8000000000000u64 | (u64(mant) << 42u64);
+    }
+    const u64 f64_exp = u64(exp) + 1008u64; // 1023 - 15
+    const u64 f64_mant = u64(mant) << 42u64;
+    return sign | (f64_exp << 52u64) | f64_mant;
+}
+
+/// Exact integer IEEE-754 binary32 -> binary64 bit conversion (immune to host DAZ/FTZ modes).
+pub u64 cbor_f32_bits_to_f64_bits(u32 w) {
+    const u64 sign = (u64(w) & 0x80000000u64) << 32u64;
+    const u32 exp = (w >> 23u32) & 0xFFu32;
+    const u32 mant = w & 0x007FFFFFu32;
+
+    if (exp == 0u32) {
+        if (mant == 0u32) {
+            return sign;
+        }
+        // Subnormal binary32: (-1)^sign * mant * 2^-149, mant in [1, 2^23 - 1].
+        u32 m = mant;
+        u32 e = 897u32; // 1023 - 126
+        while ((m & 0x00800000u32) == 0u32 && e > 873u32)
+        invariant m <= 0x00FFFFFFu32
+        invariant e >= 873u32 && e <= 897u32
+        decreases e - 873u32 {
+            wrapping {
+                m = (m << 1u32) & 0x00FFFFFFu32;
+            }
+            e -= 1u32;
+        }
+        const u64 f64_mant = u64(m & 0x007FFFFFu32) << 29u64;
+        return sign | (u64(e) << 52u64) | f64_mant;
+    }
+    if (exp == 255u32) {
+        if (mant == 0u32) {
+            return sign | 0x7FF0000000000000u64;
+        }
+        // Quiet NaN preserving sign and 23-bit payload.
+        return sign | 0x7FF8000000000000u64 | (u64(mant) << 29u64);
+    }
+    const u64 f64_exp = u64(exp) + 896u64; // 1023 - 127
+    const u64 f64_mant = u64(mant) << 29u64;
+    return sign | (f64_exp << 52u64) | f64_mant;
+}
+
+/// Exact integer test: can binary64 `bits` be represented losslessly as IEEE-754 binary16?
+/// Writes canonical binary16 bits to `out_h` (NaN maps to canonical `0x7E00`).
+pub bool cbor_f64_bits_to_f16_exact(u64 bits, out u16 out_h)
+modifies out_h
+{
+    out_h = 0u16;
+    const u16 sign = u16((bits >> 48u64) & 0x8000u64);
+    const u64 exp64 = (bits >> 52u64) & 0x7FFu64;
+    const u64 mant64 = bits & 0x000FFFFFFFFFFFFFu64;
+
+    if (exp64 == 0x7FFu64) {
+        if (mant64 != 0u64) {
+            out_h = 0x7E00u16;
+            return true;
+        }
+        out_h = sign | 0x7C00u16;
+        return true;
+    }
+    if (exp64 == 0u64) {
+        if (mant64 == 0u64) {
+            out_h = sign;
+            return true;
+        }
+        return false;
+    }
+    // Normal binary16: unbiased exp in [-14, 15] -> exp64 in [1009, 1038].
+    if (exp64 >= 1009u64 && exp64 <= 1038u64) {
+        if ((mant64 & 0x000003FFFFFFFFFFu64) != 0u64) {
+            return false;
+        }
+        const u16 e16 = u16(exp64 - 1008u64);
+        const u16 m16 = u16(mant64 >> 42u64);
+        out_h = sign | (e16 << 10u16) | m16;
+        return true;
+    }
+    // Subnormal binary16: unbiased exp in [-24, -15] -> exp64 in [999, 1008].
+    if (exp64 >= 999u64 && exp64 <= 1008u64) {
+        const u64 shift = 1009u64 - exp64; // 1..10
+        const u64 zero_bits = 42u64 + shift; // 43..52
+        const u64 mask = (1u64 << zero_bits) - 1u64;
+        if ((mant64 & mask) != 0u64) {
+            return false;
+        }
+        const u64 full_m = 0x0400u64 | (mant64 >> 42u64);
+        const u16 m16 = u16(full_m >> shift);
+        out_h = sign | m16;
+        return true;
+    }
+    return false;
+}
+
+/// Exact integer test: can binary64 `bits` be represented losslessly as IEEE-754 binary32?
+pub bool cbor_f64_bits_to_f32_exact(u64 bits, out u32 out_f32)
+modifies out_f32
+{
+    out_f32 = 0u32;
+    const u32 sign = u32((bits >> 32u64) & 0x80000000u64);
+    const u64 exp64 = (bits >> 52u64) & 0x7FFu64;
+    const u64 mant64 = bits & 0x000FFFFFFFFFFFFFu64;
+
+    if (exp64 == 0x7FFu64) {
+        if (mant64 != 0u64) {
+            return false; // NaN should use canonical binary16 0x7E00
+        }
+        out_f32 = sign | 0x7F800000u32;
+        return true;
+    }
+    if (exp64 == 0u64) {
+        if (mant64 == 0u64) {
+            out_f32 = sign;
+            return true;
+        }
+        return false;
+    }
+    // Normal binary32: unbiased exp in [-126, 127] -> exp64 in [897, 1150].
+    if (exp64 >= 897u64 && exp64 <= 1150u64) {
+        if ((mant64 & 0x1FFFFFFFu64) != 0u64) {
+            return false;
+        }
+        const u32 e32 = u32(exp64 - 896u64); // 1..254
+        const u32 m32 = u32(mant64 >> 29u64);
+        out_f32 = sign | (e32 << 23u32) | m32;
+        return true;
+    }
+    // Subnormal binary32: unbiased exp in [-149, -127] -> exp64 in [874, 896].
+    if (exp64 >= 874u64 && exp64 <= 896u64) {
+        const u64 shift = 897u64 - exp64; // 1..23
+        const u64 zero_bits = 29u64 + shift; // 30..52
+        const u64 mask = (1u64 << zero_bits) - 1u64;
+        if ((mant64 & mask) != 0u64) {
+            return false;
+        }
+        const u64 full_m = 0x00800000u64 | (mant64 >> 29u64);
+        const u32 m32 = u32(full_m >> shift);
+        out_f32 = sign | m32;
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Strict RFC 3629 UTF-8 Validator (with 16-byte SIMD ASCII fast-path)
+// ============================================================================
+
+/// Validate strict RFC 3629 UTF-8 on `src[start .. start + len]`.
+pub bool validate_utf8_slice(const u8[] src, usize start, usize len)
+requires start <= src.len
+requires len <= src.len - start
+{
+    const usize end = start + len;
+    usize p = start;
+    while (p < end)
+    invariant p >= start && p <= end
+    decreases end - p {
+        if (end - p >= 16) {
+            const u8x16 v = vload_bytes(u8x16, src, p);
+            if (vall(v < u8x16(0x80u8))) {
+                p += 16;
+                continue;
+            }
+        }
+        const u8 b0 = src[p];
+        if (b0 < 0x80u8) {
+            p += 1;
+            continue;
+        }
+        if (b0 >= 0xC2u8 && b0 <= 0xDFu8) {
+            if (end - p < 2) {
+                return false;
+            }
+            const u8 b1 = src[p + 1];
+            if (b1 < 0x80u8 || b1 > 0xBFu8) {
+                return false;
+            }
+            p += 2;
+            continue;
+        }
+        if (b0 >= 0xE0u8 && b0 <= 0xEFu8) {
+            if (end - p < 3) {
+                return false;
+            }
+            const u8 b1 = src[p + 1];
+            const u8 b2 = src[p + 2];
+            if (b2 < 0x80u8 || b2 > 0xBFu8) {
+                return false;
+            }
+            if (b0 == 0xE0u8) {
+                if (b1 < 0xA0u8 || b1 > 0xBFu8) { return false; }
+            } else if (b0 == 0xEDu8) {
+                if (b1 < 0x80u8 || b1 > 0x9Fu8) { return false; }
+            } else {
+                if (b1 < 0x80u8 || b1 > 0xBFu8) { return false; }
+            }
+            p += 3;
+            continue;
+        }
+        if (b0 >= 0xF0u8 && b0 <= 0xF4u8) {
+            if (end - p < 4) {
+                return false;
+            }
+            const u8 b1 = src[p + 1];
+            const u8 b2 = src[p + 2];
+            const u8 b3 = src[p + 3];
+            if (b2 < 0x80u8 || b2 > 0xBFu8 || b3 < 0x80u8 || b3 > 0xBFu8) {
+                return false;
+            }
+            if (b0 == 0xF0u8) {
+                if (b1 < 0x90u8 || b1 > 0xBFu8) { return false; }
+            } else if (b0 == 0xF4u8) {
+                if (b1 < 0x80u8 || b1 > 0x8Fu8) { return false; }
+            } else {
+                if (b1 < 0x80u8 || b1 > 0xBFu8) { return false; }
+            }
+            p += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// Bytewise Lexicographic Slice Comparison (RFC 8949 §4.2.1 Map Keys)
+// ============================================================================
+
+inline i32 cmp_bytes_lex(
+    const u8[] src,
+    usize a_off,
+    usize a_len,
+    usize b_off,
+    usize b_len
+)
+requires a_off <= src.len && a_len <= src.len - a_off
+requires b_off <= src.len && b_len <= src.len - b_off
+{
+    const usize common = (a_len < b_len) ? a_len : b_len;
+    for (usize i = 0; i < common; i++)
+    invariant i <= common
+    decreases common - i {
+        assert a_off + i < src.len && b_off + i < src.len;
+        const u8 ca = src[a_off + i];
+        const u8 cb = src[b_off + i];
+        if (ca < cb) {
+            return -1;
+        }
+        if (ca > cb) {
+            return 1;
+        }
+    }
+    if (a_len < b_len) {
+        return -1;
+    }
+    if (a_len > b_len) {
+        return 1;
+    }
+    return 0;
+}
+
+// ============================================================================
+// Helpers: Negative Int Conversion & Wire Head Sizing
+// ============================================================================
+
+/// Convert a CBOR Major-1 negative-integer argument `n` (mathematical value `-1 - n`)
+/// to signed `i64`. Fails with `ERR_INT_OVERFLOW` if `n > 9223372036854775807` (value < INT64_MIN).
+pub i32 cbor_negint_to_i64(u64 n, out i64 out_val)
+modifies out_val
+{
+    if (n > 9_223_372_036_854_775_807u64) {
+        out_val = 0i64;
+        return ERR_INT_OVERFLOW;
+    }
+    out_val = -i64(n) - 1i64;
+    return ERR_OK;
+}
+
+/// Exact encoded header size in bytes (1, 2, 3, 5, or 9) for a CBOR argument `arg`.
+pub usize cbor_head_size(u64 arg)
+ensures result >= 1 && result <= 9
+{
+    if (arg <= 23u64) { return 1; }
+    if (arg <= 0xFFu64) { return 2; }
+    if (arg <= 0xFFFFu64) { return 3; }
+    if (arg <= 0xFFFFFFFFu64) { return 5; }
+    return 9;
+}
+
+// ============================================================================
+// Streaming Pull Decoder (`CborCursor`)
+// ============================================================================
+
+inline void clear_event(out CborEvent ev)
+modifies ev
+{
+    ev.kind = EV_EOF;
+    ev.flags = 0u32;
+    ev.u64_val = 0u64;
+    ev.span_start = 0;
+    ev.span_len = 0;
+    ev.f64_val = 0.0;
+}
+
+/// Initialize a `CborCursor` with mode flags (`0`, `CBOR_FLAG_DETERMINISTIC`,
+/// `CBOR_FLAG_SORTED_KEYS`, `CBOR_FLAG_CANONICAL`, and/or `CBOR_FLAG_SEQUENCE`).
+pub i32 cbor_cursor_init(out CborCursor cur, u32 flags)
+modifies cur
+{
+    const u8 z8 = opaque_zero_u8();
+    const u32 z32 = opaque_zero_u32();
+    cur.pos = 0;
+    cur.map_val_bits = 0u64;
+    cur.has_prev_key_bits = 0u64;
+    cur.depth = 0u32;
+    cur.flags = flags;
+    cur.err = ERR_OK;
+    cur.root_state = ROOT_EXPECT;
+    cur.pad0 = 0u8;
+    cur.pad1 = 0u16;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        cur.frame_kind[i] = z8;
+        cur.frame_rem[i] = z32;
+        cur.prev_key_start[i] = z32;
+        cur.prev_key_len[i] = z32;
+        cur.cur_key_start[i] = z32;
+    }
+    if (flags > 7u32) {
+        cur.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    return ERR_OK;
+}
+
+inline i32 fail_cursor(out CborCursor cur, out CborEvent ev, i32 code)
+modifies cur, ev
+{
+    cur.err = code;
+    clear_event(ev);
+    ev.kind = EV_ERROR;
+    return code;
+}
+
+/// Decode a CBOR argument header at `src[pos]` (where `ai = src[pos] & 0x1F` and `ai != 31`).
+inline i32 read_argument(
+    const u8[] src,
+    usize pos,
+    u8 ai,
+    bool deterministic,
+    out u64 out_val,
+    out usize out_next_pos
+)
+requires pos < src.len
+requires ai <= 30u8
+ensures out_next_pos >= pos && out_next_pos <= src.len
+modifies out_val, out_next_pos
+{
+    out_val = 0u64;
+    out_next_pos = pos;
+    const usize rem = src.len - pos;
+    if (ai <= 23u8) {
+        out_val = u64(ai);
+        out_next_pos = pos + 1;
+        return ERR_OK;
+    }
+    if (ai == 24u8) {
+        if (rem < 2) { return ERR_UNEXPECTED_EOF; }
+        const u64 v = u64(src[pos + 1]);
+        if (deterministic && v < 24u64) { return ERR_NON_CANONICAL; }
+        out_val = v;
+        out_next_pos = pos + 2;
+        return ERR_OK;
+    }
+    if (ai == 25u8) {
+        if (rem < 3) { return ERR_UNEXPECTED_EOF; }
+        const u64 v = u64(load_be16(src, pos + 1));
+        if (deterministic && v < 256u64) { return ERR_NON_CANONICAL; }
+        out_val = v;
+        out_next_pos = pos + 3;
+        return ERR_OK;
+    }
+    if (ai == 26u8) {
+        if (rem < 5) { return ERR_UNEXPECTED_EOF; }
+        const u64 v = u64(load_be32(src, pos + 1));
+        if (deterministic && v < 65536u64) { return ERR_NON_CANONICAL; }
+        out_val = v;
+        out_next_pos = pos + 5;
+        return ERR_OK;
+    }
+    if (ai == 27u8) {
+        if (rem < 9) { return ERR_UNEXPECTED_EOF; }
+        const u64 v = load_be64(src, pos + 1);
+        if (deterministic && v < 4_294_967_296u64) { return ERR_NON_CANONICAL; }
+        out_val = v;
+        out_next_pos = pos + 9;
+        return ERR_OK;
+    }
+    return ERR_MALFORMED_HEAD;
+}
+
+/// Complete one logical CBOR value at the current `cur.pos`, auto-popping enclosing
+/// `FRAME_TAG` wrappers and advancing/validating enclosing array or map state.
+i32 complete_value(const u8[] src, out CborCursor cur)
+requires src.len <= MAX_INPUT_SIZE
+requires cur.pos <= src.len
+requires cur.depth <= MAX_DEPTH
+modifies cur
+{
+    while (cur.depth > 0u32)
+    invariant cur.depth <= MAX_DEPTH
+    invariant cur.pos <= src.len
+    decreases cur.depth {
+        const usize top = usize(cur.depth - 1u32);
+        const u8 fk = cur.frame_kind[top];
+        if (fk == FRAME_TAG) {
+            cur.depth -= 1u32;
+            continue;
+        }
+        if (fk == FRAME_ARRAY_DEF) {
+            const u32 rem_a = cur.frame_rem[top];
+            if (rem_a > 0u32) {
+                cur.frame_rem[top] = rem_a - 1u32;
+            }
+            return ERR_OK;
+        }
+        if (fk == FRAME_ARRAY_INDEF) {
+            return ERR_OK;
+        }
+        if (fk == FRAME_MAP_DEF || fk == FRAME_MAP_INDEF) {
+            const u64 bit = 1u64 << u64(top);
+            if ((cur.map_val_bits & bit) == 0u64) {
+                // Finished a map key; verify sorted unique bytewise lexicographic order if enabled.
+                if ((cur.flags & CBOR_FLAG_SORTED_KEYS) != 0u32) {
+                    const usize kstart = usize(cur.cur_key_start[top]);
+                    if (kstart > cur.pos) {
+                        return ERR_INVALID_ARG;
+                    }
+                    const usize klen = cur.pos - kstart;
+                    if ((cur.has_prev_key_bits & bit) != 0u64) {
+                        const usize pstart = usize(cur.prev_key_start[top]);
+                        const usize plen = usize(cur.prev_key_len[top]);
+                        if (pstart > src.len || plen > src.len - pstart) {
+                            return ERR_INVALID_ARG;
+                        }
+                        const i32 cmp = cmp_bytes_lex(src, pstart, plen, kstart, klen);
+                        if (cmp == 0) {
+                            return ERR_DUPLICATE_MAP_KEY;
+                        }
+                        if (cmp > 0) {
+                            return ERR_UNSORTED_MAP_KEY;
+                        }
+                    }
+                    cur.prev_key_start[top] = u32(kstart);
+                    cur.prev_key_len[top] = u32(klen);
+                    cur.has_prev_key_bits |= bit;
+                }
+                cur.map_val_bits |= bit;
+                return ERR_OK;
+            } else {
+                // Finished a map value; toggle back to key and decrement definite pair count.
+                cur.map_val_bits &= ~bit;
+                if (fk == FRAME_MAP_DEF) {
+                    const u32 rem_m = cur.frame_rem[top];
+                    if (rem_m > 0u32) {
+                        cur.frame_rem[top] = rem_m - 1u32;
+                    }
+                }
+                return ERR_OK;
+            }
+        }
+        return ERR_INVALID_ARG;
+    }
+    cur.root_state = ROOT_DONE;
+    return ERR_OK;
+}
+
+/// Pull the next CBOR event from `src` into `ev`.
+/// Sticky errors: once an error is returned, subsequent calls return the same error.
+pub i32 cbor_next(const u8[] src, out CborCursor cur, out CborEvent ev)
+modifies cur, ev
+{
+    clear_event(ev);
+    if (cur.err != ERR_OK) {
+        ev.kind = EV_ERROR;
+        return cur.err;
+    }
+    if (src.len > MAX_INPUT_SIZE || cur.pos > src.len || cur.depth > MAX_DEPTH ||
+        cur.flags > 7u32 || cur.root_state > ROOT_DONE) {
+        return fail_cursor(cur, ev, ERR_INVALID_ARG);
+    }
+
+    // Step 1: Validate active top frame and emit END for completed definite containers.
+    if (cur.depth > 0u32) {
+        const usize top = usize(cur.depth - 1u32);
+        const u8 fk = cur.frame_kind[top];
+        if (fk == FRAME_NONE || fk > FRAME_TAG) {
+            return fail_cursor(cur, ev, ERR_INVALID_ARG);
+        }
+        if (fk == FRAME_ARRAY_DEF && cur.frame_rem[top] == 0u32) {
+            cur.depth -= 1u32;
+            const i32 crc = complete_value(src, cur);
+            if (crc != ERR_OK) {
+                return fail_cursor(cur, ev, crc);
+            }
+            ev.kind = EV_ARRAY_END;
+            return ERR_OK;
+        }
+        if (fk == FRAME_MAP_DEF && cur.frame_rem[top] == 0u32) {
+            cur.depth -= 1u32;
+            const i32 crc = complete_value(src, cur);
+            if (crc != ERR_OK) {
+                return fail_cursor(cur, ev, crc);
+            }
+            ev.kind = EV_MAP_END;
+            return ERR_OK;
+        }
+    }
+
+    // Step 2: Check root completion / sequence mode / EOF.
+    if (cur.depth == 0u32 && cur.root_state == ROOT_DONE) {
+        if (cur.pos == src.len) {
+            ev.kind = EV_EOF;
+            return ERR_OK;
+        }
+        if ((cur.flags & CBOR_FLAG_SEQUENCE) != 0u32) {
+            cur.root_state = ROOT_EXPECT;
+        } else {
+            return fail_cursor(cur, ev, ERR_TRAILING_DATA);
+        }
+    }
+
+    if (cur.pos >= src.len) {
+        // RFC 8742: an empty CBOR Sequence (0 items) is valid and yields EV_EOF.
+        if (cur.depth == 0u32 && (cur.flags & CBOR_FLAG_SEQUENCE) != 0u32) {
+            ev.kind = EV_EOF;
+            return ERR_OK;
+        }
+        return fail_cursor(cur, ev, ERR_UNEXPECTED_EOF);
+    }
+
+    const usize item_start = cur.pos;
+    const u8 ib = src[cur.pos];
+    const u8 major = ib >> 5u8;
+    const u8 ai = ib & 0x1Fu8;
+    const bool det = (cur.flags & CBOR_FLAG_PREFERRED) != 0u32;
+
+    // Step 3: Handle 0xFF break stop code.
+    if (ib == 0xFFu8) {
+        if (cur.depth == 0u32) {
+            return fail_cursor(cur, ev, ERR_UNEXPECTED_BREAK);
+        }
+        const usize top = usize(cur.depth - 1u32);
+        const u8 fk = cur.frame_kind[top];
+        if (fk == FRAME_ARRAY_INDEF) {
+            cur.pos += 1;
+            cur.depth -= 1u32;
+            const i32 crc = complete_value(src, cur);
+            if (crc != ERR_OK) { return fail_cursor(cur, ev, crc); }
+            ev.kind = EV_ARRAY_END;
+            ev.flags = FLAG_INDEF;
+            return ERR_OK;
+        }
+        if (fk == FRAME_MAP_INDEF) {
+            const u64 bit = 1u64 << u64(top);
+            if ((cur.map_val_bits & bit) != 0u64) {
+                // Odd number of items inside indefinite-length map is ill-formed.
+                return fail_cursor(cur, ev, ERR_UNEXPECTED_BREAK);
+            }
+            cur.pos += 1;
+            cur.depth -= 1u32;
+            const i32 crc = complete_value(src, cur);
+            if (crc != ERR_OK) { return fail_cursor(cur, ev, crc); }
+            ev.kind = EV_MAP_END;
+            ev.flags = FLAG_INDEF;
+            return ERR_OK;
+        }
+        if (fk == FRAME_BYTES_INDEF) {
+            cur.pos += 1;
+            cur.depth -= 1u32;
+            const i32 crc = complete_value(src, cur);
+            if (crc != ERR_OK) { return fail_cursor(cur, ev, crc); }
+            ev.kind = EV_BYTES_END;
+            ev.flags = FLAG_INDEF;
+            return ERR_OK;
+        }
+        if (fk == FRAME_TEXT_INDEF) {
+            cur.pos += 1;
+            cur.depth -= 1u32;
+            const i32 crc = complete_value(src, cur);
+            if (crc != ERR_OK) { return fail_cursor(cur, ev, crc); }
+            ev.kind = EV_TEXT_END;
+            ev.flags = FLAG_INDEF;
+            return ERR_OK;
+        }
+        return fail_cursor(cur, ev, ERR_UNEXPECTED_BREAK);
+    }
+
+    // Step 4: Check enclosing indefinite byte/text string chunk rules & map-key start tracking.
+    bool in_chunk = false;
+    u32 extra_flags = 0u32;
+    if (cur.depth > 0u32) {
+        const usize top = usize(cur.depth - 1u32);
+        const u8 fk = cur.frame_kind[top];
+        if (fk == FRAME_BYTES_INDEF) {
+            if (major != 2u8 || ai == 31u8) {
+                return fail_cursor(cur, ev, ERR_INVALID_CHUNK);
+            }
+            in_chunk = true;
+            extra_flags = FLAG_CHUNK;
+        } else if (fk == FRAME_TEXT_INDEF) {
+            if (major != 3u8 || ai == 31u8) {
+                return fail_cursor(cur, ev, ERR_INVALID_CHUNK);
+            }
+            in_chunk = true;
+            extra_flags = FLAG_CHUNK;
+        } else if (fk == FRAME_MAP_DEF || fk == FRAME_MAP_INDEF) {
+            const u64 bit = 1u64 << u64(top);
+            if ((cur.map_val_bits & bit) == 0u64) {
+                cur.cur_key_start[top] = u32(item_start);
+                extra_flags = FLAG_MAP_KEY;
+            }
+        }
+    }
+
+    // Reserved additional info 28, 29, 30 are ill-formed for every major type.
+    if (ai >= 28u8 && ai <= 30u8) {
+        return fail_cursor(cur, ev, ERR_MALFORMED_HEAD);
+    }
+
+    // Major 0 (UINT) and Major 1 (NEGINT).
+    if (major == 0u8 || major == 1u8) {
+        if (ai == 31u8) {
+            return fail_cursor(cur, ev, ERR_MALFORMED_HEAD);
+        }
+        u64 val = 0u64;
+        usize next_pos = cur.pos;
+        const i32 arc = read_argument(src, cur.pos, ai, det, val, next_pos);
+        if (arc != ERR_OK) { return fail_cursor(cur, ev, arc); }
+        cur.pos = next_pos;
+        const i32 crc = complete_value(src, cur);
+        if (crc != ERR_OK) { return fail_cursor(cur, ev, crc); }
+        ev.kind = (major == 0u8) ? EV_UINT : EV_NEGINT;
+        ev.flags = extra_flags;
+        ev.u64_val = val;
+        return ERR_OK;
+    }
+
+    // Major 2 (BYTES) and Major 3 (TEXT).
+    if (major == 2u8 || major == 3u8) {
+        if (ai == 31u8) {
+            if (det) {
+                return fail_cursor(cur, ev, ERR_INDEF_IN_DETERMINISTIC);
+            }
+            if (cur.depth >= MAX_DEPTH) {
+                return fail_cursor(cur, ev, ERR_DEPTH_LIMIT);
+            }
+            const usize slot = usize(cur.depth);
+            cur.frame_kind[slot] = (major == 2u8) ? FRAME_BYTES_INDEF : FRAME_TEXT_INDEF;
+            cur.frame_rem[slot] = 0u32;
+            cur.depth += 1u32;
+            cur.pos += 1;
+            ev.kind = (major == 2u8) ? EV_BYTES_BEGIN : EV_TEXT_BEGIN;
+            ev.flags = extra_flags | FLAG_INDEF;
+            return ERR_OK;
+        }
+        u64 blen = 0u64;
+        usize next_pos = cur.pos;
+        const i32 arc = read_argument(src, cur.pos, ai, det, blen, next_pos);
+        if (arc != ERR_OK) { return fail_cursor(cur, ev, arc); }
+        const usize avail = src.len - next_pos;
+        if (blen > u64(avail)) {
+            return fail_cursor(cur, ev, ERR_UNEXPECTED_EOF);
+        }
+        const usize span_len = usize(blen);
+        if (major == 3u8) {
+            if (!validate_utf8_slice(src, next_pos, span_len)) {
+                return fail_cursor(cur, ev, ERR_INVALID_UTF8);
+            }
+        }
+        cur.pos = next_pos + span_len;
+        if (!in_chunk) {
+            const i32 crc = complete_value(src, cur);
+            if (crc != ERR_OK) { return fail_cursor(cur, ev, crc); }
+        }
+        ev.kind = (major == 2u8) ? EV_BYTES : EV_TEXT;
+        ev.flags = extra_flags;
+        ev.span_start = next_pos;
+        ev.span_len = span_len;
+        return ERR_OK;
+    }
+
+    // Major 4 (ARRAY) and Major 5 (MAP).
+    if (major == 4u8 || major == 5u8) {
+        if (ai == 31u8) {
+            if (det) {
+                return fail_cursor(cur, ev, ERR_INDEF_IN_DETERMINISTIC);
+            }
+            if (cur.depth >= MAX_DEPTH) {
+                return fail_cursor(cur, ev, ERR_DEPTH_LIMIT);
+            }
+            const usize slot = usize(cur.depth);
+            const u64 bit = 1u64 << u64(slot);
+            cur.frame_kind[slot] = (major == 4u8) ? FRAME_ARRAY_INDEF : FRAME_MAP_INDEF;
+            cur.frame_rem[slot] = 0u32;
+            cur.map_val_bits &= ~bit;
+            cur.has_prev_key_bits &= ~bit;
+            cur.depth += 1u32;
+            cur.pos += 1;
+            ev.kind = (major == 4u8) ? EV_ARRAY_BEGIN : EV_MAP_BEGIN;
+            ev.flags = extra_flags | FLAG_INDEF;
+            return ERR_OK;
+        }
+        u64 count = 0u64;
+        usize next_pos = cur.pos;
+        const i32 arc = read_argument(src, cur.pos, ai, det, count, next_pos);
+        if (arc != ERR_OK) { return fail_cursor(cur, ev, arc); }
+        if (cur.depth >= MAX_DEPTH) {
+            return fail_cursor(cur, ev, ERR_DEPTH_LIMIT);
+        }
+        const usize avail = src.len - next_pos;
+        const usize max_items = (major == 4u8) ? avail : (avail / 2);
+        if (count > u64(max_items)) {
+            return fail_cursor(cur, ev, ERR_UNEXPECTED_EOF);
+        }
+        const usize slot = usize(cur.depth);
+        const u64 bit = 1u64 << u64(slot);
+        cur.frame_kind[slot] = (major == 4u8) ? FRAME_ARRAY_DEF : FRAME_MAP_DEF;
+        cur.frame_rem[slot] = u32(count);
+        cur.map_val_bits &= ~bit;
+        cur.has_prev_key_bits &= ~bit;
+        cur.depth += 1u32;
+        cur.pos = next_pos;
+        ev.kind = (major == 4u8) ? EV_ARRAY_BEGIN : EV_MAP_BEGIN;
+        ev.flags = extra_flags;
+        ev.u64_val = count;
+        return ERR_OK;
+    }
+
+    // Major 6 (TAG).
+    if (major == 6u8) {
+        if (ai == 31u8) {
+            return fail_cursor(cur, ev, ERR_MALFORMED_HEAD);
+        }
+        u64 tag_num = 0u64;
+        usize next_pos = cur.pos;
+        const i32 arc = read_argument(src, cur.pos, ai, det, tag_num, next_pos);
+        if (arc != ERR_OK) { return fail_cursor(cur, ev, arc); }
+        if (cur.depth >= MAX_DEPTH) {
+            return fail_cursor(cur, ev, ERR_DEPTH_LIMIT);
+        }
+        const usize slot = usize(cur.depth);
+        cur.frame_kind[slot] = FRAME_TAG;
+        cur.frame_rem[slot] = 0u32;
+        cur.depth += 1u32;
+        cur.pos = next_pos;
+        ev.kind = EV_TAG;
+        ev.flags = extra_flags;
+        ev.u64_val = tag_num;
+        return ERR_OK;
+    }
+
+    // Major 7 (SIMPLE VALUES & IEEE-754 FLOATS).
+    if (ai <= 23u8) {
+        cur.pos += 1;
+        const i32 crc = complete_value(src, cur);
+        if (crc != ERR_OK) { return fail_cursor(cur, ev, crc); }
+        if (ai == 20u8) {
+            ev.kind = EV_BOOL;
+            ev.flags = extra_flags;
+            ev.u64_val = 0u64;
+        } else if (ai == 21u8) {
+            ev.kind = EV_BOOL;
+            ev.flags = extra_flags | FLAG_BOOL_TRUE;
+            ev.u64_val = 1u64;
+        } else if (ai == 22u8) {
+            ev.kind = EV_NULL;
+            ev.flags = extra_flags;
+        } else if (ai == 23u8) {
+            ev.kind = EV_UNDEFINED;
+            ev.flags = extra_flags;
+        } else {
+            ev.kind = EV_SIMPLE;
+            ev.flags = extra_flags;
+            ev.u64_val = u64(ai);
+        }
+        return ERR_OK;
+    }
+    if (ai == 24u8) {
+        if (src.len - cur.pos < 2) {
+            return fail_cursor(cur, ev, ERR_UNEXPECTED_EOF);
+        }
+        const u8 sv = src[cur.pos + 1];
+        // RFC 8949 §3.3: simple values 0..31 MUST NOT appear in 2-byte form (0xF8 0x00..0x1F).
+        if (sv < 32u8) {
+            return fail_cursor(cur, ev, ERR_MALFORMED_SIMPLE);
+        }
+        cur.pos += 2;
+        const i32 crc = complete_value(src, cur);
+        if (crc != ERR_OK) { return fail_cursor(cur, ev, crc); }
+        ev.kind = EV_SIMPLE;
+        ev.flags = extra_flags;
+        ev.u64_val = u64(sv);
+        return ERR_OK;
+    }
+    if (ai == 25u8) {
+        if (src.len - cur.pos < 3) {
+            return fail_cursor(cur, ev, ERR_UNEXPECTED_EOF);
+        }
+        const u16 h = load_be16(src, cur.pos + 1);
+        if (det) {
+            const bool is_nan = ((h & 0x7C00u16) == 0x7C00u16) && ((h & 0x03FFu16) != 0u16);
+            if (is_nan && h != 0x7E00u16) {
+                return fail_cursor(cur, ev, ERR_NON_CANONICAL);
+            }
+        }
+        const u64 fbits = cbor_f16_bits_to_f64_bits(h);
+        cur.pos += 3;
+        const i32 crc = complete_value(src, cur);
+        if (crc != ERR_OK) { return fail_cursor(cur, ev, crc); }
+        ev.kind = EV_FLOAT;
+        ev.flags = extra_flags | FLAG_FLOAT16;
+        ev.u64_val = fbits;
+        ev.f64_val = bits_to_f64(fbits);
+        return ERR_OK;
+    }
+    if (ai == 26u8) {
+        if (src.len - cur.pos < 5) {
+            return fail_cursor(cur, ev, ERR_UNEXPECTED_EOF);
+        }
+        const u32 w = load_be32(src, cur.pos + 1);
+        const bool is_nan = ((w & 0x7F800000u32) == 0x7F800000u32) && ((w & 0x007FFFFFu32) != 0u32);
+        const u64 fbits = cbor_f32_bits_to_f64_bits(w);
+        if (det) {
+            u16 dummy_h = 0u16;
+            if (is_nan || cbor_f64_bits_to_f16_exact(fbits, dummy_h)) {
+                return fail_cursor(cur, ev, ERR_NON_CANONICAL);
+            }
+        }
+        cur.pos += 5;
+        const i32 crc = complete_value(src, cur);
+        if (crc != ERR_OK) { return fail_cursor(cur, ev, crc); }
+        ev.kind = EV_FLOAT;
+        ev.flags = extra_flags | FLAG_FLOAT32;
+        ev.u64_val = fbits;
+        ev.f64_val = bits_to_f64(fbits);
+        return ERR_OK;
+    }
+    if (ai == 27u8) {
+        if (src.len - cur.pos < 9) {
+            return fail_cursor(cur, ev, ERR_UNEXPECTED_EOF);
+        }
+        const u64 fbits = load_be64(src, cur.pos + 1);
+        const bool is_nan = ((fbits & 0x7FF0000000000000u64) == 0x7FF0000000000000u64)
+            && ((fbits & 0x000FFFFFFFFFFFFFu64) != 0u64);
+        if (det) {
+            u16 dummy_h = 0u16;
+            u32 dummy_f = 0u32;
+            if (is_nan || cbor_f64_bits_to_f16_exact(fbits, dummy_h) || cbor_f64_bits_to_f32_exact(fbits, dummy_f)) {
+                return fail_cursor(cur, ev, ERR_NON_CANONICAL);
+            }
+        }
+        cur.pos += 9;
+        const i32 crc = complete_value(src, cur);
+        if (crc != ERR_OK) { return fail_cursor(cur, ev, crc); }
+        ev.kind = EV_FLOAT;
+        ev.flags = extra_flags | FLAG_FLOAT64;
+        ev.u64_val = fbits;
+        ev.f64_val = bits_to_f64(fbits);
+        return ERR_OK;
+    }
+    return fail_cursor(cur, ev, ERR_MALFORMED_HEAD);
+}
+
+/// Non-recursive bounded-depth skipper: skips the next complete CBOR value (including
+/// any leading tags, nested containers, and indefinite-length strings) while validating all rules.
+/// Non-destructive at container END or clean EOF: returns `ERR_NO_VALUE` without modifying `cur`
+/// or poisoning `cur.err`, allowing callers to loop and then pull the closing END/EOF event.
+pub i32 cbor_skip_value(const u8[] src, out CborCursor cur)
+modifies cur
+{
+    if (cur.err != ERR_OK) {
+        return cur.err;
+    }
+    if (src.len > MAX_INPUT_SIZE || cur.pos > src.len || cur.depth > MAX_DEPTH ||
+        cur.flags > 7u32 || cur.root_state > ROOT_DONE) {
+        cur.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    // Non-destructive peek for container END or clean EOF.
+    if (cur.depth > 0u32) {
+        const usize top = usize(cur.depth - 1u32);
+        const u8 fk = cur.frame_kind[top];
+        if ((fk == FRAME_ARRAY_DEF || fk == FRAME_MAP_DEF) && cur.frame_rem[top] == 0u32) {
+            return ERR_NO_VALUE;
+        }
+        if ((fk == FRAME_ARRAY_INDEF || fk == FRAME_MAP_INDEF ||
+             fk == FRAME_BYTES_INDEF || fk == FRAME_TEXT_INDEF) &&
+            cur.pos < src.len && src[cur.pos] == 0xFFu8) {
+            if (fk == FRAME_MAP_INDEF && (cur.map_val_bits & (1u64 << u64(top))) != 0u64) {
+                cur.err = ERR_UNEXPECTED_BREAK;
+                return ERR_UNEXPECTED_BREAK;
+            }
+            return ERR_NO_VALUE;
+        }
+    } else if (cur.pos == src.len &&
+               (cur.root_state == ROOT_DONE || (cur.flags & CBOR_FLAG_SEQUENCE) != 0u32)) {
+        return ERR_NO_VALUE;
+    }
+
+    const u32 target_depth = cur.depth;
+    CborEvent ev;
+    const i32 rc0 = cbor_next(src, cur, ev);
+    if (rc0 != ERR_OK) {
+        return rc0;
+    }
+    if (ev.kind == EV_EOF || ev.kind == EV_ARRAY_END || ev.kind == EV_MAP_END ||
+        ev.kind == EV_BYTES_END || ev.kind == EV_TEXT_END) {
+        return ERR_NO_VALUE;
+    }
+    const usize max_steps = src.len * 2 + usize(MAX_DEPTH) + 4;
+    usize steps = 0;
+    while (cur.depth > target_depth && steps < max_steps)
+    invariant steps <= max_steps
+    decreases max_steps - steps {
+        const i32 rc = cbor_next(src, cur, ev);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        steps += 1;
+    }
+    if (cur.depth > target_depth) {
+        cur.err = ERR_UNEXPECTED_EOF;
+        return ERR_UNEXPECTED_EOF;
+    }
+    return ERR_OK;
+}
+
+/// Non-recursive skipper for the remainder of the currently open container or tag
+/// (pops down to `cur.depth - 1`).
+pub i32 cbor_skip_rest(const u8[] src, out CborCursor cur)
+modifies cur
+{
+    if (cur.err != ERR_OK) {
+        return cur.err;
+    }
+    if (src.len > MAX_INPUT_SIZE || cur.pos > src.len || cur.depth == 0u32 || cur.depth > MAX_DEPTH) {
+        cur.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const u32 target_depth = cur.depth - 1u32;
+    const usize max_steps = src.len * 2 + usize(MAX_DEPTH) + 4;
+    usize steps = 0;
+    CborEvent ev;
+    while (cur.depth > target_depth && steps < max_steps)
+    invariant steps <= max_steps
+    decreases max_steps - steps {
+        const i32 rc = cbor_next(src, cur, ev);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        steps += 1;
+    }
+    if (cur.depth > target_depth) {
+        cur.err = ERR_UNEXPECTED_EOF;
+        return ERR_UNEXPECTED_EOF;
+    }
+    return ERR_OK;
+}
+
+/// Validate a complete CBOR document (or sequence if `CBOR_FLAG_SEQUENCE` is set) and gather stats.
+pub i32 cbor_validate(const u8[] src, u32 flags, out CborStats stats)
+modifies stats
+{
+    stats.items = 0u64;
+    stats.uints = 0u64;
+    stats.negints = 0u64;
+    stats.bytes_items = 0u64;
+    stats.text_items = 0u64;
+    stats.arrays = 0u64;
+    stats.maps = 0u64;
+    stats.tags = 0u64;
+    stats.simples = 0u64;
+    stats.floats = 0u64;
+    stats.max_depth_seen = 0u32;
+    stats.pad0 = 0u32;
+    stats.error_offset = 0;
+
+    if (src.len > MAX_INPUT_SIZE || flags > 7u32) {
+        return ERR_INVALID_ARG;
+    }
+    CborCursor cur;
+    const i32 irc = cbor_cursor_init(cur, flags);
+    if (irc != ERR_OK) {
+        return irc;
+    }
+    const usize max_steps = src.len * 2 + usize(MAX_DEPTH) + 4;
+    usize steps = 0;
+    CborEvent ev;
+    while (steps < max_steps)
+    invariant steps <= max_steps
+    decreases max_steps - steps {
+        const i32 rc = cbor_next(src, cur, ev);
+        if (rc != ERR_OK) {
+            stats.error_offset = cur.pos;
+            return rc;
+        }
+        if (cur.depth > stats.max_depth_seen) {
+            stats.max_depth_seen = cur.depth;
+        }
+        if (ev.kind == EV_EOF) {
+            return ERR_OK;
+        }
+        wrapping {
+            if ((ev.flags & FLAG_CHUNK) == 0u32) {
+                if (ev.kind == EV_UINT) { stats.uints += 1u64; stats.items += 1u64; }
+                else if (ev.kind == EV_NEGINT) { stats.negints += 1u64; stats.items += 1u64; }
+                else if (ev.kind == EV_BYTES || ev.kind == EV_BYTES_BEGIN) { stats.bytes_items += 1u64; stats.items += 1u64; }
+                else if (ev.kind == EV_TEXT || ev.kind == EV_TEXT_BEGIN) { stats.text_items += 1u64; stats.items += 1u64; }
+                else if (ev.kind == EV_ARRAY_BEGIN) { stats.arrays += 1u64; stats.items += 1u64; }
+                else if (ev.kind == EV_MAP_BEGIN) { stats.maps += 1u64; stats.items += 1u64; }
+                else if (ev.kind == EV_TAG) { stats.tags += 1u64; stats.items += 1u64; }
+                else if (ev.kind == EV_BOOL || ev.kind == EV_NULL || ev.kind == EV_UNDEFINED || ev.kind == EV_SIMPLE) {
+                    stats.simples += 1u64;
+                    stats.items += 1u64;
+                } else if (ev.kind == EV_FLOAT) {
+                    stats.floats += 1u64;
+                    stats.items += 1u64;
+                }
+            }
+        }
+        steps += 1;
+    }
+    stats.error_offset = cur.pos;
+    return ERR_UNEXPECTED_EOF;
+}
+
+// ============================================================================
+// Streaming Zero-Allocation Encoder (`CborWriter`)
+// ============================================================================
+
+/// Initialize a streaming `CborWriter`.
+/// Supported flags: `0` (permissive) or `CBOR_FLAG_PREFERRED` (`1`, rejects indefinite-length
+/// items and non-preferred float widths/NaNs). Rejects `CBOR_FLAG_SORTED_KEYS` (the O(1)-memory
+/// streaming writer does not buffer or sort map keys; callers emit keys in §4.2.1 bytewise order).
+pub i32 cbor_writer_init(out CborWriter w, u32 flags)
+modifies w
+{
+    w.pos = 0;
+    w.flags = flags;
+    if (flags > CBOR_FLAG_PREFERRED) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    w.err = ERR_OK;
+    return ERR_OK;
+}
+
+inline i32 write_head(out CborWriter w, noalias u8[] dst, u8 major, u64 arg)
+requires major <= 7u8
+modifies w, dst
+{
+    if (w.err != ERR_OK) {
+        return w.err;
+    }
+    if (w.pos > dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const u8 prefix = major << 5u8;
+    const usize avail = dst.len - w.pos;
+    if (arg <= 23u64) {
+        if (avail < 1) { w.err = ERR_OUTPUT_TOO_SMALL; return ERR_OUTPUT_TOO_SMALL; }
+        dst[w.pos] = prefix | u8(arg);
+        w.pos += 1;
+        return ERR_OK;
+    }
+    if (arg <= 0xFFu64) {
+        if (avail < 2) { w.err = ERR_OUTPUT_TOO_SMALL; return ERR_OUTPUT_TOO_SMALL; }
+        dst[w.pos] = prefix | 24u8;
+        dst[w.pos + 1] = u8(arg);
+        w.pos += 2;
+        return ERR_OK;
+    }
+    if (arg <= 0xFFFFu64) {
+        if (avail < 3) { w.err = ERR_OUTPUT_TOO_SMALL; return ERR_OUTPUT_TOO_SMALL; }
+        dst[w.pos] = prefix | 25u8;
+        store_be16(dst, w.pos + 1, u16(arg));
+        w.pos += 3;
+        return ERR_OK;
+    }
+    if (arg <= 0xFFFFFFFFu64) {
+        if (avail < 5) { w.err = ERR_OUTPUT_TOO_SMALL; return ERR_OUTPUT_TOO_SMALL; }
+        dst[w.pos] = prefix | 26u8;
+        store_be32(dst, w.pos + 1, u32(arg));
+        w.pos += 5;
+        return ERR_OK;
+    }
+    if (avail < 9) { w.err = ERR_OUTPUT_TOO_SMALL; return ERR_OUTPUT_TOO_SMALL; }
+    dst[w.pos] = prefix | 27u8;
+    store_be64(dst, w.pos + 1, arg);
+    w.pos += 9;
+    return ERR_OK;
+}
+
+inline i32 write_byte(out CborWriter w, noalias u8[] dst, u8 b)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if (w.pos > dst.len) { w.err = ERR_INVALID_ARG; return ERR_INVALID_ARG; }
+    if (dst.len - w.pos < 1) { w.err = ERR_OUTPUT_TOO_SMALL; return ERR_OUTPUT_TOO_SMALL; }
+    dst[w.pos] = b;
+    w.pos += 1;
+    return ERR_OK;
+}
+
+pub i32 cbor_write_uint(out CborWriter w, noalias u8[] dst, u64 val)
+modifies w, dst
+{
+    return write_head(w, dst, 0u8, val);
+}
+
+pub i32 cbor_write_negint(out CborWriter w, noalias u8[] dst, u64 n)
+modifies w, dst
+{
+    return write_head(w, dst, 1u8, n);
+}
+
+pub i32 cbor_write_int(out CborWriter w, noalias u8[] dst, i64 val)
+modifies w, dst
+{
+    if (val >= 0i64) {
+        return write_head(w, dst, 0u8, u64(val));
+    }
+    // Safe for INT64_MIN: -(val + 1) fits in [0, INT64_MAX].
+    const u64 n = u64(-(val + 1i64));
+    return write_head(w, dst, 1u8, n);
+}
+
+pub i32 cbor_write_bytes(out CborWriter w, noalias u8[] dst, const u8[] data)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if (data.len > MAX_INPUT_SIZE || w.pos > dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    const usize hlen = cbor_head_size(u64(data.len));
+    if (dst.len - w.pos < hlen || (dst.len - w.pos) - hlen < data.len) {
+        w.err = ERR_OUTPUT_TOO_SMALL;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    const i32 hrc = write_head(w, dst, 2u8, u64(data.len));
+    if (hrc != ERR_OK) { return hrc; }
+    if (w.pos > dst.len || dst.len - w.pos < data.len) {
+        w.err = ERR_OUTPUT_TOO_SMALL;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    copy_bytes_freestanding(dst, w.pos, data, 0, data.len);
+    w.pos += data.len;
+    return ERR_OK;
+}
+
+pub i32 cbor_write_bytes_indef_begin(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if ((w.flags & CBOR_FLAG_PREFERRED) != 0u32) {
+        w.err = ERR_INDEF_IN_DETERMINISTIC;
+        return ERR_INDEF_IN_DETERMINISTIC;
+    }
+    return write_byte(w, dst, 0x5Fu8);
+}
+
+pub i32 cbor_write_text(out CborWriter w, noalias u8[] dst, const u8[] utf8)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if (utf8.len > MAX_INPUT_SIZE || w.pos > dst.len) {
+        w.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    if (!validate_utf8_slice(utf8, 0, utf8.len)) {
+        w.err = ERR_INVALID_UTF8;
+        return ERR_INVALID_UTF8;
+    }
+    const usize hlen = cbor_head_size(u64(utf8.len));
+    if (dst.len - w.pos < hlen || (dst.len - w.pos) - hlen < utf8.len) {
+        w.err = ERR_OUTPUT_TOO_SMALL;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    const i32 hrc = write_head(w, dst, 3u8, u64(utf8.len));
+    if (hrc != ERR_OK) { return hrc; }
+    if (w.pos > dst.len || dst.len - w.pos < utf8.len) {
+        w.err = ERR_OUTPUT_TOO_SMALL;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    copy_bytes_freestanding(dst, w.pos, utf8, 0, utf8.len);
+    w.pos += utf8.len;
+    return ERR_OK;
+}
+
+pub i32 cbor_write_text_indef_begin(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if ((w.flags & CBOR_FLAG_PREFERRED) != 0u32) {
+        w.err = ERR_INDEF_IN_DETERMINISTIC;
+        return ERR_INDEF_IN_DETERMINISTIC;
+    }
+    return write_byte(w, dst, 0x7Fu8);
+}
+
+pub i32 cbor_write_array_begin(out CborWriter w, noalias u8[] dst, u64 count)
+modifies w, dst
+{
+    return write_head(w, dst, 4u8, count);
+}
+
+pub i32 cbor_write_array_indef_begin(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if ((w.flags & CBOR_FLAG_PREFERRED) != 0u32) {
+        w.err = ERR_INDEF_IN_DETERMINISTIC;
+        return ERR_INDEF_IN_DETERMINISTIC;
+    }
+    return write_byte(w, dst, 0x9Fu8);
+}
+
+pub i32 cbor_write_map_begin(out CborWriter w, noalias u8[] dst, u64 pairs)
+modifies w, dst
+{
+    return write_head(w, dst, 5u8, pairs);
+}
+
+pub i32 cbor_write_map_indef_begin(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if ((w.flags & CBOR_FLAG_PREFERRED) != 0u32) {
+        w.err = ERR_INDEF_IN_DETERMINISTIC;
+        return ERR_INDEF_IN_DETERMINISTIC;
+    }
+    return write_byte(w, dst, 0xBFu8);
+}
+
+pub i32 cbor_write_tag(out CborWriter w, noalias u8[] dst, u64 tag)
+modifies w, dst
+{
+    return write_head(w, dst, 6u8, tag);
+}
+
+pub i32 cbor_write_bool(out CborWriter w, noalias u8[] dst, bool val)
+modifies w, dst
+{
+    return write_byte(w, dst, val ? 0xF5u8 : 0xF4u8);
+}
+
+pub i32 cbor_write_null(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    return write_byte(w, dst, 0xF6u8);
+}
+
+pub i32 cbor_write_undefined(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    return write_byte(w, dst, 0xF7u8);
+}
+
+pub i32 cbor_write_simple(out CborWriter w, noalias u8[] dst, u8 val)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if (val >= 24u8 && val <= 31u8) {
+        w.err = ERR_MALFORMED_SIMPLE;
+        return ERR_MALFORMED_SIMPLE;
+    }
+    if (val <= 23u8) {
+        return write_byte(w, dst, 0xE0u8 | val);
+    }
+    if (w.pos > dst.len) { w.err = ERR_INVALID_ARG; return ERR_INVALID_ARG; }
+    if (dst.len - w.pos < 2) { w.err = ERR_OUTPUT_TOO_SMALL; return ERR_OUTPUT_TOO_SMALL; }
+    dst[w.pos] = 0xF8u8;
+    dst[w.pos + 1] = val;
+    w.pos += 2;
+    return ERR_OK;
+}
+
+pub i32 cbor_write_f16_bits(out CborWriter w, noalias u8[] dst, u16 bits)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if ((w.flags & CBOR_FLAG_PREFERRED) != 0u32) {
+        const bool is_nan = ((bits & 0x7C00u16) == 0x7C00u16) && ((bits & 0x03FFu16) != 0u16);
+        if (is_nan && bits != 0x7E00u16) {
+            w.err = ERR_NON_CANONICAL;
+            return ERR_NON_CANONICAL;
+        }
+    }
+    if (w.pos > dst.len) { w.err = ERR_INVALID_ARG; return ERR_INVALID_ARG; }
+    if (dst.len - w.pos < 3) { w.err = ERR_OUTPUT_TOO_SMALL; return ERR_OUTPUT_TOO_SMALL; }
+    dst[w.pos] = 0xF9u8;
+    store_be16(dst, w.pos + 1, bits);
+    w.pos += 3;
+    return ERR_OK;
+}
+
+pub i32 cbor_write_f32(out CborWriter w, noalias u8[] dst, float32 val)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    const u32 bits32 = f32_to_bits(val);
+    if ((w.flags & CBOR_FLAG_PREFERRED) != 0u32) {
+        const bool is_nan = ((bits32 & 0x7F800000u32) == 0x7F800000u32) && ((bits32 & 0x007FFFFFu32) != 0u32);
+        u16 dummy_h = 0u16;
+        if (is_nan || cbor_f64_bits_to_f16_exact(cbor_f32_bits_to_f64_bits(bits32), dummy_h)) {
+            w.err = ERR_NON_CANONICAL;
+            return ERR_NON_CANONICAL;
+        }
+    }
+    if (w.pos > dst.len) { w.err = ERR_INVALID_ARG; return ERR_INVALID_ARG; }
+    if (dst.len - w.pos < 5) { w.err = ERR_OUTPUT_TOO_SMALL; return ERR_OUTPUT_TOO_SMALL; }
+    dst[w.pos] = 0xFAu8;
+    store_be32(dst, w.pos + 1, bits32);
+    w.pos += 5;
+    return ERR_OK;
+}
+
+pub i32 cbor_write_f64(out CborWriter w, noalias u8[] dst, float64 val)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    const u64 bits = f64_to_bits(val);
+    if ((w.flags & CBOR_FLAG_PREFERRED) != 0u32) {
+        const bool is_nan = ((bits & 0x7FF0000000000000u64) == 0x7FF0000000000000u64)
+            && ((bits & 0x000FFFFFFFFFFFFFu64) != 0u64);
+        u16 dummy_h = 0u16;
+        u32 dummy_f = 0u32;
+        if (is_nan || cbor_f64_bits_to_f16_exact(bits, dummy_h) || cbor_f64_bits_to_f32_exact(bits, dummy_f)) {
+            w.err = ERR_NON_CANONICAL;
+            return ERR_NON_CANONICAL;
+        }
+    }
+    if (w.pos > dst.len) { w.err = ERR_INVALID_ARG; return ERR_INVALID_ARG; }
+    if (dst.len - w.pos < 9) { w.err = ERR_OUTPUT_TOO_SMALL; return ERR_OUTPUT_TOO_SMALL; }
+    dst[w.pos] = 0xFBu8;
+    store_be64(dst, w.pos + 1, bits);
+    w.pos += 9;
+    return ERR_OK;
+}
+
+/// Write `val` using RFC 8949 §4.2.1 preferred shortest IEEE-754 serialization
+/// (canonical binary16 NaN `0xf97e00`, else lossless binary16, else lossless binary32, else binary64).
+pub i32 cbor_write_float_preferred(out CborWriter w, noalias u8[] dst, float64 val)
+modifies w, dst
+{
+    const u64 bits = f64_to_bits(val);
+    u16 h16 = 0u16;
+    if (cbor_f64_bits_to_f16_exact(bits, h16)) {
+        return cbor_write_f16_bits(w, dst, h16);
+    }
+    u32 f32_bits = 0u32;
+    if (cbor_f64_bits_to_f32_exact(bits, f32_bits)) {
+        if (w.err != ERR_OK) { return w.err; }
+        if (w.pos > dst.len) { w.err = ERR_INVALID_ARG; return ERR_INVALID_ARG; }
+        if (dst.len - w.pos < 5) { w.err = ERR_OUTPUT_TOO_SMALL; return ERR_OUTPUT_TOO_SMALL; }
+        dst[w.pos] = 0xFAu8;
+        store_be32(dst, w.pos + 1, f32_bits);
+        w.pos += 5;
+        return ERR_OK;
+    }
+    return cbor_write_f64(w, dst, val);
+}
+
+pub i32 cbor_write_break(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if ((w.flags & CBOR_FLAG_PREFERRED) != 0u32) {
+        w.err = ERR_INDEF_IN_DETERMINISTIC;
+        return ERR_INDEF_IN_DETERMINISTIC;
+    }
+    return write_byte(w, dst, 0xFFu8);
+}
+
+// ============================================================================
+// C ABI Exports
+// ============================================================================
+
+export c u64 rhn_cbor_f16_bits_to_f64_bits(u16 h) {
+    return cbor_f16_bits_to_f64_bits(h);
+}
+
+export c u64 rhn_cbor_f32_bits_to_f64_bits(u32 w) {
+    return cbor_f32_bits_to_f64_bits(w);
+}
+
+export c i32 rhn_cbor_negint_to_i64(u64 n, out i64 out_val)
+modifies out_val
+{
+    return cbor_negint_to_i64(n, out_val);
+}
+
+export c usize rhn_cbor_head_size(u64 arg) {
+    return cbor_head_size(arg);
+}
+
+export c i32 rhn_cbor_cursor_init(out CborCursor cur, u32 flags)
+modifies cur
+{
+    return cbor_cursor_init(cur, flags);
+}
+
+export c i32 rhn_cbor_next(noalias const u8[] src, out CborCursor cur, out CborEvent ev)
+modifies cur, ev
+{
+    return cbor_next(src, cur, ev);
+}
+
+export c i32 rhn_cbor_skip_value(noalias const u8[] src, out CborCursor cur)
+modifies cur
+{
+    return cbor_skip_value(src, cur);
+}
+
+export c i32 rhn_cbor_skip_rest(noalias const u8[] src, out CborCursor cur)
+modifies cur
+{
+    return cbor_skip_rest(src, cur);
+}
+
+export c i32 rhn_cbor_validate(noalias const u8[] src, u32 flags, out CborStats stats)
+modifies stats
+{
+    return cbor_validate(src, flags, stats);
+}
+
+export c i32 rhn_cbor_writer_init(out CborWriter w, u32 flags)
+modifies w
+{
+    return cbor_writer_init(w, flags);
+}
+
+export c i32 rhn_cbor_write_uint(out CborWriter w, noalias u8[] dst, u64 val)
+modifies w, dst
+{
+    return cbor_write_uint(w, dst, val);
+}
+
+export c i32 rhn_cbor_write_negint(out CborWriter w, noalias u8[] dst, u64 n)
+modifies w, dst
+{
+    return cbor_write_negint(w, dst, n);
+}
+
+export c i32 rhn_cbor_write_int(out CborWriter w, noalias u8[] dst, i64 val)
+modifies w, dst
+{
+    return cbor_write_int(w, dst, val);
+}
+
+export c i32 rhn_cbor_write_bytes(out CborWriter w, noalias u8[] dst, noalias const u8[] data)
+modifies w, dst
+{
+    return cbor_write_bytes(w, dst, data);
+}
+
+export c i32 rhn_cbor_write_bytes_indef_begin(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    return cbor_write_bytes_indef_begin(w, dst);
+}
+
+export c i32 rhn_cbor_write_text(out CborWriter w, noalias u8[] dst, noalias const u8[] utf8)
+modifies w, dst
+{
+    return cbor_write_text(w, dst, utf8);
+}
+
+export c i32 rhn_cbor_write_text_indef_begin(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    return cbor_write_text_indef_begin(w, dst);
+}
+
+export c i32 rhn_cbor_write_array_begin(out CborWriter w, noalias u8[] dst, u64 count)
+modifies w, dst
+{
+    return cbor_write_array_begin(w, dst, count);
+}
+
+export c i32 rhn_cbor_write_array_indef_begin(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    return cbor_write_array_indef_begin(w, dst);
+}
+
+export c i32 rhn_cbor_write_map_begin(out CborWriter w, noalias u8[] dst, u64 pairs)
+modifies w, dst
+{
+    return cbor_write_map_begin(w, dst, pairs);
+}
+
+export c i32 rhn_cbor_write_map_indef_begin(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    return cbor_write_map_indef_begin(w, dst);
+}
+
+export c i32 rhn_cbor_write_tag(out CborWriter w, noalias u8[] dst, u64 tag)
+modifies w, dst
+{
+    return cbor_write_tag(w, dst, tag);
+}
+
+export c i32 rhn_cbor_write_bool(out CborWriter w, noalias u8[] dst, bool val)
+modifies w, dst
+{
+    return cbor_write_bool(w, dst, val);
+}
+
+export c i32 rhn_cbor_write_null(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    return cbor_write_null(w, dst);
+}
+
+export c i32 rhn_cbor_write_undefined(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    return cbor_write_undefined(w, dst);
+}
+
+export c i32 rhn_cbor_write_simple(out CborWriter w, noalias u8[] dst, u8 val)
+modifies w, dst
+{
+    return cbor_write_simple(w, dst, val);
+}
+
+export c i32 rhn_cbor_write_f16_bits(out CborWriter w, noalias u8[] dst, u16 bits)
+modifies w, dst
+{
+    return cbor_write_f16_bits(w, dst, bits);
+}
+
+export c i32 rhn_cbor_write_f32(out CborWriter w, noalias u8[] dst, float32 val)
+modifies w, dst
+{
+    return cbor_write_f32(w, dst, val);
+}
+
+export c i32 rhn_cbor_write_f64(out CborWriter w, noalias u8[] dst, float64 val)
+modifies w, dst
+{
+    return cbor_write_f64(w, dst, val);
+}
+
+export c i32 rhn_cbor_write_float_preferred(out CborWriter w, noalias u8[] dst, float64 val)
+modifies w, dst
+{
+    return cbor_write_float_preferred(w, dst, val);
+}
+
+export c i32 rhn_cbor_write_break(out CborWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    return cbor_write_break(w, dst);
+}

@@ -1,0 +1,59 @@
+//! Native Rhenium client composition test across `base.base64`, `base.hex`, and `base.percent`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module base.pos_base_clients;
+
+import base.base64 as b64;
+import base.hex as hx;
+import base.percent as pct;
+
+pub i32 roundtrip_secret_token(
+    const secret u8[] key,
+    noalias secret u8[] b64_buf,
+    noalias secret u8[] decoded_buf,
+    out usize out_len
+)
+modifies b64_buf, decoded_buf, out_len
+{
+    usize enc_len = 0;
+    const i32 rc = b64.base64_encode_secret(key, b64.B64_URL_NO_PAD, b64_buf, enc_len);
+    if (rc != b64.ERR_OK || enc_len > b64_buf.len) {
+        out_len = 0;
+        return rc != b64.ERR_OK ? rc : b64.ERR_INVALID_ARG;
+    }
+    return b64.base64_decode_secret(b64_buf[0..enc_len], b64.B64_URL_NO_PAD, decoded_buf, out_len);
+}
+
+pub i32 roundtrip_secret_hex(
+    const secret u8[] key,
+    noalias secret u8[] hex_buf,
+    noalias secret u8[] decoded_buf,
+    out usize out_len
+)
+modifies hex_buf, decoded_buf, out_len
+{
+    usize enc_len = 0;
+    const i32 rc = hx.hex_encode_secret(key, false, hex_buf, enc_len);
+    if (rc != hx.ERR_OK || enc_len > hex_buf.len) {
+        out_len = 0;
+        return rc != hx.ERR_OK ? rc : hx.ERR_INVALID_ARG;
+    }
+    return hx.hex_decode_secret(hex_buf[0..enc_len], decoded_buf, out_len);
+}
+
+pub i32 roundtrip_query_param(
+    const u8[] raw,
+    noalias u8[] enc_buf,
+    noalias u8[] dec_buf,
+    out usize out_len
+)
+modifies enc_buf, dec_buf, out_len
+{
+    usize enc_len = 0;
+    const i32 rc = pct.percent_encode(raw, pct.PERCENT_QUERY, enc_buf, enc_len);
+    if (rc != pct.ERR_OK || enc_len > enc_buf.len) {
+        out_len = 0;
+        return rc != pct.ERR_OK ? rc : pct.ERR_INVALID_ARG;
+    }
+    return pct.percent_decode(enc_buf[0..enc_len], pct.PERCENT_QUERY, dec_buf, out_len);
+}

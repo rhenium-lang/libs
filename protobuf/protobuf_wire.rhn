@@ -1,0 +1,2014 @@
+//! Clean-room Protocol Buffers v2/v3 Binary Wire Format streaming decoder (`PbReader`),
+//! encoder (`PbWriter`), and exact wire-size calculation suite in Rhenium.
+//!
+//! Features:
+//!   - Strict varint decoding (`u64`/`i64`/`u32`/`i32`/`bool`) enforcing <= 10-byte limit,
+//!     64-bit overflow rejection (10th byte > 0x01), strict overlong varint rejection by
+//!     default (optional `PB_FLAG_ALLOW_OVERLONG_VARINT`), and 10-byte sign-extended
+//!     negative `int32` support per the Protobuf wire specification.
+//!   - Overflow-free ZigZag (`sint32`/`sint64`), little-endian `fixed32`/`sfixed32`/`float`,
+//!     `fixed64`/`sfixed64`/`double`, zero-copy length-delimited `bytes`, strict RFC 3629
+//!     UTF-8 `string`, strictly bounded nested submessage readers (`MAX_DEPTH = 64`), and
+//!     bulk + streaming packed repeated field helpers.
+//!   - Non-recursive bounded-depth `pb_skip_field`: rejects invalid wire types 6/7 (and
+//!     legacy groups 3/4 in strict proto3 mode), or iteratively validates/skips matched
+//!     nested groups up to depth 64 when `PB_FLAG_ALLOW_GROUPS` is enabled.
+//!   - Exact wire-size calculation helpers for zero-reallocation single-pass serialization.
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb`,
+//!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module protobuf.wire;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -2;
+pub const i32 ERR_UNEXPECTED_EOF = -3;
+pub const i32 ERR_VARINT_OVERFLOW = -4;
+pub const i32 ERR_VARINT_OVERLONG = -5;
+pub const i32 ERR_INT32_OVERFLOW = -6;
+pub const i32 ERR_INVALID_TAG = -7;
+pub const i32 ERR_INVALID_WIRE_TYPE = -8;
+pub const i32 ERR_DEPTH_LIMIT = -9;
+pub const i32 ERR_INVALID_UTF8 = -10;
+pub const i32 ERR_LENGTH_EXCEEDS_BOUNDS = -11;
+pub const i32 ERR_UNMATCHED_GROUP = -12;
+pub const i32 ERR_INVALID_PACKED = -13;
+pub const i32 ERR_INVALID_BOOL = -14;
+
+pub const u32 PB_WIRE_VARINT = 0u32;
+pub const u32 PB_WIRE_I64 = 1u32;
+pub const u32 PB_WIRE_LEN = 2u32;
+pub const u32 PB_WIRE_SGROUP = 3u32;
+pub const u32 PB_WIRE_EGROUP = 4u32;
+pub const u32 PB_WIRE_I32 = 5u32;
+
+pub const u32 PB_FLAG_STRICT = 0u32;
+pub const u32 PB_FLAG_ALLOW_GROUPS = 1u32;
+pub const u32 PB_FLAG_ALLOW_OVERLONG_VARINT = 2u32;
+pub const u32 PB_FLAG_STRICT_SCALARS = 4u32;
+
+pub const u32 PB_MAX_FIELD_NUMBER = 536_870_911u32; // 2^29 - 1
+pub const u32 PB_MAX_DEPTH = 64u32;
+pub const usize MAX_MSG_SIZE = 268_435_456; // 256 MiB
+
+pub struct PbReader {
+    usize pos;
+    usize end;
+    u32 depth;
+    u32 flags;
+    i32 err;
+    u32 pad0;
+}
+
+pub struct PbWriter {
+    usize pos;
+    u32 flags;
+    i32 err;
+}
+
+pub struct PbTag {
+    u32 field_number;
+    u32 wire_type;
+}
+
+pub struct PbMessageStats {
+    u64 fields;
+    u64 varints;
+    u64 fixed64s;
+    u64 len_delimited;
+    u64 fixed32s;
+    u64 groups;
+    usize error_offset;
+}
+
+// ============================================================================
+// Freestanding Byte Copy, Bit Conversions & UTF-8 Validation
+// ============================================================================
+
+inline u8 opaque_zero_u8() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u8, 0u8));
+}
+
+inline u32 opaque_zero_u32() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u32, 0u32));
+}
+
+inline u64 opaque_zero_u64() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u64, 0u64));
+}
+
+inline void copy_bytes_freestanding(
+    noalias u8[] dst,
+    usize dst_off,
+    const u8[] src,
+    usize src_off,
+    usize count
+)
+requires dst_off <= dst.len && count <= dst.len - dst_off
+requires src_off <= src.len && count <= src.len - src_off
+modifies dst
+{
+    const u8 z = opaque_zero_u8();
+    const u8x16 z16 = u8x16(z);
+    usize i = 0;
+    while (count - i >= 16)
+    invariant i <= count
+    decreases count - i {
+        assert dst_off + i + 16 <= dst.len;
+        assert src_off + i + 16 <= src.len;
+        vstore_bytes(dst, dst_off + i, vload_bytes(u8x16, src, src_off + i) ^ z16);
+        i += 16;
+    }
+    while (i < count)
+    invariant i <= count
+    decreases count - i {
+        assert dst_off + i < dst.len && src_off + i < src.len;
+        dst[dst_off + i] = src[src_off + i] ^ z;
+        i += 1;
+    }
+}
+
+inline u32 f32_to_bits(float32 x) {
+    const f32x4 v = f32x4{ x, 0.0float32, 0.0float32, 0.0float32 };
+    return vbitcast(u32x4, v)[0];
+}
+
+inline float32 bits_to_f32(u32 bits) {
+    const u32x4 v = u32x4{ bits, 0u32, 0u32, 0u32 };
+    return vbitcast(f32x4, v)[0];
+}
+
+inline u64 f64_to_bits(float64 x) {
+    const f64x2 v = f64x2{ x, 0.0 };
+    return vbitcast(u64x2, v)[0];
+}
+
+inline float64 bits_to_f64(u64 bits) {
+    const u64x2 v = u64x2{ bits, 0u64 };
+    return vbitcast(f64x2, v)[0];
+}
+
+inline u32 i32_to_u32_bits(i32 v) {
+    if (v >= 0i32) {
+        return u32(v);
+    }
+    return 0xFFFFFFFFu32 - u32(-(v + 1i32));
+}
+
+inline i32 u32_to_i32_bits(u32 u) {
+    if (u <= 2_147_483_647u32) {
+        return i32(u);
+    }
+    return -i32(0xFFFFFFFFu32 - u) - 1i32;
+}
+
+inline u64 i64_to_u64_bits(i64 v) {
+    if (v >= 0i64) {
+        return u64(v);
+    }
+    return 0xFFFFFFFFFFFFFFFFu64 - u64(-(v + 1i64));
+}
+
+inline i64 u64_to_i64_bits(u64 u) {
+    if (u <= 9_223_372_036_854_775_807u64) {
+        return i64(u);
+    }
+    return -i64(0xFFFFFFFFFFFFFFFFu64 - u) - 1i64;
+}
+
+/// Strict RFC 3629 UTF-8 validation on `src[start .. start + len]` (16-byte SIMD ASCII fast path).
+pub bool pb_validate_utf8(const u8[] src, usize start, usize len)
+requires start <= src.len
+requires len <= src.len - start
+{
+    const usize end = start + len;
+    usize p = start;
+    while (p < end)
+    invariant p >= start && p <= end
+    decreases end - p {
+        if (end - p >= 16) {
+            const u8x16 v = vload_bytes(u8x16, src, p);
+            if (vall(v < u8x16(0x80u8))) {
+                p += 16;
+                continue;
+            }
+        }
+        const u8 b0 = src[p];
+        if (b0 < 0x80u8) {
+            p += 1;
+            continue;
+        }
+        if (b0 >= 0xC2u8 && b0 <= 0xDFu8) {
+            if (end - p < 2) { return false; }
+            const u8 b1 = src[p + 1];
+            if (b1 < 0x80u8 || b1 > 0xBFu8) { return false; }
+            p += 2;
+            continue;
+        }
+        if (b0 >= 0xE0u8 && b0 <= 0xEFu8) {
+            if (end - p < 3) { return false; }
+            const u8 b1 = src[p + 1];
+            const u8 b2 = src[p + 2];
+            if (b2 < 0x80u8 || b2 > 0xBFu8) { return false; }
+            if (b0 == 0xE0u8) {
+                if (b1 < 0xA0u8 || b1 > 0xBFu8) { return false; }
+            } else if (b0 == 0xEDu8) {
+                if (b1 < 0x80u8 || b1 > 0x9Fu8) { return false; }
+            } else {
+                if (b1 < 0x80u8 || b1 > 0xBFu8) { return false; }
+            }
+            p += 3;
+            continue;
+        }
+        if (b0 >= 0xF0u8 && b0 <= 0xF4u8) {
+            if (end - p < 4) { return false; }
+            const u8 b1 = src[p + 1];
+            const u8 b2 = src[p + 2];
+            const u8 b3 = src[p + 3];
+            if (b2 < 0x80u8 || b2 > 0xBFu8 || b3 < 0x80u8 || b3 > 0xBFu8) { return false; }
+            if (b0 == 0xF0u8) {
+                if (b1 < 0x90u8 || b1 > 0xBFu8) { return false; }
+            } else if (b0 == 0xF4u8) {
+                if (b1 < 0x80u8 || b1 > 0x8Fu8) { return false; }
+            } else {
+                if (b1 < 0x80u8 || b1 > 0xBFu8) { return false; }
+            }
+            p += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// ZigZag Encoding & Exact Wire-Size Calculation Helpers
+// ============================================================================
+
+pub u32 pb_zigzag_encode_32(i32 v) {
+    if (v >= 0i32) {
+        return u32(v) * 2u32;
+    }
+    return u32(-(v + 1i32)) * 2u32 + 1u32;
+}
+
+pub i32 pb_zigzag_decode_32(u32 z) {
+    if ((z & 1u32) == 0u32) {
+        return i32(z >> 1u32);
+    }
+    return -i32(z >> 1u32) - 1i32;
+}
+
+pub u64 pb_zigzag_encode_64(i64 v) {
+    if (v >= 0i64) {
+        return u64(v) * 2u64;
+    }
+    return u64(-(v + 1i64)) * 2u64 + 1u64;
+}
+
+pub i64 pb_zigzag_decode_64(u64 z) {
+    if ((z & 1u64) == 0u64) {
+        return i64(z >> 1u64);
+    }
+    return -i64(z >> 1u64) - 1i64;
+}
+
+/// Exact encoded byte length (1..10) of a 64-bit unsigned varint.
+pub usize pb_size_varint_u64(u64 v)
+ensures result >= 1 && result <= 10
+{
+    if (v < (1u64 << 7u64)) { return 1; }
+    if (v < (1u64 << 14u64)) { return 2; }
+    if (v < (1u64 << 21u64)) { return 3; }
+    if (v < (1u64 << 28u64)) { return 4; }
+    if (v < (1u64 << 35u64)) { return 5; }
+    if (v < (1u64 << 42u64)) { return 6; }
+    if (v < (1u64 << 49u64)) { return 7; }
+    if (v < (1u64 << 56u64)) { return 8; }
+    if (v < (1u64 << 63u64)) { return 9; }
+    return 10;
+}
+
+pub usize pb_size_varint_u32(u32 v)
+ensures result >= 1 && result <= 5
+{
+    if (v < (1u32 << 7u32)) { return 1; }
+    if (v < (1u32 << 14u32)) { return 2; }
+    if (v < (1u32 << 21u32)) { return 3; }
+    if (v < (1u32 << 28u32)) { return 4; }
+    return 5;
+}
+
+pub usize pb_size_varint_i64(i64 v)
+ensures result >= 1 && result <= 10
+{
+    return pb_size_varint_u64(i64_to_u64_bits(v));
+}
+
+/// Exact encoded byte length of a Protobuf `int32` varint (negative values sign-extend to 10 bytes).
+pub usize pb_size_varint_i32(i32 v)
+ensures result >= 1 && result <= 10
+{
+    return pb_size_varint_u64(i64_to_u64_bits(i64(v)));
+}
+
+pub usize pb_size_sint32(i32 v)
+ensures result >= 1 && result <= 5
+{
+    return pb_size_varint_u32(pb_zigzag_encode_32(v));
+}
+
+pub usize pb_size_sint64(i64 v)
+ensures result >= 1 && result <= 10
+{
+    return pb_size_varint_u64(pb_zigzag_encode_64(v));
+}
+
+/// Exact encoded byte length of a field tag (`0` if `field_num` is out of valid `1..2^29-1` range).
+pub usize pb_size_tag(u32 field_num)
+ensures result <= 5
+{
+    if (field_num == 0u32 || field_num > PB_MAX_FIELD_NUMBER) {
+        return 0;
+    }
+    return pb_size_varint_u32(field_num << 3u32);
+}
+
+pub usize pb_size_field_u64(u32 field_num, u64 v)
+ensures result <= 15
+{
+    const usize ts = pb_size_tag(field_num);
+    return (ts == 0) ? 0 : (ts + pb_size_varint_u64(v));
+}
+
+pub usize pb_size_field_i64(u32 field_num, i64 v)
+ensures result <= 15
+{
+    const usize ts = pb_size_tag(field_num);
+    return (ts == 0) ? 0 : (ts + pb_size_varint_i64(v));
+}
+
+pub usize pb_size_field_u32(u32 field_num, u32 v)
+ensures result <= 10
+{
+    const usize ts = pb_size_tag(field_num);
+    return (ts == 0) ? 0 : (ts + pb_size_varint_u32(v));
+}
+
+pub usize pb_size_field_i32(u32 field_num, i32 v)
+ensures result <= 15
+{
+    const usize ts = pb_size_tag(field_num);
+    return (ts == 0) ? 0 : (ts + pb_size_varint_i32(v));
+}
+
+pub usize pb_size_field_sint32(u32 field_num, i32 v)
+ensures result <= 10
+{
+    const usize ts = pb_size_tag(field_num);
+    return (ts == 0) ? 0 : (ts + pb_size_sint32(v));
+}
+
+pub usize pb_size_field_sint64(u32 field_num, i64 v)
+ensures result <= 15
+{
+    const usize ts = pb_size_tag(field_num);
+    return (ts == 0) ? 0 : (ts + pb_size_sint64(v));
+}
+
+pub usize pb_size_field_bool(u32 field_num)
+ensures result <= 6
+{
+    const usize ts = pb_size_tag(field_num);
+    return (ts == 0) ? 0 : (ts + 1);
+}
+
+pub usize pb_size_field_fixed32(u32 field_num)
+ensures result <= 9
+{
+    const usize ts = pb_size_tag(field_num);
+    return (ts == 0) ? 0 : (ts + 4);
+}
+
+pub usize pb_size_field_fixed64(u32 field_num)
+ensures result <= 13
+{
+    const usize ts = pb_size_tag(field_num);
+    return (ts == 0) ? 0 : (ts + 8);
+}
+
+/// Exact encoded size for a length-delimited field (`bytes`, `string`, or nested submessage).
+/// Returns `0` if `field_num` is invalid or `payload_len > MAX_MSG_SIZE`.
+pub usize pb_size_field_bytes(u32 field_num, usize payload_len)
+ensures result <= MAX_MSG_SIZE + 15
+{
+    const usize ts = pb_size_tag(field_num);
+    if (ts == 0 || payload_len > MAX_MSG_SIZE) {
+        return 0;
+    }
+    return ts + pb_size_varint_u64(u64(payload_len)) + payload_len;
+}
+
+/// Exact total wire size (tag + length prefix + packed payload) for packed `u64` array.
+/// Returns `0` if `vals.len == 0` (proto3 empty packed field omitted) or invalid args/overflow.
+pub i32 pb_size_packed_u64(u32 field_num, const u64[] vals, out usize out_size)
+modifies out_size
+{
+    out_size = 0;
+    const usize ts = pb_size_tag(field_num);
+    if (ts == 0 || vals.len > MAX_MSG_SIZE / 10) {
+        return ERR_INVALID_ARG;
+    }
+    if (vals.len == 0) {
+        return ERR_OK;
+    }
+    usize payload = 0;
+    for (usize i = 0; i < vals.len; i++)
+    invariant i <= vals.len
+    invariant payload <= i * 10
+    decreases vals.len - i {
+        payload += pb_size_varint_u64(vals[i]);
+    }
+    out_size = ts + pb_size_varint_u64(u64(payload)) + payload;
+    return ERR_OK;
+}
+
+pub i32 pb_size_packed_sint64(u32 field_num, const i64[] vals, out usize out_size)
+modifies out_size
+{
+    out_size = 0;
+    const usize ts = pb_size_tag(field_num);
+    if (ts == 0 || vals.len > MAX_MSG_SIZE / 10) {
+        return ERR_INVALID_ARG;
+    }
+    if (vals.len == 0) {
+        return ERR_OK;
+    }
+    usize payload = 0;
+    for (usize i = 0; i < vals.len; i++)
+    invariant i <= vals.len
+    invariant payload <= i * 10
+    decreases vals.len - i {
+        payload += pb_size_sint64(vals[i]);
+    }
+    out_size = ts + pb_size_varint_u64(u64(payload)) + payload;
+    return ERR_OK;
+}
+
+pub i32 pb_size_packed_fixed32(u32 field_num, usize count, out usize out_size)
+modifies out_size
+{
+    out_size = 0;
+    const usize ts = pb_size_tag(field_num);
+    if (ts == 0 || count > MAX_MSG_SIZE / 4) {
+        return ERR_INVALID_ARG;
+    }
+    if (count == 0) {
+        return ERR_OK;
+    }
+    const usize payload = count * 4;
+    out_size = ts + pb_size_varint_u64(u64(payload)) + payload;
+    return ERR_OK;
+}
+
+pub i32 pb_size_packed_fixed64(u32 field_num, usize count, out usize out_size)
+modifies out_size
+{
+    out_size = 0;
+    const usize ts = pb_size_tag(field_num);
+    if (ts == 0 || count > MAX_MSG_SIZE / 8) {
+        return ERR_INVALID_ARG;
+    }
+    if (count == 0) {
+        return ERR_OK;
+    }
+    const usize payload = count * 8;
+    out_size = ts + pb_size_varint_u64(u64(payload)) + payload;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Streaming Bounded Reader (`PbReader`)
+// ============================================================================
+
+pub i32 pb_reader_init(out PbReader r, usize len, u32 flags)
+modifies r
+{
+    r.pos = 0;
+    r.end = len;
+    r.depth = 0u32;
+    r.flags = flags;
+    r.err = ERR_OK;
+    r.pad0 = 0u32;
+    if (len > MAX_MSG_SIZE || flags > 7u32) {
+        r.end = 0;
+        r.err = ERR_INVALID_ARG;
+        return ERR_INVALID_ARG;
+    }
+    return ERR_OK;
+}
+
+/// Returns true only on clean end-of-stream (`r.err == ERR_OK && r.pos == r.end`).
+pub bool pb_reader_eof(const PbReader r) {
+    return r.err == ERR_OK && r.pos == r.end;
+}
+
+pub i32 pb_reader_status(const PbReader r) {
+    return r.err;
+}
+
+pub usize pb_reader_remaining(const PbReader r) {
+    return (r.pos <= r.end) ? (r.end - r.pos) : 0;
+}
+
+inline i32 fail_reader(out PbReader r, i32 code)
+modifies r
+{
+    r.err = code;
+    return code;
+}
+
+inline i32 check_reader_state(const u8[] src, out PbReader r)
+modifies r
+{
+    if (r.err != ERR_OK) {
+        return r.err;
+    }
+    if (src.len > MAX_MSG_SIZE || r.end > src.len || r.pos > r.end ||
+        r.depth > PB_MAX_DEPTH || r.flags > 7u32) {
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    return ERR_OK;
+}
+
+/// Core verified varint decoder on `[pos, end)` (<= 10 bytes, 64-bit overflow check, strict overlong rejection).
+i32 read_varint_raw(
+    const u8[] src,
+    usize pos,
+    usize end,
+    u32 flags,
+    out u64 out_val,
+    out usize out_next_pos
+)
+requires src.len <= MAX_MSG_SIZE
+requires end <= src.len
+requires pos <= end
+requires flags <= 7u32
+ensures out_next_pos >= pos && out_next_pos <= end
+modifies out_val, out_next_pos
+{
+    out_val = 0u64;
+    out_next_pos = pos;
+    if (pos >= end) {
+        return ERR_UNEXPECTED_EOF;
+    }
+    const u8 b0 = src[pos];
+    if (b0 < 0x80u8) {
+        out_next_pos = pos + 1;
+        out_val = u64(b0);
+        return ERR_OK;
+    }
+
+    const bool allow_overlong = (flags & PB_FLAG_ALLOW_OVERLONG_VARINT) != 0u32;
+    u64 acc = u64(b0 & 0x7Fu8);
+    usize p = pos + 1;
+
+    for (u32 step = 1u32; step < 9u32; step++)
+    invariant step >= 1u32 && step <= 9u32
+    invariant p >= pos + 1 && p <= end
+    decreases 9u32 - step {
+        if (p >= end) {
+            out_next_pos = p;
+            return ERR_UNEXPECTED_EOF;
+        }
+        const u8 b = src[p];
+        const u64 shift = u64(step) * 7u64;
+        acc |= u64(b & 0x7Fu8) << shift;
+        p += 1;
+        if (b < 0x80u8) {
+            if (b == 0u8 && !allow_overlong) {
+                out_next_pos = p;
+                return ERR_VARINT_OVERLONG;
+            }
+            out_next_pos = p;
+            out_val = acc;
+            return ERR_OK;
+        }
+    }
+
+    // 10th byte (step == 9, shift == 63): only bit 0 fits in u64.
+    if (p >= end) {
+        out_next_pos = p;
+        return ERR_UNEXPECTED_EOF;
+    }
+    const u8 b9 = src[p];
+    p += 1;
+    if (b9 >= 0x80u8 || b9 > 0x01u8) {
+        out_next_pos = p;
+        return ERR_VARINT_OVERFLOW;
+    }
+    if (b9 == 0u8 && !allow_overlong) {
+        out_next_pos = p;
+        return ERR_VARINT_OVERLONG;
+    }
+    acc |= u64(b9) << 63u64;
+    out_next_pos = p;
+    out_val = acc;
+    return ERR_OK;
+}
+
+pub i32 pb_read_varint_u64(const u8[] src, out PbReader r, out u64 out_val)
+modifies r, out_val
+{
+    out_val = 0u64;
+    const i32 st = check_reader_state(src, r);
+    if (st != ERR_OK) { return st; }
+    if (src.len > MAX_MSG_SIZE || r.end > src.len || r.pos > r.end || r.flags > 7u32) {
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    usize next_pos = r.pos;
+    const i32 rc = read_varint_raw(src, r.pos, r.end, r.flags, out_val, next_pos);
+    r.pos = next_pos;
+    if (rc != ERR_OK) {
+        return fail_reader(r, rc);
+    }
+    return ERR_OK;
+}
+
+pub i32 pb_read_varint_i64(const u8[] src, out PbReader r, out i64 out_val)
+modifies r, out_val
+{
+    out_val = 0i64;
+    u64 u = 0u64;
+    const i32 rc = pb_read_varint_u64(src, r, u);
+    if (rc != ERR_OK) { return rc; }
+    out_val = u64_to_i64_bits(u);
+    return ERR_OK;
+}
+
+/// Read Protobuf `uint32` varint. Truncates to low 32 bits per the Protobuf wire spec by
+/// default; set `PB_FLAG_STRICT_SCALARS` to reject values `> UINT32_MAX` with `ERR_INT32_OVERFLOW`.
+pub i32 pb_read_varint_u32(const u8[] src, out PbReader r, out u32 out_val)
+modifies r, out_val
+{
+    out_val = 0u32;
+    u64 u = 0u64;
+    const i32 rc = pb_read_varint_u64(src, r, u);
+    if (rc != ERR_OK) { return rc; }
+    if ((r.flags & PB_FLAG_STRICT_SCALARS) != 0u32 && u > 0xFFFFFFFFu64) {
+        return fail_reader(r, ERR_INT32_OVERFLOW);
+    }
+    out_val = u32(u & 0xFFFFFFFFu64);
+    return ERR_OK;
+}
+
+/// Read Protobuf `int32` / `enum` varint. Truncates to low 32 bits (supporting both 10-byte
+/// sign-extended and 5-byte negative values per the Protobuf wire spec) by default; set
+/// `PB_FLAG_STRICT_SCALARS` to require exact `i32` sign-extended range.
+pub i32 pb_read_varint_i32(const u8[] src, out PbReader r, out i32 out_val)
+modifies r, out_val
+{
+    out_val = 0i32;
+    u64 u = 0u64;
+    const i32 rc = pb_read_varint_u64(src, r, u);
+    if (rc != ERR_OK) { return rc; }
+    if ((r.flags & PB_FLAG_STRICT_SCALARS) != 0u32) {
+        const i64 iv = u64_to_i64_bits(u);
+        if (iv < -2_147_483_648i64 || iv > 2_147_483_647i64) {
+            return fail_reader(r, ERR_INT32_OVERFLOW);
+        }
+        out_val = i32(iv);
+        return ERR_OK;
+    }
+    out_val = u32_to_i32_bits(u32(u & 0xFFFFFFFFu64));
+    return ERR_OK;
+}
+
+pub i32 pb_read_sint32(const u8[] src, out PbReader r, out i32 out_val)
+modifies r, out_val
+{
+    out_val = 0i32;
+    u32 z = 0u32;
+    const i32 rc = pb_read_varint_u32(src, r, z);
+    if (rc != ERR_OK) { return rc; }
+    out_val = pb_zigzag_decode_32(z);
+    return ERR_OK;
+}
+
+pub i32 pb_read_sint64(const u8[] src, out PbReader r, out i64 out_val)
+modifies r, out_val
+{
+    out_val = 0i64;
+    u64 z = 0u64;
+    const i32 rc = pb_read_varint_u64(src, r, z);
+    if (rc != ERR_OK) { return rc; }
+    out_val = pb_zigzag_decode_64(z);
+    return ERR_OK;
+}
+
+/// Read Protobuf `bool` varint. Treats any non-zero value as `true` per the Protobuf wire
+/// spec by default; set `PB_FLAG_STRICT_SCALARS` to reject values `> 1` with `ERR_INVALID_BOOL`.
+pub i32 pb_read_bool(const u8[] src, out PbReader r, out bool out_val)
+modifies r, out_val
+{
+    out_val = false;
+    u64 u = 0u64;
+    const i32 rc = pb_read_varint_u64(src, r, u);
+    if (rc != ERR_OK) { return rc; }
+    if ((r.flags & PB_FLAG_STRICT_SCALARS) != 0u32 && u > 1u64) {
+        return fail_reader(r, ERR_INVALID_BOOL);
+    }
+    out_val = (u != 0u64);
+    return ERR_OK;
+}
+
+pub i32 pb_read_fixed32(const u8[] src, out PbReader r, out u32 out_val)
+modifies r, out_val
+{
+    out_val = 0u32;
+    const i32 st = check_reader_state(src, r);
+    if (st != ERR_OK) { return st; }
+    if (r.end > src.len || r.pos > r.end) { return fail_reader(r, ERR_INVALID_ARG); }
+    if (r.end - r.pos < 4) { return fail_reader(r, ERR_UNEXPECTED_EOF); }
+    out_val = load_le32(src, r.pos);
+    r.pos += 4;
+    return ERR_OK;
+}
+
+pub i32 pb_read_sfixed32(const u8[] src, out PbReader r, out i32 out_val)
+modifies r, out_val
+{
+    out_val = 0i32;
+    u32 u = 0u32;
+    const i32 rc = pb_read_fixed32(src, r, u);
+    if (rc != ERR_OK) { return rc; }
+    out_val = u32_to_i32_bits(u);
+    return ERR_OK;
+}
+
+pub i32 pb_read_float(const u8[] src, out PbReader r, out float32 out_val)
+modifies r, out_val
+{
+    out_val = 0.0float32;
+    u32 u = 0u32;
+    const i32 rc = pb_read_fixed32(src, r, u);
+    if (rc != ERR_OK) { return rc; }
+    out_val = bits_to_f32(u);
+    return ERR_OK;
+}
+
+pub i32 pb_read_fixed64(const u8[] src, out PbReader r, out u64 out_val)
+modifies r, out_val
+{
+    out_val = 0u64;
+    const i32 st = check_reader_state(src, r);
+    if (st != ERR_OK) { return st; }
+    if (r.end > src.len || r.pos > r.end) { return fail_reader(r, ERR_INVALID_ARG); }
+    if (r.end - r.pos < 8) { return fail_reader(r, ERR_UNEXPECTED_EOF); }
+    out_val = load_le64(src, r.pos);
+    r.pos += 8;
+    return ERR_OK;
+}
+
+pub i32 pb_read_sfixed64(const u8[] src, out PbReader r, out i64 out_val)
+modifies r, out_val
+{
+    out_val = 0i64;
+    u64 u = 0u64;
+    const i32 rc = pb_read_fixed64(src, r, u);
+    if (rc != ERR_OK) { return rc; }
+    out_val = u64_to_i64_bits(u);
+    return ERR_OK;
+}
+
+pub i32 pb_read_double(const u8[] src, out PbReader r, out float64 out_val)
+modifies r, out_val
+{
+    out_val = 0.0;
+    u64 u = 0u64;
+    const i32 rc = pb_read_fixed64(src, r, u);
+    if (rc != ERR_OK) { return rc; }
+    out_val = bits_to_f64(u);
+    return ERR_OK;
+}
+
+/// Read and strictly validate a Protobuf field tag `(field_number, wire_type)`.
+pub i32 pb_read_tag(const u8[] src, out PbReader r, out PbTag out_tag)
+modifies r, out_tag
+{
+    out_tag.field_number = 0u32;
+    out_tag.wire_type = 0u32;
+    u64 raw = 0u64;
+    const i32 rc = pb_read_varint_u64(src, r, raw);
+    if (rc != ERR_OK) { return rc; }
+    if (raw > 0xFFFFFFFFu64) {
+        return fail_reader(r, ERR_INVALID_TAG);
+    }
+    const u32 wt = u32(raw & 7u64);
+    const u32 fn = u32(raw >> 3u64);
+    if (fn == 0u32) {
+        return fail_reader(r, ERR_INVALID_TAG);
+    }
+    if (wt == 6u32 || wt == 7u32) {
+        return fail_reader(r, ERR_INVALID_WIRE_TYPE);
+    }
+    if ((wt == PB_WIRE_SGROUP || wt == PB_WIRE_EGROUP) && (r.flags & PB_FLAG_ALLOW_GROUPS) == 0u32) {
+        return fail_reader(r, ERR_INVALID_WIRE_TYPE);
+    }
+    out_tag.field_number = fn;
+    out_tag.wire_type = wt;
+    return ERR_OK;
+}
+
+/// Pull the next field tag if `r.pos < r.end`; sets `has_tag = false` cleanly at EOF.
+pub i32 pb_next_tag(const u8[] src, out PbReader r, out PbTag out_tag, out bool has_tag)
+modifies r, out_tag, has_tag
+{
+    out_tag.field_number = 0u32;
+    out_tag.wire_type = 0u32;
+    has_tag = false;
+    const i32 st = check_reader_state(src, r);
+    if (st != ERR_OK) { return st; }
+    if (r.pos == r.end) {
+        return ERR_OK;
+    }
+    const i32 rc = pb_read_tag(src, r, out_tag);
+    if (rc != ERR_OK) { return rc; }
+    has_tag = true;
+    return ERR_OK;
+}
+
+/// Read a zero-copy length-delimited `bytes` span `[span_start, span_start + span_len)`.
+pub i32 pb_read_bytes(
+    const u8[] src,
+    out PbReader r,
+    out usize span_start,
+    out usize span_len
+)
+modifies r, span_start, span_len
+{
+    span_start = 0;
+    span_len = 0;
+    const i32 st = check_reader_state(src, r);
+    if (st != ERR_OK) { return st; }
+    if (src.len > MAX_MSG_SIZE || r.end > src.len || r.pos > r.end || r.flags > 7u32) {
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    u64 blen = 0u64;
+    usize next_pos = r.pos;
+    const usize end = r.end;
+    const i32 rc = read_varint_raw(src, r.pos, end, r.flags, blen, next_pos);
+    r.pos = next_pos;
+    if (rc != ERR_OK) { return fail_reader(r, rc); }
+    const usize avail = end - next_pos;
+    if (blen > u64(avail)) {
+        return fail_reader(r, ERR_LENGTH_EXCEEDS_BOUNDS);
+    }
+    const usize slen = usize(blen);
+    span_start = next_pos;
+    span_len = slen;
+    r.pos = next_pos + slen;
+    return ERR_OK;
+}
+
+/// Read a zero-copy length-delimited `string` span with strict RFC 3629 UTF-8 validation.
+pub i32 pb_read_string(
+    const u8[] src,
+    out PbReader r,
+    out usize span_start,
+    out usize span_len
+)
+modifies r, span_start, span_len
+{
+    span_start = 0;
+    span_len = 0;
+    usize s = 0;
+    usize l = 0;
+    const i32 rc = pb_read_bytes(src, r, s, l);
+    if (rc != ERR_OK) { return rc; }
+    if (s > src.len || l > src.len - s) {
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    if (!pb_validate_utf8(src, s, l)) {
+        return fail_reader(r, ERR_INVALID_UTF8);
+    }
+    span_start = s;
+    span_len = l;
+    return ERR_OK;
+}
+
+/// Read a length-delimited nested submessage into a strictly bounded child `PbReader`.
+/// Enforces `PB_MAX_DEPTH = 64` nesting limit.
+pub i32 pb_read_submessage(const u8[] src, out PbReader r, out PbReader sub)
+modifies r, sub
+{
+    sub.pos = 0;
+    sub.end = 0;
+    sub.depth = 0u32;
+    sub.flags = 0u32;
+    sub.err = ERR_OK;
+    sub.pad0 = 0u32;
+
+    const i32 st = check_reader_state(src, r);
+    if (st != ERR_OK) {
+        sub.err = st;
+        return st;
+    }
+    if (r.depth >= PB_MAX_DEPTH) {
+        sub.err = ERR_DEPTH_LIMIT;
+        return fail_reader(r, ERR_DEPTH_LIMIT);
+    }
+    usize s = 0;
+    usize l = 0;
+    const i32 rc = pb_read_bytes(src, r, s, l);
+    if (rc != ERR_OK) {
+        sub.err = rc;
+        return rc;
+    }
+    if (s > src.len || l > src.len - s) {
+        sub.err = ERR_INVALID_ARG;
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    sub.pos = s;
+    sub.end = s + l;
+    sub.depth = r.depth + 1u32;
+    sub.flags = r.flags;
+    sub.err = ERR_OK;
+    return ERR_OK;
+}
+
+/// Open a bounded child `PbReader` over a packed repeated field payload (does not consume nesting depth).
+pub i32 pb_read_packed_begin(const u8[] src, out PbReader r, out PbReader packed)
+modifies r, packed
+{
+    packed.pos = 0;
+    packed.end = 0;
+    packed.depth = 0u32;
+    packed.flags = 0u32;
+    packed.err = ERR_OK;
+    packed.pad0 = 0u32;
+
+    const i32 st = check_reader_state(src, r);
+    if (st != ERR_OK) {
+        packed.err = st;
+        return st;
+    }
+    usize s = 0;
+    usize l = 0;
+    const i32 rc = pb_read_bytes(src, r, s, l);
+    if (rc != ERR_OK) {
+        packed.err = rc;
+        return rc;
+    }
+    if (s > src.len || l > src.len - s) {
+        packed.err = ERR_INVALID_ARG;
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    packed.pos = s;
+    packed.end = s + l;
+    packed.depth = r.depth;
+    packed.flags = r.flags;
+    packed.err = ERR_OK;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Packed Repeated Bulk Readers
+// ============================================================================
+
+pub i32 pb_read_packed_u64(
+    const u8[] src,
+    out PbReader r,
+    noalias u64[] dst,
+    out usize out_count
+)
+modifies r, dst, out_count
+{
+    out_count = 0;
+    PbReader sub;
+    const i32 rc0 = pb_read_packed_begin(src, r, sub);
+    if (rc0 != ERR_OK) { return rc0; }
+    if (src.len > MAX_MSG_SIZE || sub.end > src.len || sub.pos > sub.end || sub.flags > 7u32) {
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    const usize end = sub.end;
+    const u32 flags = sub.flags;
+    usize pos = sub.pos;
+    usize cnt = 0;
+    while (pos < end)
+    invariant pos <= end
+    invariant cnt <= dst.len
+    decreases end - pos {
+        if (cnt >= dst.len) {
+            return fail_reader(r, ERR_OUTPUT_TOO_SMALL);
+        }
+        u64 val = 0u64;
+        usize next_pos = pos;
+        const i32 rc = read_varint_raw(src, pos, end, flags, val, next_pos);
+        if (rc != ERR_OK) {
+            return fail_reader(r, rc);
+        }
+        if (next_pos <= pos) {
+            return fail_reader(r, ERR_UNEXPECTED_EOF);
+        }
+        pos = next_pos;
+        dst[cnt] = val;
+        cnt += 1;
+    }
+    out_count = cnt;
+    return ERR_OK;
+}
+
+pub i32 pb_read_packed_sint64(
+    const u8[] src,
+    out PbReader r,
+    noalias i64[] dst,
+    out usize out_count
+)
+modifies r, dst, out_count
+{
+    out_count = 0;
+    PbReader sub;
+    const i32 rc0 = pb_read_packed_begin(src, r, sub);
+    if (rc0 != ERR_OK) { return rc0; }
+    if (src.len > MAX_MSG_SIZE || sub.end > src.len || sub.pos > sub.end || sub.flags > 7u32) {
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    const usize end = sub.end;
+    const u32 flags = sub.flags;
+    usize pos = sub.pos;
+    usize cnt = 0;
+    while (pos < end)
+    invariant pos <= end
+    invariant cnt <= dst.len
+    decreases end - pos {
+        if (cnt >= dst.len) {
+            return fail_reader(r, ERR_OUTPUT_TOO_SMALL);
+        }
+        u64 val = 0u64;
+        usize next_pos = pos;
+        const i32 rc = read_varint_raw(src, pos, end, flags, val, next_pos);
+        if (rc != ERR_OK) {
+            return fail_reader(r, rc);
+        }
+        if (next_pos <= pos) {
+            return fail_reader(r, ERR_UNEXPECTED_EOF);
+        }
+        pos = next_pos;
+        dst[cnt] = pb_zigzag_decode_64(val);
+        cnt += 1;
+    }
+    out_count = cnt;
+    return ERR_OK;
+}
+
+pub i32 pb_read_packed_i32(
+    const u8[] src,
+    out PbReader r,
+    noalias i32[] dst,
+    out usize out_count
+)
+modifies r, dst, out_count
+{
+    out_count = 0;
+    PbReader sub;
+    const i32 rc0 = pb_read_packed_begin(src, r, sub);
+    if (rc0 != ERR_OK) { return rc0; }
+    if (src.len > MAX_MSG_SIZE || sub.end > src.len || sub.pos > sub.end || sub.flags > 7u32) {
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    const usize end = sub.end;
+    const u32 flags = sub.flags;
+    usize pos = sub.pos;
+    usize cnt = 0;
+    while (pos < end)
+    invariant pos <= end
+    invariant cnt <= dst.len
+    decreases end - pos {
+        if (cnt >= dst.len) {
+            return fail_reader(r, ERR_OUTPUT_TOO_SMALL);
+        }
+        u64 val = 0u64;
+        usize next_pos = pos;
+        const i32 rc = read_varint_raw(src, pos, end, flags, val, next_pos);
+        if (rc != ERR_OK) {
+            return fail_reader(r, rc);
+        }
+        if (next_pos <= pos) {
+            return fail_reader(r, ERR_UNEXPECTED_EOF);
+        }
+        pos = next_pos;
+        if ((flags & PB_FLAG_STRICT_SCALARS) != 0u32) {
+            const i64 iv = u64_to_i64_bits(val);
+            if (iv < -2_147_483_648i64 || iv > 2_147_483_647i64) {
+                return fail_reader(r, ERR_INT32_OVERFLOW);
+            }
+            dst[cnt] = i32(iv);
+        } else {
+            dst[cnt] = u32_to_i32_bits(u32(val & 0xFFFFFFFFu64));
+        }
+        cnt += 1;
+    }
+    out_count = cnt;
+    return ERR_OK;
+}
+
+pub i32 pb_read_packed_fixed32(
+    const u8[] src,
+    out PbReader r,
+    noalias u32[] dst,
+    out usize out_count
+)
+modifies r, dst, out_count
+{
+    out_count = 0;
+    usize s = 0;
+    usize l = 0;
+    const i32 rc0 = pb_read_bytes(src, r, s, l);
+    if (rc0 != ERR_OK) { return rc0; }
+    if (s > src.len || l > src.len - s) {
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    const usize count = l / 4;
+    if (count * 4 != l) {
+        return fail_reader(r, ERR_INVALID_PACKED);
+    }
+    if (dst.len < count) {
+        return fail_reader(r, ERR_OUTPUT_TOO_SMALL);
+    }
+    const u32 z32 = opaque_zero_u32();
+    for (usize i = 0; i < count; i++)
+    invariant i <= count
+    decreases count - i {
+        assert s + i * 4 + 4 <= src.len;
+        dst[i] = load_le32(src, s + i * 4) ^ z32;
+    }
+    out_count = count;
+    return ERR_OK;
+}
+
+pub i32 pb_read_packed_fixed64(
+    const u8[] src,
+    out PbReader r,
+    noalias u64[] dst,
+    out usize out_count
+)
+modifies r, dst, out_count
+{
+    out_count = 0;
+    usize s = 0;
+    usize l = 0;
+    const i32 rc0 = pb_read_bytes(src, r, s, l);
+    if (rc0 != ERR_OK) { return rc0; }
+    if (s > src.len || l > src.len - s) {
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    const usize count = l / 8;
+    if (count * 8 != l) {
+        return fail_reader(r, ERR_INVALID_PACKED);
+    }
+    if (dst.len < count) {
+        return fail_reader(r, ERR_OUTPUT_TOO_SMALL);
+    }
+    const u64 z64 = opaque_zero_u64();
+    for (usize i = 0; i < count; i++)
+    invariant i <= count
+    decreases count - i {
+        assert s + i * 8 + 8 <= src.len;
+        dst[i] = load_le64(src, s + i * 8) ^ z64;
+    }
+    out_count = count;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Non-Recursive Bounded-Depth `pb_skip_field` & Whole-Message Validation
+// ============================================================================
+
+/// Non-recursive bounded-depth skipper for any Protobuf field value given its tag's
+/// `(field_number, wire_type)` (matching `PbTag` and `pb_write_tag` parameter order).
+/// - Validates `field_number` in `1..PB_MAX_FIELD_NUMBER` for all wire types.
+/// - Always rejects invalid wire types 6 and 7.
+/// - Rejects legacy groups (wire types 3 and 4) unless `PB_FLAG_ALLOW_GROUPS` is set.
+/// - When `PB_FLAG_ALLOW_GROUPS` is set, iteratively matches nested `SGROUP`/`EGROUP`
+///   pairs up to `PB_MAX_DEPTH = 64` with zero recursion.
+pub i32 pb_skip_field(
+    const u8[] src,
+    out PbReader r,
+    u32 field_number,
+    u32 wire_type
+)
+modifies r
+{
+    const i32 st = check_reader_state(src, r);
+    if (st != ERR_OK) { return st; }
+    if (src.len > MAX_MSG_SIZE || r.end > src.len || r.pos > r.end ||
+        r.depth > PB_MAX_DEPTH || r.flags > 7u32) {
+        return fail_reader(r, ERR_INVALID_ARG);
+    }
+    if (field_number == 0u32 || field_number > PB_MAX_FIELD_NUMBER) {
+        return fail_reader(r, ERR_INVALID_TAG);
+    }
+
+    const usize end = r.end;
+    const u32 flags = r.flags;
+    const u32 base_depth = r.depth;
+
+    if (wire_type == PB_WIRE_VARINT) {
+        u64 dummy = 0u64;
+        usize next_pos = r.pos;
+        const i32 rc = read_varint_raw(src, r.pos, end, flags, dummy, next_pos);
+        r.pos = next_pos;
+        if (rc != ERR_OK) { return fail_reader(r, rc); }
+        return ERR_OK;
+    }
+    if (wire_type == PB_WIRE_I64) {
+        if (end - r.pos < 8) { return fail_reader(r, ERR_UNEXPECTED_EOF); }
+        r.pos += 8;
+        return ERR_OK;
+    }
+    if (wire_type == PB_WIRE_LEN) {
+        u64 blen = 0u64;
+        usize next_pos = r.pos;
+        const i32 rc = read_varint_raw(src, r.pos, end, flags, blen, next_pos);
+        r.pos = next_pos;
+        if (rc != ERR_OK) { return fail_reader(r, rc); }
+        if (blen > u64(end - next_pos)) {
+            return fail_reader(r, ERR_LENGTH_EXCEEDS_BOUNDS);
+        }
+        r.pos = next_pos + usize(blen);
+        return ERR_OK;
+    }
+    if (wire_type == PB_WIRE_I32) {
+        if (end - r.pos < 4) { return fail_reader(r, ERR_UNEXPECTED_EOF); }
+        r.pos += 4;
+        return ERR_OK;
+    }
+    if (wire_type == PB_WIRE_SGROUP) {
+        if ((flags & PB_FLAG_ALLOW_GROUPS) == 0u32) {
+            return fail_reader(r, ERR_INVALID_WIRE_TYPE);
+        }
+        if (base_depth >= PB_MAX_DEPTH) {
+            return fail_reader(r, ERR_DEPTH_LIMIT);
+        }
+        u32[64] group_stack;
+        group_stack[0] = field_number;
+        u32 gdepth = 1u32;
+        usize pos = r.pos;
+
+        while (gdepth > 0u32)
+        invariant gdepth <= PB_MAX_DEPTH
+        invariant pos <= end
+        decreases end - pos {
+            u64 raw_tag = 0u64;
+            usize next_pos = pos;
+            const i32 trc = read_varint_raw(src, pos, end, flags, raw_tag, next_pos);
+            if (trc != ERR_OK) {
+                r.pos = next_pos;
+                return fail_reader(r, trc);
+            }
+            if (next_pos <= pos) {
+                r.pos = next_pos;
+                return fail_reader(r, ERR_UNEXPECTED_EOF);
+            }
+            pos = next_pos;
+            if (raw_tag > 0xFFFFFFFFu64) {
+                r.pos = pos;
+                return fail_reader(r, ERR_INVALID_TAG);
+            }
+            const u32 wt = u32(raw_tag & 7u64);
+            const u32 fn = u32(raw_tag >> 3u64);
+            if (fn == 0u32) {
+                r.pos = pos;
+                return fail_reader(r, ERR_INVALID_TAG);
+            }
+            if (wt == PB_WIRE_VARINT) {
+                u64 dummy = 0u64;
+                usize vnext = pos;
+                const i32 vrc = read_varint_raw(src, pos, end, flags, dummy, vnext);
+                pos = vnext;
+                if (vrc != ERR_OK) {
+                    r.pos = pos;
+                    return fail_reader(r, vrc);
+                }
+                continue;
+            }
+            if (wt == PB_WIRE_I64) {
+                if (end - pos < 8) {
+                    r.pos = pos;
+                    return fail_reader(r, ERR_UNEXPECTED_EOF);
+                }
+                pos += 8;
+                continue;
+            }
+            if (wt == PB_WIRE_LEN) {
+                u64 blen = 0u64;
+                usize lnext = pos;
+                const i32 lrc = read_varint_raw(src, pos, end, flags, blen, lnext);
+                pos = lnext;
+                if (lrc != ERR_OK) {
+                    r.pos = pos;
+                    return fail_reader(r, lrc);
+                }
+                if (blen > u64(end - pos)) {
+                    r.pos = pos;
+                    return fail_reader(r, ERR_LENGTH_EXCEEDS_BOUNDS);
+                }
+                pos += usize(blen);
+                continue;
+            }
+            if (wt == PB_WIRE_I32) {
+                if (end - pos < 4) {
+                    r.pos = pos;
+                    return fail_reader(r, ERR_UNEXPECTED_EOF);
+                }
+                pos += 4;
+                continue;
+            }
+            if (wt == PB_WIRE_SGROUP) {
+                if (gdepth >= PB_MAX_DEPTH || base_depth + gdepth >= PB_MAX_DEPTH) {
+                    r.pos = pos;
+                    return fail_reader(r, ERR_DEPTH_LIMIT);
+                }
+                group_stack[usize(gdepth)] = fn;
+                gdepth += 1u32;
+                continue;
+            }
+            if (wt == PB_WIRE_EGROUP) {
+                const usize top = usize(gdepth - 1u32);
+                if (group_stack[top] != fn) {
+                    r.pos = pos;
+                    return fail_reader(r, ERR_UNMATCHED_GROUP);
+                }
+                gdepth -= 1u32;
+                continue;
+            }
+            r.pos = pos;
+            return fail_reader(r, ERR_INVALID_WIRE_TYPE);
+        }
+        r.pos = pos;
+        return ERR_OK;
+    }
+    if (wire_type == PB_WIRE_EGROUP) {
+        if ((r.flags & PB_FLAG_ALLOW_GROUPS) == 0u32) {
+            return fail_reader(r, ERR_INVALID_WIRE_TYPE);
+        }
+        return fail_reader(r, ERR_UNMATCHED_GROUP);
+    }
+    return fail_reader(r, ERR_INVALID_WIRE_TYPE);
+}
+
+/// Validate a top-level Protobuf message wire stream (all tags, varints, bounds, wire types,
+/// and optional groups) and report per-wire-type field counts.
+pub i32 pb_validate_message(const u8[] src, u32 flags, out PbMessageStats stats)
+modifies stats
+{
+    stats.fields = 0u64;
+    stats.varints = 0u64;
+    stats.fixed64s = 0u64;
+    stats.len_delimited = 0u64;
+    stats.fixed32s = 0u64;
+    stats.groups = 0u64;
+    stats.error_offset = 0;
+
+    if (src.len > MAX_MSG_SIZE || flags > 7u32) {
+        return ERR_INVALID_ARG;
+    }
+    PbReader r;
+    r.pos = 0;
+    r.end = src.len;
+    r.depth = 0u32;
+    r.flags = flags;
+    r.err = ERR_OK;
+    r.pad0 = 0u32;
+
+    const usize end = src.len;
+    const usize max_steps = src.len + 1;
+    usize steps = 0;
+    while (r.pos < end && steps < max_steps)
+    invariant r.pos <= end
+    invariant steps <= max_steps
+    decreases max_steps - steps {
+        PbTag tag;
+        const i32 trc = pb_read_tag(src, r, tag);
+        if (trc != ERR_OK) {
+            stats.error_offset = r.pos;
+            return trc;
+        }
+        const i32 src_rc = pb_skip_field(src, r, tag.field_number, tag.wire_type);
+        if (src_rc != ERR_OK) {
+            stats.error_offset = r.pos;
+            return src_rc;
+        }
+        if (r.pos > end) {
+            stats.error_offset = end;
+            return ERR_INVALID_ARG;
+        }
+        wrapping {
+            stats.fields += 1u64;
+            if (tag.wire_type == PB_WIRE_VARINT) { stats.varints += 1u64; }
+            else if (tag.wire_type == PB_WIRE_I64) { stats.fixed64s += 1u64; }
+            else if (tag.wire_type == PB_WIRE_LEN) { stats.len_delimited += 1u64; }
+            else if (tag.wire_type == PB_WIRE_I32) { stats.fixed32s += 1u64; }
+            else if (tag.wire_type == PB_WIRE_SGROUP) { stats.groups += 1u64; }
+        }
+        steps += 1;
+    }
+    if (r.pos < end) {
+        stats.error_offset = r.pos;
+        return ERR_UNEXPECTED_EOF;
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Streaming Zero-Allocation Writer (`PbWriter`)
+// ============================================================================
+
+pub void pb_writer_init(out PbWriter w, u32 flags)
+modifies w
+{
+    w.pos = 0;
+    w.flags = flags;
+    w.err = (flags > 3u32) ? ERR_INVALID_ARG : ERR_OK;
+}
+
+inline i32 fail_writer(out PbWriter w, i32 code)
+modifies w
+{
+    w.err = code;
+    return code;
+}
+
+pub i32 pb_write_varint_u64(out PbWriter w, noalias u8[] dst, u64 val)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    const usize needed = pb_size_varint_u64(val);
+    if (dst.len - w.pos < needed) {
+        return fail_writer(w, ERR_OUTPUT_TOO_SMALL);
+    }
+    u64 v = val;
+    usize p = w.pos;
+    for (usize i = 0; i < needed; i++)
+    invariant i <= needed
+    invariant p == w.pos + i
+    decreases needed - i {
+        assert p < dst.len;
+        if (i + 1 < needed) {
+            dst[p] = u8(v & 0x7Fu64) | 0x80u8;
+        } else {
+            dst[p] = u8(v & 0x7Fu64);
+        }
+        v >>= 7u64;
+        p += 1;
+    }
+    w.pos = p;
+    return ERR_OK;
+}
+
+pub i32 pb_write_tag(out PbWriter w, noalias u8[] dst, u32 field_num, u32 wire_type)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if (field_num == 0u32 || field_num > PB_MAX_FIELD_NUMBER) {
+        return fail_writer(w, ERR_INVALID_TAG);
+    }
+    if (wire_type > PB_WIRE_I32) {
+        return fail_writer(w, ERR_INVALID_WIRE_TYPE);
+    }
+    if ((wire_type == PB_WIRE_SGROUP || wire_type == PB_WIRE_EGROUP) &&
+        (w.flags & PB_FLAG_ALLOW_GROUPS) == 0u32) {
+        return fail_writer(w, ERR_INVALID_WIRE_TYPE);
+    }
+    const u64 raw_tag = (u64(field_num) << 3u64) | u64(wire_type);
+    return pb_write_varint_u64(w, dst, raw_tag);
+}
+
+pub i32 pb_write_fixed32(out PbWriter w, noalias u8[] dst, u32 val)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (dst.len - w.pos < 4) { return fail_writer(w, ERR_OUTPUT_TOO_SMALL); }
+    store_le32(dst, w.pos, val);
+    w.pos += 4;
+    return ERR_OK;
+}
+
+pub i32 pb_write_fixed64(out PbWriter w, noalias u8[] dst, u64 val)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (dst.len - w.pos < 8) { return fail_writer(w, ERR_OUTPUT_TOO_SMALL); }
+    store_le64(dst, w.pos, val);
+    w.pos += 8;
+    return ERR_OK;
+}
+
+pub i32 pb_write_field_u64(out PbWriter w, noalias u8[] dst, u32 field_num, u64 val)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    const usize need = pb_size_field_u64(field_num, val);
+    if (need == 0) { return fail_writer(w, ERR_INVALID_TAG); }
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (dst.len - w.pos < need) { return fail_writer(w, ERR_OUTPUT_TOO_SMALL); }
+    const i32 rc = pb_write_tag(w, dst, field_num, PB_WIRE_VARINT);
+    if (rc != ERR_OK) { return rc; }
+    return pb_write_varint_u64(w, dst, val);
+}
+
+pub i32 pb_write_field_i64(out PbWriter w, noalias u8[] dst, u32 field_num, i64 val)
+modifies w, dst
+{
+    return pb_write_field_u64(w, dst, field_num, i64_to_u64_bits(val));
+}
+
+pub i32 pb_write_field_u32(out PbWriter w, noalias u8[] dst, u32 field_num, u32 val)
+modifies w, dst
+{
+    return pb_write_field_u64(w, dst, field_num, u64(val));
+}
+
+pub i32 pb_write_field_i32(out PbWriter w, noalias u8[] dst, u32 field_num, i32 val)
+modifies w, dst
+{
+    // Sign-extend negative i32 to 64-bit varint per Protobuf wire specification.
+    return pb_write_field_u64(w, dst, field_num, i64_to_u64_bits(i64(val)));
+}
+
+pub i32 pb_write_field_sint32(out PbWriter w, noalias u8[] dst, u32 field_num, i32 val)
+modifies w, dst
+{
+    return pb_write_field_u64(w, dst, field_num, u64(pb_zigzag_encode_32(val)));
+}
+
+pub i32 pb_write_field_sint64(out PbWriter w, noalias u8[] dst, u32 field_num, i64 val)
+modifies w, dst
+{
+    return pb_write_field_u64(w, dst, field_num, pb_zigzag_encode_64(val));
+}
+
+pub i32 pb_write_field_bool(out PbWriter w, noalias u8[] dst, u32 field_num, bool val)
+modifies w, dst
+{
+    return pb_write_field_u64(w, dst, field_num, val ? 1u64 : 0u64);
+}
+
+pub i32 pb_write_field_fixed32(out PbWriter w, noalias u8[] dst, u32 field_num, u32 val)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    const usize need = pb_size_field_fixed32(field_num);
+    if (need == 0) { return fail_writer(w, ERR_INVALID_TAG); }
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (dst.len - w.pos < need) { return fail_writer(w, ERR_OUTPUT_TOO_SMALL); }
+    const i32 rc = pb_write_tag(w, dst, field_num, PB_WIRE_I32);
+    if (rc != ERR_OK) { return rc; }
+    return pb_write_fixed32(w, dst, val);
+}
+
+pub i32 pb_write_field_sfixed32(out PbWriter w, noalias u8[] dst, u32 field_num, i32 val)
+modifies w, dst
+{
+    return pb_write_field_fixed32(w, dst, field_num, i32_to_u32_bits(val));
+}
+
+pub i32 pb_write_field_float(out PbWriter w, noalias u8[] dst, u32 field_num, float32 val)
+modifies w, dst
+{
+    return pb_write_field_fixed32(w, dst, field_num, f32_to_bits(val));
+}
+
+pub i32 pb_write_field_fixed64(out PbWriter w, noalias u8[] dst, u32 field_num, u64 val)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    const usize need = pb_size_field_fixed64(field_num);
+    if (need == 0) { return fail_writer(w, ERR_INVALID_TAG); }
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (dst.len - w.pos < need) { return fail_writer(w, ERR_OUTPUT_TOO_SMALL); }
+    const i32 rc = pb_write_tag(w, dst, field_num, PB_WIRE_I64);
+    if (rc != ERR_OK) { return rc; }
+    return pb_write_fixed64(w, dst, val);
+}
+
+pub i32 pb_write_field_sfixed64(out PbWriter w, noalias u8[] dst, u32 field_num, i64 val)
+modifies w, dst
+{
+    return pb_write_field_fixed64(w, dst, field_num, i64_to_u64_bits(val));
+}
+
+pub i32 pb_write_field_double(out PbWriter w, noalias u8[] dst, u32 field_num, float64 val)
+modifies w, dst
+{
+    return pb_write_field_fixed64(w, dst, field_num, f64_to_bits(val));
+}
+
+/// Write a length-delimited `bytes` field (tag + length varint + payload).
+pub i32 pb_write_field_bytes(
+    out PbWriter w,
+    noalias u8[] dst,
+    u32 field_num,
+    const u8[] data
+)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if (data.len > MAX_MSG_SIZE) { return fail_writer(w, ERR_INVALID_ARG); }
+    const usize need = pb_size_field_bytes(field_num, data.len);
+    if (need == 0) { return fail_writer(w, ERR_INVALID_TAG); }
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (dst.len - w.pos < need) { return fail_writer(w, ERR_OUTPUT_TOO_SMALL); }
+    const i32 rc0 = pb_write_tag(w, dst, field_num, PB_WIRE_LEN);
+    if (rc0 != ERR_OK) { return rc0; }
+    const i32 rc1 = pb_write_varint_u64(w, dst, u64(data.len));
+    if (rc1 != ERR_OK) { return rc1; }
+    if (w.pos > dst.len || dst.len - w.pos < data.len) {
+        return fail_writer(w, ERR_OUTPUT_TOO_SMALL);
+    }
+    copy_bytes_freestanding(dst, w.pos, data, 0, data.len);
+    w.pos += data.len;
+    return ERR_OK;
+}
+
+/// Write a length-delimited `string` field with strict RFC 3629 UTF-8 validation.
+pub i32 pb_write_field_string(
+    out PbWriter w,
+    noalias u8[] dst,
+    u32 field_num,
+    const u8[] utf8
+)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if (utf8.len > MAX_MSG_SIZE) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (!pb_validate_utf8(utf8, 0, utf8.len)) {
+        return fail_writer(w, ERR_INVALID_UTF8);
+    }
+    return pb_write_field_bytes(w, dst, field_num, utf8);
+}
+
+/// Write a submessage length-delimited header (tag + pre-computed `payload_len` varint)
+/// so the caller can immediately stream child fields in-place with zero temporary buffers.
+pub i32 pb_write_submessage_header(
+    out PbWriter w,
+    noalias u8[] dst,
+    u32 field_num,
+    usize payload_len
+)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    if (payload_len > MAX_MSG_SIZE) { return fail_writer(w, ERR_INVALID_ARG); }
+    const usize ts = pb_size_tag(field_num);
+    if (ts == 0) { return fail_writer(w, ERR_INVALID_TAG); }
+    const usize lsz = pb_size_varint_u64(u64(payload_len));
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (dst.len - w.pos < ts + lsz) { return fail_writer(w, ERR_OUTPUT_TOO_SMALL); }
+    const i32 rc0 = pb_write_tag(w, dst, field_num, PB_WIRE_LEN);
+    if (rc0 != ERR_OK) { return rc0; }
+    return pb_write_varint_u64(w, dst, u64(payload_len));
+}
+
+pub i32 pb_write_packed_u64(
+    out PbWriter w,
+    noalias u8[] dst,
+    u32 field_num,
+    const u64[] vals
+)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    const usize ts = pb_size_tag(field_num);
+    if (ts == 0 || vals.len > MAX_MSG_SIZE / 10) {
+        return fail_writer(w, ERR_INVALID_ARG);
+    }
+    if (vals.len == 0) { return ERR_OK; }
+    usize payload = 0;
+    for (usize i = 0; i < vals.len; i++)
+    invariant i <= vals.len
+    invariant payload <= i * 10
+    decreases vals.len - i {
+        payload += pb_size_varint_u64(vals[i]);
+    }
+    const usize need = ts + pb_size_varint_u64(u64(payload)) + payload;
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (dst.len - w.pos < need) { return fail_writer(w, ERR_OUTPUT_TOO_SMALL); }
+    const i32 rc0 = pb_write_tag(w, dst, field_num, PB_WIRE_LEN);
+    if (rc0 != ERR_OK) { return rc0; }
+    const i32 rc1 = pb_write_varint_u64(w, dst, u64(payload));
+    if (rc1 != ERR_OK) { return rc1; }
+    for (usize i = 0; i < vals.len; i++)
+    invariant i <= vals.len
+    decreases vals.len - i {
+        const i32 rc = pb_write_varint_u64(w, dst, vals[i]);
+        if (rc != ERR_OK) { return rc; }
+    }
+    return ERR_OK;
+}
+
+pub i32 pb_write_packed_sint64(
+    out PbWriter w,
+    noalias u8[] dst,
+    u32 field_num,
+    const i64[] vals
+)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    const usize ts = pb_size_tag(field_num);
+    if (ts == 0 || vals.len > MAX_MSG_SIZE / 10) {
+        return fail_writer(w, ERR_INVALID_ARG);
+    }
+    if (vals.len == 0) { return ERR_OK; }
+    usize payload = 0;
+    for (usize i = 0; i < vals.len; i++)
+    invariant i <= vals.len
+    invariant payload <= i * 10
+    decreases vals.len - i {
+        payload += pb_size_sint64(vals[i]);
+    }
+    const usize need = ts + pb_size_varint_u64(u64(payload)) + payload;
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (dst.len - w.pos < need) { return fail_writer(w, ERR_OUTPUT_TOO_SMALL); }
+    const i32 rc0 = pb_write_tag(w, dst, field_num, PB_WIRE_LEN);
+    if (rc0 != ERR_OK) { return rc0; }
+    const i32 rc1 = pb_write_varint_u64(w, dst, u64(payload));
+    if (rc1 != ERR_OK) { return rc1; }
+    for (usize i = 0; i < vals.len; i++)
+    invariant i <= vals.len
+    decreases vals.len - i {
+        const i32 rc = pb_write_varint_u64(w, dst, pb_zigzag_encode_64(vals[i]));
+        if (rc != ERR_OK) { return rc; }
+    }
+    return ERR_OK;
+}
+
+pub i32 pb_write_packed_fixed32(
+    out PbWriter w,
+    noalias u8[] dst,
+    u32 field_num,
+    const u32[] vals
+)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    const usize ts = pb_size_tag(field_num);
+    if (ts == 0 || vals.len > MAX_MSG_SIZE / 4) {
+        return fail_writer(w, ERR_INVALID_ARG);
+    }
+    if (vals.len == 0) { return ERR_OK; }
+    const usize payload = vals.len * 4;
+    const usize need = ts + pb_size_varint_u64(u64(payload)) + payload;
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (dst.len - w.pos < need) { return fail_writer(w, ERR_OUTPUT_TOO_SMALL); }
+    const i32 rc0 = pb_write_tag(w, dst, field_num, PB_WIRE_LEN);
+    if (rc0 != ERR_OK) { return rc0; }
+    const i32 rc1 = pb_write_varint_u64(w, dst, u64(payload));
+    if (rc1 != ERR_OK) { return rc1; }
+    for (usize i = 0; i < vals.len; i++)
+    invariant i <= vals.len
+    decreases vals.len - i {
+        const i32 rc = pb_write_fixed32(w, dst, vals[i]);
+        if (rc != ERR_OK) { return rc; }
+    }
+    return ERR_OK;
+}
+
+pub i32 pb_write_packed_fixed64(
+    out PbWriter w,
+    noalias u8[] dst,
+    u32 field_num,
+    const u64[] vals
+)
+modifies w, dst
+{
+    if (w.err != ERR_OK) { return w.err; }
+    const usize ts = pb_size_tag(field_num);
+    if (ts == 0 || vals.len > MAX_MSG_SIZE / 8) {
+        return fail_writer(w, ERR_INVALID_ARG);
+    }
+    if (vals.len == 0) { return ERR_OK; }
+    const usize payload = vals.len * 8;
+    const usize need = ts + pb_size_varint_u64(u64(payload)) + payload;
+    if (w.pos > dst.len) { return fail_writer(w, ERR_INVALID_ARG); }
+    if (dst.len - w.pos < need) { return fail_writer(w, ERR_OUTPUT_TOO_SMALL); }
+    const i32 rc0 = pb_write_tag(w, dst, field_num, PB_WIRE_LEN);
+    if (rc0 != ERR_OK) { return rc0; }
+    const i32 rc1 = pb_write_varint_u64(w, dst, u64(payload));
+    if (rc1 != ERR_OK) { return rc1; }
+    for (usize i = 0; i < vals.len; i++)
+    invariant i <= vals.len
+    decreases vals.len - i {
+        const i32 rc = pb_write_fixed64(w, dst, vals[i]);
+        if (rc != ERR_OK) { return rc; }
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports
+// ============================================================================
+
+export c u32 rhn_pb_zigzag_encode_32(i32 v) { return pb_zigzag_encode_32(v); }
+export c i32 rhn_pb_zigzag_decode_32(u32 z) { return pb_zigzag_decode_32(z); }
+export c u64 rhn_pb_zigzag_encode_64(i64 v) { return pb_zigzag_encode_64(v); }
+export c i64 rhn_pb_zigzag_decode_64(u64 z) { return pb_zigzag_decode_64(z); }
+
+export c usize rhn_pb_size_varint_u64(u64 v) { return pb_size_varint_u64(v); }
+export c usize rhn_pb_size_varint_u32(u32 v) { return pb_size_varint_u32(v); }
+export c usize rhn_pb_size_varint_i64(i64 v) { return pb_size_varint_i64(v); }
+export c usize rhn_pb_size_varint_i32(i32 v) { return pb_size_varint_i32(v); }
+export c usize rhn_pb_size_sint32(i32 v) { return pb_size_sint32(v); }
+export c usize rhn_pb_size_sint64(i64 v) { return pb_size_sint64(v); }
+export c usize rhn_pb_size_tag(u32 field_num) { return pb_size_tag(field_num); }
+export c usize rhn_pb_size_field_u64(u32 field_num, u64 v) { return pb_size_field_u64(field_num, v); }
+export c usize rhn_pb_size_field_i64(u32 field_num, i64 v) { return pb_size_field_i64(field_num, v); }
+export c usize rhn_pb_size_field_u32(u32 field_num, u32 v) { return pb_size_field_u32(field_num, v); }
+export c usize rhn_pb_size_field_i32(u32 field_num, i32 v) { return pb_size_field_i32(field_num, v); }
+export c usize rhn_pb_size_field_sint32(u32 field_num, i32 v) { return pb_size_field_sint32(field_num, v); }
+export c usize rhn_pb_size_field_sint64(u32 field_num, i64 v) { return pb_size_field_sint64(field_num, v); }
+export c usize rhn_pb_size_field_bool(u32 field_num) { return pb_size_field_bool(field_num); }
+export c usize rhn_pb_size_field_fixed32(u32 field_num) { return pb_size_field_fixed32(field_num); }
+export c usize rhn_pb_size_field_fixed64(u32 field_num) { return pb_size_field_fixed64(field_num); }
+export c usize rhn_pb_size_field_bytes(u32 field_num, usize payload_len) { return pb_size_field_bytes(field_num, payload_len); }
+
+export c i32 rhn_pb_size_packed_u64(u32 field_num, noalias const u64[] vals, out usize out_size)
+modifies out_size { return pb_size_packed_u64(field_num, vals, out_size); }
+
+export c i32 rhn_pb_size_packed_sint64(u32 field_num, noalias const i64[] vals, out usize out_size)
+modifies out_size { return pb_size_packed_sint64(field_num, vals, out_size); }
+
+export c i32 rhn_pb_size_packed_fixed32(u32 field_num, usize count, out usize out_size)
+modifies out_size { return pb_size_packed_fixed32(field_num, count, out_size); }
+
+export c i32 rhn_pb_size_packed_fixed64(u32 field_num, usize count, out usize out_size)
+modifies out_size { return pb_size_packed_fixed64(field_num, count, out_size); }
+
+export c i32 rhn_pb_reader_init(out PbReader r, usize len, u32 flags)
+modifies r { return pb_reader_init(r, len, flags); }
+
+export c bool rhn_pb_reader_eof(out PbReader r) { return pb_reader_eof(r); }
+export c i32 rhn_pb_reader_status(out PbReader r) { return pb_reader_status(r); }
+export c usize rhn_pb_reader_remaining(out PbReader r) { return pb_reader_remaining(r); }
+
+export c i32 rhn_pb_read_tag(noalias const u8[] src, out PbReader r, out PbTag out_tag)
+modifies r, out_tag { return pb_read_tag(src, r, out_tag); }
+
+export c i32 rhn_pb_next_tag(noalias const u8[] src, out PbReader r, out PbTag out_tag, out bool has_tag)
+modifies r, out_tag, has_tag { return pb_next_tag(src, r, out_tag, has_tag); }
+
+export c i32 rhn_pb_read_varint_u64(noalias const u8[] src, out PbReader r, out u64 out_val)
+modifies r, out_val { return pb_read_varint_u64(src, r, out_val); }
+
+export c i32 rhn_pb_read_varint_i64(noalias const u8[] src, out PbReader r, out i64 out_val)
+modifies r, out_val { return pb_read_varint_i64(src, r, out_val); }
+
+export c i32 rhn_pb_read_varint_u32(noalias const u8[] src, out PbReader r, out u32 out_val)
+modifies r, out_val { return pb_read_varint_u32(src, r, out_val); }
+
+export c i32 rhn_pb_read_varint_i32(noalias const u8[] src, out PbReader r, out i32 out_val)
+modifies r, out_val { return pb_read_varint_i32(src, r, out_val); }
+
+export c i32 rhn_pb_read_sint32(noalias const u8[] src, out PbReader r, out i32 out_val)
+modifies r, out_val { return pb_read_sint32(src, r, out_val); }
+
+export c i32 rhn_pb_read_sint64(noalias const u8[] src, out PbReader r, out i64 out_val)
+modifies r, out_val { return pb_read_sint64(src, r, out_val); }
+
+export c i32 rhn_pb_read_bool(noalias const u8[] src, out PbReader r, out bool out_val)
+modifies r, out_val { return pb_read_bool(src, r, out_val); }
+
+export c i32 rhn_pb_read_fixed32(noalias const u8[] src, out PbReader r, out u32 out_val)
+modifies r, out_val { return pb_read_fixed32(src, r, out_val); }
+
+export c i32 rhn_pb_read_sfixed32(noalias const u8[] src, out PbReader r, out i32 out_val)
+modifies r, out_val { return pb_read_sfixed32(src, r, out_val); }
+
+export c i32 rhn_pb_read_float(noalias const u8[] src, out PbReader r, out float32 out_val)
+modifies r, out_val { return pb_read_float(src, r, out_val); }
+
+export c i32 rhn_pb_read_fixed64(noalias const u8[] src, out PbReader r, out u64 out_val)
+modifies r, out_val { return pb_read_fixed64(src, r, out_val); }
+
+export c i32 rhn_pb_read_sfixed64(noalias const u8[] src, out PbReader r, out i64 out_val)
+modifies r, out_val { return pb_read_sfixed64(src, r, out_val); }
+
+export c i32 rhn_pb_read_double(noalias const u8[] src, out PbReader r, out float64 out_val)
+modifies r, out_val { return pb_read_double(src, r, out_val); }
+
+export c i32 rhn_pb_read_bytes(noalias const u8[] src, out PbReader r, out usize span_start, out usize span_len)
+modifies r, span_start, span_len { return pb_read_bytes(src, r, span_start, span_len); }
+
+export c i32 rhn_pb_read_string(noalias const u8[] src, out PbReader r, out usize span_start, out usize span_len)
+modifies r, span_start, span_len { return pb_read_string(src, r, span_start, span_len); }
+
+export c i32 rhn_pb_read_submessage(noalias const u8[] src, out PbReader r, out PbReader sub)
+modifies r, sub { return pb_read_submessage(src, r, sub); }
+
+export c i32 rhn_pb_read_packed_begin(noalias const u8[] src, out PbReader r, out PbReader packed)
+modifies r, packed { return pb_read_packed_begin(src, r, packed); }
+
+export c i32 rhn_pb_read_packed_u64(noalias const u8[] src, out PbReader r, noalias u64[] dst, out usize out_count)
+modifies r, dst, out_count { return pb_read_packed_u64(src, r, dst, out_count); }
+
+export c i32 rhn_pb_read_packed_sint64(noalias const u8[] src, out PbReader r, noalias i64[] dst, out usize out_count)
+modifies r, dst, out_count { return pb_read_packed_sint64(src, r, dst, out_count); }
+
+export c i32 rhn_pb_read_packed_i32(noalias const u8[] src, out PbReader r, noalias i32[] dst, out usize out_count)
+modifies r, dst, out_count { return pb_read_packed_i32(src, r, dst, out_count); }
+
+export c i32 rhn_pb_read_packed_fixed32(noalias const u8[] src, out PbReader r, noalias u32[] dst, out usize out_count)
+modifies r, dst, out_count { return pb_read_packed_fixed32(src, r, dst, out_count); }
+
+export c i32 rhn_pb_read_packed_fixed64(noalias const u8[] src, out PbReader r, noalias u64[] dst, out usize out_count)
+modifies r, dst, out_count { return pb_read_packed_fixed64(src, r, dst, out_count); }
+
+export c i32 rhn_pb_skip_field(noalias const u8[] src, out PbReader r, u32 field_number, u32 wire_type)
+modifies r { return pb_skip_field(src, r, field_number, wire_type); }
+
+export c i32 rhn_pb_validate_message(noalias const u8[] src, u32 flags, out PbMessageStats stats)
+modifies stats { return pb_validate_message(src, flags, stats); }
+
+export c void rhn_pb_writer_init(out PbWriter w, u32 flags)
+modifies w { pb_writer_init(w, flags); }
+
+export c i32 rhn_pb_write_varint_u64(out PbWriter w, noalias u8[] dst, u64 val)
+modifies w, dst { return pb_write_varint_u64(w, dst, val); }
+
+export c i32 rhn_pb_write_tag(out PbWriter w, noalias u8[] dst, u32 field_num, u32 wire_type)
+modifies w, dst { return pb_write_tag(w, dst, field_num, wire_type); }
+
+export c i32 rhn_pb_write_fixed32(out PbWriter w, noalias u8[] dst, u32 val)
+modifies w, dst { return pb_write_fixed32(w, dst, val); }
+
+export c i32 rhn_pb_write_fixed64(out PbWriter w, noalias u8[] dst, u64 val)
+modifies w, dst { return pb_write_fixed64(w, dst, val); }
+
+export c i32 rhn_pb_write_field_u64(out PbWriter w, noalias u8[] dst, u32 field_num, u64 val)
+modifies w, dst { return pb_write_field_u64(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_i64(out PbWriter w, noalias u8[] dst, u32 field_num, i64 val)
+modifies w, dst { return pb_write_field_i64(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_u32(out PbWriter w, noalias u8[] dst, u32 field_num, u32 val)
+modifies w, dst { return pb_write_field_u32(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_i32(out PbWriter w, noalias u8[] dst, u32 field_num, i32 val)
+modifies w, dst { return pb_write_field_i32(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_sint32(out PbWriter w, noalias u8[] dst, u32 field_num, i32 val)
+modifies w, dst { return pb_write_field_sint32(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_sint64(out PbWriter w, noalias u8[] dst, u32 field_num, i64 val)
+modifies w, dst { return pb_write_field_sint64(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_bool(out PbWriter w, noalias u8[] dst, u32 field_num, bool val)
+modifies w, dst { return pb_write_field_bool(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_fixed32(out PbWriter w, noalias u8[] dst, u32 field_num, u32 val)
+modifies w, dst { return pb_write_field_fixed32(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_sfixed32(out PbWriter w, noalias u8[] dst, u32 field_num, i32 val)
+modifies w, dst { return pb_write_field_sfixed32(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_float(out PbWriter w, noalias u8[] dst, u32 field_num, float32 val)
+modifies w, dst { return pb_write_field_float(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_fixed64(out PbWriter w, noalias u8[] dst, u32 field_num, u64 val)
+modifies w, dst { return pb_write_field_fixed64(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_sfixed64(out PbWriter w, noalias u8[] dst, u32 field_num, i64 val)
+modifies w, dst { return pb_write_field_sfixed64(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_double(out PbWriter w, noalias u8[] dst, u32 field_num, float64 val)
+modifies w, dst { return pb_write_field_double(w, dst, field_num, val); }
+
+export c i32 rhn_pb_write_field_bytes(out PbWriter w, noalias u8[] dst, u32 field_num, noalias const u8[] data)
+modifies w, dst { return pb_write_field_bytes(w, dst, field_num, data); }
+
+export c i32 rhn_pb_write_field_string(out PbWriter w, noalias u8[] dst, u32 field_num, noalias const u8[] utf8)
+modifies w, dst { return pb_write_field_string(w, dst, field_num, utf8); }
+
+export c i32 rhn_pb_write_submessage_header(out PbWriter w, noalias u8[] dst, u32 field_num, usize payload_len)
+modifies w, dst { return pb_write_submessage_header(w, dst, field_num, payload_len); }
+
+export c i32 rhn_pb_write_packed_u64(out PbWriter w, noalias u8[] dst, u32 field_num, noalias const u64[] vals)
+modifies w, dst { return pb_write_packed_u64(w, dst, field_num, vals); }
+
+export c i32 rhn_pb_write_packed_sint64(out PbWriter w, noalias u8[] dst, u32 field_num, noalias const i64[] vals)
+modifies w, dst { return pb_write_packed_sint64(w, dst, field_num, vals); }
+
+export c i32 rhn_pb_write_packed_fixed32(out PbWriter w, noalias u8[] dst, u32 field_num, noalias const u32[] vals)
+modifies w, dst { return pb_write_packed_fixed32(w, dst, field_num, vals); }
+
+export c i32 rhn_pb_write_packed_fixed64(out PbWriter w, noalias u8[] dst, u32 field_num, noalias const u64[] vals)
+modifies w, dst { return pb_write_packed_fixed64(w, dst, field_num, vals); }

@@ -1,0 +1,1230 @@
+//! Clean-room RFC 4648 Base64 codec (Standard & URL-safe, Padded & Unpadded) in Rhenium.
+//!
+//! Features:
+//!   - Strict canonical RFC 4648 §3.5 decoding: rejects non-alphabet bytes, misplaced or
+//!     malformed `=` padding, invalid lengths, and non-zero trailing pad bits.
+//!   - Portable 16-byte SIMD (`u8x16` / `u32x4`) branchless encode and decode paths.
+//!   - Constant-time `secret`-typed encode and decode APIs (`base64_encode_secret`,
+//!     `base64_decode_secret`, `rhn_base64_encode_secret`, `rhn_base64_decode_secret`)
+//!     enforced by Rhenium's compile-time `secret` type system (zero LUT lookups, zero
+//!     secret branches/indices/shifts/divisions, full output zeroization on error).
+//!   - Exact output sizing helpers for zero-reallocation buffer pre-sizing.
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb`,
+//!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module base.base64;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -2;
+pub const i32 ERR_INVALID_LENGTH = -3;
+pub const i32 ERR_INVALID_CHAR = -4;
+pub const i32 ERR_INVALID_PADDING = -5;
+pub const i32 ERR_NON_CANONICAL = -6;
+
+pub const u32 FLAG_NO_PAD = 1u32;
+pub const u32 FLAG_URL_SAFE = 2u32;
+
+pub const u32 B64_STD = 0u32;
+pub const u32 B64_STD_NO_PAD = 1u32;
+pub const u32 B64_URL = 2u32;
+pub const u32 B64_URL_NO_PAD = 3u32;
+
+pub const usize MAX_INPUT_SIZE = 268_435_456;   // 256 MiB raw input
+pub const usize MAX_ENCODED_SIZE = 357_913_944; // ((MAX_INPUT_SIZE + 2) / 3) * 4
+
+// ============================================================================
+// Constant-Time Helpers (zero libc calls)
+// ============================================================================
+
+inline secret u8 ct_opaque_zero_u8() {
+    const secret bool f = false;
+    return ct_select(f, 1u8, 0u8);
+}
+
+inline secret u8x16 ct_opaque_zero_u8x16() {
+    const secret bool f = false;
+    return ct_select(f, u8x16(1u8), u8x16(0u8));
+}
+
+inline void wipe_secret_slice(secret u8[] buf)
+modifies buf
+{
+    usize i = 0;
+    while (buf.len - i >= 16)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        assert i + 16 <= buf.len;
+        vstore_bytes(buf, i, ct_opaque_zero_u8x16());
+        i += 16;
+    }
+    while (i < buf.len)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        buf[i] = ct_opaque_zero_u8();
+        i += 1;
+    }
+}
+
+inline bool ct_declassify_bool(secret bool v) {
+    return declassify(ct_select(v, 1u8, 0u8)) != 0u8;
+}
+
+inline u8 char62(u32 flags) {
+    return ((flags & FLAG_URL_SAFE) != 0u32) ? b'-' : b'+';
+}
+
+inline u8 char63(u32 flags) {
+    return ((flags & FLAG_URL_SAFE) != 0u32) ? b'_' : b'/';
+}
+
+inline u8 off62_byte(u32 flags) {
+    // 62 + 237 == 43 ('+') mod 256; 62 + 239 == 45 ('-') mod 256.
+    return ((flags & FLAG_URL_SAFE) != 0u32) ? 239u8 : 237u8;
+}
+
+inline u8 off63_byte(u32 flags) {
+    // 63 + 240 == 47 ('/') mod 256; 63 + 32 == 95 ('_') mod 256.
+    return ((flags & FLAG_URL_SAFE) != 0u32) ? 32u8 : 240u8;
+}
+
+// ============================================================================
+// Exact Sizing Helpers
+// ============================================================================
+
+/// Compute exact Base64 encoded length in bytes for `input_len` raw bytes.
+pub i32 base64_encoded_len(usize input_len, u32 flags, out usize out_len)
+modifies out_len
+{
+    if (flags > 3u32 || input_len > MAX_INPUT_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    if (input_len == 0) {
+        out_len = 0;
+        return ERR_OK;
+    }
+    const usize full = input_len / 3;
+    const usize rem = input_len % 3;
+    if ((flags & FLAG_NO_PAD) != 0u32) {
+        out_len = (rem == 0) ? (full * 4) : (full * 4 + rem + 1);
+    } else {
+        out_len = (rem == 0) ? (full * 4) : (full * 4 + 4);
+    }
+    return ERR_OK;
+}
+
+/// Compute upper bound on decoded byte length from `encoded_len` alone.
+pub i32 base64_decoded_max_len(usize encoded_len, u32 flags, out usize out_len)
+modifies out_len
+{
+    if (flags > 3u32 || encoded_len > MAX_ENCODED_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    if (encoded_len == 0) {
+        out_len = 0;
+        return ERR_OK;
+    }
+    if ((flags & FLAG_NO_PAD) == 0u32) {
+        if (encoded_len % 4 != 0) {
+            out_len = 0;
+            return ERR_INVALID_LENGTH;
+        }
+        out_len = (encoded_len / 4) * 3;
+        return ERR_OK;
+    }
+    const usize rem = encoded_len % 4;
+    if (rem == 1) {
+        out_len = 0;
+        return ERR_INVALID_LENGTH;
+    }
+    out_len = (rem == 0) ? ((encoded_len / 4) * 3) : ((encoded_len / 4) * 3 + (rem - 1));
+    return ERR_OK;
+}
+
+/// Compute exact decoded byte length for a public Base64 input buffer.
+/// In padded mode, validates total length and trailing `=` placement; in unpadded mode,
+/// computes exact length from `src.len` (full alphabet and canonical-bit checks occur in decode).
+pub i32 base64_decoded_exact_len(const u8[] src, u32 flags, out usize out_len)
+modifies out_len
+{
+    if (flags > 3u32 || src.len > MAX_ENCODED_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    if (src.len == 0) {
+        out_len = 0;
+        return ERR_OK;
+    }
+    const usize total_quanta = src.len / 4;
+    const usize tail_in = total_quanta * 4;
+    if ((flags & FLAG_NO_PAD) != 0u32) {
+        const usize rem = src.len - tail_in;
+        if (rem == 1) {
+            out_len = 0;
+            return ERR_INVALID_LENGTH;
+        }
+        out_len = (rem == 0) ? (total_quanta * 3) : (total_quanta * 3 + (rem - 1));
+        return ERR_OK;
+    }
+    if (total_quanta == 0 || tail_in != src.len) {
+        out_len = 0;
+        return ERR_INVALID_LENGTH;
+    }
+    const usize full_quanta = total_quanta - 1;
+    const usize last_off = full_quanta * 4;
+    const usize base_out = full_quanta * 3;
+    const u8 c0 = src[last_off];
+    const u8 c1 = src[last_off + 1];
+    const u8 c2 = src[last_off + 2];
+    const u8 c3 = src[last_off + 3];
+    if (c0 == b'=' || c1 == b'=') {
+        out_len = 0;
+        return ERR_INVALID_PADDING;
+    }
+    if (c3 == b'=') {
+        out_len = (c2 == b'=') ? (base_out + 1) : (base_out + 2);
+        return ERR_OK;
+    }
+    if (c2 == b'=') {
+        out_len = 0;
+        return ERR_INVALID_PADDING;
+    }
+    out_len = base_out + 3;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Scalar & SIMD Primitives (Public)
+// ============================================================================
+
+inline u8 encode_sextet_pub(u8 s, u8 c62, u8 c63)
+requires s < 64u8
+{
+    if (s < 26u8) {
+        return b'A' + s;
+    }
+    if (s < 52u8) {
+        return b'a' + (s - 26u8);
+    }
+    if (s < 62u8) {
+        return b'0' + (s - 52u8);
+    }
+    return (s == 62u8) ? c62 : c63;
+}
+
+inline u8x16 encode_12_to_16_pub(u8x16 raw, u8 off62, u8 off63) {
+    // Clean-room portable shift-and-mask `u32x4` + `vselect` formulation using the
+    // classic 12->16 lane reordering `[1,0,2,1,...]` (Muła-style layout) to unpack
+    // four 24-bit triplets into sixteen 6-bit indices without target-specific multiply/pshufb.
+    const u8x16 shuf = vshuffle(
+        raw, raw,
+        1, 0, 2, 1,
+        4, 3, 5, 4,
+        7, 6, 8, 7,
+        10, 9, 11, 10
+    );
+    const u32x4 w = vbitcast(u32x4, shuf);
+    const u32x4 p0 = (w & u32x4(0x0000FC00u32)) >> u32x4(10u32);
+    const u32x4 p1 = (w & u32x4(0x000003F0u32)) << u32x4(4u32);
+    const u32x4 p2 = (w & u32x4(0x0FC00000u32)) >> u32x4(6u32);
+    const u32x4 p3 = (w & u32x4(0x003F0000u32)) << u32x4(8u32);
+    const u8x16 idx = vbitcast(u8x16, p0 | p1 | p2 | p3);
+
+    const u8x16 off_az = vselect(idx < u8x16(26u8), u8x16(65u8), u8x16(71u8));
+    const u8x16 off_09 = vselect(idx >= u8x16(52u8), u8x16(252u8), off_az);
+    const u8x16 off_62 = vselect(idx == u8x16(62u8), u8x16(off62), off_09);
+    const u8x16 off_63 = vselect(idx == u8x16(63u8), u8x16(off63), off_62);
+    wrapping {
+        return idx + off_63;
+    }
+}
+
+inline i32 decode_char_pub(u8 c, u8 c62, u8 c63, out u8 val)
+ensures val < 64u8
+modifies val
+{
+    val = 0u8;
+    if (c >= b'A' && c <= b'Z') {
+        val = c - b'A';
+        return ERR_OK;
+    }
+    if (c >= b'a' && c <= b'z') {
+        val = (c - b'a') + 26u8;
+        return ERR_OK;
+    }
+    if (c >= b'0' && c <= b'9') {
+        val = (c - b'0') + 52u8;
+        return ERR_OK;
+    }
+    if (c == c62) {
+        val = 62u8;
+        return ERR_OK;
+    }
+    if (c == c63) {
+        val = 63u8;
+        return ERR_OK;
+    }
+    if (c == b'=') {
+        return ERR_INVALID_PADDING;
+    }
+    return ERR_INVALID_CHAR;
+}
+
+inline void encode_scalar_triplets_pub(
+    const u8[] src,
+    usize start_triplet,
+    usize total_triplets,
+    u8 c62,
+    u8 c63,
+    noalias u8[] dst
+)
+requires src.len <= MAX_INPUT_SIZE
+requires total_triplets <= MAX_INPUT_SIZE / 3
+requires total_triplets * 3 <= src.len
+requires start_triplet <= total_triplets
+requires total_triplets * 4 <= dst.len
+modifies dst
+{
+    for (usize t = start_triplet; t < total_triplets; t++)
+    invariant t >= start_triplet && t <= total_triplets
+    decreases total_triplets - t {
+        const usize in_pos = t * 3;
+        const usize out_pos = t * 4;
+        assert in_pos + 3 <= src.len;
+        assert out_pos + 4 <= dst.len;
+        const u8 b0 = src[in_pos];
+        const u8 b1 = src[in_pos + 1];
+        const u8 b2 = src[in_pos + 2];
+        dst[out_pos] = encode_sextet_pub(b0 >> 2u8, c62, c63);
+        dst[out_pos + 1] = encode_sextet_pub(((b0 & 0x03u8) << 4u8) | (b1 >> 4u8), c62, c63);
+        dst[out_pos + 2] = encode_sextet_pub(((b1 & 0x0Fu8) << 2u8) | (b2 >> 6u8), c62, c63);
+        dst[out_pos + 3] = encode_sextet_pub(b2 & 0x3Fu8, c62, c63);
+    }
+}
+
+/// Public RFC 4648 Base64 body encoder for `total_triplets` full 3-byte triplets.
+void encode_body_pub(
+    const u8[] src,
+    usize total_triplets,
+    u8 c62,
+    u8 c63,
+    u8 o62,
+    u8 o63,
+    noalias u8[] dst
+)
+requires src.len <= MAX_INPUT_SIZE
+requires total_triplets <= MAX_INPUT_SIZE / 3
+requires total_triplets * 3 <= src.len
+requires total_triplets * 4 <= dst.len
+modifies dst
+{
+    if (total_triplets >= 6) {
+        const usize simd_chunks = (total_triplets - 2) / 4;
+        for (usize c = 0; c < simd_chunks; c++)
+        invariant c <= simd_chunks
+        decreases simd_chunks - c {
+            const usize in_off = c * 12;
+            const usize out_off = c * 16;
+            assert in_off + 16 <= src.len;
+            assert out_off + 16 <= dst.len;
+            const u8x16 raw = vload_bytes(u8x16, src, in_off);
+            const u8x16 enc = encode_12_to_16_pub(raw, o62, o63);
+            vstore_bytes(dst, out_off, enc);
+        }
+        encode_scalar_triplets_pub(src, simd_chunks * 4, total_triplets, c62, c63, dst);
+    } else {
+        encode_scalar_triplets_pub(src, 0, total_triplets, c62, c63, dst);
+    }
+}
+
+/// Public RFC 4648 Base64 encoder (SIMD 12->16 fast path + exact tail).
+pub i32 base64_encode(const u8[] src, u32 flags, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    if (flags > 3u32 || src.len > MAX_INPUT_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    if (src.len == 0) {
+        out_len = 0;
+        return ERR_OK;
+    }
+    const usize total_triplets = src.len / 3;
+    const usize tail_in = total_triplets * 3;
+    const usize rem = src.len - tail_in;
+    const usize base_out = total_triplets * 4;
+    const u8 c62 = char62(flags);
+    const u8 c63 = char63(flags);
+    const u8 o62 = off62_byte(flags);
+    const u8 o63 = off63_byte(flags);
+
+    if (rem == 0) {
+        if (dst.len < base_out) {
+            out_len = 0;
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        encode_body_pub(src, total_triplets, c62, c63, o62, o63, dst);
+        out_len = base_out;
+        return ERR_OK;
+    }
+
+    if ((flags & FLAG_NO_PAD) != 0u32) {
+        const usize needed = base_out + rem + 1;
+        if (dst.len < needed) {
+            out_len = 0;
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        encode_body_pub(src, total_triplets, c62, c63, o62, o63, dst);
+        if (rem == 1) {
+            const u8 b0 = src[tail_in];
+            dst[base_out] = encode_sextet_pub(b0 >> 2u8, c62, c63);
+            dst[base_out + 1] = encode_sextet_pub((b0 & 0x03u8) << 4u8, c62, c63);
+        } else {
+            const u8 b0 = src[tail_in];
+            const u8 b1 = src[tail_in + 1];
+            dst[base_out] = encode_sextet_pub(b0 >> 2u8, c62, c63);
+            dst[base_out + 1] = encode_sextet_pub(((b0 & 0x03u8) << 4u8) | (b1 >> 4u8), c62, c63);
+            dst[base_out + 2] = encode_sextet_pub((b1 & 0x0Fu8) << 2u8, c62, c63);
+        }
+        out_len = needed;
+        return ERR_OK;
+    }
+
+    const usize needed = base_out + 4;
+    if (dst.len < needed) {
+        out_len = 0;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    encode_body_pub(src, total_triplets, c62, c63, o62, o63, dst);
+    if (rem == 1) {
+        const u8 b0 = src[tail_in];
+        dst[base_out] = encode_sextet_pub(b0 >> 2u8, c62, c63);
+        dst[base_out + 1] = encode_sextet_pub((b0 & 0x03u8) << 4u8, c62, c63);
+        dst[base_out + 2] = b'=';
+        dst[base_out + 3] = b'=';
+    } else {
+        const u8 b0 = src[tail_in];
+        const u8 b1 = src[tail_in + 1];
+        dst[base_out] = encode_sextet_pub(b0 >> 2u8, c62, c63);
+        dst[base_out + 1] = encode_sextet_pub(((b0 & 0x03u8) << 4u8) | (b1 >> 4u8), c62, c63);
+        dst[base_out + 2] = encode_sextet_pub((b1 & 0x0Fu8) << 2u8, c62, c63);
+        dst[base_out + 3] = b'=';
+    }
+    out_len = needed;
+    return ERR_OK;
+}
+
+/// Public Base64 SIMD + scalar body decoder for `full_quanta` non-padded 4-byte quanta.
+i32 decode_body_pub(
+    const u8[] src,
+    usize full_quanta,
+    u8 c62,
+    u8 c63,
+    noalias u8[] dst
+)
+requires src.len <= MAX_ENCODED_SIZE
+requires full_quanta <= MAX_ENCODED_SIZE / 4
+requires full_quanta * 4 <= src.len
+requires full_quanta * 3 <= dst.len
+modifies dst
+{
+    const usize simd_groups = full_quanta / 4;
+    for (usize g = 0; g < simd_groups; g++)
+    invariant g <= simd_groups
+    decreases simd_groups - g {
+        const usize in_off = g * 16;
+        const usize out_off = g * 12;
+        assert in_off + 16 <= src.len;
+        assert out_off + 12 <= dst.len;
+
+        const u8x16 v = vload_bytes(u8x16, src, in_off);
+        const mask16 is_upper = (v >= u8x16(b'A')) & (v <= u8x16(b'Z'));
+        const mask16 is_lower = (v >= u8x16(b'a')) & (v <= u8x16(b'z'));
+        const mask16 is_digit = (v >= u8x16(b'0')) & (v <= u8x16(b'9'));
+        const mask16 is_c62 = v == u8x16(c62);
+        const mask16 is_c63 = v == u8x16(c63);
+        const mask16 valid = is_upper | is_lower | is_digit | is_c62 | is_c63;
+
+        if (!vall(valid)) {
+            // Rescan failing 16-byte lane block in order to report the exact first error.
+            for (usize k = 0; k < 16; k++)
+            invariant k <= 16
+            decreases 16 - k {
+                u8 dv = 0u8;
+                const i32 rc = decode_char_pub(src[in_off + k], c62, c63, dv);
+                if (rc != ERR_OK) {
+                    return rc;
+                }
+            }
+            return ERR_INVALID_CHAR;
+        }
+
+        u8x16 val = u8x16(0u8);
+        wrapping {
+            val = vselect(is_upper, v - u8x16(b'A'), val);
+            val = vselect(is_lower, v - u8x16(b'a' - 26u8), val);
+            val = vselect(is_digit, v + u8x16(52u8 - b'0'), val);
+            val = vselect(is_c62, u8x16(62u8), val);
+            val = vselect(is_c63, u8x16(63u8), val);
+        }
+
+        const u32x4 w = vbitcast(u32x4, val);
+        const u32x4 packed =
+            ((w & u32x4(0x0000003Fu32)) << u32x4(2u32)) |
+            ((w & u32x4(0x00003000u32)) >> u32x4(12u32)) |
+            ((w & u32x4(0x00000F00u32)) << u32x4(4u32)) |
+            ((w & u32x4(0x003C0000u32)) >> u32x4(10u32)) |
+            ((w & u32x4(0x00030000u32)) << u32x4(6u32)) |
+            ((w & u32x4(0x3F000000u32)) >> u32x4(8u32));
+        const u8x16 pb = vbitcast(u8x16, packed);
+        const u8x16 out16 = vshuffle(
+            pb, pb,
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 3, 7, 11, 15
+        );
+        const u32x4 words = vbitcast(u32x4, out16);
+        store_le32(dst, out_off, words[0]);
+        store_le32(dst, out_off + 4, words[1]);
+        store_le32(dst, out_off + 8, words[2]);
+    }
+
+    const usize start_q = simd_groups * 4;
+    for (usize q = start_q; q < full_quanta; q++)
+    invariant q >= start_q && q <= full_quanta
+    decreases full_quanta - q {
+        const usize in_off = q * 4;
+        const usize out_off = q * 3;
+        assert in_off + 4 <= src.len;
+        assert out_off + 3 <= dst.len;
+        u8 v0 = 0u8;
+        u8 v1 = 0u8;
+        u8 v2 = 0u8;
+        u8 v3 = 0u8;
+        const i32 r0 = decode_char_pub(src[in_off], c62, c63, v0);
+        if (r0 != ERR_OK) { return r0; }
+        const i32 r1 = decode_char_pub(src[in_off + 1], c62, c63, v1);
+        if (r1 != ERR_OK) { return r1; }
+        const i32 r2 = decode_char_pub(src[in_off + 2], c62, c63, v2);
+        if (r2 != ERR_OK) { return r2; }
+        const i32 r3 = decode_char_pub(src[in_off + 3], c62, c63, v3);
+        if (r3 != ERR_OK) { return r3; }
+
+        dst[out_off] = (v0 << 2u8) | (v1 >> 4u8);
+        dst[out_off + 1] = ((v1 & 0x0Fu8) << 4u8) | (v2 >> 2u8);
+        dst[out_off + 2] = ((v2 & 0x03u8) << 6u8) | v3;
+    }
+
+    return ERR_OK;
+}
+
+/// Public strict canonical RFC 4648 Base64 decoder (SIMD 16->12 fast path + strict tail).
+pub i32 base64_decode(const u8[] src, u32 flags, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    if (flags > 3u32 || src.len > MAX_ENCODED_SIZE) {
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    if (src.len == 0) {
+        out_len = 0;
+        return ERR_OK;
+    }
+
+    const u8 c62 = char62(flags);
+    const u8 c63 = char63(flags);
+    const usize total_quanta = src.len / 4;
+    const usize body_in = total_quanta * 4;
+    const usize rem_mod4 = src.len - body_in;
+
+    if ((flags & FLAG_NO_PAD) != 0u32) {
+        if (rem_mod4 == 1) {
+            out_len = 0;
+            return ERR_INVALID_LENGTH;
+        }
+        const usize body_out = total_quanta * 3;
+        if (rem_mod4 == 0) {
+            if (dst.len < body_out) {
+                out_len = 0;
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            const i32 brc = decode_body_pub(src, total_quanta, c62, c63, dst);
+            if (brc != ERR_OK) { out_len = 0; return brc; }
+            out_len = body_out;
+            return ERR_OK;
+        }
+        if (rem_mod4 == 2) {
+            const usize exact_len = body_out + 1;
+            if (dst.len < exact_len) {
+                out_len = 0;
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            const i32 brc = decode_body_pub(src, total_quanta, c62, c63, dst);
+            if (brc != ERR_OK) { out_len = 0; return brc; }
+            u8 v0 = 0u8;
+            u8 v1 = 0u8;
+            const i32 r0 = decode_char_pub(src[body_in], c62, c63, v0);
+            if (r0 != ERR_OK) { out_len = 0; return r0; }
+            const i32 r1 = decode_char_pub(src[body_in + 1], c62, c63, v1);
+            if (r1 != ERR_OK) { out_len = 0; return r1; }
+            if ((v1 & 0x0Fu8) != 0u8) {
+                out_len = 0;
+                return ERR_NON_CANONICAL;
+            }
+            dst[body_out] = (v0 << 2u8) | (v1 >> 4u8);
+            out_len = exact_len;
+            return ERR_OK;
+        }
+        // rem_mod4 == 3
+        const usize exact_len = body_out + 2;
+        if (dst.len < exact_len) {
+            out_len = 0;
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        const i32 brc = decode_body_pub(src, total_quanta, c62, c63, dst);
+        if (brc != ERR_OK) { out_len = 0; return brc; }
+        u8 v0 = 0u8;
+        u8 v1 = 0u8;
+        u8 v2 = 0u8;
+        const i32 r0 = decode_char_pub(src[body_in], c62, c63, v0);
+        if (r0 != ERR_OK) { out_len = 0; return r0; }
+        const i32 r1 = decode_char_pub(src[body_in + 1], c62, c63, v1);
+        if (r1 != ERR_OK) { out_len = 0; return r1; }
+        const i32 r2 = decode_char_pub(src[body_in + 2], c62, c63, v2);
+        if (r2 != ERR_OK) { out_len = 0; return r2; }
+        if ((v2 & 0x03u8) != 0u8) {
+            out_len = 0;
+            return ERR_NON_CANONICAL;
+        }
+        dst[body_out] = (v0 << 2u8) | (v1 >> 4u8);
+        dst[body_out + 1] = ((v1 & 0x0Fu8) << 4u8) | (v2 >> 2u8);
+        out_len = exact_len;
+        return ERR_OK;
+    }
+
+    // Padded mode: length must be a positive multiple of 4.
+    if (rem_mod4 != 0 || total_quanta == 0) {
+        out_len = 0;
+        return ERR_INVALID_LENGTH;
+    }
+    const usize full_quanta = total_quanta - 1;
+    const usize tail_in = full_quanta * 4;
+    const usize tail_out = full_quanta * 3;
+    const u8 c0 = src[tail_in];
+    const u8 c1 = src[tail_in + 1];
+    const u8 c2 = src[tail_in + 2];
+    const u8 c3 = src[tail_in + 3];
+    if (c0 == b'=' || c1 == b'=') {
+        out_len = 0;
+        return ERR_INVALID_PADDING;
+    }
+    usize final_bytes = 3;
+    if (c3 == b'=') {
+        final_bytes = (c2 == b'=') ? 1 : 2;
+    } else if (c2 == b'=') {
+        out_len = 0;
+        return ERR_INVALID_PADDING;
+    }
+    const usize exact_len = tail_out + final_bytes;
+    if (dst.len < exact_len) {
+        out_len = 0;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    const i32 brc = decode_body_pub(src, full_quanta, c62, c63, dst);
+    if (brc != ERR_OK) {
+        out_len = 0;
+        return brc;
+    }
+
+    u8 v0 = 0u8;
+    u8 v1 = 0u8;
+    const i32 r0 = decode_char_pub(c0, c62, c63, v0);
+    if (r0 != ERR_OK) { out_len = 0; return r0; }
+    const i32 r1 = decode_char_pub(c1, c62, c63, v1);
+    if (r1 != ERR_OK) { out_len = 0; return r1; }
+
+    if (final_bytes == 1) {
+        if ((v1 & 0x0Fu8) != 0u8) {
+            out_len = 0;
+            return ERR_NON_CANONICAL;
+        }
+        assert tail_out + 1 <= dst.len;
+        dst[tail_out] = (v0 << 2u8) | (v1 >> 4u8);
+    } else if (final_bytes == 2) {
+        u8 v2 = 0u8;
+        const i32 r2 = decode_char_pub(c2, c62, c63, v2);
+        if (r2 != ERR_OK) { out_len = 0; return r2; }
+        if ((v2 & 0x03u8) != 0u8) {
+            out_len = 0;
+            return ERR_NON_CANONICAL;
+        }
+        assert tail_out + 2 <= dst.len;
+        dst[tail_out] = (v0 << 2u8) | (v1 >> 4u8);
+        dst[tail_out + 1] = ((v1 & 0x0Fu8) << 4u8) | (v2 >> 2u8);
+    } else {
+        u8 v2 = 0u8;
+        u8 v3 = 0u8;
+        const i32 r2 = decode_char_pub(c2, c62, c63, v2);
+        if (r2 != ERR_OK) { out_len = 0; return r2; }
+        const i32 r3 = decode_char_pub(c3, c62, c63, v3);
+        if (r3 != ERR_OK) { out_len = 0; return r3; }
+        assert tail_out + 3 <= dst.len;
+        dst[tail_out] = (v0 << 2u8) | (v1 >> 4u8);
+        dst[tail_out + 1] = ((v1 & 0x0Fu8) << 4u8) | (v2 >> 2u8);
+        dst[tail_out + 2] = ((v2 & 0x03u8) << 6u8) | v3;
+    }
+
+    out_len = exact_len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Constant-Time `secret` Base64 Encode & Decode
+// ============================================================================
+
+inline secret u8 ct_encode_sextet(secret u8 s, u8 o62, u8 o63) {
+    const secret u8 s6 = s & 0x3Fu8;
+    const secret u8 off_az = ct_select(s6 < 26u8, 65u8, 71u8);
+    const secret u8 off_09 = ct_select(s6 >= 52u8, 252u8, off_az);
+    const secret u8 off_62 = ct_select(s6 == 62u8, o62, off_09);
+    const secret u8 off_63 = ct_select(s6 == 63u8, o63, off_62);
+    wrapping {
+        return s6 + off_63;
+    }
+}
+
+inline secret u8x16 encode_12_to_16_secret(secret u8x16 raw, u8 off62, u8 off63) {
+    const secret u8x16 shuf = vshuffle(
+        raw, raw,
+        1, 0, 2, 1,
+        4, 3, 5, 4,
+        7, 6, 8, 7,
+        10, 9, 11, 10
+    );
+    const secret u32x4 w = vbitcast(u32x4, shuf);
+    const secret u32x4 p0 = (w & u32x4(0x0000FC00u32)) >> u32x4(10u32);
+    const secret u32x4 p1 = (w & u32x4(0x000003F0u32)) << u32x4(4u32);
+    const secret u32x4 p2 = (w & u32x4(0x0FC00000u32)) >> u32x4(6u32);
+    const secret u32x4 p3 = (w & u32x4(0x003F0000u32)) << u32x4(8u32);
+    const secret u8x16 idx = vbitcast(u8x16, p0 | p1 | p2 | p3);
+
+    const secret u8x16 off_az = vselect(idx < u8x16(26u8), u8x16(65u8), u8x16(71u8));
+    const secret u8x16 off_09 = vselect(idx >= u8x16(52u8), u8x16(252u8), off_az);
+    const secret u8x16 off_62 = vselect(idx == u8x16(62u8), u8x16(off62), off_09);
+    const secret u8x16 off_63 = vselect(idx == u8x16(63u8), u8x16(off63), off_62);
+    wrapping {
+        return idx + off_63;
+    }
+}
+
+inline secret bool ct_decode_char(secret u8 c, u8 c62, u8 c63, out secret u8 val)
+modifies val
+{
+    const secret bool is_upper = (c >= b'A') & (c <= b'Z');
+    const secret bool is_lower = (c >= b'a') & (c <= b'z');
+    const secret bool is_digit = (c >= b'0') & (c <= b'9');
+    const secret bool is_c62 = c == c62;
+    const secret bool is_c63 = c == c63;
+    secret u8 v = 0u8;
+    wrapping {
+        v = ct_select(is_upper, c - b'A', v);
+        v = ct_select(is_lower, c - (b'a' - 26u8), v);
+        v = ct_select(is_digit, c + (52u8 - b'0'), v);
+        v = ct_select(is_c62, 62u8, v);
+        v = ct_select(is_c63, 63u8, v);
+    }
+    val = v & 0x3Fu8;
+    return is_upper | is_lower | is_digit | is_c62 | is_c63;
+}
+
+inline void encode_scalar_triplets_secret(
+    const secret u8[] src,
+    usize start_triplet,
+    usize total_triplets,
+    u8 o62,
+    u8 o63,
+    noalias secret u8[] dst
+)
+requires src.len <= MAX_INPUT_SIZE
+requires total_triplets <= MAX_INPUT_SIZE / 3
+requires total_triplets * 3 <= src.len
+requires start_triplet <= total_triplets
+requires total_triplets * 4 <= dst.len
+modifies dst
+{
+    for (usize t = start_triplet; t < total_triplets; t++)
+    invariant t >= start_triplet && t <= total_triplets
+    decreases total_triplets - t {
+        const usize in_pos = t * 3;
+        const usize out_pos = t * 4;
+        assert in_pos + 3 <= src.len;
+        assert out_pos + 4 <= dst.len;
+        const secret u8 b0 = src[in_pos];
+        const secret u8 b1 = src[in_pos + 1];
+        const secret u8 b2 = src[in_pos + 2];
+        dst[out_pos] = ct_encode_sextet(b0 >> 2u8, o62, o63);
+        dst[out_pos + 1] = ct_encode_sextet(((b0 & 0x03u8) << 4u8) | (b1 >> 4u8), o62, o63);
+        dst[out_pos + 2] = ct_encode_sextet(((b1 & 0x0Fu8) << 2u8) | (b2 >> 6u8), o62, o63);
+        dst[out_pos + 3] = ct_encode_sextet(b2 & 0x3Fu8, o62, o63);
+    }
+}
+
+void encode_body_secret(
+    const secret u8[] src,
+    usize total_triplets,
+    u8 o62,
+    u8 o63,
+    noalias secret u8[] dst
+)
+requires src.len <= MAX_INPUT_SIZE
+requires total_triplets <= MAX_INPUT_SIZE / 3
+requires total_triplets * 3 <= src.len
+requires total_triplets * 4 <= dst.len
+modifies dst
+{
+    if (total_triplets >= 6) {
+        const usize simd_chunks = (total_triplets - 2) / 4;
+        for (usize c = 0; c < simd_chunks; c++)
+        invariant c <= simd_chunks
+        decreases simd_chunks - c {
+            const usize in_off = c * 12;
+            const usize out_off = c * 16;
+            assert in_off + 16 <= src.len;
+            assert out_off + 16 <= dst.len;
+            const secret u8x16 raw = vload_bytes(u8x16, src, in_off);
+            const secret u8x16 enc = encode_12_to_16_secret(raw, o62, o63);
+            vstore_bytes(dst, out_off, enc);
+        }
+        encode_scalar_triplets_secret(src, simd_chunks * 4, total_triplets, o62, o63, dst);
+    } else {
+        encode_scalar_triplets_secret(src, 0, total_triplets, o62, o63, dst);
+    }
+}
+
+/// Constant-time `secret`-typed RFC 4648 Base64 encoder (for keys, tokens, credentials).
+/// Zeroizes `dst` on every error path.
+pub i32 base64_encode_secret(
+    const secret u8[] src,
+    u32 flags,
+    noalias secret u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    if (flags > 3u32 || src.len > MAX_INPUT_SIZE) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    if (src.len == 0) {
+        out_len = 0;
+        return ERR_OK;
+    }
+    const usize total_triplets = src.len / 3;
+    const usize tail_in = total_triplets * 3;
+    const usize rem = src.len - tail_in;
+    const usize base_out = total_triplets * 4;
+    const u8 o62 = off62_byte(flags);
+    const u8 o63 = off63_byte(flags);
+
+    if (rem == 0) {
+        if (dst.len < base_out) {
+            wipe_secret_slice(dst);
+            out_len = 0;
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        encode_body_secret(src, total_triplets, o62, o63, dst);
+        out_len = base_out;
+        return ERR_OK;
+    }
+
+    if ((flags & FLAG_NO_PAD) != 0u32) {
+        const usize needed = base_out + rem + 1;
+        if (dst.len < needed) {
+            wipe_secret_slice(dst);
+            out_len = 0;
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        encode_body_secret(src, total_triplets, o62, o63, dst);
+        if (rem == 1) {
+            const secret u8 b0 = src[tail_in];
+            dst[base_out] = ct_encode_sextet(b0 >> 2u8, o62, o63);
+            dst[base_out + 1] = ct_encode_sextet((b0 & 0x03u8) << 4u8, o62, o63);
+        } else {
+            const secret u8 b0 = src[tail_in];
+            const secret u8 b1 = src[tail_in + 1];
+            dst[base_out] = ct_encode_sextet(b0 >> 2u8, o62, o63);
+            dst[base_out + 1] = ct_encode_sextet(((b0 & 0x03u8) << 4u8) | (b1 >> 4u8), o62, o63);
+            dst[base_out + 2] = ct_encode_sextet((b1 & 0x0Fu8) << 2u8, o62, o63);
+        }
+        out_len = needed;
+        return ERR_OK;
+    }
+
+    const usize needed = base_out + 4;
+    if (dst.len < needed) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    encode_body_secret(src, total_triplets, o62, o63, dst);
+    if (rem == 1) {
+        const secret u8 b0 = src[tail_in];
+        dst[base_out] = ct_encode_sextet(b0 >> 2u8, o62, o63);
+        dst[base_out + 1] = ct_encode_sextet((b0 & 0x03u8) << 4u8, o62, o63);
+        dst[base_out + 2] = b'=';
+        dst[base_out + 3] = b'=';
+    } else {
+        const secret u8 b0 = src[tail_in];
+        const secret u8 b1 = src[tail_in + 1];
+        dst[base_out] = ct_encode_sextet(b0 >> 2u8, o62, o63);
+        dst[base_out + 1] = ct_encode_sextet(((b0 & 0x03u8) << 4u8) | (b1 >> 4u8), o62, o63);
+        dst[base_out + 2] = ct_encode_sextet((b1 & 0x0Fu8) << 2u8, o62, o63);
+        dst[base_out + 3] = b'=';
+    }
+    out_len = needed;
+    return ERR_OK;
+}
+
+secret bool decode_body_secret(
+    const secret u8[] src,
+    usize full_quanta,
+    u8 c62,
+    u8 c63,
+    noalias secret u8[] dst
+)
+requires src.len <= MAX_ENCODED_SIZE
+requires full_quanta <= MAX_ENCODED_SIZE / 4
+requires full_quanta * 4 <= src.len
+requires full_quanta * 3 <= dst.len
+modifies dst
+{
+    const usize simd_groups = full_quanta / 4;
+    secret bool all_ok = true;
+
+    for (usize g = 0; g < simd_groups; g++)
+    invariant g <= simd_groups
+    decreases simd_groups - g {
+        const usize in_off = g * 16;
+        const usize out_off = g * 12;
+        assert in_off + 16 <= src.len;
+        assert out_off + 12 <= dst.len;
+
+        const secret u8x16 v = vload_bytes(u8x16, src, in_off);
+        const secret mask16 is_upper = (v >= u8x16(b'A')) & (v <= u8x16(b'Z'));
+        const secret mask16 is_lower = (v >= u8x16(b'a')) & (v <= u8x16(b'z'));
+        const secret mask16 is_digit = (v >= u8x16(b'0')) & (v <= u8x16(b'9'));
+        const secret mask16 is_c62 = v == u8x16(c62);
+        const secret mask16 is_c63 = v == u8x16(c63);
+        const secret mask16 valid = is_upper | is_lower | is_digit | is_c62 | is_c63;
+        all_ok = all_ok & vall(valid);
+
+        secret u8x16 val = u8x16(0u8);
+        wrapping {
+            val = vselect(is_upper, v - u8x16(b'A'), val);
+            val = vselect(is_lower, v - u8x16(b'a' - 26u8), val);
+            val = vselect(is_digit, v + u8x16(52u8 - b'0'), val);
+            val = vselect(is_c62, u8x16(62u8), val);
+            val = vselect(is_c63, u8x16(63u8), val);
+        }
+
+        const secret u32x4 w = vbitcast(u32x4, val);
+        const secret u32x4 packed =
+            ((w & u32x4(0x0000003Fu32)) << u32x4(2u32)) |
+            ((w & u32x4(0x00003000u32)) >> u32x4(12u32)) |
+            ((w & u32x4(0x00000F00u32)) << u32x4(4u32)) |
+            ((w & u32x4(0x003C0000u32)) >> u32x4(10u32)) |
+            ((w & u32x4(0x00030000u32)) << u32x4(6u32)) |
+            ((w & u32x4(0x3F000000u32)) >> u32x4(8u32));
+        const secret u8x16 pb = vbitcast(u8x16, packed);
+        const secret u8x16 out16 = vshuffle(
+            pb, pb,
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 3, 7, 11, 15
+        );
+        const secret u32x4 words = vbitcast(u32x4, out16);
+        store_le32(dst, out_off, words[0]);
+        store_le32(dst, out_off + 4, words[1]);
+        store_le32(dst, out_off + 8, words[2]);
+    }
+
+    const usize start_q = simd_groups * 4;
+    for (usize q = start_q; q < full_quanta; q++)
+    invariant q >= start_q && q <= full_quanta
+    decreases full_quanta - q {
+        const usize in_off = q * 4;
+        const usize out_off = q * 3;
+        assert in_off + 4 <= src.len;
+        assert out_off + 3 <= dst.len;
+        secret u8 v0 = 0u8;
+        secret u8 v1 = 0u8;
+        secret u8 v2 = 0u8;
+        secret u8 v3 = 0u8;
+        all_ok = all_ok & ct_decode_char(src[in_off], c62, c63, v0);
+        all_ok = all_ok & ct_decode_char(src[in_off + 1], c62, c63, v1);
+        all_ok = all_ok & ct_decode_char(src[in_off + 2], c62, c63, v2);
+        all_ok = all_ok & ct_decode_char(src[in_off + 3], c62, c63, v3);
+        secret u8 o0 = 0u8;
+        secret u8 o1 = 0u8;
+        secret u8 o2 = 0u8;
+        wrapping {
+            o0 = (v0 << 2u8) | (v1 >> 4u8);
+            o1 = ((v1 & 0x0Fu8) << 4u8) | (v2 >> 2u8);
+            o2 = ((v2 & 0x03u8) << 6u8) | v3;
+        }
+        dst[out_off] = o0;
+        dst[out_off + 1] = o1;
+        dst[out_off + 2] = o2;
+    }
+
+    return all_ok;
+}
+
+/// Constant-time `secret`-typed strict RFC 4648 Base64 decoder.
+/// Processes all secret bytes without secret-dependent branches or memory indexing;
+/// wipes `dst` completely on every error path. In padded mode, `out_len` (and thus
+/// decoded length mod 3) is public output metadata declassified only after full validation.
+pub i32 base64_decode_secret(
+    const secret u8[] src,
+    u32 flags,
+    noalias secret u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    if (flags > 3u32 || src.len > MAX_ENCODED_SIZE) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_INVALID_ARG;
+    }
+    if (src.len == 0) {
+        out_len = 0;
+        return ERR_OK;
+    }
+
+    const u8 c62 = char62(flags);
+    const u8 c63 = char63(flags);
+    const usize total_quanta = src.len / 4;
+    const usize body_in = total_quanta * 4;
+    const usize rem_mod4 = src.len - body_in;
+
+    if ((flags & FLAG_NO_PAD) != 0u32) {
+        if (rem_mod4 == 1) {
+            wipe_secret_slice(dst);
+            out_len = 0;
+            return ERR_INVALID_LENGTH;
+        }
+        const usize body_out = total_quanta * 3;
+        if (rem_mod4 == 0) {
+            if (dst.len < body_out) {
+                wipe_secret_slice(dst);
+                out_len = 0;
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            const secret bool all_ok = decode_body_secret(src, total_quanta, c62, c63, dst);
+            if (!ct_declassify_bool(all_ok)) {
+                wipe_secret_slice(dst);
+                out_len = 0;
+                return ERR_INVALID_CHAR;
+            }
+            out_len = body_out;
+            return ERR_OK;
+        }
+        if (rem_mod4 == 2) {
+            const usize exact_len = body_out + 1;
+            if (dst.len < exact_len) {
+                wipe_secret_slice(dst);
+                out_len = 0;
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            secret bool all_ok = decode_body_secret(src, total_quanta, c62, c63, dst);
+            secret u8 v0 = 0u8;
+            secret u8 v1 = 0u8;
+            all_ok = all_ok & ct_decode_char(src[body_in], c62, c63, v0);
+            all_ok = all_ok & ct_decode_char(src[body_in + 1], c62, c63, v1);
+            all_ok = all_ok & ((v1 & 0x0Fu8) == 0u8);
+            secret u8 o0 = 0u8;
+            wrapping { o0 = (v0 << 2u8) | (v1 >> 4u8); }
+            dst[body_out] = o0;
+            if (!ct_declassify_bool(all_ok)) {
+                wipe_secret_slice(dst);
+                out_len = 0;
+                return ERR_INVALID_CHAR;
+            }
+            out_len = exact_len;
+            return ERR_OK;
+        }
+        // rem_mod4 == 3
+        const usize exact_len = body_out + 2;
+        if (dst.len < exact_len) {
+            wipe_secret_slice(dst);
+            out_len = 0;
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        secret bool all_ok = decode_body_secret(src, total_quanta, c62, c63, dst);
+        secret u8 v0 = 0u8;
+        secret u8 v1 = 0u8;
+        secret u8 v2 = 0u8;
+        all_ok = all_ok & ct_decode_char(src[body_in], c62, c63, v0);
+        all_ok = all_ok & ct_decode_char(src[body_in + 1], c62, c63, v1);
+        all_ok = all_ok & ct_decode_char(src[body_in + 2], c62, c63, v2);
+        all_ok = all_ok & ((v2 & 0x03u8) == 0u8);
+        secret u8 o0 = 0u8;
+        secret u8 o1 = 0u8;
+        wrapping {
+            o0 = (v0 << 2u8) | (v1 >> 4u8);
+            o1 = ((v1 & 0x0Fu8) << 4u8) | (v2 >> 2u8);
+        }
+        dst[body_out] = o0;
+        dst[body_out + 1] = o1;
+        if (!ct_declassify_bool(all_ok)) {
+            wipe_secret_slice(dst);
+            out_len = 0;
+            return ERR_INVALID_CHAR;
+        }
+        out_len = exact_len;
+        return ERR_OK;
+    }
+
+    // Padded mode: length must be a positive multiple of 4.
+    if (rem_mod4 != 0 || total_quanta == 0) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_INVALID_LENGTH;
+    }
+    const usize full_quanta = total_quanta - 1;
+    const usize tail_in = full_quanta * 4;
+    const usize tail_out = full_quanta * 3;
+    if (dst.len < tail_out + 1) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    secret bool all_ok = decode_body_secret(src, full_quanta, c62, c63, dst);
+
+    const secret u8 c0 = src[tail_in];
+    const secret u8 c1 = src[tail_in + 1];
+    const secret u8 c2 = src[tail_in + 2];
+    const secret u8 c3 = src[tail_in + 3];
+    secret u8 v0 = 0u8;
+    secret u8 v1 = 0u8;
+    secret u8 v2 = 0u8;
+    secret u8 v3 = 0u8;
+    const secret bool ok0 = ct_decode_char(c0, c62, c63, v0);
+    const secret bool ok1 = ct_decode_char(c1, c62, c63, v1);
+    const secret bool ok2 = ct_decode_char(c2, c62, c63, v2);
+    const secret bool ok3 = ct_decode_char(c3, c62, c63, v3);
+    const secret bool p2 = c2 == b'=';
+    const secret bool p3 = c3 == b'=';
+
+    const secret bool is_pad2 = p2 & p3;
+    const secret bool is_pad1 = (!p2) & p3;
+    const secret bool is_pad0 = (!p2) & (!p3);
+
+    const secret bool pad2_ok = is_pad2 & ok0 & ok1 & ((v1 & 0x0Fu8) == 0u8);
+    const secret bool pad1_ok = is_pad1 & ok0 & ok1 & ok2 & ((v2 & 0x03u8) == 0u8);
+    const secret bool pad0_ok = is_pad0 & ok0 & ok1 & ok2 & ok3;
+    const secret bool final_ok = pad2_ok | pad1_ok | pad0_ok;
+    all_ok = all_ok & final_ok;
+
+    secret u8 b0 = 0u8;
+    secret u8 b1 = 0u8;
+    secret u8 b2 = 0u8;
+    wrapping {
+        b0 = (v0 << 2u8) | (v1 >> 4u8);
+        b1 = ((v1 & 0x0Fu8) << 4u8) | (v2 >> 2u8);
+        b2 = ((v2 & 0x03u8) << 6u8) | v3;
+    }
+    const secret u8 final_len_s = ct_select(is_pad2, 1u8, ct_select(is_pad1, 2u8, 3u8));
+
+    if (!ct_declassify_bool(all_ok)) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_INVALID_CHAR;
+    }
+
+    // Validated; output length (1..3 final bytes) is public output metadata.
+    const u8 final_len = declassify(final_len_s);
+    if (dst.len - tail_out < usize(final_len)) {
+        wipe_secret_slice(dst);
+        out_len = 0;
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    dst[tail_out] = b0;
+    if (final_len >= 2u8) {
+        dst[tail_out + 1] = b1;
+    }
+    if (final_len == 3u8) {
+        dst[tail_out + 2] = b2;
+    }
+    out_len = tail_out + usize(final_len);
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports
+// ============================================================================
+
+export c i32 rhn_base64_encoded_len(usize input_len, u32 flags, out usize out_len)
+modifies out_len
+{
+    return base64_encoded_len(input_len, flags, out_len);
+}
+
+export c i32 rhn_base64_decoded_max_len(usize encoded_len, u32 flags, out usize out_len)
+modifies out_len
+{
+    return base64_decoded_max_len(encoded_len, flags, out_len);
+}
+
+export c i32 rhn_base64_decoded_exact_len(noalias const u8[] src, u32 flags, out usize out_len)
+modifies out_len
+{
+    return base64_decoded_exact_len(src, flags, out_len);
+}
+
+export c i32 rhn_base64_encode(
+    noalias const u8[] src,
+    u32 flags,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return base64_encode(src, flags, dst, out_len);
+}
+
+export c i32 rhn_base64_decode(
+    noalias const u8[] src,
+    u32 flags,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return base64_decode(src, flags, dst, out_len);
+}
+
+export c i32 rhn_base64_encode_secret(
+    noalias const secret u8[] src,
+    u32 flags,
+    noalias secret u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return base64_encode_secret(src, flags, dst, out_len);
+}
+
+export c i32 rhn_base64_decode_secret(
+    noalias const secret u8[] src,
+    u32 flags,
+    noalias secret u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return base64_decode_secret(src, flags, dst, out_len);
+}
