@@ -60,4 +60,4 @@ The library modules themselves have **zero external third-party C/C++ codec depe
 | --- | --- | --- |
 | **zlib** (`-lz`, `<zlib.h>`) | zlib License | Differential cross-verification and benchmarking in `zlib/test/test_zlib.c`, `png/test/test_png_vs_libpng.c`, and `png/bench/bench_png.c` |
 | **libpng** (`-lpng`, `<png.h>`) | libpng License (libpng-2.0) | Differential cross-verification and benchmarking in `png/test/test_png_vs_libpng.c` and `png/bench/bench_png.c` |
-| **OpenSSL (`libcrypto`)** (`-lcrypto`, `<openssl/evp.h>`, `<openssl/hmac.h>`) | Apache-2.0 | Optional differential cross-verification and benchmarking in `crypto/test/test_crypto.c` and `crypto/bench/bench_crypto.c` |
+| **OpenSSL (`libcrypto`)** (`-lcrypto`, `<openssl/evp.h>`, `<openssl/hmac.h>`, `<openssl/x509.h>`) | Apache-2.0 | Optional differential cross-verification and benchmarking in `crypto/test/test_crypto*.c`, `crypto/bench/bench_crypto.c`, and `asn1/test/test_asn1.c` |

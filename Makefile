@@ -31,6 +31,16 @@ lib:
 	$(MAKE) -C png       lib $(MAKE_VARS)
 	$(MAKE) -C json_pull lib $(MAKE_VARS)
 	$(MAKE) -C crypto    lib $(MAKE_VARS)
+	$(MAKE) -C base      lib $(MAKE_VARS)
+	$(MAKE) -C cbor      lib $(MAKE_VARS)
+	$(MAKE) -C protobuf  lib $(MAKE_VARS)
+	$(MAKE) -C asn1      lib $(MAKE_VARS)
+	$(MAKE) -C http1     lib $(MAKE_VARS)
+	$(MAKE) -C dns       lib $(MAKE_VARS)
+	$(MAKE) -C utf8      lib $(MAKE_VARS)
+	$(MAKE) -C uri       lib $(MAKE_VARS)
+	$(MAKE) -C regex     lib $(MAKE_VARS)
+	$(MAKE) -C csv       lib $(MAKE_VARS)
 
 test:
 	$(MAKE) -C decimal   test $(MAKE_VARS)
@@ -39,6 +49,16 @@ test:
 	$(MAKE) -C png       test $(MAKE_VARS)
 	$(MAKE) -C json_pull test $(MAKE_VARS)
 	$(MAKE) -C crypto    test $(MAKE_VARS)
+	$(MAKE) -C base      test $(MAKE_VARS)
+	$(MAKE) -C cbor      test $(MAKE_VARS)
+	$(MAKE) -C protobuf  test $(MAKE_VARS)
+	$(MAKE) -C asn1      test $(MAKE_VARS)
+	$(MAKE) -C http1     test $(MAKE_VARS)
+	$(MAKE) -C dns       test $(MAKE_VARS)
+	$(MAKE) -C utf8      test $(MAKE_VARS)
+	$(MAKE) -C uri       test $(MAKE_VARS)
+	$(MAKE) -C regex     test $(MAKE_VARS)
+	$(MAKE) -C csv       test $(MAKE_VARS)
 
 check: test
 
@@ -47,6 +67,16 @@ bench:
 	$(MAKE) -C crypto bench $(MAKE_VARS)
 
 clean:
+	$(MAKE) -C csv       clean
+	$(MAKE) -C regex     clean
+	$(MAKE) -C uri       clean
+	$(MAKE) -C utf8      clean
+	$(MAKE) -C dns       clean
+	$(MAKE) -C http1     clean
+	$(MAKE) -C asn1      clean
+	$(MAKE) -C protobuf  clean
+	$(MAKE) -C cbor      clean
+	$(MAKE) -C base      clean
 	$(MAKE) -C crypto    clean
 	$(MAKE) -C json_pull clean
 	$(MAKE) -C png       clean
@@ -56,8 +86,8 @@ clean:
 
 help:
 	@echo "rhenium-lang/libs targets:"
-	@echo "  make lib    - Build & certify verified decimal, lz4, zlib (v1+v2), png, json_pull, and crypto libraries"
-	@echo "  make check  - Build, verify .rhcert v5 proofs (--minimal-tcb), and run cross-verification suites"
+	@echo "  make lib    - Build & certify all 16 verified libraries (31 modules)"
+	@echo "  make check  - Build, verify .rhcert v5 proofs (--minimal-tcb), and run all test suites"
 	@echo "  make test   - Alias for make check"
 	@echo "  make bench  - Run SIMD-accelerated Rhenium benchmarks (png vs libpng/zlib and crypto vs OpenSSL)"
 	@echo "  make clean  - Remove all build artifacts"
