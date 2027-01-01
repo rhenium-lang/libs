@@ -2,7 +2,10 @@
 //! Clean-room verified LZ4 Frame Format (v1.6.4) encoder/decoder and xxHash32.
 //!
 //! Features:
-//!   - Pure-Rhenium verified xxHash32 (`rotl32` + 16-byte 4-stripe SIMD-friendly loop).
+//!   - Pure-Rhenium verified hybrid SSE2-portable xxHash32 (2 scalar lanes + 2 `u64x2`
+//!     `pmuludq` pre-multiplied lanes balancing Skylake Port 0 and Port 1) with
+//!     zero-carry-buffer streaming (`hashed` cursor) for L3-warm block-by-block
+//!     content hashing inside frame compress & decompress.
 //!   - Full LZ4 Frame v1.6.4 decoder supporting independent AND linked blocks, content
 //!     size, block checksums, content checksums, and skippable frames (`0x184D2A50..5F`).
 //!   - Full LZ4 Frame v1.6.4 encoder (4 MiB independent blocks, content size + xxHash32
@@ -54,35 +57,118 @@ inline u32 xxh32_round(u32 acc, u32 lane) {
     return res;
 }
 
-/// Clean-room verified xxHash32 (seed-parameterized, RFC/LZ4-Frame standard).
-pub u32 xxh32(const u8[] data, u32 seed) {
-    const usize n = data.len;
-    usize p = 0;
-    u32 h32 = 0;
+inline u32 xxh32_round_premul(u32 acc, u32 premul) {
+    u32 x = 0;
+    wrapping {
+        x = acc + premul;
+    }
+    const u32 r = rotl32(x, 13u32);
+    u32 res = 0;
+    wrapping {
+        res = r * XXH_PRIME1;
+    }
+    return res;
+}
 
-    if (n >= 16) {
-        u32 v1 = 0;
-        u32 v2 = 0;
-        u32 v3 = seed;
-        u32 v4 = 0;
-        wrapping {
-            v1 = seed + XXH_PRIME1 + XXH_PRIME2;
-            v2 = seed + XXH_PRIME2;
-            v4 = seed - XXH_PRIME1;
-        }
-        while (n - p >= 16)
-        invariant p <= n
-        decreases n - p {
-            const u32 w0 = load_le32(data, p);
-            const u32 w1 = load_le32(data, p + 4);
-            const u32 w2 = load_le32(data, p + 8);
-            const u32 w3 = load_le32(data, p + 12);
-            v1 = xxh32_round(v1, w0);
-            v2 = xxh32_round(v2, w1);
-            v3 = xxh32_round(v3, w2);
-            v4 = xxh32_round(v4, w3);
-            p += 16;
-        }
+inline void xxh32_step16(
+    const u8[] data,
+    usize p,
+    u64x2 p2,
+    out u32 v1,
+    out u32 v2,
+    out u32 v3,
+    out u32 v4
+)
+requires p <= data.len && data.len - p >= 16
+modifies v1, v2, v3, v4
+{
+    const u32 w0 = load_le32(data, p);
+    const u32 w1 = load_le32(data, p + 4);
+    const u64x2 w23 = u64x2{ u64(load_le32(data, p + 8)), u64(load_le32(data, p + 12)) };
+    u64x2 m23 = u64x2(0u64);
+    wrapping {
+        m23 = w23 * p2;
+    }
+    u32 m2 = 0;
+    u32 m3 = 0;
+    wrapping {
+        m2 = u32(m23[0]);
+        m3 = u32(m23[1]);
+    }
+    v1 = xxh32_round(v1, w0);
+    v2 = xxh32_round(v2, w1);
+    v3 = xxh32_round_premul(v3, m2);
+    v4 = xxh32_round_premul(v4, m3);
+}
+
+// 2x-unrolled hybrid 2+2 32-byte stripe kernel: lanes 0..1 use scalar Port-1 `imul`,
+// lanes 2..3 offload `w * XXH_PRIME2` to SSE2 `u64x2` `pmuludq` (Port 0), breaking the
+// 8-`imul` Port-1 wall on both `x86-64` and `x86-64-v3` with halved loop overhead and
+// zero `ymm`/`vzeroupper` transitions.
+usize xxh32_stripes(
+    const u8[] data,
+    usize pos_in,
+    usize end,
+    out u32 v1_io,
+    out u32 v2_io,
+    out u32 v3_io,
+    out u32 v4_io
+)
+requires pos_in <= end && end <= data.len
+ensures result >= pos_in && result <= end && end - result < 16
+modifies v1_io, v2_io, v3_io, v4_io
+{
+    usize p = pos_in;
+    u32 v1 = v1_io;
+    u32 v2 = v2_io;
+    u32 v3 = v3_io;
+    u32 v4 = v4_io;
+    const u64x2 p2 = u64x2(u64(XXH_PRIME2));
+
+    while (end - p >= 32)
+    invariant p >= pos_in && p <= end
+    decreases end - p {
+        xxh32_step16(data, p, p2, v1, v2, v3, v4);
+        xxh32_step16(data, p + 16, p2, v1, v2, v3, v4);
+        p += 32;
+    }
+    while (end - p >= 16)
+    invariant p >= pos_in && p <= end
+    decreases end - p {
+        xxh32_step16(data, p, p2, v1, v2, v3, v4);
+        p += 16;
+    }
+
+    v1_io = v1;
+    v2_io = v2;
+    v3_io = v3;
+    v4_io = v4;
+    return p;
+}
+
+inline u32 xxh32_finish(
+    const u8[] data,
+    usize hashed,
+    usize total_len,
+    u32 v1_in,
+    u32 v2_in,
+    u32 v3_in,
+    u32 v4_in,
+    u32 seed
+)
+requires hashed <= total_len && total_len <= data.len
+{
+    u32 v1 = v1_in;
+    u32 v2 = v2_in;
+    u32 v3 = v3_in;
+    u32 v4 = v4_in;
+    usize p = hashed;
+    if (total_len - p >= 16) {
+        p = xxh32_stripes(data, p, total_len, v1, v2, v3, v4);
+    }
+
+    u32 h32 = 0;
+    if (total_len >= 16) {
         const u32 r1 = rotl32(v1, 1u32);
         const u32 r2 = rotl32(v2, 7u32);
         const u32 r3 = rotl32(v3, 12u32);
@@ -97,12 +183,12 @@ pub u32 xxh32(const u8[] data, u32 seed) {
     }
 
     wrapping {
-        h32 += u32(n);
+        h32 += u32(total_len);
     }
 
-    while (n - p >= 4)
-    invariant p <= n
-    decreases n - p {
+    while (total_len - p >= 4)
+    invariant p <= total_len
+    decreases total_len - p {
         const u32 w = load_le32(data, p);
         u32 t = 0;
         wrapping {
@@ -115,9 +201,9 @@ pub u32 xxh32(const u8[] data, u32 seed) {
         p += 4;
     }
 
-    while (p < n)
-    invariant p <= n
-    decreases n - p {
+    while (p < total_len)
+    invariant p <= total_len
+    decreases total_len - p {
         const u32 b = u32(data[p]);
         u32 t = 0;
         wrapping {
@@ -140,12 +226,36 @@ pub u32 xxh32(const u8[] data, u32 seed) {
     return h32;
 }
 
+/// Clean-room verified xxHash32 (seed-parameterized, RFC/LZ4-Frame standard).
+pub u32 xxh32(const u8[] data, u32 seed) {
+    u32 v1 = 0;
+    u32 v2 = 0;
+    u32 v3 = seed;
+    u32 v4 = 0;
+    wrapping {
+        v1 = seed + XXH_PRIME1 + XXH_PRIME2;
+        v2 = seed + XXH_PRIME2;
+        v4 = seed - XXH_PRIME1;
+    }
+    return xxh32_finish(data, 0, data.len, v1, v2, v3, v4, seed);
+}
+
 inline void copy_bytes_fast(const u8[] src, u8[] dst, usize dst_off)
 requires dst_off <= dst.len && src.len <= dst.len - dst_off
 modifies dst
 {
     const usize n = src.len;
     usize k = 0;
+    while (n - k >= 32)
+    invariant k <= n
+    decreases n - k {
+        const usize w = dst_off + k;
+        assert k + 32 <= src.len;
+        assert w + 32 <= dst.len;
+        vstore(dst, w, vload(u8x16, src, k));
+        vstore(dst, w + 16, vload(u8x16, src, k + 16));
+        k += 32;
+    }
     while (n - k >= 16)
     invariant k <= n
     decreases n - k {
@@ -237,11 +347,22 @@ modifies dst, ws, out_written
     const u32 hdr_hash = xxh32(dst[4..14], 0u32);
     dst[14] = u8((hdr_hash >> 8u32) & 0xffu32);
 
+    u32 hv1 = 0;
+    u32 hv2 = 0;
+    u32 hv3 = 0u32;
+    u32 hv4 = 0;
+    wrapping {
+        hv1 = XXH_PRIME1 + XXH_PRIME2;
+        hv2 = XXH_PRIME2;
+        hv4 = 0u32 - XXH_PRIME1;
+    }
+    usize hashed = 0;
     usize op = 15;
     usize ip = 0;
 
     while (ip < src.len)
     invariant ip <= src.len
+    invariant hashed <= ip
     invariant op <= dst.len
     decreases src.len - ip {
         const usize rem = src.len - ip;
@@ -252,6 +373,9 @@ modifies dst, ws, out_written
         const usize next_ip = ip + chunk;
         assert next_ip <= src.len;
         assert next_ip > ip;
+
+        // Pre-warm each 4 MiB source chunk in L3 while computing content xxHash32!
+        hashed = xxh32_stripes(src, hashed, next_ip, hv1, hv2, hv3, hv4);
 
         const u32 brc = compress_one_frame_block(src[ip..next_ip], dst, ws, op);
         if (brc != ERR_OK) {
@@ -266,7 +390,7 @@ modifies dst, ws, out_written
     }
     store_le32(dst, op, 0u32);
     op += 4;
-    const u32 content_hash = xxh32(src, 0u32);
+    const u32 content_hash = xxh32_finish(src, hashed, src.len, hv1, hv2, hv3, hv4, 0u32);
     store_le32(dst, op, content_hash);
     op += 4;
 
@@ -284,7 +408,7 @@ modifies dst, out_written
     return frame_compress_ws(src, dst, ws, out_written);
 }
 
-inline u32 decompress_one_frame_block(
+u32 decompress_one_frame_block(
     noalias const u8[] src,
     noalias u8[] dst,
     bool block_indep,
@@ -299,7 +423,7 @@ inline u32 decompress_one_frame_block(
 requires pos_in < src.len
 requires op_in <= dst.len
 ensures pos_out <= src.len
-ensures op_out <= dst.len
+ensures op_out >= op_in && op_out <= dst.len
 modifies dst, pos_out, op_out, saw_endmark
 {
     pos_out = pos_in;
@@ -472,12 +596,23 @@ modifies dst, out_written
         return ERR_HEADER_CHECKSUM;
     }
 
+    u32 hv1 = 0;
+    u32 hv2 = 0;
+    u32 hv3 = 0u32;
+    u32 hv4 = 0;
+    wrapping {
+        hv1 = XXH_PRIME1 + XXH_PRIME2;
+        hv2 = XXH_PRIME2;
+        hv4 = 0u32 - XXH_PRIME1;
+    }
+    usize hashed = 0;
     usize op = 0;
     bool saw_endmark = false;
 
     while (pos < src.len)
     invariant pos <= src.len
     invariant op <= dst.len
+    invariant hashed <= op
     decreases src.len - pos {
         usize next_pos = pos;
         usize next_op = op;
@@ -489,11 +624,20 @@ modifies dst, out_written
         if (brc != ERR_OK) {
             return brc;
         }
-        if (next_pos <= pos) {
+        const usize cur_pos = next_pos;
+        const usize cur_op = next_op;
+        if (cur_pos <= pos) {
             return ERR_BLOCK_CORRUPT;
         }
-        pos = next_pos;
-        op = next_op;
+        assert hashed <= cur_op;
+        pos = cur_pos;
+        op = cur_op;
+        if (has_content_cksum && op - hashed >= 16) {
+            // Hash each decoded block immediately while warm in L3 cache!
+            hashed = xxh32_stripes(dst, hashed, op, hv1, hv2, hv3, hv4);
+            assert hashed <= op;
+        }
+        assert hashed <= op;
         if (end_block) {
             saw_endmark = true;
             break;
@@ -510,7 +654,7 @@ modifies dst, out_written
         }
         const u32 expected_cc = load_le32(src, pos);
         pos += 4;
-        if (xxh32(dst[0..op], 0u32) != expected_cc) {
+        if (xxh32_finish(dst, hashed, op, hv1, hv2, hv3, hv4, 0u32) != expected_cc) {
             return ERR_CONTENT_CHECKSUM;
         }
     }

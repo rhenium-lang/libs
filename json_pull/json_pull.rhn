@@ -7,10 +7,13 @@
 //!     container stack, sticky error state, zero heap allocation).
 //!   - 16-byte SIMD whitespace skipper (`skip_ws_simd`) and 16-byte SIMD zero-copy
 //!     ASCII string scanner (`scan_string_simd`) with strict RFC 3629 UTF-8 & RFC 8259
-//!     escape + strict paired UTF-16 surrogate validation (unmatched escaped surrogates
-//!     are rejected per RFC 8259 §8.2; nesting depth capped at 64 levels).
-//!   - Direct `decimal.f64` IEEE-754 `float64` decoding on numbers (valid RFC 8259
-//!     numbers overflowing binary64 such as `1e400` decode to `±inf` per RFC 8259 §6).
+//!     escape + strict paired UTF-16 surrogate validation (library Unicode policy rejects
+//!     unmatched escaped surrogates — stricter than RFC 8259 §8.2's ABNF; nesting depth
+//!     capped at 64 levels).
+//!   - Direct `decimal.f64` IEEE-754 `float64` decoding on numbers under the default
+//!     round-to-nearest-even floating-point environment (library policy maps valid
+//!     overflowing numbers such as `1e400` to `±inf`; inherits `decimal.f64`'s 10^11
+//!     digit-displacement saturation limit).
 //!   - Both step-by-step C ABI (`rhn_json_pull_next`) and whole-document/NDJSON/GeoJSON
 //!     streaming pull consumers (`rhn_json_pull_scan_doc`, `rhn_json_pull_canada_bbox`,
 //!     `rhn_json_pull_scan_ndjson`).
@@ -104,6 +107,11 @@ pub struct JsonBboxResult {
 inline u64 f64_to_bits(float64 x) {
     const f64x2 v = f64x2{ x, 0.0 };
     return vbitcast(u64x2, v)[0];
+}
+
+inline float64 f64_from_bits(u64 b) {
+    const u64x2 v = u64x2{ b, 0u64 };
+    return vbitcast(f64x2, v)[0];
 }
 
 inline bool is_ws(u8 c) {
@@ -1004,10 +1012,1939 @@ modifies out_val, out_end
     return ERR_OK;
 }
 
+// ============================================================================
+// Clean-Room 64B AVX2+PCLMUL Two-Stage Structural-Tape & 40B Coordinate-Ring Engine
+// ============================================================================
+
+// Exact 3-property 2-nibble classifier LUTs (verified across all 256 byte values!):
+//   bit 7 (0x80): ctrl (0x00..0x1F) -> vmovemask(i8x32(cls) < 0) directly (ZERO vpcmpgtb!)
+//   bits 0..1:    ws (0x09,0x0A,0x0D -> 0x01; 0x20 -> 0x02)
+//   bits 2..4:    op (',' -> 0x04; ':' -> 0x08; '['|']'|'{'|'}' -> 0x10) -> i8x32(cls) > 2
+//   (cls & 0x1F) > 0 -> exact ws | op (zero false positives on 0x00..0x1F controls or 0x80..0xFF)
+const u8x32 kClassLo32 = u8x32{
+    0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x81, 0x89, 0x90, 0x84, 0x91, 0x80, 0x80,
+    0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x81, 0x89, 0x90, 0x84, 0x91, 0x80, 0x80,
+};
+
+const u8x32 kClassHi32 = u8x32{
+    0x81, 0x80, 0x06, 0x08, 0x00, 0x10, 0x00, 0x10,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x81, 0x80, 0x06, 0x08, 0x00, 0x10, 0x00, 0x10,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+// Simple JSON escape characters: " \ / b f n r t
+const u8x32 kEscLo32 = u8x32{
+    0x00, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x04, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x01,
+    0x00, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x04, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x01,
+};
+
+const u8x32 kEscHi32 = u8x32{
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x02, 0x04, 0x08,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x02, 0x04, 0x08,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+// Clean-room 8-bit 3-table+XOR RFC 3629 UTF-8 DFA lookup tables:
+//   0x01=TOO_SHORT, 0x02=OVERLONG2, 0x04=OVERLONG3, 0x08=SURROGATE,
+//   0x10=OVERLONG4, 0x20=F4_HIGH,   0x40=F5_PLUS,   0x80=CONT_PARITY
+const u8x32 kUtf8B1Hi32 = u8x32{
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x03, 0x01, 0x0d, 0x71,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x03, 0x01, 0x0d, 0x71,
+};
+
+const u8x32 kUtf8B1Lo32 = u8x32{
+    0x97, 0x83, 0x81, 0x81, 0xa1, 0xc1, 0xc1, 0xc1,
+    0xc1, 0xc1, 0xc1, 0xc1, 0xc1, 0xc9, 0xc1, 0xc1,
+    0x97, 0x83, 0x81, 0x81, 0xa1, 0xc1, 0xc1, 0xc1,
+    0xc1, 0xc1, 0xc1, 0xc1, 0xc1, 0xc9, 0xc1, 0xc1,
+};
+
+const u8x32 kUtf8B2Hi32 = u8x32{
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0xd6, 0xe6, 0xea, 0xea, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0xd6, 0xe6, 0xea, 0xea, 0x01, 0x01, 0x01, 0x01,
+};
+
+// RFC 8259 scalar delimiter table (whitespace, ',', ']', '}')
+const u8[256] kJsonDelim = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, // 0x09 \t, 0x0a \n, 0x0d \r
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, // 0x20 ' ', 0x2c ','
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, // 0x5d ']'
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, // 0x7d '}'
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+// Stateless overlapping-load 32B UTF-8 DFA step (zero cross-lane p5 permutes!).
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+inline u8x32 utf8_err_vec32_loads(const u8[] buf, usize off)
+requires off >= 3 && off <= buf.len && buf.len - off >= 32
+{
+    const u8x32 cur = vload(u8x32, buf, off);
+    const u8x32 p1 = vload(u8x32, buf, off - 1);
+    const u8x32 p2 = vload(u8x32, buf, off - 2);
+    const u8x32 p3 = vload(u8x32, buf, off - 3);
+    const u8x32 t1 = vpshufb(kUtf8B1Hi32, p1 >> u8x32(4u8));
+    const u8x32 t2 = vpshufb(kUtf8B1Lo32, p1 & u8x32(0x0fu8));
+    const u8x32 t3 = vpshufb(kUtf8B2Hi32, cur >> u8x32(4u8));
+    const u8x32 e = t1 & t2 & t3;
+    const u8x32 s34 = vsub_sat(p2, u8x32(0xdfu8)) | vsub_sat(p3, u8x32(0xefu8));
+    const u8x32 expect_cont = vselect(vbitcast(i8x32, s34) > i8x32(0i8), u8x32(0x80u8), u8x32(0u8));
+    return e ^ expect_cont;
+}
+
+// Non-inline 64B UTF-8 checker called ONLY on non-ASCII blocks AFTER v0/v1 die in caller!
+// Zero live YMM registers across the call site!
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool utf8_check_block64_from_src(const u8[] src, usize blk)
+requires blk <= src.len
+{
+    if (blk >= 3 && src.len - blk >= 64) {
+        const u8x32 e0 = utf8_err_vec32_loads(src, blk);
+        const u8x32 e1 = utf8_err_vec32_loads(src, blk + 32);
+        return !vany((e0 | e1) != u8x32(0u8));
+    }
+    // Boundary case: blk < 3 or final tail (< 64 bytes left) — copy into 3B-prefixed 67B stack buffer!
+    u8[67] pad;
+    for (usize i = 0; i < 67; i++)
+    invariant i <= 67
+    decreases 67 - i {
+        pad[i] = 0x20u8;
+    }
+    if (blk >= 1) {
+        pad[2] = src[blk - 1];
+    }
+    if (blk >= 2) {
+        pad[1] = src[blk - 2];
+    }
+    if (blk >= 3) {
+        pad[0] = src[blk - 3];
+    }
+    const usize rem = src.len - blk;
+    usize n = rem;
+    if (n > 64) {
+        n = 64;
+    }
+    for (usize i = 0; i < n; i++)
+    invariant i <= n && n <= 64
+    decreases n - i {
+        pad[3 + i] = src[blk + i];
+    }
+    const u8x32 e0 = utf8_err_vec32_loads(pad, 3);
+    const u8x32 e1 = utf8_err_vec32_loads(pad, 35);
+    return !vany((e0 | e1) != u8x32(0u8));
+}
+
+// Non-inline cold validator for \uXXXX & surrogate pairs ONLY (simple escapes validated inline!).
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool validate_u_escapes_avx2(
+    const u8[] src,
+    usize blk,
+    u64 non_simple,
+    out usize paired_low_u_pos
+)
+requires blk <= src.len
+modifies paired_low_u_pos
+{
+    u64 rem = non_simple;
+    while (rem != 0u64)
+    decreases rem {
+        const u32 bit = u32(ctz64(rem)) & 63u32;
+        const u64 nrem = rem & (rem - 1u64);
+        if (nrem >= rem) {
+            return false;
+        }
+        rem = nrem;
+        if (usize(bit) >= src.len - blk) {
+            return false;
+        }
+        const usize q = blk + usize(bit);
+        if (src[q] != b'u') {
+            return false;
+        }
+        if (paired_low_u_pos != 0 && q == paired_low_u_pos) {
+            paired_low_u_pos = 0;
+            continue;
+        }
+        if (paired_low_u_pos != 0) {
+            return false;
+        }
+        if (src.len - q < 5) {
+            return false;
+        }
+        u32 u1 = 0u32;
+        if (!parse_hex4(src, q + 1, u1)) {
+            return false;
+        }
+        if (u1 >= 0xdc00u32 && u1 <= 0xdfffu32) {
+            return false;
+        }
+        if (u1 >= 0xd800u32 && u1 <= 0xdbffu32) {
+            if (src.len - q < 11) {
+                return false;
+            }
+            if (src[q + 5] != b'\\' || src[q + 6] != b'u') {
+                return false;
+            }
+            u32 u2 = 0u32;
+            if (!parse_hex4(src, q + 7, u2)) {
+                return false;
+            }
+            if (u2 < 0xdc00u32 || u2 > 0xdfffu32) {
+                return false;
+            }
+            paired_low_u_pos = q + 6;
+        }
+    }
+    if (paired_low_u_pos != 0 && src.len - blk >= 64 && paired_low_u_pos < blk + 64) {
+        return false;
+    }
+    return true;
+}
+
+// Non-inline fallback to decimal.f64 for non-int15 numbers (keeps hot loop free of dec calls!).
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool parse_f64_fallback_avx2(
+    const u8[] src,
+    usize pos,
+    out float64 out_val,
+    out usize out_end
+)
+requires pos < src.len
+ensures out_end >= pos && out_end <= src.len
+modifies out_val, out_end
+{
+    const u32 rc = dec.parse_f64_json(src, pos, out_val, out_end);
+    if (rc != dec.ERR_OK || out_end <= pos) {
+        out_val = 0.0;
+        out_end = pos;
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// Exact Guarded 40-Byte 17-Digit SWAR + mulxq Coordinate Pair Fast Path
+// Covers 82.15% of standard 17-digit GeoJSON [lon,lat] pairs with 0 mismatches!
+// ============================================================================
+
+inline u64 swar_non_8digits(u64 w) {
+    u64 err = 0u64;
+    wrapping {
+        const u64 a = (w & 0xf0f0_f0f0_f0f0_f0f0u64) ^ 0x3030_3030_3030_3030u64;
+        const u64 b = ((w + 0x0606_0606_0606_0606u64) & 0xf0f0_f0f0_f0f0_f0f0u64) ^ 0x3030_3030_3030_3030u64;
+        err = a | b;
+    }
+    return err;
+}
+
+inline u64 swar_parse_8digits(u64 w) {
+    u64 v = 0u64;
+    wrapping {
+        v = w & 0x0f0f_0f0f_0f0f_0f0fu64;
+        v = ((v & 0x0f00_0f00_0f00_0f00u64) >> 8u64) + ((v & 0x000f_000f_000f_000fu64) * 10u64);
+        v = ((v & 0x00ff_0000_00ff_0000u64) >> 16u64) + ((v & 0x0000_00ff_0000_00ffu64) * 100u64);
+        v = ((v & 0x0000_ffff_0000_0000u64) >> 32u64) + ((v & 0x0000_0000_0000_ffffu64) * 10000u64);
+    }
+    return v;
+}
+
+inline bool convert17_q14_15(u64 s, bool is_q14, bool neg, out u64 out_bits)
+modifies out_bits
+{
+    if (s < 10_000_000_000_000_000u64 || s >= 100_000_000_000_000_000u64) {
+        out_bits = 0u64;
+        return false;
+    }
+    const u64 k_mul = is_q14 ? 0xb424_dc35_095c_d810u64 : 0x901d_7cf7_3ab0_acdau64;
+    u64 hi = 0u64;
+    const u64 lo = mul_wide_u64(s, k_mul, hi);
+    if ((lo & 0x7fff_ffff_ffff_ffffu64) < s) {
+        out_bits = 0u64;
+        return false;
+    }
+    u64 bits = 0u64;
+    wrapping {
+        const u64 g = (hi << 1u64) | (lo >> 63u64);
+        const u32 h = (~clz64(hi)) & 3u32;
+        const u64 m = ((g >> u64(h)) + 1u64) >> 1u64;
+        const u64 exp_base = is_q14 ? 1028u64 : 1025u64;
+        bits = ((exp_base + u64(h)) << 52u64) + m;
+        if (neg) {
+            bits = bits | 0x8000_0000_0000_0000u64;
+        }
+    }
+    out_bits = bits;
+    return true;
+}
+
+// Fast exact 40-byte `[lon,lat]` parser for `[-dd.ddddddddddddddd,dd.ddddddddddddddd]`
+// and `[-ddd.dddddddddddddd,dd.ddddddddddddddd]`. Returns false on any other shape/tie.
+inline bool parse_pair40_fast(
+    const u8[] src,
+    usize p,
+    out u64 out_lon_bits,
+    out u64 out_lat_bits
+)
+requires p <= src.len && src.len - p >= 40
+modifies out_lon_bits, out_lat_bits
+{
+    out_lon_bits = 0u64;
+    out_lat_bits = 0u64;
+    if (src[p] != b'[' || src[p + 1] != b'-' || src[p + 20] != b','
+        || src[p + 23] != b'.' || src[p + 39] != b']') {
+        return false;
+    }
+    const u8 ld0 = src[p + 2];
+    const u8 ld1 = src[p + 3];
+    const u8 yd0 = src[p + 21];
+    const u8 yd1 = src[p + 22];
+    if (ld0 < b'1' || ld0 > b'9' || ld1 < b'0' || ld1 > b'9'
+        || yd0 < b'1' || yd0 > b'9' || yd1 < b'0' || yd1 > b'9') {
+        return false;
+    }
+
+    const u64 yw0 = load_le64(src, p + 24);
+    const u64 yw1 = load_le64(src, p + 31);
+    const u64 yerr = swar_non_8digits(yw0) | swar_non_8digits(yw1);
+
+    u64 s_lon = 0u64;
+    bool lon_q14 = false;
+    if (src[p + 4] == b'.') {
+        // Shape A: [-dd.ddddddddddddddd,dd.ddddddddddddddd] (q=15, 15 frac digits at p+5..p+19)
+        const u64 lw0 = load_le64(src, p + 5);
+        const u64 lw1 = load_le64(src, p + 12);
+        if ((yerr | swar_non_8digits(lw0) | swar_non_8digits(lw1)) != 0u64) {
+            return false;
+        }
+        const u64 lf0 = swar_parse_8digits(lw0);
+        const u64 lf1 = swar_parse_8digits((lw1 & 0xffff_ffff_ffff_ff00u64) | 0x30u64);
+        wrapping {
+            const u64 l_int = u64(ld0 - b'0') * 10u64 + u64(ld1 - b'0');
+            s_lon = (l_int * 100_000_000u64 + lf0) * 10_000_000u64 + lf1;
+        }
+        lon_q14 = false;
+    } else if (src[p + 5] == b'.') {
+        // Shape B: [-ddd.dddddddddddddd,dd.ddddddddddddddd] (q=14, 14 frac digits at p+6..p+19)
+        const u8 ld2 = src[p + 4];
+        if (ld2 < b'0' || ld2 > b'9') {
+            return false;
+        }
+        const u64 lw0 = load_le64(src, p + 6);
+        const u64 lw1 = load_le64(src, p + 12);
+        if ((yerr | swar_non_8digits(lw0) | swar_non_8digits(lw1)) != 0u64) {
+            return false;
+        }
+        const u64 lf0 = swar_parse_8digits(lw0);
+        const u64 lf1 = swar_parse_8digits((lw1 & 0xffff_ffff_ffff_0000u64) | 0x3030u64);
+        wrapping {
+            const u64 l_int = u64(ld0 - b'0') * 100u64 + u64(ld1 - b'0') * 10u64 + u64(ld2 - b'0');
+            s_lon = (l_int * 100_000_000u64 + lf0) * 1_000_000u64 + lf1;
+        }
+        lon_q14 = true;
+    } else {
+        return false;
+    }
+
+    const u64 yf0 = swar_parse_8digits(yw0);
+    const u64 yf1 = swar_parse_8digits((yw1 & 0xffff_ffff_ffff_ff00u64) | 0x30u64);
+    u64 s_lat = 0u64;
+    wrapping {
+        const u64 y_int = u64(yd0 - b'0') * 10u64 + u64(yd1 - b'0');
+        s_lat = (y_int * 100_000_000u64 + yf0) * 10_000_000u64 + yf1;
+    }
+
+    u64 lb = 0u64;
+    u64 yb = 0u64;
+    if (!convert17_q14_15(s_lon, lon_q14, true, lb) || !convert17_q14_15(s_lat, false, false, yb)) {
+        return false;
+    }
+    out_lon_bits = lb;
+    out_lat_bits = yb;
+    return true;
+}
+
+// Non-inline fast consecutive `[lon, lat]` ring scanner for `scan_document` (`canada.json`).
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool scan_doc_coord_ring_fast(
+    const u8[] src,
+    usize start_p,
+    out usize out_p,
+    out JsonScanStats stats
+)
+requires start_p <= src.len
+ensures out_p >= start_p && out_p <= src.len
+modifies out_p, stats
+{
+    usize rp = start_p;
+    bool committed_pair = false;
+    u64 l_arrays = stats.arrays;
+    u64 l_numbers = stats.numbers;
+    u64 l_xor = stats.f64_bits_xor;
+    float64 l_sum = stats.f64_sum;
+
+    while (rp < src.len)
+    invariant rp >= start_p && rp <= src.len
+    decreases src.len - rp {
+        usize bp = rp;
+        if (committed_pair) {
+            if (src[bp] != b',') {
+                bp = skip_ws_simd(src, bp);
+                if (bp >= src.len || src[bp] != b',') {
+                    break;
+                }
+            }
+            bp += 1;
+            if (bp >= src.len) {
+                break;
+            }
+            if (src[bp] != b'[') {
+                bp = skip_ws_simd(src, bp);
+                if (bp >= src.len || src[bp] != b'[') {
+                    break;
+                }
+            }
+        } else {
+            if (src[bp] != b'[') {
+                bp = skip_ws_simd(src, bp);
+                if (bp >= src.len || src[bp] != b'[') {
+                    break;
+                }
+            }
+        }
+
+        // Ultra-fast 40-byte 17-digit SWAR+mulxq coordinate pair path (0 calls!)
+        if (src.len - bp >= 40) {
+            u64 b0 = 0u64;
+            u64 b1 = 0u64;
+            if (parse_pair40_fast(src, bp, b0, b1)) {
+                l_sum += f64_from_bits(b0);
+                l_sum += f64_from_bits(b1);
+                wrapping {
+                    l_arrays += 1u64;
+                    l_numbers += 2u64;
+                    l_xor ^= b0;
+                    l_xor ^= b1;
+                }
+                committed_pair = true;
+                const usize next_rp40 = bp + 40;
+                if (next_rp40 <= rp) {
+                    break;
+                }
+                assert next_rp40 > rp && next_rp40 <= src.len;
+                rp = next_rp40;
+                continue;
+            }
+        }
+
+        usize p0 = bp + 1;
+        if (p0 >= src.len) {
+            break;
+        }
+        u8 c0 = src[p0];
+        if (c0 <= 0x20u8) {
+            p0 = skip_ws_simd(src, p0);
+            if (p0 >= src.len) {
+                break;
+            }
+            c0 = src[p0];
+        }
+        if (c0 != b'-' && (c0 < b'0' || c0 > b'9')) {
+            break;
+        }
+        float64 v0 = 0.0;
+        usize e0 = p0;
+        if (dec.parse_f64_json(src, p0, v0, e0) != dec.ERR_OK || e0 <= p0) {
+            break;
+        }
+        usize cm = e0;
+        if (cm >= src.len) {
+            break;
+        }
+        if (src[cm] != b',') {
+            cm = skip_ws_simd(src, cm);
+            if (cm >= src.len || src[cm] != b',') {
+                break;
+            }
+        }
+        usize p1 = cm + 1;
+        if (p1 >= src.len) {
+            break;
+        }
+        u8 c1 = src[p1];
+        if (c1 <= 0x20u8) {
+            p1 = skip_ws_simd(src, p1);
+            if (p1 >= src.len) {
+                break;
+            }
+            c1 = src[p1];
+        }
+        if (c1 != b'-' && (c1 < b'0' || c1 > b'9')) {
+            break;
+        }
+        float64 v1 = 0.0;
+        usize e1 = p1;
+        if (dec.parse_f64_json(src, p1, v1, e1) != dec.ERR_OK || e1 <= p1) {
+            break;
+        }
+        usize cl = e1;
+        if (cl >= src.len) {
+            break;
+        }
+        if (src[cl] != b']') {
+            cl = skip_ws_simd(src, cl);
+            if (cl >= src.len || src[cl] != b']') {
+                break;
+            }
+        }
+        const usize next_rp = cl + 1;
+        if (next_rp <= rp) {
+            break;
+        }
+        const u64 b0 = f64_to_bits(v0);
+        const u64 b1 = f64_to_bits(v1);
+        l_sum += v0;
+        l_sum += v1;
+        wrapping {
+            l_arrays += 1u64;
+            l_numbers += 2u64;
+            l_xor ^= b0;
+            l_xor ^= b1;
+        }
+        committed_pair = true;
+        assert next_rp > rp && next_rp <= src.len;
+        rp = next_rp;
+    }
+
+    stats.arrays = l_arrays;
+    stats.numbers = l_numbers;
+    stats.f64_bits_xor = l_xor;
+    stats.f64_sum = l_sum;
+    out_p = rp;
+    return committed_pair;
+}
+
+struct LexState {
+    usize blk;
+    u64 prev_in;
+    u64 prev_esc;
+    u64 prev_scalar;
+    usize paired_low_u_pos;
+}
+
+// Stage 2 grammar modes for direct structural-tape traversal
+const u32 TMODE_WANT_VAL        = 0u32;
+const u32 TMODE_WANT_KEY_OR_END = 1u32;
+const u32 TMODE_WANT_KEY        = 2u32;
+const u32 TMODE_WANT_COLON      = 3u32;
+const u32 TMODE_AFTER_VAL       = 4u32;
+const u32 TMODE_WANT_ARR_OR_END = 5u32;
+
+struct TapeGramState {
+    u64 st;
+    u32 depth;
+    u32 mode;
+}
+
+// Allocated once per document in scan_document_avx2 (no per-chunk memset).
+struct TapeChunk {
+    u64 last_blk_content;
+    u64 string_bytes;
+    u32[512] off;
+    u32[64] utf8_rel;
+    u32[64] uesc_rel;
+    u64[64] uesc_masks;
+    u32 count;
+    u32 last_blk_rel;
+}
+
+// Batched AVX2 UTF-8 validator: ONE call per chunk, constants hoisted outside loop, ONE vptest at end!
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool utf8_check_batch_avx2(const u8[] src, usize base, const TapeChunk chunk, u32 n_utf8)
+requires base <= src.len && n_utf8 <= 64u32
+{
+    const usize rem_base = src.len - base;
+    u8x32 acc = u8x32(0u8);
+    for (u32 ui = 0u32; ui < n_utf8; ui++)
+    invariant ui <= n_utf8 && n_utf8 <= 64u32
+    decreases n_utf8 - ui {
+        const usize rel = usize(chunk.utf8_rel[usize(ui)]);
+        if (rel > rem_base) {
+            return false;
+        }
+        const usize ub = base + rel;
+        if (ub >= 3 && src.len - ub >= 64) {
+            acc = acc | utf8_err_vec32_loads(src, ub) | utf8_err_vec32_loads(src, ub + 32);
+        } else {
+            if (!utf8_check_block64_from_src(src, ub)) {
+                return false;
+            }
+        }
+        // Any multi-byte UTF-8 sequence starting at ub+61..63 MUST continue with >=0x80 at ub+64
+        // (which guarantees block ub+64 is also non-ASCII and validated by utf8_check_batch/index_tail!).
+        if (src.len - ub >= 64) {
+            if (src[ub + 61] >= 0xf0u8 || src[ub + 62] >= 0xe0u8 || src[ub + 63] >= 0xc0u8) {
+                if (src.len - ub <= 64 || src[ub + 64] < 0x80u8) {
+                    return false;
+                }
+            }
+        }
+    }
+    return !vany(acc != u8x32(0u8));
+}
+
+// Batched post-loop AVX2 escape validator (ZERO calls, ZERO kEsc YMM pressure in Stage 1!).
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool validate_escapes_batch_avx2(
+    const u8[] src,
+    usize base,
+    const TapeChunk chunk,
+    u32 n_uesc,
+    out usize io_paired_low_u_pos
+)
+requires base <= src.len && n_uesc <= 64u32
+modifies io_paired_low_u_pos
+{
+    const usize rem_base = src.len - base;
+    usize p_low_u = io_paired_low_u_pos;
+    for (u32 ei = 0u32; ei < n_uesc; ei++)
+    invariant ei <= n_uesc && n_uesc <= 64u32
+    decreases n_uesc - ei {
+        const usize rel = usize(chunk.uesc_rel[usize(ei)]);
+        const u64 active_esc = chunk.uesc_masks[usize(ei)];
+        if (rel > rem_base) {
+            return false;
+        }
+        const usize eb = base + rel;
+        u64 non_simple = active_esc;
+        if (active_esc != 0u64 && src.len - eb >= 64) {
+            const u8x32 v0 = vload(u8x32, src, eb);
+            const u8x32 v1 = vload(u8x32, src, eb + 32);
+            const u8x32 se0 = vpshufb(kEscLo32, v0) & vpshufb(kEscHi32, v0 >> u8x32(4u8));
+            const u8x32 se1 = vpshufb(kEscLo32, v1) & vpshufb(kEscHi32, v1 >> u8x32(4u8));
+            const u64 simple_esc = vmovemask(se0 != u8x32(0u8)) | (vmovemask(se1 != u8x32(0u8)) << 32u64);
+            non_simple = active_esc & ~simple_esc;
+        }
+        if (non_simple != 0u64 || p_low_u != 0) {
+            if (!validate_u_escapes_avx2(src, eb, non_simple, p_low_u)) {
+                return false;
+            }
+        }
+    }
+    io_paired_low_u_pos = p_low_u;
+    return true;
+}
+
+// Fast 1..18-digit unsigned JSON integer parser with 1-digit fast exit + SWAR 8/16-digit parsing.
+inline bool scan_int9_swar(
+    const u8[] src,
+    usize dstart,
+    out u64 out_acc,
+    out usize out_end
+)
+requires dstart < src.len
+ensures out_end >= dstart && out_end <= src.len
+modifies out_acc, out_end
+{
+    out_acc = 0u64;
+    out_end = dstart;
+    const u8 d0 = src[dstart];
+    if (d0 < b'1' || d0 > b'9') {
+        return false;
+    }
+    const usize rem = src.len - dstart;
+    if (rem == 1) {
+        out_acc = u64(d0 - b'0');
+        out_end = dstart + 1;
+        return true;
+    }
+    const u8 d1 = src[dstart + 1];
+    if (d1 < b'0' || d1 > b'9') {
+        if (kJsonDelim[usize(d1)] == 0u8) {
+            return false;
+        }
+        out_acc = u64(d0 - b'0');
+        out_end = dstart + 1;
+        return true;
+    }
+    if (rem >= 8) {
+        const u8 d4 = src[dstart + 4];
+        if (d4 >= b'0' && d4 <= b'9') {
+            const u64 w0 = load_le64(src, dstart);
+            if (swar_non_8digits(w0) == 0u64) {
+                u64 acc8 = swar_parse_8digits(w0);
+                usize p8 = dstart + 8;
+                if (p8 < src.len) {
+                    const u8 c8 = src[p8];
+                    if (c8 >= b'0' && c8 <= b'9') {
+                        // Fast 9-digit exit (92% of citm_catalog numbers!)
+                        if (src.len - p8 <= 1 || kJsonDelim[usize(src[p8 + 1])] != 0u8) {
+                            wrapping {
+                                acc8 = acc8 * 10u64 + u64(c8 - b'0');
+                            }
+                            out_acc = acc8;
+                            out_end = p8 + 1;
+                            return true;
+                        }
+                        // 10..18-digit positive integer SWAR (eliminates 422 slow calls on twitter + 243 on citm!)
+                        usize nd18 = 8;
+                        if (src.len - p8 >= 8) {
+                            const u64 w1 = load_le64(src, p8);
+                            if (swar_non_8digits(w1) == 0u64) {
+                                const u64 v1 = swar_parse_8digits(w1);
+                                wrapping {
+                                    acc8 = acc8 * 100_000_000u64 + v1;
+                                }
+                                p8 += 8;
+                                nd18 = 16;
+                            }
+                        }
+                        while (p8 < src.len && nd18 < 18)
+                        invariant p8 >= dstart + 8 && p8 <= src.len
+                        invariant nd18 >= 8 && nd18 <= 18
+                        decreases 18 - nd18 {
+                            const u8 cx = src[p8];
+                            if (cx < b'0' || cx > b'9') {
+                                break;
+                            }
+                            wrapping {
+                                acc8 = acc8 * 10u64 + u64(cx - b'0');
+                            }
+                            p8 += 1;
+                            nd18 += 1;
+                        }
+                    }
+                }
+                if (p8 < src.len && kJsonDelim[usize(src[p8])] == 0u8) {
+                    return false;
+                }
+                out_acc = acc8;
+                out_end = p8;
+                return true;
+            }
+        }
+    }
+
+    u64 acc = u64(d0 - b'0') * 10u64 + u64(d1 - b'0');
+    usize p = dstart + 2;
+    usize nd = 2;
+    while (p < src.len && nd < 9)
+    invariant p >= dstart + 2 && p <= src.len
+    invariant nd >= 2 && nd <= 9
+    decreases 9 - nd {
+        const u8 c = src[p];
+        if (c < b'0' || c > b'9') {
+            break;
+        }
+        wrapping {
+            acc = acc * 10u64 + u64(c - b'0');
+        }
+        p += 1;
+        nd += 1;
+    }
+    if (p < src.len && kJsonDelim[usize(src[p])] == 0u8) {
+        return false;
+    }
+    out_acc = acc;
+    out_end = p;
+    return true;
+}
+
+// Cold non-inline helper for negative ints, zero, 19+ digit ints, and general floats.
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool parse_number_slow_avx2(
+    const u8[] src,
+    usize pos,
+    out JsonScanStats stats
+)
+requires pos < src.len
+modifies stats
+{
+    const u8 ch = src[pos];
+    float64 fval = 0.0;
+    usize num_end = pos;
+    bool got_int = false;
+
+    if (ch == b'0') {
+        if (src.len - pos <= 1) {
+            fval = 0.0;
+            num_end = src.len;
+            got_int = true;
+        } else {
+            const u8 c1 = src[pos + 1];
+            if (c1 != b'.' && c1 != b'e' && c1 != b'E' && (c1 < b'0' || c1 > b'9')) {
+                fval = 0.0;
+                num_end = pos + 1;
+                got_int = true;
+            }
+        }
+    } else if ((ch >= b'1' && ch <= b'9') || (ch == b'-' && src.len - pos > 1)) {
+        const bool is_neg = (ch == b'-');
+        const usize dstart = is_neg ? (pos + 1) : pos;
+        if (dstart < src.len) {
+            const u8 d0 = src[dstart];
+            if (d0 >= b'1' && d0 <= b'9') {
+                usize p = dstart;
+                u64 acc = 0u64;
+                usize nd = 0;
+                if (src.len - dstart >= 8) {
+                    const u64 w0 = load_le64(src, dstart);
+                    if (swar_non_8digits(w0) == 0u64) {
+                        acc = swar_parse_8digits(w0);
+                        p = dstart + 8;
+                        nd = 8;
+                        if (src.len - p >= 8) {
+                            const u64 w1 = load_le64(src, p);
+                            if (swar_non_8digits(w1) == 0u64) {
+                                const u64 v1 = swar_parse_8digits(w1);
+                                wrapping {
+                                    acc = acc * 100_000_000u64 + v1;
+                                }
+                                p += 8;
+                                nd = 16;
+                            }
+                        }
+                    } else {
+                        acc = u64(d0 - b'0');
+                        p = dstart + 1;
+                        nd = 1;
+                    }
+                } else {
+                    acc = u64(d0 - b'0');
+                    p = dstart + 1;
+                    nd = 1;
+                }
+                while (p < src.len && nd < 18)
+                invariant p >= dstart + 1 && p <= src.len
+                invariant nd >= 1 && nd <= 18
+                decreases 18 - nd {
+                    const u8 c = src[p];
+                    if (c < b'0' || c > b'9') {
+                        break;
+                    }
+                    wrapping {
+                        acc = acc * 10u64 + u64(c - b'0');
+                    }
+                    p += 1;
+                    nd += 1;
+                }
+                bool ok_term = true;
+                if (p < src.len) {
+                    const u8 term = src[p];
+                    if (term == b'.' || term == b'e' || term == b'E' || (term >= b'0' && term <= b'9')) {
+                        ok_term = false;
+                    }
+                }
+                if (ok_term) {
+                    fval = is_neg ? -float64(acc) : float64(acc);
+                    num_end = p;
+                    got_int = true;
+                }
+            }
+        }
+    }
+
+    if (!got_int) {
+        if (!parse_f64_fallback_avx2(src, pos, fval, num_end)) {
+            return false;
+        }
+    }
+    if (num_end <= pos || (num_end < src.len && kJsonDelim[usize(src[num_end])] == 0u8)) {
+        return false;
+    }
+    const u64 fb = f64_to_bits(fval);
+    wrapping {
+        stats.numbers += 1u64;
+        stats.f64_bits_xor ^= fb;
+    }
+    stats.f64_sum += fval;
+    return true;
+}
+
+// Inline 1-vpmovmskb/64B ASCII + branchless-\n/\r long-string skipper!
+// Uses overlapping vload(p+1) to validate every `\` is followed by `n` or `r` directly in AVX2 lanes:
+// - ZERO 64-bit bs_m/nr_m bitmasks, ONLY 1 vpmovmskb per 64 bytes (~1.5 ns/64B)!
+// - Even handles `\n`/`\r` spanning byte 63->64 (byte 64 is plain 'n'/'r', identical with prev_esc=0)!
+inline target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+usize skip_ascii_string_avx2(const u8[] win, usize start_blk)
+requires start_blk <= win.len
+ensures result >= start_blk && result <= win.len
+{
+    usize p = start_blk;
+    while (win.len - p >= 65)
+    invariant p >= start_blk && p <= win.len
+    decreases win.len - p {
+        const u8x32 v0 = vload(u8x32, win, p);
+        const u8x32 v1 = vload(u8x32, win, p + 32);
+        const u8x32 v0n = vload(u8x32, win, p + 1);
+        const u8x32 v1n = vload(u8x32, win, p + 33);
+        const mask32 bad_bs0 = (v0 == u8x32(b'\\')) & (v0n != u8x32(b'n')) & (v0n != u8x32(b'r'));
+        const mask32 bad_bs1 = (v1 == u8x32(b'\\')) & (v1n != u8x32(b'n')) & (v1n != u8x32(b'r'));
+        const mask32 bad0 = (v0 == u8x32(b'"')) | (vbitcast(i8x32, v0) < i8x32(32i8)) | bad_bs0;
+        const mask32 bad1 = (v1 == u8x32(b'"')) | (vbitcast(i8x32, v1) < i8x32(32i8)) | bad_bs1;
+        if (vmovemask(bad0 | bad1) != 0u64) {
+            break;
+        }
+        p += 64;
+    }
+    return p;
+}
+
+// Stage 1: Zero-UTF8-carry 64B AVX2+PCLMUL structural-tape indexer (8+4+loop BMI1 tzcnt+blsr unpack).
+// - Zero cross-block UTF-8 carry in the hot loop (boundary continuation checked in utf8_check_batch_avx2).
+// - Inline 64B overlapping-load skip_ascii_string_avx2 handles pure ASCII + \n/\r inside the chunk.
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool index_chunk_avx2(
+    const u8[] src,
+    usize base,
+    const u8[] win,
+    out LexState lex,
+    out TapeChunk chunk
+)
+requires base <= src.len && win.len <= src.len - base && win.len >= 64 && win.len <= 0x7fff_0000
+ensures chunk.count <= 512u32
+modifies lex, chunk
+{
+    chunk.last_blk_content = 0u64;
+    chunk.last_blk_rel = 0xffff_ffffu32;
+    chunk.string_bytes = 0u64;
+    chunk.count = 0u32;
+
+    usize blk = 0;
+    u64 prev_in = lex.prev_in;
+    u64 prev_esc = lex.prev_esc;
+    u64 prev_scalar = lex.prev_scalar;
+
+    u32 n_tok = 0u32;
+    u32 n_utf8 = 0u32;
+    u32 n_uesc = 0u32;
+
+    while (win.len - blk >= 64 && n_tok <= 440u32 && n_utf8 < 64u32 && n_uesc < 64u32)
+    invariant blk <= win.len
+    invariant n_tok <= 512u32
+    invariant n_utf8 <= 64u32
+    invariant n_uesc <= 64u32
+    decreases win.len - blk {
+        const u8x32 v0 = vload(u8x32, win, blk);
+        const u8x32 v1 = vload(u8x32, win, blk + 32);
+
+        // 1. Fast 1-vpmovmskb Backslash Gate (0% taken citm, 6% twitter!) + Quotes (2 vpmovmskb)
+        const u64 bs_any = vmovemask((v0 == u8x32(b'\\')) | (v1 == u8x32(b'\\')));
+        u64 bs_mask = 0u64;
+        u64 escaped = 0u64;
+        u64 next_esc = 0u64;
+        if ((bs_any | prev_esc) != 0u64) {
+            if (bs_any != 0u64) {
+                bs_mask = vmovemask(v0 == u8x32(b'\\')) | (vmovemask(v1 == u8x32(b'\\')) << 32u64);
+                const u64 odd_bits = 0xaaaa_aaaa_aaaa_aaaau64;
+                wrapping {
+                    const u64 a = bs_mask & ~prev_esc;
+                    const u64 diff = ((a << 1u64) | odd_bits) - a;
+                    const u64 u = a & (diff ^ odd_bits);
+                    escaped = (u << 1u64) | prev_esc;
+                    next_esc = u >> 63u64;
+                }
+            } else {
+                escaped = prev_esc;
+            }
+        }
+
+        const u64 q_mask = vmovemask(v0 == u8x32(b'"')) | (vmovemask(v1 == u8x32(b'"')) << 32u64);
+        const u64 real_quotes = q_mask & ~escaped;
+        u64 clmul_hi = 0u64;
+        const u64 in_str = clmul_u64(real_quotes, 0xffff_ffff_ffff_ffffu64, clmul_hi) ^ prev_in;
+        u64 next_in = 0u64;
+        wrapping {
+            next_in = 0u64 - (in_str >> 63u64);
+        }
+
+        if ((bs_mask & ~in_str) != 0u64) {
+            return false;
+        }
+
+        const u64 content = in_str & ~real_quotes;
+        const u64 active_esc = escaped & content;
+        chunk.uesc_rel[usize(n_uesc)] = u32(blk);
+        chunk.uesc_masks[usize(n_uesc)] = active_esc;
+        n_uesc += (active_esc != 0u64) ? 1u32 : 0u32;
+
+        // 2. 4-instruction 100% branchless UTF-8 queue (short live range right before skip gate!)
+        const u64 hi_any = vmovemask(vbitcast(i8x32, v0 | v1) < i8x32(0i8));
+        chunk.utf8_rel[usize(n_utf8)] = u32(blk);
+        n_utf8 += (hi_any != 0u64) ? 1u32 : 0u32;
+
+        // 3. Single-branch proven ASCII full-64B string continuation (0% citm, 0.9% twitter, 70% gsoc!)
+        if (((~prev_in) | real_quotes | hi_any | next_esc) == 0u64) {
+            if (vmovemask((vbitcast(i8x32, v0) < i8x32(32i8)) | (vbitcast(i8x32, v1) < i8x32(32i8))) != 0u64) {
+                return false;
+            }
+            const usize next_blk = blk + 64;
+            const usize skipped_blk = skip_ascii_string_avx2(win, next_blk);
+            wrapping {
+                chunk.string_bytes += u64(skipped_blk - blk);
+            }
+            prev_in = next_in;
+            prev_esc = 0u64;
+            prev_scalar = 0u64;
+            blk = skipped_blk;
+            continue;
+        }
+
+        // 4. Single 2-nibble vpshufb for ctrl, ws_or_op (via vpaddb!), and op
+        const u8x32 cls0 = vpshufb(kClassLo32, v0) & vpshufb(kClassHi32, v0 >> u8x32(4u8));
+        const u8x32 cls1 = vpshufb(kClassLo32, v1) & vpshufb(kClassHi32, v1 >> u8x32(4u8));
+
+        const u64 ctrl_mask = vmovemask(vbitcast(i8x32, cls0) < i8x32(0i8))
+            | (vmovemask(vbitcast(i8x32, cls1) < i8x32(0i8)) << 32u64);
+        if ((ctrl_mask & content) != 0u64) {
+            return false;
+        }
+        wrapping {
+            chunk.string_bytes += u64(popcnt64(content));
+        }
+
+        u8x32 sh0 = u8x32(0u8);
+        u8x32 sh1 = u8x32(0u8);
+        wrapping {
+            sh0 = cls0 + cls0;
+            sh1 = cls1 + cls1;
+        }
+        const u64 ws_or_op = vmovemask(vbitcast(i8x32, sh0) > i8x32(0i8))
+            | (vmovemask(vbitcast(i8x32, sh1) > i8x32(0i8)) << 32u64);
+        const u64 op_raw = vmovemask(vbitcast(i8x32, cls0) > i8x32(2i8))
+            | (vmovemask(vbitcast(i8x32, cls1) > i8x32(2i8)) << 32u64);
+        const u64 op_out = op_raw & ~in_str;
+
+        const u64 str_all = in_str | real_quotes;
+        const u64 scalar = ~(ws_or_op | str_all);
+        u64 S = 0u64;
+        wrapping {
+            S = scalar & ~((scalar << 1u64) | prev_scalar);
+        }
+        const u64 next_scalar = scalar >> 63u64;
+        const u64 open_q = real_quotes & in_str;
+        const u64 struct_bits = op_out | open_q | S;
+
+        // 5. Unconditional 8-slot + unrolled 4-slot overflow BMI1 tzcnt+blsr tape extraction!
+        const u32 rel_base = u32(blk);
+        const u32 cnt = u32(popcnt64(struct_bits));
+        const u32 o = n_tok;
+        u64 m = struct_bits;
+        wrapping {
+            chunk.off[usize(o)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            chunk.off[usize(o + 1u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            chunk.off[usize(o + 2u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            chunk.off[usize(o + 3u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            chunk.off[usize(o + 4u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            chunk.off[usize(o + 5u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            chunk.off[usize(o + 6u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            chunk.off[usize(o + 7u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+        }
+        if (m != 0u64) {
+            wrapping {
+                chunk.off[usize(o + 8u32)] = rel_base + u32(ctz64(m));
+                m = m & (m - 1u64);
+                chunk.off[usize(o + 9u32)] = rel_base + u32(ctz64(m));
+                m = m & (m - 1u64);
+                chunk.off[usize(o + 10u32)] = rel_base + u32(ctz64(m));
+                m = m & (m - 1u64);
+                chunk.off[usize(o + 11u32)] = rel_base + u32(ctz64(m));
+                m = m & (m - 1u64);
+            }
+            if (m != 0u64) {
+                u32 oi = o + 12u32;
+                while (m != 0u64 && oi < 512u32)
+                invariant oi <= 512u32
+                decreases m {
+                    const u32 b = u32(ctz64(m)) & 63u32;
+                    const u64 nm = m & (m - 1u64);
+                    if (nm >= m) {
+                        return false;
+                    }
+                    wrapping {
+                        chunk.off[usize(oi)] = rel_base + b;
+                    }
+                    oi += 1u32;
+                    m = nm;
+                }
+            }
+        }
+        n_tok = o + cnt;
+
+        prev_in = next_in;
+        prev_esc = next_esc;
+        prev_scalar = next_scalar;
+        blk += 64;
+
+        // 3-op adjacent break (`[[[` / `,[[` in canada.json): stores last_blk_content ONLY when breaking!
+        if ((op_out & (op_out >> 1u64) & (op_out >> 2u64)) != 0u64) {
+            chunk.last_blk_rel = rel_base;
+            chunk.last_blk_content = content;
+            break;
+        }
+    }
+
+    // === Post-loop cold batched validations (ALL hot YMM loop constants are now DEAD!) ===
+    if (n_utf8 != 0u32) {
+        if (!utf8_check_batch_avx2(src, base, chunk, n_utf8)) {
+            return false;
+        }
+    }
+
+    usize p_low_u = lex.paired_low_u_pos;
+    if (n_uesc != 0u32) {
+        if (!validate_escapes_batch_avx2(src, base, chunk, n_uesc, p_low_u)) {
+            return false;
+        }
+    }
+
+    lex.blk = base + blk;
+    lex.prev_in = prev_in;
+    lex.prev_esc = prev_esc;
+    lex.prev_scalar = prev_scalar;
+    lex.paired_low_u_pos = p_low_u;
+    chunk.count = n_tok;
+    return true;
+}
+
+// Cold single-block tail indexer for the final 1..63 bytes of `src` (runs at most once per document!).
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool index_tail_avx2(
+    const u8[] src,
+    out LexState lex,
+    out TapeChunk chunk
+)
+requires lex.blk < src.len && src.len - lex.blk < 64
+ensures lex.blk == src.len
+ensures chunk.count <= 64u32
+modifies lex, chunk
+{
+    const usize blk = lex.blk;
+    const usize rem_bytes = src.len - blk;
+    chunk.last_blk_rel = 0xffff_ffffu32;
+    chunk.last_blk_content = 0u64;
+    chunk.string_bytes = 0u64;
+    chunk.count = 0u32;
+
+    u8[64] tail_buf;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        if (i < rem_bytes) {
+            tail_buf[i] = src[blk + i];
+        } else {
+            tail_buf[i] = 0x20u8;
+        }
+    }
+    const u8x32 v0 = vload(u8x32, tail_buf, 0);
+    const u8x32 v1 = vload(u8x32, tail_buf, 32);
+
+    const u64 q_mask = vmovemask(v0 == u8x32(b'"')) | (vmovemask(v1 == u8x32(b'"')) << 32u64);
+    const u64 bs_mask = vmovemask(v0 == u8x32(b'\\')) | (vmovemask(v1 == u8x32(b'\\')) << 32u64);
+    const u64 hi_any = vmovemask(vbitcast(i8x32, v0 | v1) < i8x32(0i8));
+
+    const u64 odd_bits = 0xaaaa_aaaa_aaaa_aaaau64;
+    u64 escaped = 0u64;
+    u64 next_esc = 0u64;
+    wrapping {
+        const u64 a = bs_mask & ~lex.prev_esc;
+        const u64 diff = ((a << 1u64) | odd_bits) - a;
+        const u64 u = a & (diff ^ odd_bits);
+        escaped = (u << 1u64) | lex.prev_esc;
+        next_esc = u >> 63u64;
+    }
+
+    const u64 real_quotes = q_mask & ~escaped;
+    u64 clmul_hi = 0u64;
+    const u64 in_str = clmul_u64(real_quotes, 0xffff_ffff_ffff_ffffu64, clmul_hi) ^ lex.prev_in;
+    u64 next_in = 0u64;
+    wrapping {
+        next_in = 0u64 - (in_str >> 63u64);
+    }
+
+    if ((bs_mask & ~in_str) != 0u64) {
+        lex.blk = src.len;
+        return false;
+    }
+
+    const u64 content = in_str & ~real_quotes;
+    if (hi_any != 0u64) {
+        if (!utf8_check_block64_from_src(src, blk)) {
+            lex.blk = src.len;
+            return false;
+        }
+    }
+
+    const u64 active_esc = escaped & content;
+    u64 non_simple = 0u64;
+    if (active_esc != 0u64) {
+        const u8x32 se0 = vpshufb(kEscLo32, v0) & vpshufb(kEscHi32, v0 >> u8x32(4u8));
+        const u8x32 se1 = vpshufb(kEscLo32, v1) & vpshufb(kEscHi32, v1 >> u8x32(4u8));
+        const u64 simple_esc = vmovemask(se0 != u8x32(0u8)) | (vmovemask(se1 != u8x32(0u8)) << 32u64);
+        non_simple = active_esc & ~simple_esc;
+    }
+    usize p_low_u = lex.paired_low_u_pos;
+    if (non_simple != 0u64 || p_low_u != 0) {
+        if (!validate_u_escapes_avx2(src, blk, non_simple, p_low_u)) {
+            lex.blk = src.len;
+            return false;
+        }
+    }
+
+    const u8x32 cls0 = vpshufb(kClassLo32, v0) & vpshufb(kClassHi32, v0 >> u8x32(4u8));
+    const u8x32 cls1 = vpshufb(kClassLo32, v1) & vpshufb(kClassHi32, v1 >> u8x32(4u8));
+    const u64 ctrl_mask = vmovemask(vbitcast(i8x32, cls0) < i8x32(0i8))
+        | (vmovemask(vbitcast(i8x32, cls1) < i8x32(0i8)) << 32u64);
+    if ((ctrl_mask & content) != 0u64) {
+        lex.blk = src.len;
+        return false;
+    }
+    chunk.string_bytes = u64(popcnt64(content));
+
+    u8x32 sh0 = u8x32(0u8);
+    u8x32 sh1 = u8x32(0u8);
+    wrapping {
+        sh0 = cls0 + cls0;
+        sh1 = cls1 + cls1;
+    }
+    const u64 ws_or_op = vmovemask(vbitcast(i8x32, sh0) > i8x32(0i8))
+        | (vmovemask(vbitcast(i8x32, sh1) > i8x32(0i8)) << 32u64);
+    const u64 op_raw = vmovemask(vbitcast(i8x32, cls0) > i8x32(2i8))
+        | (vmovemask(vbitcast(i8x32, cls1) > i8x32(2i8)) << 32u64);
+    const u64 op_out = op_raw & ~in_str;
+
+    const u64 str_all = in_str | real_quotes;
+    const u64 scalar = ~(ws_or_op | str_all);
+    u64 S = 0u64;
+    wrapping {
+        S = scalar & ~((scalar << 1u64) | lex.prev_scalar);
+    }
+    const u64 next_scalar = scalar >> 63u64;
+    const u64 open_q = real_quotes & in_str;
+    u64 m = op_out | open_q | S;
+    u32 n_tok = 0u32;
+    while (m != 0u64 && n_tok < 64u32)
+    invariant n_tok <= 64u32
+    decreases m {
+        const u32 b = u32(ctz64(m)) & 63u32;
+        const u64 nm = m & (m - 1u64);
+        if (nm >= m) {
+            lex.blk = src.len;
+            return false;
+        }
+        chunk.off[usize(n_tok)] = b;
+        n_tok += 1u32;
+        m = nm;
+    }
+
+    lex.blk = src.len;
+    lex.prev_in = next_in;
+    lex.prev_esc = next_esc;
+    lex.prev_scalar = next_scalar;
+    lex.paired_low_u_pos = p_low_u;
+    chunk.last_blk_content = content;
+    chunk.count = n_tok;
+    return true;
+}
+
+// Stage 2: Direct structural-tape walker with 4-token object-field and `},{` fast paths.
+// - Fast path when `phase == 1 && n_tok - ti >= 4` eliminates 6 redundant branches per `"key": val,`!
+// - Direct inline `,` peeks (zero `need_sep` join), `'f'` before `'n'` for twitter, unified `{`/`[` & `}`/`]`!
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool walk_tape_avx2(
+    const u8[] win,
+    const TapeChunk chunk,
+    out TapeGramState gram,
+    out JsonScanStats stats,
+    out bool out_did_ring,
+    out usize out_ring_rel
+)
+requires gram.depth <= MAX_DEPTH
+requires chunk.count <= 512u32
+ensures gram.depth <= MAX_DEPTH
+ensures out_ring_rel <= win.len
+modifies gram, stats, out_did_ring, out_ring_rel
+{
+    out_did_ring = false;
+    out_ring_rel = 0;
+
+    wrapping {
+        stats.string_bytes += chunk.string_bytes;
+    }
+
+    const u32 n_tok = chunk.count;
+    if (n_tok == 0u32) {
+        return true;
+    }
+
+    const usize last_rel = usize(chunk.last_blk_rel);
+    u64 st = gram.st;
+    u32 depth = gram.depth;
+    u32 ti = 0u32;
+    u32 phase = 0u32; // 0 = WANT_VAL, 1 = WANT_KEY (implies depth > 0 && (st&1)==1), 2 = AFTER_VAL
+
+    // Resolve rare cross-chunk entry modes ONCE outside the hot loop!
+    const u32 init_mode = gram.mode;
+    if (init_mode == TMODE_WANT_VAL) {
+        phase = 0u32;
+    } else if (init_mode == TMODE_WANT_KEY) {
+        if (depth == 0u32 || (st & 1u64) == 0u64) {
+            return false;
+        }
+        phase = 1u32;
+    } else if (init_mode == TMODE_AFTER_VAL) {
+        phase = 2u32;
+    } else if (init_mode == TMODE_WANT_COLON) {
+        const usize cp = usize(chunk.off[0]);
+        if (cp >= win.len || win[cp] != b':') {
+            return false;
+        }
+        ti = 1u32;
+        phase = 0u32;
+    } else if (init_mode == TMODE_WANT_KEY_OR_END) {
+        const usize kp = usize(chunk.off[0]);
+        if (kp >= win.len) {
+            return false;
+        }
+        if (win[kp] == b'}') {
+            if (depth == 0u32 || (st & 1u64) == 0u64) {
+                return false;
+            }
+            st = st >> 1u64;
+            depth -= 1u32;
+            ti = 1u32;
+            phase = 2u32;
+        } else {
+            if (depth == 0u32 || (st & 1u64) == 0u64) {
+                return false;
+            }
+            phase = 1u32;
+        }
+    } else if (init_mode == TMODE_WANT_ARR_OR_END) {
+        const usize ap = usize(chunk.off[0]);
+        if (ap >= win.len) {
+            return false;
+        }
+        if (win[ap] == b']') {
+            if (depth == 0u32 || (st & 1u64) != 0u64) {
+                return false;
+            }
+            st = st >> 1u64;
+            depth -= 1u32;
+            ti = 1u32;
+            phase = 2u32;
+        } else {
+            phase = 0u32;
+        }
+    } else {
+        return false;
+    }
+
+    // Main zero-jump-table hot loop: ONE iteration = `"key": val,` OR `},` / `],`!
+    while (ti < n_tok)
+    invariant ti <= n_tok && n_tok <= 512u32
+    invariant depth <= MAX_DEPTH
+    decreases n_tok - ti {
+        // Ultra-hot specialized 4-token object-field fast path (`"key": val,` with ZERO n_tok/depth/st checks!)
+        if (phase == 1u32 && n_tok - ti >= 4u32) {
+            const usize kp = usize(chunk.off[usize(ti)]);
+            const usize cp = usize(chunk.off[usize(ti + 1u32)]);
+            const usize pos = usize(chunk.off[usize(ti + 2u32)]);
+            if (kp >= win.len || win[kp] != b'"' || cp >= win.len || win[cp] != b':' || pos >= win.len) {
+                return false;
+            }
+            wrapping {
+                stats.keys += 1u64;
+            }
+            const u8 ch = win[pos];
+            if (ch == b'"') {
+                wrapping {
+                    stats.strings += 1u64;
+                }
+                const usize sp = usize(chunk.off[usize(ti + 3u32)]);
+                if (sp < win.len && win[sp] == b',') {
+                    ti += 4u32;
+                    continue;
+                }
+                ti += 3u32;
+                phase = 2u32;
+                continue;
+            }
+            if (ch >= b'1' && ch <= b'9') {
+                u64 acc = 0u64;
+                usize num_end = pos;
+                if (scan_int9_swar(win, pos, acc, num_end)) {
+                    const float64 fval = float64(acc);
+                    const u64 fb = f64_to_bits(fval);
+                    wrapping {
+                        stats.numbers += 1u64;
+                        stats.f64_bits_xor ^= fb;
+                    }
+                    stats.f64_sum += fval;
+                } else if (!parse_number_slow_avx2(win, pos, stats)) {
+                    return false;
+                }
+                const usize sp = usize(chunk.off[usize(ti + 3u32)]);
+                if (sp < win.len && win[sp] == b',') {
+                    ti += 4u32;
+                    continue;
+                }
+                ti += 3u32;
+                phase = 2u32;
+                continue;
+            }
+            if (ch == b'[') {
+                const usize np = usize(chunk.off[usize(ti + 3u32)]);
+                if (np < win.len && win[np] == b']') {
+                    if (depth >= MAX_DEPTH) {
+                        return false;
+                    }
+                    wrapping {
+                        stats.arrays += 1u64;
+                    }
+                    if (n_tok - ti >= 5u32) {
+                        const usize sp = usize(chunk.off[usize(ti + 4u32)]);
+                        if (sp < win.len && win[sp] == b',') {
+                            ti += 5u32;
+                            continue;
+                        }
+                    }
+                    ti += 4u32;
+                    phase = 2u32;
+                    continue;
+                }
+            }
+            if (ch == b'f') {
+                if (win.len - pos < 5 || load_le32(win, pos) != 0x736c_6166u32 || win[pos + 4] != b'e') {
+                    return false;
+                }
+                if (win.len - pos > 5 && kJsonDelim[usize(win[pos + 5])] == 0u8) {
+                    return false;
+                }
+                wrapping {
+                    stats.bools += 1u64;
+                }
+                const usize sp = usize(chunk.off[usize(ti + 3u32)]);
+                if (sp < win.len && win[sp] == b',') {
+                    ti += 4u32;
+                    continue;
+                }
+                ti += 3u32;
+                phase = 2u32;
+                continue;
+            }
+            if (ch == b'n') {
+                if (win.len - pos < 4 || load_le32(win, pos) != 0x6c6c_756eu32) {
+                    return false;
+                }
+                if (win.len - pos > 4 && kJsonDelim[usize(win[pos + 4])] == 0u8) {
+                    return false;
+                }
+                wrapping {
+                    stats.nulls += 1u64;
+                }
+                const usize sp = usize(chunk.off[usize(ti + 3u32)]);
+                if (sp < win.len && win[sp] == b',') {
+                    ti += 4u32;
+                    continue;
+                }
+                ti += 3u32;
+                phase = 2u32;
+                continue;
+            }
+            if (ch == b'{') {
+                if (depth >= MAX_DEPTH) {
+                    return false;
+                }
+                const usize np = usize(chunk.off[usize(ti + 3u32)]);
+                if (np < win.len && win[np] == b'}') {
+                    wrapping {
+                        stats.objects += 1u64;
+                    }
+                    if (n_tok - ti >= 5u32) {
+                        const usize sp = usize(chunk.off[usize(ti + 4u32)]);
+                        if (sp < win.len && win[sp] == b',') {
+                            ti += 5u32;
+                            continue;
+                        }
+                    }
+                    ti += 4u32;
+                    phase = 2u32;
+                    continue;
+                }
+                wrapping {
+                    st = (st << 1u64) | 1u64;
+                    stats.objects += 1u64;
+                }
+                depth += 1u32;
+                ti += 3u32;
+                continue;
+            }
+            if (ch == b'0') {
+                if (win.len - pos == 1 || kJsonDelim[usize(win[pos + 1])] != 0u8) {
+                    wrapping {
+                        stats.numbers += 1u64;
+                    }
+                    stats.f64_sum += 0.0;
+                } else if (!parse_number_slow_avx2(win, pos, stats)) {
+                    return false;
+                }
+                const usize sp = usize(chunk.off[usize(ti + 3u32)]);
+                if (sp < win.len && win[sp] == b',') {
+                    ti += 4u32;
+                    continue;
+                }
+                ti += 3u32;
+                phase = 2u32;
+                continue;
+            }
+            if (ch == b't') {
+                if (win.len - pos < 4 || load_le32(win, pos) != 0x6575_7274u32) {
+                    return false;
+                }
+                if (win.len - pos > 4 && kJsonDelim[usize(win[pos + 4])] == 0u8) {
+                    return false;
+                }
+                wrapping {
+                    stats.bools += 1u64;
+                }
+                const usize sp = usize(chunk.off[usize(ti + 3u32)]);
+                if (sp < win.len && win[sp] == b',') {
+                    ti += 4u32;
+                    continue;
+                }
+                ti += 3u32;
+                phase = 2u32;
+                continue;
+            }
+            // Non-empty `[` or `-`: advance past `"key":` and parse value in general path!
+            ti += 2u32;
+            phase = 0u32;
+            continue;
+        }
+
+        if (phase != 2u32) {
+            u32 cur = ti;
+            if (phase != 0u32) {
+                const usize kp = usize(chunk.off[usize(cur)]);
+                if (kp >= win.len || win[kp] != b'"') {
+                    return false;
+                }
+                wrapping {
+                    stats.keys += 1u64;
+                }
+                if (cur + 1u32 >= n_tok) {
+                    gram.st = st;
+                    gram.depth = depth;
+                    gram.mode = TMODE_WANT_COLON;
+                    return true;
+                }
+                const usize cp = usize(chunk.off[usize(cur + 1u32)]);
+                if (cp >= win.len || win[cp] != b':') {
+                    return false;
+                }
+                cur += 2u32;
+                if (cur >= n_tok) {
+                    gram.st = st;
+                    gram.depth = depth;
+                    gram.mode = TMODE_WANT_VAL;
+                    return true;
+                }
+            }
+
+            const usize pos = usize(chunk.off[usize(cur)]);
+            if (pos >= win.len) {
+                return false;
+            }
+            const u8 ch = win[pos];
+            u32 nti = cur + 1u32;
+
+            if (ch == b'"') {
+                wrapping {
+                    stats.strings += 1u64;
+                }
+                if (depth > 0u32 && nti < n_tok) {
+                    const usize sp = usize(chunk.off[usize(nti)]);
+                    if (sp < win.len && win[sp] == b',') {
+                        nti += 1u32;
+                        phase = u32(st & 1u64);
+                    } else {
+                        phase = 2u32;
+                    }
+                } else {
+                    phase = 2u32;
+                }
+            } else if (ch >= b'1' && ch <= b'9') {
+                u64 acc = 0u64;
+                usize num_end = pos;
+                if (scan_int9_swar(win, pos, acc, num_end)) {
+                    const float64 fval = float64(acc);
+                    const u64 fb = f64_to_bits(fval);
+                    wrapping {
+                        stats.numbers += 1u64;
+                        stats.f64_bits_xor ^= fb;
+                    }
+                    stats.f64_sum += fval;
+                } else if (!parse_number_slow_avx2(win, pos, stats)) {
+                    return false;
+                }
+                if (depth > 0u32 && nti < n_tok) {
+                    const usize sp = usize(chunk.off[usize(nti)]);
+                    if (sp < win.len && win[sp] == b',') {
+                        nti += 1u32;
+                        phase = u32(st & 1u64);
+                    } else {
+                        phase = 2u32;
+                    }
+                } else {
+                    phase = 2u32;
+                }
+            } else if ((ch | 0x20u8) == b'{') {
+                if (depth >= MAX_DEPTH) {
+                    return false;
+                }
+                const bool is_obj = (ch == b'{');
+                depth += 1u32;
+                if (is_obj) {
+                    wrapping {
+                        stats.objects += 1u64;
+                        st = (st << 1u64) | 1u64;
+                    }
+                    if (nti >= n_tok) {
+                        gram.st = st;
+                        gram.depth = depth;
+                        gram.mode = TMODE_WANT_KEY_OR_END;
+                        return true;
+                    }
+                    const usize np = usize(chunk.off[usize(nti)]);
+                    if (np >= win.len) {
+                        return false;
+                    }
+                    if (win[np] == b'}') {
+                        st = st >> 1u64;
+                        depth -= 1u32;
+                        nti += 1u32;
+                        if (depth > 0u32 && nti < n_tok) {
+                            const usize sp = usize(chunk.off[usize(nti)]);
+                            if (sp < win.len && win[sp] == b',') {
+                                nti += 1u32;
+                                phase = u32(st & 1u64);
+                            } else {
+                                phase = 2u32;
+                            }
+                        } else {
+                            phase = 2u32;
+                        }
+                    } else {
+                        phase = 1u32;
+                    }
+                } else {
+                    wrapping {
+                        stats.arrays += 1u64;
+                        st = st << 1u64;
+                    }
+                    if (depth < MAX_DEPTH && pos >= last_rel && pos - last_rel < 64
+                        && win.len - pos >= 3 && win[pos + 1] == b'[') {
+                        const u8 c2 = win[pos + 2];
+                        if (c2 == b'-' || (c2 >= b'0' && c2 <= b'9')) {
+                            usize rp = pos + 1;
+                            if (scan_doc_coord_ring_fast(win, pos + 1, rp, stats)) {
+                                if (rp <= pos || rp > win.len) {
+                                    return false;
+                                }
+                                const u64 shift = u64(pos - last_rel);
+                                u64 tail_mask = 0u64;
+                                wrapping {
+                                    tail_mask = 0xffff_ffff_ffff_ffffu64 << shift;
+                                }
+                                const u64 over_bytes = u64(popcnt64(chunk.last_blk_content & tail_mask));
+                                wrapping {
+                                    stats.string_bytes -= over_bytes;
+                                }
+                                gram.st = st;
+                                gram.depth = depth;
+                                gram.mode = TMODE_AFTER_VAL;
+                                out_did_ring = true;
+                                out_ring_rel = rp;
+                                return true;
+                            }
+                        }
+                    }
+                    if (nti >= n_tok) {
+                        gram.st = st;
+                        gram.depth = depth;
+                        gram.mode = TMODE_WANT_ARR_OR_END;
+                        return true;
+                    }
+                    const usize np = usize(chunk.off[usize(nti)]);
+                    if (np >= win.len) {
+                        return false;
+                    }
+                    if (win[np] == b']') {
+                        st = st >> 1u64;
+                        depth -= 1u32;
+                        nti += 1u32;
+                        if (depth > 0u32 && nti < n_tok) {
+                            const usize sp = usize(chunk.off[usize(nti)]);
+                            if (sp < win.len && win[sp] == b',') {
+                                nti += 1u32;
+                                phase = u32(st & 1u64);
+                            } else {
+                                phase = 2u32;
+                            }
+                        } else {
+                            phase = 2u32;
+                        }
+                    } else {
+                        phase = 0u32;
+                    }
+                }
+            } else if (ch == b'f') {
+                if (win.len - pos < 5 || load_le32(win, pos) != 0x736c_6166u32 || win[pos + 4] != b'e') {
+                    return false;
+                }
+                if (win.len - pos > 5 && kJsonDelim[usize(win[pos + 5])] == 0u8) {
+                    return false;
+                }
+                wrapping {
+                    stats.bools += 1u64;
+                }
+                phase = 2u32;
+            } else if (ch == b'n') {
+                if (win.len - pos < 4 || load_le32(win, pos) != 0x6c6c_756eu32) {
+                    return false;
+                }
+                if (win.len - pos > 4 && kJsonDelim[usize(win[pos + 4])] == 0u8) {
+                    return false;
+                }
+                wrapping {
+                    stats.nulls += 1u64;
+                }
+                phase = 2u32;
+            } else if (ch == b't') {
+                if (win.len - pos < 4 || load_le32(win, pos) != 0x6575_7274u32) {
+                    return false;
+                }
+                if (win.len - pos > 4 && kJsonDelim[usize(win[pos + 4])] == 0u8) {
+                    return false;
+                }
+                wrapping {
+                    stats.bools += 1u64;
+                }
+                phase = 2u32;
+            } else if (ch == b'-' || ch == b'0') {
+                if (!parse_number_slow_avx2(win, pos, stats)) {
+                    return false;
+                }
+                phase = 2u32;
+            } else {
+                return false;
+            }
+
+            if (nti <= ti || nti > n_tok) {
+                return false;
+            }
+            ti = nti;
+        } else {
+            if (depth == 0u32) {
+                return false;
+            }
+            const usize sp = usize(chunk.off[usize(ti)]);
+            if (sp >= win.len) {
+                return false;
+            }
+            const u8 sep = win[sp];
+            u32 nti = ti + 1u32;
+            if (sep == b',') {
+                phase = u32(st & 1u64);
+            } else if ((sep | 0x20u8) == b'}') {
+                // Fused `}, { "..."` array-of-objects transition (10,742 hits on citm_catalog.json!):
+                if (sep == b'}' && (st & 1u64) == 1u64 && depth >= 2u32 && ((st >> 1u64) & 1u64) == 0u64 && n_tok - ti >= 4u32) {
+                    const usize p_com = usize(chunk.off[usize(ti + 1u32)]);
+                    const usize p_ob  = usize(chunk.off[usize(ti + 2u32)]);
+                    const usize p_k   = usize(chunk.off[usize(ti + 3u32)]);
+                    if (p_com < win.len && win[p_com] == b',' && p_ob < win.len && win[p_ob] == b'{' && p_k < win.len && win[p_k] == b'"') {
+                        wrapping {
+                            stats.objects += 1u64;
+                        }
+                        ti += 3u32;
+                        phase = 1u32;
+                        continue;
+                    }
+                }
+                const u64 is_rb = (sep == b'}') ? 1u64 : 0u64;
+                if ((st & 1u64) != is_rb) {
+                    return false;
+                }
+                st = st >> 1u64;
+                depth -= 1u32;
+                if (depth > 0u32 && nti < n_tok) {
+                    const usize sp2 = usize(chunk.off[usize(nti)]);
+                    if (sp2 < win.len && win[sp2] == b',') {
+                        nti += 1u32;
+                        phase = u32(st & 1u64);
+                    }
+                }
+            } else {
+                return false;
+            }
+            if (nti <= ti || nti > n_tok) {
+                return false;
+            }
+            ti = nti;
+        }
+    }
+
+    gram.st = st;
+    gram.depth = depth;
+    if (phase == 2u32) {
+        gram.mode = TMODE_AFTER_VAL;
+    } else if (phase == 1u32) {
+        gram.mode = TMODE_WANT_KEY;
+    } else {
+        gram.mode = TMODE_WANT_VAL;
+    }
+    return true;
+}
+
+// Two-stage 64B AVX2+PCLMUL structural-tape indexer (with inline 64B string skip) + direct tape walker.
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool scan_document_avx2(const u8[] src, out JsonScanStats stats)
+requires src.len >= 64
+ensures stats.error_offset <= src.len
+modifies stats
+{
+    stats = {
+        .objects = 0,
+        .arrays = 0,
+        .keys = 0,
+        .strings = 0,
+        .numbers = 0,
+        .bools = 0,
+        .nulls = 0,
+        .string_bytes = 0,
+        .f64_bits_xor = 0,
+        .f64_sum = 0.0,
+        .error_offset = 0,
+    };
+
+    LexState lex = {
+        .blk = 0,
+        .prev_in = 0u64,
+        .prev_esc = 0u64,
+        .prev_scalar = 0u64,
+        .paired_low_u_pos = 0,
+    };
+    TapeGramState gram = {
+        .st = 0u64,
+        .depth = 0u32,
+        .mode = TMODE_WANT_VAL,
+    };
+    TapeChunk chunk;
+    usize cur_blk = 0;
+
+    while (cur_blk < src.len)
+    invariant cur_blk <= src.len
+    invariant gram.depth <= MAX_DEPTH
+    decreases src.len - cur_blk {
+        lex.blk = cur_blk;
+        if (src.len - cur_blk >= 64) {
+            if (src.len - cur_blk > 0x7fff_0000) {
+                if (!index_chunk_avx2(src, cur_blk, src[cur_blk..(cur_blk + 0x7fff_0000)], lex, chunk)) {
+                    return false;
+                }
+            } else {
+                if (!index_chunk_avx2(src, cur_blk, src[cur_blk..src.len], lex, chunk)) {
+                    return false;
+                }
+            }
+        } else {
+            if (!index_tail_avx2(src, lex, chunk)) {
+                return false;
+            }
+        }
+        bool did_ring = false;
+        usize ring_rel = 0;
+        if (!walk_tape_avx2(src[cur_blk..src.len], chunk, gram, stats, did_ring, ring_rel)) {
+            return false;
+        }
+        if (did_ring) {
+            const usize ring_blk = cur_blk + ring_rel;
+            if (ring_blk <= cur_blk || ring_blk > src.len) {
+                return false;
+            }
+            cur_blk = ring_blk;
+            lex.blk = cur_blk;
+            lex.prev_in = 0u64;
+            lex.prev_esc = 0u64;
+            lex.prev_scalar = 0u64;
+            lex.paired_low_u_pos = 0;
+        } else {
+            const usize nb = lex.blk;
+            if (nb <= cur_blk || nb > src.len) {
+                return false;
+            }
+            cur_blk = nb;
+        }
+    }
+
+    if (lex.prev_in != 0u64 || lex.prev_esc != 0u64 || lex.paired_low_u_pos != 0
+        || gram.depth != 0u32 || gram.mode != TMODE_AFTER_VAL) {
+        return false;
+    }
+
+    stats.error_offset = 0;
+    return true;
+}
+
 /// Full-document RFC 8259 streaming pull traversal decoding every number via `decimal.f64`.
-/// Flat register-resident streaming scanner (zero per-token `pull_next` overhead, fused
-/// `"key": value` dispatch, inline 1..15-digit integer decoding, and tight numeric-array fast path).
+/// Dispatches to the 64-byte AVX2+PCLMUL structural-tape engine when supported (replaying
+/// the portable engine on any anomaly for 100% exact RFC 8259 error codes & offsets).
 pub u32 scan_document(const u8[] src, out JsonScanStats stats)
+ensures stats.error_offset <= src.len
+modifies stats
+{
+    if (src.len >= 64 && cpu_has("avx2,pclmul,bmi1,bmi2,popcnt")) {
+        if (scan_document_avx2(src, stats)) {
+            stats.error_offset = 0;
+            return ERR_OK;
+        }
+    }
+    const u32 rc = scan_document_portable(src, stats);
+    if (stats.error_offset > src.len) {
+        stats.error_offset = src.len;
+    }
+    return rc;
+}
+
+u32 scan_document_portable(const u8[] src, out JsonScanStats stats)
 ensures stats.error_offset <= src.len
 modifies stats
 {
@@ -1048,24 +2985,10 @@ modifies stats
         const usize p_ws = skip_ws_simd(src, p);
 
         if (state == ST_DONE) {
-            stats.objects = c_objects;
-            stats.arrays = c_arrays;
-            stats.keys = c_keys;
-            stats.strings = c_strings;
-            stats.numbers = c_numbers;
-            stats.bools = c_bools;
-            stats.nulls = c_nulls;
-            stats.string_bytes = c_str_bytes;
-            stats.f64_bits_xor = c_f64_xor;
-            stats.f64_sum = c_f64_sum;
             if (p_ws < src.len) {
                 stats.error_offset = p_ws;
                 return ERR_TRAILING_DATA;
             }
-            return ERR_OK;
-        }
-
-        if (p_ws >= src.len) {
             stats.objects = c_objects;
             stats.arrays = c_arrays;
             stats.keys = c_keys;
@@ -1076,6 +2999,10 @@ modifies stats
             stats.string_bytes = c_str_bytes;
             stats.f64_bits_xor = c_f64_xor;
             stats.f64_sum = c_f64_sum;
+            return ERR_OK;
+        }
+
+        if (p_ws >= src.len) {
             stats.error_offset = src.len;
             return ERR_UNEXPECTED_EOF;
         }
@@ -1590,11 +3517,235 @@ requires start <= src.len && len <= src.len - start
     return classify_ascii_geo_key(dec, 0, out_len);
 }
 
-// Fast GeoJSON coordinate ring scanner: parses consecutive `[lon, lat]` 2D position
-// pairs inside an active `coordinates` array without per-token `pull_next` overhead,
-// rewinding cleanly to `pull_next` on any non-2D/nested/malformed token for 100% exact
-// RFC 7946 / RFC 8259 conformance and exact left-to-right `coord_sum` parity!
-inline bool scan_coord_ring_fast(
+// Non-inline fast GeoJSON coordinate ring scanner with exact 40-byte SWAR+mulxq fast path
+// and packed `f64x2` `vminpd`/`vmaxpd` extrema (preserving exact ±0.0 & left-to-right `coord_sum`!).
+target_feature("avx2,pclmul,bmi1,bmi2,popcnt")
+bool scan_coord_ring_fast_avx2(
+    const u8[] src,
+    usize start_p,
+    out usize out_p,
+    out bool has_lon,
+    out bool has_lat,
+    out float64 min_lon,
+    out float64 max_lon,
+    out float64 min_lat,
+    out float64 max_lat,
+    out float64 coord_sum,
+    out u64 coord_count,
+    out u64 f64_bits_xor
+)
+requires start_p <= src.len
+ensures out_p >= start_p && out_p <= src.len
+modifies out_p, has_lon, has_lat, min_lon, max_lon, min_lat, max_lat, coord_sum, coord_count, f64_bits_xor
+{
+    usize p = start_p;
+    bool committed_any = false;
+    bool have_both = has_lon && has_lat;
+    f64x2 lo_v = f64x2{ min_lon, min_lat };
+    f64x2 hi_v = f64x2{ max_lon, max_lat };
+    float64 l_sum = coord_sum;
+    u64 l_cnt = coord_count;
+    u64 l_xor = f64_bits_xor;
+
+    while (p < src.len)
+    invariant p >= start_p && p <= src.len
+    decreases src.len - p {
+        usize bracket_p = p;
+        if (committed_any) {
+            if (src[bracket_p] != b',') {
+                bracket_p = skip_ws_simd(src, bracket_p);
+                if (bracket_p >= src.len || src[bracket_p] != b',') {
+                    break;
+                }
+            }
+            bracket_p += 1;
+            if (bracket_p >= src.len) {
+                break;
+            }
+            if (src[bracket_p] != b'[') {
+                bracket_p = skip_ws_simd(src, bracket_p);
+                if (bracket_p >= src.len || src[bracket_p] != b'[') {
+                    break;
+                }
+            }
+        } else {
+            if (src[bracket_p] != b'[') {
+                bracket_p = skip_ws_simd(src, bracket_p);
+                if (bracket_p >= src.len || src[bracket_p] != b'[') {
+                    break;
+                }
+            }
+        }
+
+        // Ultra-fast 40-byte 17-digit SWAR+mulxq coordinate pair path (0 cross-module calls!)
+        if (src.len - bracket_p >= 40) {
+            u64 b_lon = 0u64;
+            u64 b_lat = 0u64;
+            if (parse_pair40_fast(src, bracket_p, b_lon, b_lat)) {
+                const float64 lon = f64_from_bits(b_lon);
+                const float64 lat = f64_from_bits(b_lat);
+                l_sum += lon;
+                l_sum += lat;
+                wrapping {
+                    l_cnt += 2u64;
+                    l_xor ^= b_lon;
+                    l_xor ^= b_lat;
+                }
+                const f64x2 pt = f64x2{ lon, lat };
+                if (have_both) {
+                    lo_v = vselect(pt < lo_v, pt, lo_v);
+                    hi_v = vselect(pt > hi_v, pt, hi_v);
+                } else {
+                    if (!has_lon) {
+                        min_lon = lon;
+                        max_lon = lon;
+                        has_lon = true;
+                    } else {
+                        if (lon < min_lon) { min_lon = lon; }
+                        if (lon > max_lon) { max_lon = lon; }
+                    }
+                    if (!has_lat) {
+                        min_lat = lat;
+                        max_lat = lat;
+                        has_lat = true;
+                    } else {
+                        if (lat < min_lat) { min_lat = lat; }
+                        if (lat > max_lat) { max_lat = lat; }
+                    }
+                    lo_v = f64x2{ min_lon, min_lat };
+                    hi_v = f64x2{ max_lon, max_lat };
+                    have_both = true;
+                }
+                committed_any = true;
+                const usize next_p40 = bracket_p + 40;
+                if (next_p40 <= p) {
+                    break;
+                }
+                assert next_p40 > p && next_p40 <= src.len;
+                p = next_p40;
+                continue;
+            }
+        }
+
+        usize lon_p = bracket_p + 1;
+        if (lon_p >= src.len) {
+            break;
+        }
+        u8 c0 = src[lon_p];
+        if (c0 <= 0x20u8) {
+            lon_p = skip_ws_simd(src, lon_p);
+            if (lon_p >= src.len) {
+                break;
+            }
+            c0 = src[lon_p];
+        }
+        if (c0 != b'-' && (c0 < b'0' || c0 > b'9')) {
+            break;
+        }
+        float64 lon = 0.0;
+        usize after_lon = lon_p;
+        if (dec.parse_f64_json(src, lon_p, lon, after_lon) != dec.ERR_OK || after_lon <= lon_p) {
+            break;
+        }
+        usize comma_p = after_lon;
+        if (comma_p >= src.len) {
+            break;
+        }
+        if (src[comma_p] != b',') {
+            comma_p = skip_ws_simd(src, comma_p);
+            if (comma_p >= src.len || src[comma_p] != b',') {
+                break;
+            }
+        }
+        usize lat_p = comma_p + 1;
+        if (lat_p >= src.len) {
+            break;
+        }
+        u8 c1 = src[lat_p];
+        if (c1 <= 0x20u8) {
+            lat_p = skip_ws_simd(src, lat_p);
+            if (lat_p >= src.len) {
+                break;
+            }
+            c1 = src[lat_p];
+        }
+        if (c1 != b'-' && (c1 < b'0' || c1 > b'9')) {
+            break;
+        }
+        float64 lat = 0.0;
+        usize after_lat = lat_p;
+        if (dec.parse_f64_json(src, lat_p, lat, after_lat) != dec.ERR_OK || after_lat <= lat_p) {
+            break;
+        }
+        usize close_p = after_lat;
+        if (close_p >= src.len) {
+            break;
+        }
+        if (src[close_p] != b']') {
+            close_p = skip_ws_simd(src, close_p);
+            if (close_p >= src.len || src[close_p] != b']') {
+                break;
+            }
+        }
+
+        const u64 b_lon = f64_to_bits(lon);
+        const u64 b_lat = f64_to_bits(lat);
+        l_sum += lon;
+        l_sum += lat;
+        wrapping {
+            l_cnt += 2u64;
+            l_xor ^= b_lon;
+            l_xor ^= b_lat;
+        }
+        const f64x2 pt = f64x2{ lon, lat };
+        if (have_both) {
+            lo_v = vselect(pt < lo_v, pt, lo_v);
+            hi_v = vselect(pt > hi_v, pt, hi_v);
+        } else {
+            if (!has_lon) {
+                min_lon = lon;
+                max_lon = lon;
+                has_lon = true;
+            } else {
+                if (lon < min_lon) { min_lon = lon; }
+                if (lon > max_lon) { max_lon = lon; }
+            }
+            if (!has_lat) {
+                min_lat = lat;
+                max_lat = lat;
+                has_lat = true;
+            } else {
+                if (lat < min_lat) { min_lat = lat; }
+                if (lat > max_lat) { max_lat = lat; }
+            }
+            lo_v = f64x2{ min_lon, min_lat };
+            hi_v = f64x2{ max_lon, max_lat };
+            have_both = true;
+        }
+        committed_any = true;
+        const usize next_p = close_p + 1;
+        if (next_p <= p) {
+            break;
+        }
+        assert next_p > p && next_p <= src.len;
+        p = next_p;
+    }
+
+    if (have_both) {
+        min_lon = lo_v[0];
+        min_lat = lo_v[1];
+        max_lon = hi_v[0];
+        max_lat = hi_v[1];
+    }
+    coord_sum = l_sum;
+    coord_count = l_cnt;
+    f64_bits_xor = l_xor;
+    out_p = p;
+    return committed_any;
+}
+
+// Portable fallback GeoJSON coordinate ring scanner (non-AVX2 CPUs)
+bool scan_coord_ring_fast(
     const u8[] src,
     usize start_p,
     out usize out_p,
@@ -1764,11 +3915,21 @@ modifies res
         // Fast-path consecutive `[lon, lat]` coordinate rings inside `coordinates` arrays!
         if (in_coords && !in_foreign && cur.state == ST_ARRAY_FIRST && cur.depth < MAX_DEPTH) {
             usize after_ring = cur.pos;
-            if (scan_coord_ring_fast(
-                src, cur.pos, after_ring,
-                has_lon, has_lat, min_lon, max_lon, min_lat, max_lat,
-                coord_sum, coord_count, f64_bits_xor
-            )) {
+            bool ring_ok = false;
+            if (cpu_has("avx2,pclmul,bmi1,bmi2,popcnt")) {
+                ring_ok = scan_coord_ring_fast_avx2(
+                    src, cur.pos, after_ring,
+                    has_lon, has_lat, min_lon, max_lon, min_lat, max_lat,
+                    coord_sum, coord_count, f64_bits_xor
+                );
+            } else {
+                ring_ok = scan_coord_ring_fast(
+                    src, cur.pos, after_ring,
+                    has_lon, has_lat, min_lon, max_lon, min_lat, max_lat,
+                    coord_sum, coord_count, f64_bits_xor
+                );
+            }
+            if (ring_ok) {
                 cur.pos = after_ring;
                 cur.state = ST_ARRAY_AFTER;
                 coord_idx = 2u32;
@@ -1935,9 +4096,32 @@ modifies stats
         const usize trimmed = skip_ws_simd(src[line_start..line_end], 0);
         if (trimmed < line_end - line_start) {
             JsonScanStats sub;
-            const u32 rc = scan_document(src[line_start..line_end], sub);
+            u32 rc = ERR_OK;
+            if ((line_end - line_start) >= 64 && cpu_has("avx2,pclmul,bmi1,bmi2,popcnt")) {
+                if (!scan_document_avx2(src[line_start..line_end], sub)) {
+                    rc = scan_document_portable(src[line_start..line_end], sub);
+                }
+            } else {
+                rc = scan_document_portable(src[line_start..line_end], sub);
+            }
             if (rc != ERR_OK) {
-                stats.error_offset = line_start + sub.error_offset;
+                usize err_off = line_end;
+                if (sub.error_offset <= line_end - line_start) {
+                    err_off = line_start + sub.error_offset;
+                }
+                stats = {
+                    .objects = 0,
+                    .arrays = 0,
+                    .keys = 0,
+                    .strings = 0,
+                    .numbers = 0,
+                    .bools = 0,
+                    .nulls = 0,
+                    .string_bytes = 0,
+                    .f64_bits_xor = 0,
+                    .f64_sum = 0.0,
+                    .error_offset = err_off,
+                };
                 return rc;
             }
             wrapping {

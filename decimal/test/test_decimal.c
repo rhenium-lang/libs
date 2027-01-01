@@ -26,8 +26,8 @@ static uint64_t xorshift64(void) {
 
 static int check_one(const char *s, const char *label) {
     size_t len = strlen(s);
-    double rhn_val = 0.0;
-    size_t rhn_consumed = 0;
+    double rhn_val = 123.456;
+    size_t rhn_consumed = SIZE_MAX;
     uint32_t rc = rhn_decimal_parse_f64((const uint8_t *)s, len, &rhn_val, &rhn_consumed);
 
     char *endp = NULL;
@@ -35,9 +35,9 @@ static int check_one(const char *s, const char *label) {
     size_t ref_consumed = (size_t)(endp - s);
 
     if (ref_consumed == 0) {
-        if (rc == 0) {
-            fprintf(stderr, "FAIL [%s] '%s': expected invalid, got val=%.17g consumed=%zu\n",
-                    label, s, rhn_val, rhn_consumed);
+        if (rc == 0 || rhn_consumed != 0 || f64_bits(rhn_val) != 0ULL) {
+            fprintf(stderr, "FAIL [%s] '%s': expected invalid (consumed=0, val=0), got rc=%u val=%.17g consumed=%zu\n",
+                    label, s, rc, rhn_val, rhn_consumed);
             return 1;
         }
         return 0;
@@ -75,23 +75,28 @@ static int check_one(const char *s, const char *label) {
 
 static int check_json_strict(const char *s, int expect_ok) {
     size_t len = strlen(s);
-    double rhn_val = 0.0;
-    size_t rhn_consumed = 0;
+    double rhn_val = 123.456;
+    size_t rhn_consumed = SIZE_MAX;
     uint32_t rc = rhn_decimal_parse_f64_json((const uint8_t *)s, len, &rhn_val, &rhn_consumed);
-    int ok = (rc == 0 && rhn_consumed == len);
-    if (ok != expect_ok) {
-        fprintf(stderr, "FAIL [json_strict] '%s': ok=%d (rc=%u, consumed=%zu/%zu) expected=%d\n",
-                s, ok, rc, rhn_consumed, len, expect_ok);
-        return 1;
-    }
-    if (ok) {
-        char *endp = NULL;
-        double ref_val = strtod(s, &endp);
-        if (f64_bits(rhn_val) != f64_bits(ref_val)) {
-            fprintf(stderr, "FAIL [json_strict_bits] '%s': rhn=0x%016llx ref=0x%016llx\n",
-                    s, (unsigned long long)f64_bits(rhn_val), (unsigned long long)f64_bits(ref_val));
+    if (!expect_ok) {
+        if (rc == 0 || rhn_consumed != 0 || f64_bits(rhn_val) != 0ULL) {
+            fprintf(stderr, "FAIL [json_strict] '%s': rc=%u consumed=%zu/%zu val=0x%016llx expected=ERR_INVALID(0,0)\n",
+                    s, rc, rhn_consumed, len, (unsigned long long)f64_bits(rhn_val));
             return 1;
         }
+        return 0;
+    }
+    if (rc != 0 || rhn_consumed != len) {
+        fprintf(stderr, "FAIL [json_strict] '%s': rc=%u consumed=%zu/%zu expected=OK\n",
+                s, rc, rhn_consumed, len);
+        return 1;
+    }
+    char *endp = NULL;
+    double ref_val = strtod(s, &endp);
+    if (f64_bits(rhn_val) != f64_bits(ref_val)) {
+        fprintf(stderr, "FAIL [json_strict_bits] '%s': rhn=0x%016llx ref=0x%016llx\n",
+                s, (unsigned long long)f64_bits(rhn_val), (unsigned long long)f64_bits(ref_val));
+        return 1;
     }
     return 0;
 }
@@ -113,9 +118,9 @@ int main(int argc, char **argv) {
         "2.22507385850720113605740979670913197593481954635164564802342610972482222202107694551652952390813508791414915891303962110687008643869459464552765720740782062174337998814106326732925355228688137214901298112245145188984905722230728525513315575501591439747639798341180199932396254828901710708185069063066665599493827577257201576306269066333264756530000924588831643303777979186961204949739037782970490505108060994073026293712895895000358379996720725430436028407889577179615094551674824347103070260914462157228988025818254518032570701886087211312807951223342628836862232150377566662250398253433597456888442390026549819838548794829220689472168983109969836584681402285424333066033985088644580400103493397042756718644338377048603786162277173854562306587467901408672332763671875e-308",
         "2.225073858507201136057409796709131975934819546351645648023426109724822222021076945516529523908135087914149158913039621106870086438694594645527657207407820621743379988141063267329253552286881372149012981122451451889849057222307285255133155755015914397476397983411801999323962548289017107081850690630666655994938275772572015763062690663332647565300009245888316433037779791869612049497390377829704905051080609940730262937128958950003583799967207254304360284078895771796150945516748243471030702609144621572289880258182545180325707018860872113128079512233426288368622321503775666622503982534335974568884423900265498198385487948292206894721689831099698365846814022854243330660339850886445804001034933970427567186443383770486037861622771738545623065874679014086723327636718751e-308",
         "2.2250738585072014e-308",
-        // Exact 2^-1075 (767-digit midpoint tie -> rounds to even 0.0!) and +1 tiny digit -> rounds to DBL_TRUE_MIN!
-        "2.470328229206232720882843964341106861825299013071623822127928412503377536351043759326499181808179961898982823477228588654633283551779698981993873980053909390631503565951557022639229085839244910518443593180284993653615250031937045767824921936562366986365848075700158576926990370631192827955855133292783433840935197801553124659726357957462276646527282722005637400648549997709659947045402082816622623785739345073633900796776193057750674017632467360096895134053553745851666113422376667860416215968046191446729184030053005753084904876539171138659164623952491262365388187963623937328042389101867234849766823508986338858792562830275599565752445550725518931369083625477918694866799496832404970582102851289600501644758906963567779019824918159712839188996420419081441566676224739090969567912432258551292550686122923895190837882339081115743515201440886284968359375e-324",
-        "2.47032822920623272088284396434110686182529901307162382212792841250337753635104375932649918180817996189898282347722858865463328355177969898199387398005390939063150356595155702263922908583924491051844359318028499365361525003193704576782492193656236698636584807570015857692699037063119282795585513329278343384093519780155312465972635795746227664652728272200563740064854999770965994704540208281662262378573934507363390079677619305775067401763246736009689513405355374585166611342237666786041621596804619144672918403005300575308490487653917113865916462395249126236538818796362393732804238910186723484976682350898633885879256283027559956575244555072551893136908362547791869486679949683240497058210285128960050164475890696356777901982491815971283918899642041908144156667622473909096956791243225855129255068612292389519083788233908111574351520144088628496835937500000001e-324",
+        // Exact 2^-1075 (752-digit midpoint tie -> rounds to even 0.0) and +eps -> rounds to DBL_TRUE_MIN (2^-1074)
+        "2.4703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835517796989819938739800539093906315035659515570226392290858392449105184435931802849936536152500319370457678249219365623669863658480757001585769269903706311928279558551332927834338409351978015531246597263579574622766465272827220056374006485499977096599470454020828166226237857393450736339007967761930577506740176324673600968951340535537458516661134223766678604162159680461914467291840300530057530849048765391711386591646239524912623653881879636239373280423891018672348497668235089863388587925628302755995657524455507255189313690836254779186948667994968324049705821028513185451396213837722826145437693412532098591327667236328125e-324",
+        "2.470328229206232720882843964341106861825299013071623822127928412503377536351043759326499181808179961898982823477228588654633283551779698981993873980053909390631503565951557022639229085839244910518443593180284993653615250031937045767824921936562366986365848075700158576926990370631192827955855133292783433840935197801553124659726357957462276646527282722005637400648549997709659947045402082816622623785739345073633900796776193057750674017632467360096895134053553745851666113422376667860416215968046191446729184030053005753084904876539171138659164623952491262365388187963623937328042389101867234849766823508986338858792562830275599565752445550725518931369083625477918694866799496832404970582102851318545139621383772282614543769341253209859132766723632812500000001e-324",
         "4.9406564584124654e-324",
         "5e-324", "-5e-324", "2.47e-324", "2.48e-324",
         // DBL_MAX & overflow boundary
@@ -126,7 +131,8 @@ int main(int argc, char **argv) {
         "1.7976931348623159e308",
         "-1.7976931348623159e308",
         "1e309", "-1e309", "1e-400", "-1e-400", "1e1000000", "1e-1000000",
-        // Clinger & Eisel-Lemire hard-to-round halfway ties
+        // Clinger & Eisel-Lemire hard-to-round halfway ties, exact powers of 5 (lo == 0), and 18/19-digit truncation
+        "900719925474099", "999999999999999",
         "9007199254740991", "9007199254740992", "9007199254740993", "9007199254740994", "9007199254740995",
         "18014398509481984", "18014398509481985", "18014398509481986",
         "1.00000000000000011102230246251565404236316680908203125",
@@ -135,12 +141,70 @@ int main(int argc, char **argv) {
         "99999999999999999999999999999999999999999999999999",
         "0.000000000000000000000000000000012345678901234567890123456789",
         "0.0000000000000000001234567890123456789e19",
+        "0.0000000000000000", "-0.0000000000000000", "-0.0000000000000000e5", "-0.0000000000000000e",
+        "0.000000000000000001", "-0.000000000000000001", "0000000000000000001.5",
+        "1.2345678901e12", "123456789012345e12", "5e22", "5e27", "1e27", "1e28",
+        "100000000000000018.99e-2", "100000000000000018.00e-2",
+        "1.234567890123456780000000000000", "1.234567890123456780000000000001",
+        "9.0071992547409915000000000e15", "9.0071992547409915000000001e15",
+        "9.0071992547409925000000000e15", "9.0071992547409925000000001e15",
+        "123456789012345.", "123456789012345.x", "123456789012345.e2",
+        "123456789012345.6", "123456789012345.67", "123456789012345.67e2x",
+        "123456789012345.67e", "123456789012345.67e+", "123456789012345.67e-",
+        // SWAR exponent boundary & trailing non-digit checks
+        "1.5e2x3", "1.5e23x", "1.5e234x", "1.5e0002", "1.5e+02", "1.5e-000000000",
+        "12e34", "12.34e", "12.34e+", "12.34e-", "1.23456789012345678e-308", "1.23456789012345678e+308",
+        "900719925474099e309", "999999999999999e-324", "1e-342", "1e308", "1e320",
         // Adversarial / invalid (no leading whitespace test here since strtod skips spaces)
         "", "-", "+", ".", "-.", "+.", "e5", "E-5", "abc", "in", "na",
     };
     size_t n_edges = sizeof(edge_cases) / sizeof(edge_cases[0]);
     for (size_t i = 0; i < n_edges; i++) {
         fails += check_one(edge_cases[i], "edge");
+    }
+
+    // Explicitly verify 2^-1075 midpoint tie -> 0x0 and 2^-1075 + eps -> DBL_TRUE_MIN (0x1)
+    {
+        const char *m0 = "2.4703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835517796989819938739800539093906315035659515570226392290858392449105184435931802849936536152500319370457678249219365623669863658480757001585769269903706311928279558551332927834338409351978015531246597263579574622766465272827220056374006485499977096599470454020828166226237857393450736339007967761930577506740176324673600968951340535537458516661134223766678604162159680461914467291840300530057530849048765391711386591646239524912623653881879636239373280423891018672348497668235089863388587925628302755995657524455507255189313690836254779186948667994968324049705821028513185451396213837722826145437693412532098591327667236328125e-324";
+        const char *m1 = "2.470328229206232720882843964341106861825299013071623822127928412503377536351043759326499181808179961898982823477228588654633283551779698981993873980053909390631503565951557022639229085839244910518443593180284993653615250031937045767824921936562366986365848075700158576926990370631192827955855133292783433840935197801553124659726357957462276646527282722005637400648549997709659947045402082816622623785739345073633900796776193057750674017632467360096895134053553745851666113422376667860416215968046191446729184030053005753084904876539171138659164623952491262365388187963623937328042389101867234849766823508986338858792562830275599565752445550725518931369083625477918694866799496832404970582102851318545139621383772282614543769341253209859132766723632812500000001e-324";
+        double v0 = 1.0, v1 = 0.0;
+        size_t c0 = 0, c1 = 0;
+        if (rhn_decimal_parse_f64((const uint8_t *)m0, strlen(m0), &v0, &c0) != 0 || f64_bits(v0) != 0ULL) {
+            fprintf(stderr, "FAIL [exact_2m1075]: got 0x%016llx expected 0x0\n", (unsigned long long)f64_bits(v0));
+            fails++;
+        }
+        if (rhn_decimal_parse_f64((const uint8_t *)m1, strlen(m1), &v1, &c1) != 0 || f64_bits(v1) != 1ULL) {
+            fprintf(stderr, "FAIL [above_2m1075]: got 0x%016llx expected 0x1\n", (unsigned long long)f64_bits(v1));
+            fails++;
+        }
+        // Digit 769 sticky-bit regression: 2^-1075 + 10^-1092 (decisive digit past 768-digit buffer -> 0x1)
+        const char *m769 = "2.470328229206232720882843964341106861825299013071623822127928412503377536351043759326499181808179961898982823477228588654633283551779698981993873980053909390631503565951557022639229085839244910518443593180284993653615250031937045767824921936562366986365848075700158576926990370631192827955855133292783433840935197801553124659726357957462276646527282722005637400648549997709659947045402082816622623785739345073633900796776193057750674017632467360096895134053553745851666113422376667860416215968046191446729184030053005753084904876539171138659164623952491262365388187963623937328042389101867234849766823508986338858792562830275599565752445550725518931369083625477918694866799496832404970582102851318545139621383772282614543769341253209859132766723632812500000000000000001e-324";
+        double v769 = 0.0;
+        size_t c769 = 0;
+        if (rhn_decimal_parse_f64((const uint8_t *)m769, strlen(m769), &v769, &c769) != 0
+            || c769 != strlen(m769) || f64_bits(v769) != 1ULL) {
+            fprintf(stderr, "FAIL [sticky_d769]: got 0x%016llx expected 0x1\n", (unsigned long long)f64_bits(v769));
+            fails++;
+        }
+        // Strict JSON prefix followed by delimiters
+        const struct { const char *s; size_t want; } jp[] = {
+            { "-122.4194155012345,", 18 },
+            { "123456789012345.67]", 18 },
+            { "123456789012345.6,", 17 },
+            { "0,1", 1 },
+            { "1.5e2,3", 5 },
+        };
+        for (size_t i = 0; i < sizeof(jp) / sizeof(jp[0]); i++) {
+            double jv = 0.0;
+            size_t jc = SIZE_MAX;
+            char *ep = NULL;
+            double rv = strtod(jp[i].s, &ep);
+            uint32_t jrc = rhn_decimal_parse_f64_json((const uint8_t *)jp[i].s, strlen(jp[i].s), &jv, &jc);
+            if (jrc != 0 || jc != jp[i].want || f64_bits(jv) != f64_bits(rv)) {
+                fprintf(stderr, "FAIL [json_prefix] '%s': rc=%u c=%zu/%zu\n", jp[i].s, jrc, jc, jp[i].want);
+                fails++;
+            }
+        }
     }
 
     // Explicitly verify leading whitespace is rejected (matching fast_float::from_chars).
@@ -154,22 +218,69 @@ int main(int argc, char **argv) {
     }
 
     // 2. Strict RFC 8259 JSON number grammar checks
-    fails += check_json_strict("0", 1);
-    fails += check_json_strict("-0", 1);
-    fails += check_json_strict("0.123456789012345", 1);
-    fails += check_json_strict("-122.4194155012345", 1);
-    fails += check_json_strict("1e10", 1);
-    fails += check_json_strict("1.5E-30", 1);
-    fails += check_json_strict("+1", 0);
-    fails += check_json_strict("01", 0);
-    fails += check_json_strict("-01", 0);
-    fails += check_json_strict(".5", 0);
-    fails += check_json_strict("5.", 0);
-    fails += check_json_strict("1.5e", 0);
-    fails += check_json_strict("1.5e+", 0);
-    fails += check_json_strict("inf", 0);
-    fails += check_json_strict("nan", 0);
-    fails += check_json_strict("", 0);
+    int n_json_strict = 0;
+    const struct { const char *s; int ok; } json_cases[] = {
+        { "0", 1 }, { "-0", 1 }, { "0.123456789012345", 1 }, { "-122.4194155012345", 1 },
+        { "1e10", 1 }, { "1.5E-30", 1 }, { "123456789012345.6", 1 }, { "123456789012345.67", 1 },
+        { "-0.0000000000000000", 1 }, { "0.000000000000000001", 1 },
+        { "1.23456789012345678e12", 1 }, { "900719925474099", 1 }, { "999999999999999", 1 },
+        { "+1", 0 }, { "01", 0 }, { "-01", 0 }, { "00.12345678901234", 0 },
+        { ".5", 0 }, { "5.", 0 }, { "123456789012345.", 0 }, { "123456789012345.e2", 0 },
+        { "1.5e", 0 }, { "1.5e+", 0 }, { "1.5e-", 0 }, { "123456789012345.67e", 0 },
+        { "123456789012345.67e+", 0 }, { "-0.0000000000000000e", 0 },
+        { "inf", 0 }, { "nan", 0 }, { "", 0 },
+    };
+    for (size_t i = 0; i < sizeof(json_cases) / sizeof(json_cases[0]); i++) {
+        fails += check_json_strict(json_cases[i].s, json_cases[i].ok);
+        n_json_strict++;
+    }
+
+    // 2b. Exhaustive dot-position x length matrix (dot_pos 1..15, mantissa len 2..21, tight & non-NUL slices)
+    {
+        char full[48];
+        char slice[48];
+        for (int neg = 0; neg <= 1; neg++) {
+            for (int dp = 1; dp <= 15; dp++) {
+                for (int mlen = dp + 1; mlen <= 21; mlen++) {
+                    int pos = 0;
+                    if (neg) full[pos++] = '-';
+                    for (int k = 0; k < mlen; k++) {
+                        if (k == dp) full[pos++] = '.';
+                        else full[pos++] = (char)('1' + ((k * 7 + dp) % 9));
+                    }
+                    // Append trailing digits past slice boundary to prove zero over-read
+                    memcpy(slice, full, (size_t)pos);
+                    slice[pos] = '\0';
+                    fails += check_one(slice, "dot_matrix_tight");
+                    fails += check_json_strict(slice, mlen > dp + 1 ? 1 : 0);
+
+                    // Non-NUL-terminated exact-length slice with '9' right after end
+                    full[pos] = '9';
+                    full[pos + 1] = '9';
+                    double rhn_v = 0.0;
+                    size_t rhn_c = 0;
+                    uint32_t rc = rhn_decimal_parse_f64((const uint8_t *)full, (size_t)pos, &rhn_v, &rhn_c);
+                    char *ep = NULL;
+                    double ref_v = strtod(slice, &ep);
+                    if (rc != 0 || rhn_c != (size_t)pos || f64_bits(rhn_v) != f64_bits(ref_v)) {
+                        fprintf(stderr, "FAIL [dot_matrix_oob] '%s': rc=%u c=%zu/%d\n", slice, rc, rhn_c, pos);
+                        fails++;
+                    }
+                }
+            }
+            // No-dot integers of length 1..20
+            for (int ilen = 1; ilen <= 20; ilen++) {
+                int pos = 0;
+                if (neg) slice[pos++] = '-';
+                for (int k = 0; k < ilen; k++) {
+                    slice[pos++] = (char)('9' - (k % 3));
+                }
+                slice[pos] = '\0';
+                fails += check_one(slice, "int_matrix");
+                fails += check_json_strict(slice, 1);
+            }
+        }
+    }
 
     // 3. 150,000+ randomized differential tests across all shapes!
     char buf[256];
@@ -346,6 +457,10 @@ int main(int argc, char **argv) {
                 size_t rhn_consumed = 0;
                 uint32_t rc = rhn_decimal_parse_f64((const uint8_t *)(data + pos), (size_t)sz - pos,
                                                     &rhn_val, &rhn_consumed);
+                double json_val = 0.0;
+                size_t json_consumed = 0;
+                uint32_t rc_j = rhn_decimal_parse_f64_json((const uint8_t *)(data + pos), (size_t)sz - pos,
+                                                           &json_val, &json_consumed);
                 char *endp = NULL;
                 double ref_val = strtod(data + pos, &endp);
                 size_t ref_consumed = (size_t)(endp - (data + pos));
@@ -353,6 +468,13 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "FAIL [corpus@%zu]: rc=%u cons=%zu/%zu bits=0x%016llx/0x%016llx\n",
                             pos, rc, rhn_consumed, ref_consumed,
                             (unsigned long long)f64_bits(rhn_val), (unsigned long long)f64_bits(ref_val));
+                    fails++;
+                    if (fails > 20) break;
+                }
+                if (rc_j != 0 || json_consumed != ref_consumed || f64_bits(json_val) != f64_bits(ref_val)) {
+                    fprintf(stderr, "FAIL [corpus_json@%zu]: rc=%u cons=%zu/%zu bits=0x%016llx/0x%016llx\n",
+                            pos, rc_j, json_consumed, ref_consumed,
+                            (unsigned long long)f64_bits(json_val), (unsigned long long)f64_bits(ref_val));
                     fails++;
                     if (fails > 20) break;
                 }
@@ -369,7 +491,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAILED with %d mismatches!\n", fails);
         return 1;
     }
-    printf("PASS: decimal_f64 bit-exact vs glibc strtod (%zu edge + 16 json_strict + %d randomized + %d corpus floats, 0 mismatches)\n",
-           n_edges, total_rand, corpus_cnt);
+    printf("PASS: decimal_f64 bit-exact vs glibc strtod (%zu edge + %d json_strict + dot/int matrix + %d randomized + %d corpus floats [general+json], 0 mismatches)\n",
+           n_edges, n_json_strict, total_rand, corpus_cnt);
     return 0;
 }
