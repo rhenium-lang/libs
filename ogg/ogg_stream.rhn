@@ -1,30 +1,34 @@
-//! Hardened pure-Rhenium zero-allocation RFC 3533 Ogg container demuxer/muxer &
-//! stream header inspector (`ogg.stream`).
+//! Standalone pure-Rhenium zero-allocation RFC 3533 Ogg container demuxer/muxer,
+//! incremental chunk-streaming demuxer (`OggStreamDemuxer`), and stream header
+//! inspector (`ogg.stream`).
 //!
 //! Features:
 //!   - Verified RFC 3533 unreflected CRC-32 (`0x04c11db7`, init `0`, no final XOR).
 //!   - Full `OggS` page header parser (`ogg_read_page`) and atomic page writers
 //!     (`ogg_write_page`, `ogg_write_page_segments`) enforcing exact version, reserved
 //!     flag bits, lacing segment table bounds, and CRC-32 integrity.
-//!   - Streaming zero-allocation packet reassembler (`OggDemuxer`) handling arbitrary
-//!     multi-page spanning packets (`255`-byte lacing continuation segments), multi-packet
-//!     pages, BOS/EOS/continued-packet flags, auto-lock or explicit serial-number filtering,
-//!     exact RFC 3533 granule-position attribution, strict page-sequence tracking, bounded
-//!     page counts, and sticky error states.
+//!   - One-shot (`OggDemuxer`) and arbitrary-chunk incremental (`OggStreamDemuxer`,
+//!     down to 1-byte feeds, unlimited live stream length, seamless chained-stream
+//!     reset) zero-allocation packet reassemblers handling arbitrary multi-page spanning
+//!     packets (`255`-byte lacing continuation segments), multi-packet pages, BOS/EOS/
+//!     continued-packet flags, auto-lock or explicit serial-number filtering, exact
+//!     RFC 3533 granule-position attribution, strict page-sequence tracking, and
+//!     sticky error states.
 //!   - Stream header inspectors for RFC 7845 Opus (`OpusHead` / `OpusTags`), Xiph Vorbis I
 //!     (`\x01vorbis` / `\x03vorbis` / `\x05vorbis`), and Xiph Ogg FLAC (`\x7fFLAC`).
 //!   - Memory-, bounds-, arithmetic-, and termination-safety verified under zero `unsafe`,
-//!     `--no-abort-alloc`, kernel-only proofs (`domain_step=0`), `--verify-translation`,
-//!     `--checked-exports`, empty `nm -u`, zero trap instructions, and `<= 4096 B` stack.
+//!     `--no-abort-alloc`, kernel-only proof certificates (`domain_step=0`),
+//!     `--verify-translation`, `--checked-exports`, empty `nm -u`, zero trap instructions,
+//!     and `<= 4096 B` stack.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
 //
-// Upstream specification & reference attribution (Xiph.Org Foundation `libogg`):
+// Attribution:
 //   Framing rules, CRC-32 (`0x04c11db7`), and stream header inspection follow
 //   IETF RFC 3533 / RFC 7845 and the Xiph.Org Foundation BSD-3-Clause `libogg`
-//   reference. Verbatim Xiph.Org BSD-3-Clause notice:
+//   reference:
 //
-//   Copyright (c) 2002-2020 Xiph.org Foundation
+//   Copyright (c) 2002, Xiph.org Foundation
 //
 //   Redistribution and use in source and binary forms, with or without
 //   modification, are permitted provided that the following conditions
@@ -55,6 +59,7 @@
 module ogg.stream;
 pub const i32 ERR_OK = 0;
 pub const i32 ERR_END_OF_STREAM = 1; // Positive status: EOS cleanly reached
+pub const i32 ERR_NEED_MORE_DATA = 2; // Positive status: feed more chunks or signal EOF
 pub const i32 ERR_INVALID_ARG = -1;
 pub const i32 ERR_INVALID_STATE = -2;
 pub const i32 ERR_TRUNCATED = -3;
@@ -89,6 +94,8 @@ pub const u8 VORBIS_PKT_COMMENT = 3u8;
 pub const u8 VORBIS_PKT_SETUP = 5u8;
 const u32 OGG_CAPTURE_LE = 0x5367674fu32; // "OggS"
 const u32 OGG_DMX_MAGIC = 0x4f474744u32; // "OGGD"
+const u32 OGG_STRM_MAGIC = 0x4f474753u32; // "OGGS"
+pub const usize OGG_STREAM_BUF_CAP = 65_536; // >= MAX_OGG_PAGE_SIZE (65,307 B)
 const u32 FLAC_MAGIC_BE = 0x664c6143u32; // "fLaC"
 const u32 MAX_FLAC_SAMPLE_RATE = 1_048_575u32;
 // RFC 3533 unreflected (MSB-first) CRC-32 table for polynomial 0x04c11db7.
@@ -146,7 +153,7 @@ pub struct OggPageHeader {
     u8 reserved;
 }
 
-/// Streaming zero-allocation Ogg logical-bitstream packet demuxer state.
+/// Streaming zero-allocation Ogg logical-bitstream packet demuxer state (one-shot buffer).
 pub struct OggDemuxer {
     usize page_offset;
     usize stream_len;
@@ -172,6 +179,45 @@ pub struct OggDemuxer {
     u8 in_packet;
     u8 seen_eos;
     u16 reserved;
+}
+
+/// Caller-owned zero-allocation incremental chunk-streaming Ogg packet demuxer (~66 KiB).
+/// Accepts arbitrary byte chunks (down to 1 byte) over unlimited stream lengths and
+/// supports seamless chained logical bitstreams via `ogg_stream_reset_for_chain`.
+pub struct OggStreamDemuxer {
+    u8[65536] buf;
+    usize read_pos;
+    usize write_pos;
+    usize cur_seg_table_off;
+    usize cur_hdr_end;
+    usize cur_page_end;
+    usize cur_payload_pos;
+    usize pkt_pos;
+    u64 total_bytes_fed;
+    u64 cur_page_granule;
+    u64 last_granule;
+    u32 magic;
+    u32 locked_serial;
+    u32 expected_seq;
+    u32 cur_page_seq;
+    u32 page_count;
+    u32 packet_count;
+    u32 pkt_start_seq;
+    i32 sticky_err;
+    u16 cur_seg_idx;
+    u16 cur_num_segs;
+    u8 filter_serial;
+    u8 has_locked_serial;
+    u8 has_active_page;
+    u8 has_matched_page;
+    u8 cur_page_flags;
+    u8 in_packet;
+    u8 seen_eos;
+    u8 eof_flag;
+    u8 pkt_started;
+    u8 pkt_start_bos;
+    u8 pkt_spanned;
+    u8 chain_mode;
 }
 
 /// Metadata describing one complete packet reassembled by `ogg_demux_next_packet`.
@@ -290,6 +336,30 @@ modifies dst
         assert src_off + rem < src.len;
         assert dst_off + rem < dst.len;
         dst[dst_off + rem] = src[src_off + rem] ^ z;
+    }
+}
+
+inline void shift_u8_left_freestanding(u8[] buf, usize src_off, usize n)
+requires src_off <= buf.len && n <= buf.len - src_off
+modifies buf
+{
+    const u8 z = opaque_zero_u8();
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        buf[i] = buf[src_off + i] ^ z;
+    }
+}
+
+inline void zero_u8_freestanding(u8[] buf, usize n)
+requires n <= buf.len
+modifies buf
+{
+    const u8 z = opaque_zero_u8();
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        buf[i] = z & u8(i & 1);
     }
 }
 
@@ -1083,6 +1153,649 @@ modifies dm, pkt_buf, out_pkt
 }
 
 // ============================================================================
+// Arbitrary-Chunk Incremental Streaming Ogg Demuxer (`OggStreamDemuxer`)
+// ============================================================================
+inline void init_stream_demuxer_common(out OggStreamDemuxer st, u8 filter, u32 serial)
+modifies st
+{
+    zero_u8_freestanding(st.buf, OGG_STREAM_BUF_CAP);
+    st.read_pos = 0;
+    st.write_pos = 0;
+    st.cur_seg_table_off = 0;
+    st.cur_hdr_end = 0;
+    st.cur_page_end = 0;
+    st.cur_payload_pos = 0;
+    st.pkt_pos = 0;
+    st.total_bytes_fed = 0u64;
+    st.cur_page_granule = OGG_GRANULE_UNSET;
+    st.last_granule = OGG_GRANULE_UNSET;
+    st.magic = OGG_STRM_MAGIC;
+    st.locked_serial = serial;
+    st.expected_seq = 0u32;
+    st.cur_page_seq = 0u32;
+    st.page_count = 0u32;
+    st.packet_count = 0u32;
+    st.pkt_start_seq = 0u32;
+    st.sticky_err = ERR_OK;
+    st.cur_seg_idx = 0u16;
+    st.cur_num_segs = 0u16;
+    st.filter_serial = filter;
+    st.has_locked_serial = filter;
+    st.has_active_page = 0u8;
+    st.has_matched_page = 0u8;
+    st.cur_page_flags = 0u8;
+    st.in_packet = 0u8;
+    st.seen_eos = 0u8;
+    st.eof_flag = 0u8;
+    st.pkt_started = 0u8;
+    st.pkt_start_bos = 0u8;
+    st.pkt_spanned = 0u8;
+    st.chain_mode = 0u8;
+}
+
+/// Initializes a caller-owned `OggStreamDemuxer` for arbitrary-chunk incremental
+/// streaming (down to 1 byte per chunk, unlimited stream length). Automatically
+/// locks onto the serial number of the first BOS page.
+pub void ogg_stream_init(out OggStreamDemuxer st)
+modifies st
+{
+    init_stream_demuxer_common(st, 0u8, 0u32);
+}
+
+/// Initializes a caller-owned `OggStreamDemuxer` restricted to logical bitstream
+/// pages matching `target_serial`.
+pub void ogg_stream_init_serial(out OggStreamDemuxer st, u32 target_serial)
+modifies st
+{
+    init_stream_demuxer_common(st, 1u8, target_serial);
+}
+
+/// Resets logical bitstream tracking on `st` after `ERR_END_OF_STREAM` to decode
+/// a concatenated (chained) Ogg logical stream, preserving all unread buffered
+/// bytes and `eof_flag`.
+pub i32 ogg_stream_reset_for_chain(out OggStreamDemuxer st)
+modifies st
+{
+    if (
+        st.magic != OGG_STRM_MAGIC || st.read_pos > st.write_pos || st.write_pos > OGG_STREAM_BUF_CAP || st.eof_flag > 1u8 || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    if (st.seen_eos == 0u8 || st.has_active_page != 0u8) {
+        return ERR_INVALID_STATE;
+    }
+    st.cur_seg_table_off = 0;
+    st.cur_hdr_end = 0;
+    st.cur_page_end = 0;
+    st.cur_payload_pos = 0;
+    st.pkt_pos = 0;
+    st.cur_page_granule = OGG_GRANULE_UNSET;
+    st.last_granule = OGG_GRANULE_UNSET;
+    st.locked_serial = 0u32;
+    st.expected_seq = 0u32;
+    st.cur_page_seq = 0u32;
+    st.page_count = 0u32;
+    st.packet_count = 0u32;
+    st.pkt_start_seq = 0u32;
+    st.cur_seg_idx = 0u16;
+    st.cur_num_segs = 0u16;
+    st.filter_serial = 0u8;
+    st.has_locked_serial = 0u8;
+    st.has_active_page = 0u8;
+    st.has_matched_page = 0u8;
+    st.cur_page_flags = 0u8;
+    st.in_packet = 0u8;
+    st.seen_eos = 0u8;
+    st.pkt_started = 0u8;
+    st.pkt_start_bos = 0u8;
+    st.pkt_spanned = 0u8;
+    st.chain_mode = 1u8;
+    return ERR_OK;
+}
+
+/// Feeds an arbitrary chunk of Ogg bytes into `st`. Writes the number of bytes
+/// consumed from `chunk` to `out_consumed` (`<= chunk.len`).
+pub i32 ogg_stream_feed(out OggStreamDemuxer st, noalias const u8[] chunk, out usize out_consumed)
+ensures out_consumed <= chunk.len
+modifies st, out_consumed
+{
+    out_consumed = 0;
+    if (
+        st.magic != OGG_STRM_MAGIC || st.read_pos > st.write_pos || st.write_pos > OGG_STREAM_BUF_CAP || st.has_active_page > 1u8 || st.eof_flag > 1u8 || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    if (st.eof_flag != 0u8) {
+        return ERR_INVALID_STATE;
+    }
+    if (chunk.len == 0) {
+        return ERR_OK;
+    }
+    if (st.has_active_page == 0u8) {
+        if (st.read_pos == st.write_pos) {
+            st.read_pos = 0;
+            st.write_pos = 0;
+        } else if (st.read_pos > 0 && OGG_STREAM_BUF_CAP - st.write_pos < chunk.len) {
+            const usize avail = st.write_pos - st.read_pos;
+            shift_u8_left_freestanding(st.buf, st.read_pos, avail);
+            st.read_pos = 0;
+            st.write_pos = avail;
+        }
+    }
+    const usize free_space = OGG_STREAM_BUF_CAP - st.write_pos;
+    if (chunk.len <= free_space) {
+        copy_bytes_freestanding(chunk, 0, st.buf, st.write_pos, chunk.len);
+        st.write_pos += chunk.len;
+        if (st.total_bytes_fed <= 0xffff_ffff_ffff_ffffu64 - u64(chunk.len)) {
+            st.total_bytes_fed += u64(chunk.len);
+        }
+        out_consumed = chunk.len;
+        return ERR_OK;
+    }
+    if (free_space > 0) {
+        copy_bytes_freestanding(chunk, 0, st.buf, st.write_pos, free_space);
+        st.write_pos += free_space;
+        if (st.total_bytes_fed <= 0xffff_ffff_ffff_ffffu64 - u64(free_space)) {
+            st.total_bytes_fed += u64(free_space);
+        }
+        out_consumed = free_space;
+        return ERR_OK;
+    }
+    return ERR_OK;
+}
+
+/// Signals end-of-input on `st` so trailing packets and missing-EOS truncation
+/// errors can be resolved cleanly.
+pub i32 ogg_stream_set_eof(out OggStreamDemuxer st)
+modifies st
+{
+    if (
+        st.magic != OGG_STRM_MAGIC || st.read_pos > st.write_pos || st.write_pos > OGG_STREAM_BUF_CAP || st.eof_flag > 1u8 || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    st.eof_flag = 1u8;
+    return ERR_OK;
+}
+
+/// Returns `1` if `st` still has unread buffered bytes (`read_pos < write_pos`), `0` otherwise.
+pub u8 ogg_stream_has_buffered_data(out OggStreamDemuxer st) {
+    if (st.magic != OGG_STRM_MAGIC || st.read_pos > st.write_pos || st.write_pos > OGG_STREAM_BUF_CAP) {
+        return 0u8;
+    }
+    return (st.read_pos < st.write_pos) ? 1u8 : 0u8;
+}
+
+/// After `ERR_END_OF_STREAM`, inspects buffered bytes past the ended logical stream,
+/// skipping any valid trailing non-BOS pages belonging to other multiplexed serials.
+///
+/// Returns:
+///   - `ERR_END_OF_STREAM` (`1`): a valid new BOS page is buffered at `read_pos` (call `ogg_stream_reset_for_chain`)
+///   - `ERR_NEED_MORE_DATA` (`2`): feed more bytes via `ogg_stream_feed` or call `ogg_stream_set_eof`
+///   - `ERR_OK` (`0`): `eof_flag == 1` and all leftover non-BOS pages consumed cleanly (true EOF)
+///   - `< 0`: corrupt or truncated trailing page (recorded in `st.sticky_err`)
+pub i32 ogg_stream_advance_to_next_bos(out OggStreamDemuxer st)
+modifies st
+{
+    if (
+        st.magic != OGG_STRM_MAGIC || st.read_pos > st.write_pos || st.write_pos > OGG_STREAM_BUF_CAP || st.eof_flag > 1u8 || st.seen_eos > 1u8 || st.has_active_page > 1u8 || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    if (st.seen_eos == 0u8 || st.has_active_page != 0u8) {
+        return ERR_INVALID_STATE;
+    }
+    for (u32 iter = 0u32; iter < 4096u32; iter++)
+    invariant iter <= 4096u32
+    invariant st.magic == OGG_STRM_MAGIC
+    invariant st.read_pos <= st.write_pos && st.write_pos <= OGG_STREAM_BUF_CAP
+    invariant st.eof_flag <= 1u8
+    decreases 4096u32 - iter {
+        const usize p_off = st.read_pos;
+        const usize w = st.write_pos;
+        if (p_off == w) {
+            if (st.eof_flag != 0u8) {
+                return ERR_OK;
+            }
+            return ERR_NEED_MORE_DATA;
+        }
+        OggPageHeader hdr;
+        const i32 prc = ogg_read_page(st.buf[p_off..w], hdr);
+        if (prc == ERR_TRUNCATED) {
+            if (st.eof_flag == 0u8) {
+                if (p_off > 0) {
+                    const usize avail = w - p_off;
+                    shift_u8_left_freestanding(st.buf, p_off, avail);
+                    st.read_pos = 0;
+                    st.write_pos = avail;
+                }
+                return ERR_NEED_MORE_DATA;
+            }
+            st.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+        if (prc != ERR_OK) {
+            st.sticky_err = prc;
+            return prc;
+        }
+        const usize total_len_sz = usize(hdr.total_len);
+        if (total_len_sz < 27 || total_len_sz > w - p_off) {
+            st.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        if ((hdr.flags & OGG_FLAG_BOS) != 0u8) {
+            return ERR_END_OF_STREAM;
+        }
+        // Valid leftover non-BOS page from another multiplexed serial in the ending link.
+        st.read_pos = p_off + total_len_sz;
+    }
+    if (st.read_pos > 0 && st.read_pos <= st.write_pos) {
+        const usize r0 = st.read_pos;
+        const usize avail0 = st.write_pos - r0;
+        shift_u8_left_freestanding(st.buf, r0, avail0);
+        st.read_pos = 0;
+        st.write_pos = avail0;
+    }
+    return ERR_NEED_MORE_DATA;
+}
+
+// Drains segments from the currently active page inside `st.buf`, appending into
+// `pkt_buf[st.pkt_pos..]`.
+// Returns:
+//   `1`  if a complete packet terminated on this page (`out_done_seg` set)
+//   `0`  if the active page was exhausted without terminating the packet
+//   `<0` on error (also recorded into `st.sticky_err`)
+i32 stream_drain_active_page(out OggStreamDemuxer st, noalias u8[] pkt_buf, out u16 out_done_seg)
+requires st.magic == OGG_STRM_MAGIC
+requires st.read_pos <= st.write_pos && st.write_pos <= OGG_STREAM_BUF_CAP
+requires st.cur_num_segs <= 255u16
+requires st.cur_seg_idx <= st.cur_num_segs
+requires st.cur_seg_table_off <= st.write_pos
+requires usize(st.cur_num_segs) <= st.write_pos - st.cur_seg_table_off
+requires st.cur_hdr_end <= st.cur_page_end
+requires st.cur_page_end <= st.write_pos
+requires st.cur_payload_pos >= st.cur_hdr_end && st.cur_payload_pos <= st.cur_page_end
+requires st.pkt_pos <= pkt_buf.len
+requires st.in_packet <= 1u8 && st.seen_eos <= 1u8 && st.has_locked_serial <= 1u8 && st.eof_flag <= 1u8
+requires st.has_active_page <= 1u8
+ensures st.magic == OGG_STRM_MAGIC
+ensures st.read_pos <= st.write_pos && st.write_pos <= OGG_STREAM_BUF_CAP
+ensures st.pkt_pos <= pkt_buf.len
+ensures st.in_packet <= 1u8 && st.seen_eos <= 1u8 && st.has_locked_serial <= 1u8 && st.eof_flag <= 1u8
+ensures st.has_active_page <= 1u8
+ensures st.cur_num_segs == old(st.cur_num_segs)
+ensures st.cur_seg_table_off == old(st.cur_seg_table_off)
+ensures st.write_pos == old(st.write_pos)
+ensures out_done_seg <= st.cur_num_segs
+modifies st, pkt_buf, out_done_seg
+{
+    out_done_seg = 0u16;
+    const u16 nsegs = st.cur_num_segs;
+    const usize seg_off = st.cur_seg_table_off;
+    const usize page_end = st.cur_page_end;
+    const usize hdr_end = st.cur_hdr_end;
+    const usize saved_w = st.write_pos;
+    u16 idx = st.cur_seg_idx;
+    usize ppos = st.cur_payload_pos;
+    usize accum = st.pkt_pos;
+    while (idx < nsegs)
+    invariant idx <= nsegs
+    invariant ppos >= hdr_end && ppos <= page_end
+    invariant accum <= pkt_buf.len
+    invariant st.magic == OGG_STRM_MAGIC
+    invariant st.read_pos <= st.write_pos && st.write_pos <= OGG_STREAM_BUF_CAP
+    invariant st.write_pos == saved_w
+    invariant st.cur_num_segs == nsegs
+    invariant st.cur_seg_table_off == seg_off
+    invariant st.in_packet <= 1u8 && st.seen_eos <= 1u8 && st.has_locked_serial <= 1u8 && st.eof_flag <= 1u8
+    invariant st.has_active_page <= 1u8
+    decreases u32(nsegs) - u32(idx) {
+        const u8 lv = st.buf[seg_off + usize(idx)];
+        const usize lv_sz = usize(lv);
+        if (lv_sz > page_end - ppos) {
+            st.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+        if (st.pkt_started == 0u8) {
+            st.pkt_start_seq = st.cur_page_seq;
+            st.pkt_start_bos = ((st.cur_page_flags & OGG_FLAG_BOS) != 0u8) ? 1u8 : 0u8;
+            st.pkt_started = 1u8;
+        } else if (st.cur_page_seq != st.pkt_start_seq) {
+            st.pkt_spanned = 1u8;
+        }
+        if (lv_sz > pkt_buf.len - accum) {
+            st.sticky_err = ERR_OUTPUT_TOO_SMALL;
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        if (lv_sz > 0) {
+            copy_bytes_freestanding(st.buf, ppos, pkt_buf, accum, lv_sz);
+            accum += lv_sz;
+            ppos += lv_sz;
+        }
+        const u16 this_seg = idx;
+        idx += 1u16;
+        if (lv < 255u8) {
+            st.cur_seg_idx = idx;
+            st.cur_payload_pos = ppos;
+            st.pkt_pos = accum;
+            st.in_packet = 0u8;
+            if (idx == nsegs) {
+                st.has_active_page = 0u8;
+                st.read_pos = page_end;
+                if ((st.cur_page_flags & OGG_FLAG_EOS) != 0u8) {
+                    st.seen_eos = 1u8;
+                }
+            }
+            out_done_seg = this_seg;
+            return 1i32;
+        }
+        st.in_packet = 1u8;
+    }
+    st.cur_seg_idx = idx;
+    st.cur_payload_pos = ppos;
+    st.pkt_pos = accum;
+    st.has_active_page = 0u8;
+    st.read_pos = page_end;
+    if ((st.cur_page_flags & OGG_FLAG_EOS) != 0u8) {
+        st.seen_eos = 1u8;
+        if (st.in_packet == 1u8) {
+            st.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+    }
+    return 0i32;
+}
+
+// Single-page parse & drain step for `ogg_stream_next_packet`.
+// Returns:
+//   `ERR_OK` (`0`): complete packet ready in `pkt_buf[0..out_pkt.len]`
+//   `ERR_END_OF_STREAM` (`1`): clean EOS
+//   `ERR_NEED_MORE_DATA` (`2`): need more bytes from `ogg_stream_feed`
+//   `3`: page processed (skipped or partial spanning fragment); continue scanning
+//   `< 0`: sticky error
+i32 ogg_stream_step_page(out OggStreamDemuxer st, noalias u8[] pkt_buf, out OggPacketInfo out_pkt)
+requires st.magic == OGG_STRM_MAGIC
+requires st.read_pos <= st.write_pos && st.write_pos <= OGG_STREAM_BUF_CAP
+requires st.pkt_pos <= pkt_buf.len
+requires st.in_packet <= 1u8 && st.seen_eos <= 1u8 && st.has_locked_serial <= 1u8 && st.eof_flag <= 1u8
+requires st.has_active_page == 0u8
+ensures out_pkt.len <= pkt_buf.len
+ensures st.magic == OGG_STRM_MAGIC
+ensures st.read_pos <= st.write_pos && st.write_pos <= OGG_STREAM_BUF_CAP
+ensures st.pkt_pos <= pkt_buf.len
+ensures st.in_packet <= 1u8 && st.seen_eos <= 1u8 && st.has_locked_serial <= 1u8 && st.eof_flag <= 1u8
+ensures st.has_active_page <= 1u8
+modifies st, pkt_buf, out_pkt
+{
+    zero_packet_info(out_pkt);
+    if (st.seen_eos == 1u8) {
+        return ERR_END_OF_STREAM;
+    }
+    const usize p_off = st.read_pos;
+    const usize w = st.write_pos;
+    if (p_off == w) {
+        if (st.eof_flag == 0u8) {
+            return ERR_NEED_MORE_DATA;
+        }
+        if (st.in_packet == 1u8) {
+            st.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+        if (st.chain_mode == 1u8 && st.has_matched_page == 0u8) {
+            return ERR_END_OF_STREAM;
+        }
+        if (st.filter_serial == 1u8 && st.has_matched_page == 0u8 && st.page_count > 0u32) {
+            st.sticky_err = ERR_STREAM_NOT_FOUND;
+            return ERR_STREAM_NOT_FOUND;
+        }
+        st.sticky_err = ERR_TRUNCATED;
+        return ERR_TRUNCATED;
+    }
+    OggPageHeader hdr;
+    const i32 prc = ogg_read_page(st.buf[p_off..w], hdr);
+    if (prc == ERR_TRUNCATED) {
+        if (st.eof_flag == 0u8) {
+            return ERR_NEED_MORE_DATA;
+        }
+        st.sticky_err = ERR_TRUNCATED;
+        return ERR_TRUNCATED;
+    }
+    if (prc != ERR_OK) {
+        st.sticky_err = prc;
+        return prc;
+    }
+    const usize hdr_len_sz = usize(hdr.header_len);
+    const usize total_len_sz = usize(hdr.total_len);
+    const u16 nsegs_u16 = u16(hdr.num_segments);
+    if (total_len_sz < 27 || hdr_len_sz < 27 || hdr_len_sz > total_len_sz || total_len_sz > w - p_off) {
+        st.sticky_err = ERR_INVALID_STATE;
+        return ERR_INVALID_STATE;
+    }
+    const usize p_end = p_off + total_len_sz;
+    const usize seg_off = p_off + 27;
+    const usize hdr_end = p_off + hdr_len_sz;
+    if (usize(nsegs_u16) > w - seg_off || hdr_end > p_end) {
+        st.sticky_err = ERR_INVALID_STATE;
+        return ERR_INVALID_STATE;
+    }
+    if (st.page_count < 0xffff_ffffu32) {
+        st.page_count += 1u32;
+    }
+    // Logical stream selection & serial filtering.
+    if (st.has_locked_serial == 0u8) {
+        if ((hdr.flags & OGG_FLAG_BOS) == 0u8) {
+            if (st.chain_mode == 1u8) {
+                // Skip leftover non-BOS pages from another multiplexed serial in the ending link.
+                st.read_pos = p_end;
+                return 3i32;
+            }
+            st.sticky_err = ERR_INVALID_FLAGS;
+            return ERR_INVALID_FLAGS;
+        }
+        if ((hdr.flags & OGG_FLAG_CONTINUED) != 0u8) {
+            st.sticky_err = ERR_BAD_CONTINUATION;
+            return ERR_BAD_CONTINUATION;
+        }
+        st.locked_serial = hdr.serial;
+        st.has_locked_serial = 1u8;
+        st.has_matched_page = 1u8;
+        st.expected_seq = hdr.sequence;
+    } else if (hdr.serial != st.locked_serial) {
+        st.read_pos = p_end;
+        return 3i32;
+    } else if (st.has_matched_page == 0u8) {
+        if ((hdr.flags & OGG_FLAG_BOS) == 0u8) {
+            st.sticky_err = ERR_INVALID_FLAGS;
+            return ERR_INVALID_FLAGS;
+        }
+        if ((hdr.flags & OGG_FLAG_CONTINUED) != 0u8) {
+            st.sticky_err = ERR_BAD_CONTINUATION;
+            return ERR_BAD_CONTINUATION;
+        }
+        st.has_matched_page = 1u8;
+        st.expected_seq = hdr.sequence;
+    } else {
+        if ((hdr.flags & OGG_FLAG_BOS) != 0u8) {
+            st.sticky_err = ERR_INVALID_FLAGS;
+            return ERR_INVALID_FLAGS;
+        }
+        if (hdr.sequence != st.expected_seq) {
+            st.sticky_err = ERR_SEQ_MISMATCH;
+            return ERR_SEQ_MISMATCH;
+        }
+        const bool is_cont = (hdr.flags & OGG_FLAG_CONTINUED) != 0u8;
+        if (st.in_packet == 1u8 && !is_cont) {
+            st.sticky_err = ERR_BAD_CONTINUATION;
+            return ERR_BAD_CONTINUATION;
+        }
+        if (st.in_packet == 0u8 && is_cont) {
+            st.sticky_err = ERR_BAD_CONTINUATION;
+            return ERR_BAD_CONTINUATION;
+        }
+    }
+    wrapping {
+        st.expected_seq += 1u32;
+    }
+    if (hdr.granule_pos != OGG_GRANULE_UNSET) {
+        st.last_granule = hdr.granule_pos;
+    }
+    st.cur_seg_table_off = seg_off;
+    st.cur_hdr_end = hdr_end;
+    st.cur_page_end = p_end;
+    st.cur_payload_pos = hdr_end;
+    st.cur_page_granule = hdr.granule_pos;
+    st.cur_page_seq = hdr.sequence;
+    st.cur_page_flags = hdr.flags;
+    st.cur_seg_idx = 0u16;
+    st.cur_num_segs = nsegs_u16;
+    st.has_active_page = 1u8;
+    u16 done_seg = 0u16;
+    const i32 drc = stream_drain_active_page(st, pkt_buf, done_seg);
+    if (drc < 0i32) {
+        return drc;
+    }
+    if (drc == 1i32) {
+        if (done_seg >= nsegs_u16 || seg_off > st.write_pos || usize(nsegs_u16) > st.write_pos - seg_off) {
+            st.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        const bool more_done = page_has_later_completed_packet(st.buf, seg_off, done_seg, nsegs_u16);
+        const u32 pidx = st.packet_count;
+        if (st.packet_count < 0xffff_ffffu32) {
+            st.packet_count += 1u32;
+        }
+        out_pkt.len = st.pkt_pos;
+        out_pkt.granule_pos = more_done ? OGG_GRANULE_UNSET : hdr.granule_pos;
+        out_pkt.page_granule_pos = hdr.granule_pos;
+        out_pkt.serial = st.locked_serial;
+        out_pkt.packet_index = pidx;
+        out_pkt.start_page_seq = st.pkt_start_seq;
+        out_pkt.end_page_seq = hdr.sequence;
+        out_pkt.is_bos = (pidx == 0u32 && st.pkt_start_bos != 0u8) ? 1u8 : 0u8;
+        out_pkt.is_eos = (!more_done && (hdr.flags & OGG_FLAG_EOS) != 0u8) ? 1u8 : 0u8;
+        out_pkt.spanned_pages = st.pkt_spanned;
+        st.pkt_pos = 0;
+        st.pkt_started = 0u8;
+        st.pkt_start_bos = 0u8;
+        st.pkt_spanned = 0u8;
+        return ERR_OK;
+    }
+    if (st.seen_eos == 1u8) {
+        return ERR_END_OF_STREAM;
+    }
+    return 3i32;
+}
+
+/// Reassembles the next complete packet from chunk-fed `st` into caller-supplied
+/// `pkt_buf`. While a multi-page spanning packet awaits continuation pages
+/// (`ERR_NEED_MORE_DATA`), callers must preserve `pkt_buf` across calls until
+/// `ERR_OK`, `ERR_END_OF_STREAM`, or a negative error is returned.
+///
+/// Returns:
+///   - `ERR_OK` (`0`): complete packet in `pkt_buf[0..out_pkt.len]`
+///   - `ERR_END_OF_STREAM` (`1`): logical stream cleanly ended (call `ogg_stream_reset_for_chain` for chained streams)
+///   - `ERR_NEED_MORE_DATA` (`2`): feed more bytes via `ogg_stream_feed` or call `ogg_stream_set_eof`
+///   - `< 0`: sticky error code
+pub i32 ogg_stream_next_packet(
+    out OggStreamDemuxer st,
+    noalias u8[] pkt_buf,
+    out OggPacketInfo out_pkt
+)
+ensures out_pkt.len <= pkt_buf.len
+modifies st, pkt_buf, out_pkt
+{
+    zero_packet_info(out_pkt);
+    if (
+        st.magic != OGG_STRM_MAGIC || st.read_pos > st.write_pos || st.write_pos > OGG_STREAM_BUF_CAP || st.cur_num_segs > 255u16 || st.cur_seg_idx > st.cur_num_segs || st.filter_serial > 1u8 || st.has_locked_serial > 1u8 || st.has_active_page > 1u8 || st.in_packet > 1u8 || st.seen_eos > 1u8 || st.eof_flag > 1u8 || st.sticky_err > 0i32 || st.pkt_pos > pkt_buf.len
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    if (st.seen_eos == 1u8 && st.has_active_page == 0u8) {
+        return ERR_END_OF_STREAM;
+    }
+    // 1. Drain any remaining segments on the currently active page.
+    if (st.has_active_page == 1u8) {
+        if (
+            st.cur_seg_table_off > st.write_pos || usize(st.cur_num_segs) > st.write_pos - st.cur_seg_table_off || st.cur_hdr_end > st.cur_page_end || st.cur_page_end > st.write_pos || st.cur_payload_pos < st.cur_hdr_end || st.cur_payload_pos > st.cur_page_end
+        ) {
+            return ERR_INVALID_STATE;
+        }
+        const usize saved_seg_off = st.cur_seg_table_off;
+        const u16 saved_num_segs = st.cur_num_segs;
+        const u8 saved_flags = st.cur_page_flags;
+        const u64 saved_granule = st.cur_page_granule;
+        const u32 saved_seq = st.cur_page_seq;
+        u16 done_seg = 0u16;
+        const i32 drc = stream_drain_active_page(st, pkt_buf, done_seg);
+        if (drc < 0i32) {
+            return drc;
+        }
+        if (drc == 1i32) {
+            if (done_seg >= saved_num_segs || saved_seg_off > st.write_pos || usize(saved_num_segs) > st.write_pos - saved_seg_off) {
+                st.sticky_err = ERR_INVALID_STATE;
+                return ERR_INVALID_STATE;
+            }
+            const bool more_done = page_has_later_completed_packet(st.buf, saved_seg_off, done_seg, saved_num_segs);
+            const u32 pidx = st.packet_count;
+            if (st.packet_count < 0xffff_ffffu32) {
+                st.packet_count += 1u32;
+            }
+            out_pkt.len = st.pkt_pos;
+            out_pkt.granule_pos = more_done ? OGG_GRANULE_UNSET : saved_granule;
+            out_pkt.page_granule_pos = saved_granule;
+            out_pkt.serial = st.locked_serial;
+            out_pkt.packet_index = pidx;
+            out_pkt.start_page_seq = st.pkt_start_seq;
+            out_pkt.end_page_seq = saved_seq;
+            out_pkt.is_bos = (pidx == 0u32 && st.pkt_start_bos != 0u8) ? 1u8 : 0u8;
+            out_pkt.is_eos = (!more_done && (saved_flags & OGG_FLAG_EOS) != 0u8) ? 1u8 : 0u8;
+            out_pkt.spanned_pages = st.pkt_spanned;
+            st.pkt_pos = 0;
+            st.pkt_started = 0u8;
+            st.pkt_start_bos = 0u8;
+            st.pkt_spanned = 0u8;
+            return ERR_OK;
+        }
+        if (st.seen_eos == 1u8) {
+            return ERR_END_OF_STREAM;
+        }
+    }
+    // 2. Parse buffered pages until a packet completes, EOS/EOF, or more data is needed.
+    for (u32 step = 0u32; step < 2500u32; step++)
+    invariant step <= 2500u32
+    invariant st.magic == OGG_STRM_MAGIC
+    invariant st.read_pos <= st.write_pos && st.write_pos <= OGG_STREAM_BUF_CAP
+    invariant st.pkt_pos <= pkt_buf.len
+    invariant st.in_packet <= 1u8 && st.seen_eos <= 1u8 && st.has_locked_serial <= 1u8 && st.eof_flag <= 1u8
+    invariant st.has_active_page <= 1u8
+    decreases 2500u32 - step {
+        if (st.has_active_page != 0u8) {
+            return ERR_INVALID_STATE;
+        }
+        const i32 rc = ogg_stream_step_page(st, pkt_buf, out_pkt);
+        if (rc != 3i32) {
+            return rc;
+        }
+    }
+    return ERR_NEED_MORE_DATA;
+}
+
+// ============================================================================
 // Stream Header Inspectors (OpusHead, OpusTags, Vorbis, FLAC-in-Ogg)
 // ============================================================================
 inline bool match_vorbis_magic(const u8[] pkt, usize off)
@@ -1513,6 +2226,56 @@ export c i32 rhn_ogg_demux_next_packet(
 modifies dm, pkt_buf, out_pkt
 {
     return ogg_demux_next_packet(dm, src, pkt_buf, out_pkt);
+}
+
+export c void rhn_ogg_stream_init(out OggStreamDemuxer st)
+modifies st
+{
+    ogg_stream_init(st);
+}
+
+export c void rhn_ogg_stream_init_serial(out OggStreamDemuxer st, u32 target_serial)
+modifies st
+{
+    ogg_stream_init_serial(st, target_serial);
+}
+
+export c i32 rhn_ogg_stream_reset_for_chain(out OggStreamDemuxer st)
+modifies st
+{
+    return ogg_stream_reset_for_chain(st);
+}
+
+export c i32 rhn_ogg_stream_feed(out OggStreamDemuxer st, noalias const u8[] chunk, out usize out_consumed)
+modifies st, out_consumed
+{
+    return ogg_stream_feed(st, chunk, out_consumed);
+}
+
+export c i32 rhn_ogg_stream_set_eof(out OggStreamDemuxer st)
+modifies st
+{
+    return ogg_stream_set_eof(st);
+}
+
+export c u8 rhn_ogg_stream_has_buffered_data(out OggStreamDemuxer st) {
+    return ogg_stream_has_buffered_data(st);
+}
+
+export c i32 rhn_ogg_stream_advance_to_next_bos(out OggStreamDemuxer st)
+modifies st
+{
+    return ogg_stream_advance_to_next_bos(st);
+}
+
+export c i32 rhn_ogg_stream_next_packet(
+    out OggStreamDemuxer st,
+    noalias u8[] pkt_buf,
+    out OggPacketInfo out_pkt
+)
+modifies st, pkt_buf, out_pkt
+{
+    return ogg_stream_next_packet(st, pkt_buf, out_pkt);
 }
 
 export c u8 rhn_ogg_identify_packet(const u8[] pkt) {

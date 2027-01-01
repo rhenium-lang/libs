@@ -2,10 +2,13 @@
  * Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  *
- * Comprehensive differential (vs real `ffmpeg -c:a libvorbis` & `-c:a vorbis`),
- * synthetic Residue 0 / lookup_type 2 / multi-channel, 55+ classic `libvorbis` &
- * `stb_vorbis` CVE & adversarial payload, PROT_NONE guard-page prefix truncation,
- * and `--checked-exports` C ABI boundary test suite for `vorbis.decoder`.
+ * Comprehensive differential (vs real `ffmpeg -c:a libvorbis` & `-c:a vorbis`,
+ * including Vorbis I §6.2 Floor 0 Bark-scale LSP streams), incremental
+ * `VorbisStreamDecoder` chunk-streaming parity (1 B..4 KiB chunks, chained and
+ * multiplexed streams, Appendix A.2 trims), synthetic Residue 0 / lookup_type 2
+ * / multi-channel, 63 adversarial payload, PROT_NONE guard-page prefix
+ * truncation, and `--checked-exports` C ABI boundary test suite for
+ * `vorbis.decoder`.
  */
 
 #define _GNU_SOURCE
@@ -22,6 +25,8 @@
 
 #define V_OK 0
 #define V_CHAINED_STREAM 1
+#define V_NEED_MORE_DATA 2
+#define V_EOF 3
 #define V_ERR_INVALID_ARG (-1)
 #define V_ERR_INVALID_STATE (-2)
 #define V_ERR_TRUNCATED (-3)
@@ -199,6 +204,17 @@ static size_t rewrite_ogg_pages(
  * 1. Real `ffmpeg` (`-c:a libvorbis` -> `-c:a vorbis`) Differential Audio Tests
  *    + Appendix A.2 Granule Trimming, Nil EOS, Chaining & §4.3.1 Discard Tests
  * ========================================================================= */
+static size_t stream_decode_all_f32(
+    VorbisStreamDecoder* st, uint8_t* pkt_scratch, size_t pkt_cap,
+    const uint8_t* ogg_data, size_t ogg_len, size_t chunk_sz, size_t out_chunk_frames,
+    int use_guard_page, float* out_pcm, size_t out_cap_samples,
+    uint32_t* out_links, uint64_t link_frames_out[4], uint32_t link_sr_out[4], uint32_t link_ch_out[4]);
+static size_t stream_decode_all_pcm16(
+    VorbisStreamDecoder* st, uint8_t* pkt_scratch, size_t pkt_cap,
+    const uint8_t* ogg_data, size_t ogg_len, size_t chunk_sz, size_t out_chunk_frames,
+    int16_t* out_pcm, size_t out_cap_samples,
+    uint32_t* out_links, uint64_t link_frames_out[4]);
+
 static void test_ffmpeg_differential_suite(VorbisDecoder* dec) {
     char tmpdir[] = "/tmp/rhn_vorbis_test_XXXXXX";
     CHECK(mkdtemp(tmpdir) != NULL);
@@ -468,13 +484,269 @@ static void test_ffmpeg_differential_suite(VorbisDecoder* dec) {
     CHECK(memcmp(pcm_f32, saved_stereo_pcm, (size_t)saved_stereo_frames * 2u * sizeof(float)) == 0);
 
     /* Also verify PCM16 chaining */
+    int16_t* chain_i16_ref = (int16_t*)malloc((size_t)(saved_mono_frames + saved_stereo_frames * 2u) * sizeof(int16_t));
+    CHECK(chain_i16_ref != NULL);
     CHECK(rhn_vorbis_decode_ogg_pcm16(dec, chain, chain_len, pkt_scratch, 65536, pcm_i16, MAX_SAMPLES, &ci0)
           == V_CHAINED_STREAM);
     CHECK(ci0.bytes_consumed == saved_mono_len && ci0.total_frames == saved_mono_frames);
+    memcpy(chain_i16_ref, pcm_i16, (size_t)saved_mono_frames * sizeof(int16_t));
     CHECK(rhn_vorbis_decode_ogg_pcm16(dec, chain + ci0.bytes_consumed, chain_len - ci0.bytes_consumed,
                                       pkt_scratch, 65536, pcm_i16, MAX_SAMPLES, &ci1) == V_OK);
     CHECK(ci1.bytes_consumed == saved_stereo_len && ci1.total_frames == saved_stereo_frames);
+    memcpy(chain_i16_ref + saved_mono_frames, pcm_i16, (size_t)saved_stereo_frames * 2u * sizeof(int16_t));
     printf("PASS: vorbis.decoder chained Ogg Vorbis streams (mono 44.1kHz -> stereo 48kHz, f32 & pcm16)\n");
+
+    /* Zero-alloc VorbisStreamDecoder bit-exact chunk streaming across 1B/17B/256B/4KiB chunks:
+     * single-link mono, stereo, negative-start trim, nil-EOS trim, 2-link chained stream, PROT_NONE, & truncation! */
+    VorbisStreamDecoder* vst = (VorbisStreamDecoder*)malloc(sizeof(VorbisStreamDecoder));
+    CHECK(vst != NULL);
+    size_t chain_total_samps = (size_t)saved_mono_frames + (size_t)saved_stereo_frames * 2u;
+    float* chain_f32_ref = (float*)malloc(chain_total_samps * sizeof(float));
+    CHECK(chain_f32_ref != NULL);
+    memcpy(chain_f32_ref, saved_mono_pcm, (size_t)saved_mono_frames * sizeof(float));
+    memcpy(chain_f32_ref + saved_mono_frames, saved_stereo_pcm, (size_t)saved_stereo_frames * 2u * sizeof(float));
+
+    const size_t chunk_sizes[4] = { 1u, 17u, 256u, 4096u };
+    for (int ci = 0; ci < 4; ci++) {
+        uint32_t nlinks = 0;
+        uint64_t lframes[4] = {0};
+        uint32_t lsr[4] = {0}, lch[4] = {0};
+        int use_guard = (ci == 1 || ci == 2) ? 1 : 0; /* guard-page every 17B & 256B chunk */
+        size_t out_chunk_f = (ci == 0) ? 77u : ((ci == 1) ? 131u : 1024u);
+        size_t got = stream_decode_all_f32(
+            vst, pkt_scratch, 65536, chain, chain_len, chunk_sizes[ci], out_chunk_f, use_guard,
+            pcm_alt, MAX_SAMPLES, &nlinks, lframes, lsr, lch);
+        CHECK(nlinks == 2u);
+        CHECK(got == chain_total_samps);
+        CHECK(lframes[0] == saved_mono_frames && lsr[0] == 44100u && lch[0] == 1u);
+        CHECK(lframes[1] == saved_stereo_frames && lsr[1] == 48000u && lch[1] == 2u);
+        CHECK(memcmp(pcm_alt, chain_f32_ref, chain_total_samps * sizeof(float)) == 0);
+
+        size_t got16 = stream_decode_all_pcm16(
+            vst, pkt_scratch, 65536, chain, chain_len, chunk_sizes[ci], out_chunk_f,
+            pcm_i16_alt, MAX_SAMPLES, &nlinks, lframes);
+        CHECK(nlinks == 2u && got16 == chain_total_samps);
+        CHECK(lframes[0] == saved_mono_frames && lframes[1] == saved_stereo_frames);
+        CHECK(memcmp(pcm_i16_alt, chain_i16_ref, chain_total_samps * sizeof(int16_t)) == 0);
+    }
+
+    /* Streaming Appendix A.2 negative-start trim (-100) & nil-EOS trim (-123) at 17-byte chunks */
+    {
+        uint8_t* smod = (uint8_t*)malloc(saved_stereo_len + 4096u);
+        CHECK(smod != NULL);
+        size_t smlen = rewrite_ogg_pages(saved_stereo, saved_stereo_len, smod, saved_stereo_len + 4096u, -100LL, 0, 0, 0, 0);
+        uint32_t nl = 0; uint64_t lf[4] = {0}; uint32_t lsr[4] = {0}, lch[4] = {0};
+        size_t sg = stream_decode_all_f32(vst, pkt_scratch, 65536, smod, smlen, 17u, 257u, 0,
+                                          pcm_alt, MAX_SAMPLES, &nl, lf, lsr, lch);
+        CHECK(nl == 1u && lf[0] == saved_stereo_frames - 100ULL && sg == (size_t)lf[0] * 2u);
+        CHECK(memcmp(pcm_alt, saved_stereo_pcm + 200u, sg * sizeof(float)) == 0);
+
+        smlen = rewrite_ogg_pages(saved_stereo, saved_stereo_len, smod, saved_stereo_len + 4096u, 0LL, 0, 1, saved_stereo_frames - 123ULL, 0);
+        sg = stream_decode_all_f32(vst, pkt_scratch, 65536, smod, smlen, 17u, 257u, 0,
+                                   pcm_alt, MAX_SAMPLES, &nl, lf, lsr, lch);
+        CHECK(nl == 1u && lf[0] == saved_stereo_frames - 123ULL && sg == (size_t)lf[0] * 2u);
+        CHECK(memcmp(pcm_alt, saved_stereo_pcm, sg * sizeof(float)) == 0);
+
+        /* Truncated mid-stream EOF rejection */
+        CHECK(rhn_vorbis_stream_init(vst) == V_OK);
+        size_t fed = 0, got_f = 0;
+        CHECK(rhn_vorbis_stream_feed(vst, saved_mono, 120u, &fed) == V_OK && fed == 120u);
+        CHECK(rhn_vorbis_stream_set_eof(vst) == V_OK);
+        CHECK(rhn_vorbis_stream_next_pcm_f32(vst, pkt_scratch, 65536, pcm_alt, 1024, &got_f) == V_ERR_TRUNCATED);
+        free(smod);
+    }
+
+    /* Multiplexed Ogg: Stream B has trailing non-BOS pages AFTER Vorbis EOS,
+     * tested BOTH ending cleanly at EOF AND followed by chained Link 2 (one-shot & 17B streaming!) */
+    {
+        uint8_t* mux = (uint8_t*)malloc(saved_mono_len + saved_stereo_len + 2048u);
+        CHECK(mux != NULL);
+        size_t mpos = 0, mw = 0;
+        const uint8_t b_bos[4] = { 'B', '0', '0', '0' };
+        const uint8_t b_mid[4] = { 'B', '1', '1', '1' };
+        const uint8_t b_eos[4] = { 'B', '2', '2', '2' };
+        /* Copy mono Vorbis BOS page first, inject Stream B BOS, then rest of mono Vorbis pages,
+         * then Stream B trailing non-BOS pages AFTER mono Vorbis EOS! */
+        OggPageHeader ph0;
+        CHECK(rhn_ogg_read_page(saved_mono, saved_mono_len, &ph0) == 0);
+        memcpy(mux + mpos, saved_mono, ph0.total_len); mpos += ph0.total_len;
+        CHECK(rhn_ogg_write_page(0, 0xBEEFu, 0, 0x02, 1, b_bos, 4, mux + mpos, 256, &mw) == 0); mpos += mw;
+        memcpy(mux + mpos, saved_mono + ph0.total_len, saved_mono_len - ph0.total_len);
+        mpos += saved_mono_len - ph0.total_len;
+        CHECK(rhn_ogg_write_page(10, 0xBEEFu, 1, 0x00, 1, b_mid, 4, mux + mpos, 256, &mw) == 0); mpos += mw;
+        CHECK(rhn_ogg_write_page(20, 0xBEEFu, 2, 0x04, 1, b_eos, 4, mux + mpos, 256, &mw) == 0); mpos += mw;
+        size_t mux_only_len = mpos;
+        memcpy(mux + mpos, saved_stereo, saved_stereo_len); mpos += saved_stereo_len;
+
+        /* (a) Multiplexed single-link -> clean EOF (both one-shot & 17B streaming, zero error!) */
+        VorbisStreamInfo mi;
+        CHECK(rhn_vorbis_decode_ogg_f32(dec, mux, mux_only_len, pkt_scratch, 65536, pcm_alt, MAX_SAMPLES, &mi) == V_OK);
+        CHECK(mi.bytes_consumed == mux_only_len && mi.total_frames == saved_mono_frames);
+        CHECK(memcmp(pcm_alt, saved_mono_pcm, (size_t)saved_mono_frames * sizeof(float)) == 0);
+
+        uint32_t nl = 0; uint64_t lf[4] = {0}; uint32_t lsr[4] = {0}, lch[4] = {0};
+        size_t sg = stream_decode_all_f32(vst, pkt_scratch, 65536, mux, mux_only_len, 17u, 257u, 0,
+                                          pcm_alt, MAX_SAMPLES, &nl, lf, lsr, lch);
+        CHECK(nl == 1u && lf[0] == saved_mono_frames && sg == (size_t)saved_mono_frames);
+        CHECK(memcmp(pcm_alt, saved_mono_pcm, sg * sizeof(float)) == 0);
+
+        /* (b) Multiplexed Link 1 + trailing Stream B non-BOS + Link 2 stereo -> exact 2 links! */
+        CHECK(rhn_vorbis_decode_ogg_f32(dec, mux, mpos, pkt_scratch, 65536, pcm_alt, MAX_SAMPLES, &mi)
+              == V_CHAINED_STREAM);
+        CHECK(mi.bytes_consumed == mux_only_len && mi.total_frames == saved_mono_frames);
+        sg = stream_decode_all_f32(vst, pkt_scratch, 65536, mux, mpos, 17u, 257u, 0,
+                                   pcm_alt, MAX_SAMPLES, &nl, lf, lsr, lch);
+        CHECK(nl == 2u && lf[0] == saved_mono_frames && lf[1] == saved_stereo_frames);
+        CHECK(lsr[0] == 44100u && lch[0] == 1u && lsr[1] == 48000u && lch[1] == 2u);
+        CHECK(memcmp(pcm_alt, chain_f32_ref, chain_total_samps * sizeof(float)) == 0);
+        free(mux);
+    }
+
+    /* Long first audio page (>= 150 long-block packets on Page 1,
+     * exceeding VORBIS_STREAM_PEND_SAMPLES / ch!) for stereo (ch=2) AND 5.1 (ch=6),
+     * testing BOTH positive (+1,000,000) AND negative (-500 & -140,000) start offsets + EOS trim! */
+    {
+        const uint8_t test_chs[2] = { 2u, 6u };
+        const int64_t test_offsets[3] = { 1000000LL, -500LL, -140000LL };
+        const size_t MAX_LONG_SAMPS = 1200000u;
+        float* lp_ref = (float*)malloc(MAX_LONG_SAMPS * sizeof(float));
+        float* lp_str = (float*)malloc(MAX_LONG_SAMPS * sizeof(float));
+        uint8_t* lp_ogg = (uint8_t*)malloc(65536u);
+        CHECK(lp_ref && lp_str && lp_ogg);
+
+        for (int ci = 0; ci < 2; ci++) {
+            uint8_t ch = test_chs[ci];
+            uint8_t ident[30], comment[32], setup[256];
+            make_ident_pkt(ident, ch, 48000, 11, 11); /* bs0=bs1=2048 -> 1024 frames/packet */
+            size_t com_len = make_comment_pkt(comment, sizeof(comment));
+
+            BitWriter bw;
+            bw_init(&bw, setup, sizeof(setup));
+            bw_write(&bw, 5, 8);
+            for (int k = 0; k < 6; k++) bw_write(&bw, (uint8_t)"vorbis"[k], 8);
+            bw_write(&bw, 1, 8); /* 2 codebooks: CB 0 classbook, CB 1 residue VQ */
+            /* CB 0: dim=1, entries=2, [1,1], lookup_type=0 */
+            bw_write(&bw, 0x564342u, 24);
+            bw_write(&bw, 1, 16); bw_write(&bw, 2, 24);
+            bw_write(&bw, 0, 1); bw_write(&bw, 0, 1);
+            bw_write(&bw, 0, 5); bw_write(&bw, 0, 5); bw_write(&bw, 0, 4);
+            /* CB 1: dim=1, entries=2, [1,1], lookup_type=1 -> sym0=-1.0, sym1=+1.0 */
+            bw_write(&bw, 0x564342u, 24);
+            bw_write(&bw, 1, 16); bw_write(&bw, 2, 24);
+            bw_write(&bw, 0, 1); bw_write(&bw, 0, 1);
+            bw_write(&bw, 0, 5); bw_write(&bw, 0, 5); bw_write(&bw, 1, 4);
+            bw_write(&bw, pack_vorbis_f32_int(-1), 32);
+            bw_write(&bw, pack_vorbis_f32_int(2), 32);
+            bw_write(&bw, 0, 4); bw_write(&bw, 0, 1);
+            bw_write(&bw, 0, 1); bw_write(&bw, 1, 1);
+            bw_write(&bw, 0, 6); bw_write(&bw, 0, 16); /* time */
+            bw_write(&bw, 0, 6); bw_write(&bw, 1, 16); /* Floor 1: 0 partitions */
+            bw_write(&bw, 0, 5); bw_write(&bw, 0, 2); bw_write(&bw, 8, 4);
+            bw_write(&bw, 0, 6); bw_write(&bw, 1, 16); /* Residue 1: begin=0, end=2, part_size=2 */
+            bw_write(&bw, 0, 24); bw_write(&bw, 2, 24); bw_write(&bw, 1, 24);
+            bw_write(&bw, 0, 6); bw_write(&bw, 0, 8); bw_write(&bw, 1, 3); bw_write(&bw, 0, 1); bw_write(&bw, 1, 8);
+            bw_write(&bw, 0, 6); bw_write(&bw, 0, 16); /* Mapping 0 */
+            bw_write(&bw, 0, 1); bw_write(&bw, 0, 1); bw_write(&bw, 0, 2);
+            bw_write(&bw, 0, 8); bw_write(&bw, 0, 8); bw_write(&bw, 0, 8);
+            bw_write(&bw, 0, 6); bw_write(&bw, 0, 1); /* Mode 0: blockflag=0 (bs0=2048) */
+            bw_write(&bw, 0, 16); bw_write(&bw, 0, 16); bw_write(&bw, 0, 8);
+            bw_write(&bw, 1, 1);
+            size_t setup_len = bw_bytes(&bw);
+
+            /* 151 distinct non-zero audio packets on Page 1 -> 150 * 1024 = 153,600 frames on Page 1
+             * (> 131,072 stereo & > 43,690 5.1!), plus 3 audio packets on Page 2 (EOS) with 300-frame EOS trim! */
+            const int P1_PKTS = 151;
+            const int P2_PKTS = 3;
+            uint8_t p1_lac[151], p1_pay[151 * 24];
+            size_t p1_off = 0;
+            for (int k = 0; k < P1_PKTS; k++) {
+                BitWriter pb;
+                bw_init(&pb, p1_pay + p1_off, 24);
+                bw_write(&pb, 0, 1); /* packet_type = 0 */
+                for (int c = 0; c < ch; c++) {
+                    bw_write(&pb, 1, 1); /* floor nonzero */
+                    bw_write(&pb, (uint32_t)(180 + ((k * 7 + c * 11) % 60)), 8); /* y0 */
+                    bw_write(&pb, (uint32_t)(180 + ((k * 13 + c * 5) % 60)), 8); /* y1 */
+                }
+                for (int c = 0; c < ch; c++) bw_write(&pb, 0, 1); /* class = 0 */
+                for (int c = 0; c < ch; c++) {
+                    bw_write(&pb, (uint32_t)((k + c) & 1), 1);
+                    bw_write(&pb, (uint32_t)(((k >> 1) + c) & 1), 1);
+                }
+                size_t pb_len = bw_bytes(&pb);
+                p1_lac[k] = (uint8_t)pb_len;
+                p1_off += pb_len;
+            }
+            uint8_t p2_lac[3], p2_pay[3 * 24];
+            size_t p2_off = 0;
+            for (int k = 0; k < P2_PKTS; k++) {
+                BitWriter pb;
+                bw_init(&pb, p2_pay + p2_off, 24);
+                bw_write(&pb, 0, 1);
+                for (int c = 0; c < ch; c++) {
+                    bw_write(&pb, 1, 1);
+                    bw_write(&pb, (uint32_t)(210 + k * 5 + c), 8);
+                    bw_write(&pb, (uint32_t)(190 + k * 7 + c), 8);
+                }
+                for (int c = 0; c < ch; c++) bw_write(&pb, 0, 1);
+                for (int c = 0; c < ch; c++) { bw_write(&pb, (uint32_t)(k & 1), 1); bw_write(&pb, 1, 1); }
+                size_t pb_len = bw_bytes(&pb);
+                p2_lac[k] = (uint8_t)pb_len;
+                p2_off += pb_len;
+            }
+            const int64_t p1_frames = (int64_t)(P1_PKTS - 1) * 1024LL; /* 153,600 */
+            const int64_t total_raw = (int64_t)(P1_PKTS + P2_PKTS - 1) * 1024LL; /* 156,672 */
+
+            for (int oi = 0; oi < 3; oi++) {
+                int64_t off = test_offsets[oi];
+                uint64_t g1 = (uint64_t)(p1_frames + off);
+                /* End trim of 300 frames on EOS page! */
+                uint64_t g2 = (uint64_t)(total_raw + off - 300LL);
+                size_t lpos = 0, lw = 0;
+                CHECK(rhn_ogg_write_page(0, 0xA200u + (uint32_t)ci, 0, 0x02, 1, ident, 30, lp_ogg + lpos, 65536 - lpos, &lw) == 0); lpos += lw;
+                CHECK(rhn_ogg_write_page(0, 0xA200u + (uint32_t)ci, 1, 0x00, 1, comment, com_len, lp_ogg + lpos, 65536 - lpos, &lw) == 0); lpos += lw;
+                CHECK(rhn_ogg_write_page(0, 0xA200u + (uint32_t)ci, 2, 0x00, 1, setup, setup_len, lp_ogg + lpos, 65536 - lpos, &lw) == 0); lpos += lw;
+                CHECK(rhn_ogg_write_page_segments(g1, 0xA200u + (uint32_t)ci, 3, 0x00, p1_lac, P1_PKTS, p1_pay, p1_off, lp_ogg + lpos, 65536 - lpos, &lw) == 0); lpos += lw;
+                CHECK(rhn_ogg_write_page_segments(g2, 0xA200u + (uint32_t)ci, 4, 0x04, p2_lac, P2_PKTS, p2_pay, p2_off, lp_ogg + lpos, 65536 - lpos, &lw) == 0); lpos += lw;
+
+                VorbisStreamInfo oinfo;
+                CHECK(rhn_vorbis_decode_ogg_f32(dec, lp_ogg, lpos, pkt_scratch, 65536, lp_ref, MAX_LONG_SAMPS, &oinfo) == V_OK);
+                uint64_t exp_frames = (off < 0) ? (uint64_t)(total_raw + off - 300LL) : (uint64_t)(total_raw - 300LL);
+                CHECK(oinfo.total_frames == exp_frames);
+                /* Confirm signal is genuinely non-zero so memcmp proves exact sample alignment! */
+                double lp_energy = 0.0;
+                for (size_t s = 0; s < (size_t)oinfo.total_frames * ch; s++) lp_energy += (double)lp_ref[s] * lp_ref[s];
+                CHECK(lp_energy > 1.0);
+
+                uint32_t nl = 0; uint64_t lf[4] = {0}; uint32_t lsr[4] = {0}, lch[4] = {0};
+                size_t sg = stream_decode_all_f32(vst, pkt_scratch, 65536, lp_ogg, lpos, 256u, 512u, 0,
+                                                  lp_str, MAX_LONG_SAMPS, &nl, lf, lsr, lch);
+                CHECK(nl == 1u && lf[0] == oinfo.total_frames && sg == (size_t)oinfo.total_frames * ch);
+                CHECK(memcmp(lp_str, lp_ref, sg * sizeof(float)) == 0);
+            }
+        }
+        free(lp_ref); free(lp_str); free(lp_ogg);
+    }
+
+    /* --checked-exports C ABI checks for rhn_vorbis_stream_* */
+    {
+        int32_t res = 0;
+        size_t out_n = 0;
+        VorbisStreamInfo sinfo;
+        CHECK(rhn_vorbis_stream_init_checked(NULL, &res) == RHENIUM_CHECKED_ERR_NULL_POINTER);
+        CHECK(rhn_vorbis_stream_init_checked(vst, &res) == RHENIUM_CHECKED_OK && res == V_OK);
+        CHECK(rhn_vorbis_stream_feed_checked(vst, NULL, 16, &out_n, &res) == RHENIUM_CHECKED_ERR_NULL_POINTER);
+        CHECK(rhn_vorbis_stream_get_info_checked(vst, NULL, &res) == RHENIUM_CHECKED_ERR_NULL_POINTER);
+        CHECK(rhn_vorbis_stream_next_pcm_f32_checked(vst, NULL, 64, pcm_alt, 64, &out_n, &res)
+              == RHENIUM_CHECKED_ERR_NULL_POINTER);
+        CHECK(rhn_vorbis_stream_next_pcm_f32_checked(vst, pkt_scratch, 64, (float*)pkt_scratch, 16, &out_n, &res)
+              == RHENIUM_CHECKED_ERR_OVERLAP);
+        CHECK(rhn_vorbis_stream_get_info_checked(vst, &sinfo, &res) == RHENIUM_CHECKED_OK && res == V_NEED_MORE_DATA);
+    }
+    free(chain_f32_ref);
+    free(chain_i16_ref);
+    free(vst);
+    printf("PASS: vorbis.decoder VorbisStreamDecoder chunk streaming (1B/17B/256B/4KiB, chained f32+pcm16, A.2 trims, PROT_NONE, checked-exports)\n");
 
     free(chain);
     free(saved_mono); free(saved_mono_pcm);
@@ -486,6 +758,500 @@ static void test_ffmpeg_differential_suite(VorbisDecoder* dec) {
     free(pcm_i16_alt);
     rmdir(tmpdir);
     printf("PASS: vorbis.decoder real ffmpeg differential audio tests (mono/stereo/5.1, 44.1/48kHz, q1/q4/q6/q8, transients)\n");
+}
+
+static size_t stream_decode_all_f32(
+    VorbisStreamDecoder* st,
+    uint8_t* pkt_scratch,
+    size_t pkt_cap,
+    const uint8_t* ogg_data,
+    size_t ogg_len,
+    size_t chunk_sz,
+    size_t out_chunk_frames,
+    int use_guard_page,
+    float* out_pcm,
+    size_t out_cap_samples,
+    uint32_t* out_links,
+    uint64_t link_frames_out[4],
+    uint32_t link_sr_out[4],
+    uint32_t link_ch_out[4]
+) {
+    CHECK(rhn_vorbis_stream_init(st) == V_OK);
+    VorbisStreamInfo pre_info;
+    CHECK(rhn_vorbis_stream_get_info(st, &pre_info) == V_NEED_MORE_DATA);
+
+    uint8_t* guard_region = NULL;
+    size_t pgsz = 0;
+    if (use_guard_page) {
+        long p = sysconf(_SC_PAGESIZE);
+        CHECK(p > 0);
+        pgsz = (size_t)p;
+        guard_region = (uint8_t*)mmap(NULL, pgsz * 2u, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(guard_region != MAP_FAILED);
+        CHECK(mprotect(guard_region + pgsz, pgsz, PROT_NONE) == 0);
+    }
+
+    size_t total_samples = 0;
+    uint32_t cur_link = 0;
+    int tested_small_out = 0;
+    uint64_t cur_link_frames = 0;
+    uint32_t cur_ch = 0, cur_sr = 0;
+
+    for (size_t off = 0; off < ogg_len; ) {
+        size_t take = ogg_len - off;
+        if (take > chunk_sz) take = chunk_sz;
+        const uint8_t* src_ptr = ogg_data + off;
+        if (use_guard_page && take <= pgsz) {
+            uint8_t* aligned = guard_region + pgsz - take;
+            memcpy(aligned, src_ptr, take);
+            src_ptr = aligned;
+        }
+        size_t consumed = 0;
+        CHECK(rhn_vorbis_stream_feed(st, src_ptr, take, &consumed) == V_OK);
+        CHECK(consumed <= take);
+        off += consumed;
+
+        for (;;) {
+            if (!tested_small_out && cur_ch > 0) {
+                /* Verify ERR_OUTPUT_TOO_SMALL does not drop frames */
+                size_t zf = 99;
+                float tiny[1] = {0.0f};
+                int32_t s_rc = rhn_vorbis_stream_next_pcm_f32(st, pkt_scratch, pkt_cap, tiny, 0, &zf);
+                if (s_rc == V_ERR_OUTPUT_TOO_SMALL) {
+                    CHECK(zf == 0);
+                    tested_small_out = 1;
+                } else if (s_rc == V_NEED_MORE_DATA) {
+                    break;
+                } else if (s_rc == V_CHAINED_STREAM) {
+                    CHECK(cur_link < 4u);
+                    link_frames_out[cur_link] = cur_link_frames;
+                    link_sr_out[cur_link] = cur_sr;
+                    link_ch_out[cur_link] = cur_ch;
+                    cur_link++;
+                    cur_link_frames = 0;
+                    cur_ch = 0; cur_sr = 0;
+                    continue;
+                } else {
+                    CHECK(0 && "unexpected small-out rc");
+                }
+            }
+            size_t cap_samps = out_cap_samples - total_samples;
+            size_t req_samps = (cur_ch > 0 && out_chunk_frames * cur_ch < cap_samps)
+                                   ? (out_chunk_frames * cur_ch)
+                                   : (out_chunk_frames * 8u < cap_samps ? out_chunk_frames * 8u : cap_samps);
+            size_t got_frames = 0;
+            int32_t rc = rhn_vorbis_stream_next_pcm_f32(
+                st, pkt_scratch, pkt_cap, out_pcm + total_samples, req_samps, &got_frames);
+            if (rc == V_OK) {
+                CHECK(got_frames > 0);
+                VorbisStreamInfo gi;
+                CHECK(rhn_vorbis_stream_get_info(st, &gi) == V_OK);
+                cur_ch = gi.channels;
+                cur_sr = gi.sample_rate;
+                cur_link_frames += got_frames;
+                CHECK(gi.total_frames == cur_link_frames);
+                total_samples += got_frames * cur_ch;
+                continue;
+            }
+            if (rc == V_CHAINED_STREAM) {
+                CHECK(got_frames == 0);
+                CHECK(cur_link < 4u);
+                link_frames_out[cur_link] = cur_link_frames;
+                link_sr_out[cur_link] = cur_sr;
+                link_ch_out[cur_link] = cur_ch;
+                cur_link++;
+                cur_link_frames = 0;
+                cur_ch = 0; cur_sr = 0;
+                continue;
+            }
+            CHECK(rc == V_NEED_MORE_DATA);
+            break;
+        }
+        /* Must make forward progress when buffer was full */
+        CHECK(consumed > 0 || off < ogg_len);
+    }
+
+    CHECK(rhn_vorbis_stream_set_eof(st) == V_OK);
+    for (;;) {
+        size_t cap_samps = out_cap_samples - total_samples;
+        size_t req_samps = (cur_ch > 0 && out_chunk_frames * cur_ch < cap_samps)
+                               ? (out_chunk_frames * cur_ch)
+                               : (out_chunk_frames * 8u < cap_samps ? out_chunk_frames * 8u : cap_samps);
+        size_t got_frames = 0;
+        int32_t rc = rhn_vorbis_stream_next_pcm_f32(
+            st, pkt_scratch, pkt_cap, out_pcm + total_samples, req_samps, &got_frames);
+        if (rc == V_OK) {
+            CHECK(got_frames > 0);
+            VorbisStreamInfo gi;
+            CHECK(rhn_vorbis_stream_get_info(st, &gi) == V_OK);
+            cur_ch = gi.channels;
+            cur_sr = gi.sample_rate;
+            cur_link_frames += got_frames;
+            CHECK(gi.total_frames == cur_link_frames);
+            total_samples += got_frames * cur_ch;
+            continue;
+        }
+        if (rc == V_CHAINED_STREAM) {
+            CHECK(got_frames == 0);
+            CHECK(cur_link < 4u);
+            link_frames_out[cur_link] = cur_link_frames;
+            link_sr_out[cur_link] = cur_sr;
+            link_ch_out[cur_link] = cur_ch;
+            cur_link++;
+            cur_link_frames = 0;
+            cur_ch = 0; cur_sr = 0;
+            continue;
+        }
+        CHECK(rc == V_EOF);
+        CHECK(cur_link < 4u);
+        link_frames_out[cur_link] = cur_link_frames;
+        link_sr_out[cur_link] = cur_sr;
+        link_ch_out[cur_link] = cur_ch;
+        cur_link++;
+        break;
+    }
+
+    if (guard_region) {
+        CHECK(munmap(guard_region, pgsz * 2u) == 0);
+    }
+    *out_links = cur_link;
+    return total_samples;
+}
+
+static size_t stream_decode_all_pcm16(
+    VorbisStreamDecoder* st,
+    uint8_t* pkt_scratch,
+    size_t pkt_cap,
+    const uint8_t* ogg_data,
+    size_t ogg_len,
+    size_t chunk_sz,
+    size_t out_chunk_frames,
+    int16_t* out_pcm,
+    size_t out_cap_samples,
+    uint32_t* out_links,
+    uint64_t link_frames_out[4]
+) {
+    CHECK(rhn_vorbis_stream_init(st) == V_OK);
+    size_t total_samples = 0;
+    uint32_t cur_link = 0;
+    uint64_t cur_link_frames = 0;
+    uint32_t cur_ch = 0;
+
+    for (size_t off = 0; off < ogg_len; ) {
+        size_t take = ogg_len - off;
+        if (take > chunk_sz) take = chunk_sz;
+        size_t consumed = 0;
+        CHECK(rhn_vorbis_stream_feed(st, ogg_data + off, take, &consumed) == V_OK);
+        off += consumed;
+        for (;;) {
+            size_t cap_samps = out_cap_samples - total_samples;
+            size_t req_samps = (cur_ch > 0 && out_chunk_frames * cur_ch < cap_samps)
+                                   ? (out_chunk_frames * cur_ch)
+                                   : (out_chunk_frames * 8u < cap_samps ? out_chunk_frames * 8u : cap_samps);
+            size_t got_frames = 0;
+            int32_t rc = rhn_vorbis_stream_next_pcm_pcm16(
+                st, pkt_scratch, pkt_cap, out_pcm + total_samples, req_samps, &got_frames);
+            if (rc == V_OK) {
+                VorbisStreamInfo gi;
+                CHECK(rhn_vorbis_stream_get_info(st, &gi) == V_OK);
+                cur_ch = gi.channels;
+                cur_link_frames += got_frames;
+                total_samples += got_frames * cur_ch;
+                continue;
+            }
+            if (rc == V_CHAINED_STREAM) {
+                CHECK(cur_link < 4u);
+                link_frames_out[cur_link++] = cur_link_frames;
+                cur_link_frames = 0;
+                cur_ch = 0;
+                continue;
+            }
+            CHECK(rc == V_NEED_MORE_DATA);
+            break;
+        }
+    }
+    CHECK(rhn_vorbis_stream_set_eof(st) == V_OK);
+    for (;;) {
+        size_t cap_samps = out_cap_samples - total_samples;
+        size_t req_samps = (cur_ch > 0 && out_chunk_frames * cur_ch < cap_samps)
+                               ? (out_chunk_frames * cur_ch)
+                               : (out_chunk_frames * 8u < cap_samps ? out_chunk_frames * 8u : cap_samps);
+        size_t got_frames = 0;
+        int32_t rc = rhn_vorbis_stream_next_pcm_pcm16(
+            st, pkt_scratch, pkt_cap, out_pcm + total_samples, req_samps, &got_frames);
+        if (rc == V_OK) {
+            VorbisStreamInfo gi;
+            CHECK(rhn_vorbis_stream_get_info(st, &gi) == V_OK);
+            cur_ch = gi.channels;
+            cur_link_frames += got_frames;
+            total_samples += got_frames * cur_ch;
+            continue;
+        }
+        if (rc == V_CHAINED_STREAM) {
+            CHECK(cur_link < 4u);
+            link_frames_out[cur_link++] = cur_link_frames;
+            cur_link_frames = 0;
+            cur_ch = 0;
+            continue;
+        }
+        CHECK(rc == V_EOF);
+        CHECK(cur_link < 4u);
+        link_frames_out[cur_link++] = cur_link_frames;
+        break;
+    }
+    *out_links = cur_link;
+    return total_samples;
+}
+
+/* =========================================================================
+ * 1b. Real Vorbis I §6.2 Floor 0 Differential Suite (vs ffmpeg -c:a vorbis)
+ * ========================================================================= */
+static uint32_t pack_vorbis_f32_dbl(double x) {
+    if (x == 0.0) return 0u;
+    uint32_t sign = (x < 0.0) ? 0x80000000u : 0u;
+    double ax = fabs(x);
+    int e = 0;
+    double m = frexp(ax, &e);
+    uint32_t mant = (uint32_t)llround(m * (double)(1u << 20));
+    int exp_unbiased = e - 20;
+    if (mant >= (1u << 21)) { mant >>= 1; exp_unbiased++; }
+    return sign | ((uint32_t)(exp_unbiased + 788) << 21) | (mant & 0x1fffffu);
+}
+
+static size_t build_floor0_ogg(
+    uint8_t* ogg_out,
+    size_t ogg_cap,
+    uint8_t channels,
+    int order,
+    int rate,
+    int bms,
+    int amp_bits,
+    int amp_off,
+    int num_books,
+    int seq_p,
+    uint32_t amp_val,
+    int book_sel
+) {
+    uint8_t ident[30], comment[32], setup[2048], aud[256];
+    make_ident_pkt(ident, channels, (uint32_t)rate, 6, 8); /* bs0=64, bs1=256 */
+    size_t com_len = make_comment_pkt(comment, sizeof(comment));
+
+    BitWriter bw;
+    bw_init(&bw, setup, sizeof(setup));
+    bw_write(&bw, 5, 8);
+    for (int i = 0; i < 6; i++) bw_write(&bw, (uint8_t)"vorbis"[i], 8);
+    bw_write(&bw, 2, 8); /* 3 codebooks: CB0 floor0 LSP VQ, CB1 classbook, CB2 residue VQ */
+
+    /* CB 0: Floor 0 LSP VQ dim=2, entries=4, len=2, lookup_type=1, min=0.25, delta=0.25, mults={1,3} */
+    bw_write(&bw, 0x564342u, 24);
+    bw_write(&bw, 2, 16); bw_write(&bw, 4, 24);
+    bw_write(&bw, 0, 1); bw_write(&bw, 0, 1);
+    for (int i = 0; i < 4; i++) bw_write(&bw, 1, 5); /* len=2 */
+    bw_write(&bw, 1, 4); /* lookup_type=1 */
+    bw_write(&bw, pack_vorbis_f32_dbl(0.25), 32);
+    bw_write(&bw, pack_vorbis_f32_dbl(0.25), 32);
+    bw_write(&bw, 3, 4); /* value_bits=4 */
+    bw_write(&bw, (uint32_t)seq_p, 1);
+    bw_write(&bw, 1, 4); bw_write(&bw, 3, 4);
+
+    /* CB 1: scalar classbook dim=1, entries=2, [1,1], lookup_type=0 */
+    bw_write(&bw, 0x564342u, 24);
+    bw_write(&bw, 1, 16); bw_write(&bw, 2, 24);
+    bw_write(&bw, 0, 1); bw_write(&bw, 0, 1);
+    bw_write(&bw, 0, 5); bw_write(&bw, 0, 5);
+    bw_write(&bw, 0, 4);
+
+    /* CB 2: residue VQ dim=2, entries=4, len=2, lookup_type=1, min=-0.5, delta=0.5, mults={0,3} */
+    bw_write(&bw, 0x564342u, 24);
+    bw_write(&bw, 2, 16); bw_write(&bw, 4, 24);
+    bw_write(&bw, 0, 1); bw_write(&bw, 0, 1);
+    for (int i = 0; i < 4; i++) bw_write(&bw, 1, 5);
+    bw_write(&bw, 1, 4);
+    bw_write(&bw, pack_vorbis_f32_dbl(-0.5), 32);
+    bw_write(&bw, pack_vorbis_f32_dbl(0.5), 32);
+    bw_write(&bw, 2, 4); /* value_bits=3 */
+    bw_write(&bw, 0, 1);
+    bw_write(&bw, 0, 3); bw_write(&bw, 3, 3);
+
+    /* Time: 1 entry = 0 */
+    bw_write(&bw, 0, 6); bw_write(&bw, 0, 16);
+
+    /* Floor 0 */
+    bw_write(&bw, 0, 6);
+    bw_write(&bw, 0, 16); /* floor_type = 0 */
+    bw_write(&bw, (uint32_t)order, 8);
+    bw_write(&bw, (uint32_t)rate, 16);
+    bw_write(&bw, (uint32_t)bms, 16);
+    bw_write(&bw, (uint32_t)amp_bits, 6);
+    bw_write(&bw, (uint32_t)amp_off, 8);
+    bw_write(&bw, (uint32_t)(num_books - 1), 4);
+    for (int i = 0; i < num_books; i++) bw_write(&bw, 0, 8); /* all map to CB 0 */
+
+    /* Residue 1: begin=0, end=32, part_size=4, cls=1, cbook=1, cascade=1, stage0=CB2 */
+    bw_write(&bw, 0, 6);
+    bw_write(&bw, 1, 16);
+    bw_write(&bw, 0, 24); bw_write(&bw, 32, 24); bw_write(&bw, 3, 24);
+    bw_write(&bw, 0, 6); bw_write(&bw, 1, 8);
+    bw_write(&bw, 1, 3); bw_write(&bw, 0, 1); bw_write(&bw, 2, 8);
+
+    /* Mapping 0 */
+    bw_write(&bw, 0, 6); bw_write(&bw, 0, 16);
+    bw_write(&bw, 0, 1); bw_write(&bw, 0, 1); bw_write(&bw, 0, 2);
+    bw_write(&bw, 0, 8); bw_write(&bw, 0, 8); bw_write(&bw, 0, 8);
+
+    /* Mode 0 */
+    bw_write(&bw, 0, 6); bw_write(&bw, 0, 1);
+    bw_write(&bw, 0, 16); bw_write(&bw, 0, 16); bw_write(&bw, 0, 8);
+    bw_write(&bw, 1, 1);
+    size_t setup_len = bw_bytes(&bw);
+
+    /* Audio packet: mode 0, per-channel Floor 0 amp + book_sel + LSP symbols, Residue 1 */
+    bw_init(&bw, aud, sizeof(aud));
+    bw_write(&bw, 0, 1); /* packet_type = 0 */
+    int nb_bits = 0, t = num_books;
+    while (t > 0) { nb_bits++; t >>= 1; }
+    int nvecs = (order + 1) / 2;
+    for (int ch = 0; ch < channels; ch++) {
+        bw_write(&bw, amp_val, amp_bits);
+        bw_write(&bw, (uint32_t)book_sel, nb_bits);
+        for (int v = 0; v < nvecs; v++) {
+            uint32_t sym = (uint32_t)((v + ch) & 3);
+            bw_write(&bw, (sym >> 1) & 1u, 1);
+            bw_write(&bw, sym & 1u, 1);
+        }
+    }
+    /* Residue 1: 8 partitions * channels: class=0, 2 vectors of dim 2 per partition */
+    for (int part = 0; part < 8; part++) {
+        for (int ch = 0; ch < channels; ch++) {
+            bw_write(&bw, 0, 1); /* class = 0 */
+        }
+        for (int ch = 0; ch < channels; ch++) {
+            uint32_t s0 = (uint32_t)((part + ch) & 3);
+            uint32_t s1 = (uint32_t)((part + ch + 1) & 3);
+            bw_write(&bw, (s0 >> 1) & 1u, 1); bw_write(&bw, s0 & 1u, 1);
+            bw_write(&bw, (s1 >> 1) & 1u, 1); bw_write(&bw, s1 & 1u, 1);
+        }
+    }
+    size_t aud_len = bw_bytes(&bw);
+
+    size_t pos = 0, w = 0;
+    CHECK(rhn_ogg_write_page(0, 0xF001u, 0, 0x02, 1, ident, 30, ogg_out + pos, ogg_cap - pos, &w) == 0);
+    pos += w;
+    CHECK(rhn_ogg_write_page(0, 0xF001u, 1, 0x00, 1, comment, com_len, ogg_out + pos, ogg_cap - pos, &w) == 0);
+    pos += w;
+    CHECK(rhn_ogg_write_page(0, 0xF001u, 2, 0x00, 1, setup, setup_len, ogg_out + pos, ogg_cap - pos, &w) == 0);
+    pos += w;
+    /* 3 audio packets -> 2*32 = 64 output frames */
+    CHECK(rhn_ogg_write_page(0, 0xF001u, 3, 0x00, 1, aud, aud_len, ogg_out + pos, ogg_cap - pos, &w) == 0);
+    pos += w;
+    CHECK(rhn_ogg_write_page(32, 0xF001u, 4, 0x00, 1, aud, aud_len, ogg_out + pos, ogg_cap - pos, &w) == 0);
+    pos += w;
+    CHECK(rhn_ogg_write_page(64, 0xF001u, 5, 0x04, 1, aud, aud_len, ogg_out + pos, ogg_cap - pos, &w) == 0);
+    pos += w;
+    return pos;
+}
+
+static void test_floor0_differential_suite(VorbisDecoder* dec, VorbisStreamDecoder* st) {
+    char tmpdir[] = "/tmp/rhn_vorbis_f0_XXXXXX";
+    CHECK(mkdtemp(tmpdir) != NULL);
+
+    struct F0Case {
+        const char* name;
+        uint8_t channels;
+        int order, rate, bms, amp_bits, amp_off, num_books, seq_p;
+        uint32_t amp;
+        int book_sel;
+        double rel_tol;
+    } cases[] = {
+        { "f0_even4_mono",   1, 4, 44100, 128, 8, 115, 1, 0,  60, 0, 2e-6 },
+        { "f0_odd5_mono",    1, 5, 48000, 128, 8, 115, 2, 0,  60, 1, 2e-6 },
+        { "f0_seqp_mono",    1, 4, 44100, 128, 8, 115, 1, 1,  40, 0, 2e-6 },
+        { "f0_ord2_mono",    1, 2, 48000, 256, 7, 100, 3, 0,  50, 2, 2e-6 },
+        { "f0_even4_stereo", 2, 4, 48000, 128, 8, 115, 2, 0,  60, 1, 2e-6 },
+    };
+
+    uint8_t* ogg_buf = (uint8_t*)malloc(16384);
+    uint8_t* pkt_scratch = (uint8_t*)malloc(65536);
+    float* pcm_rhn = (float*)malloc(4096 * sizeof(float));
+    float* pcm_stream = (float*)malloc(4096 * sizeof(float));
+    int16_t* pcm_i16 = (int16_t*)malloc(4096 * sizeof(int16_t));
+    int16_t* pcm_i16_s = (int16_t*)malloc(4096 * sizeof(int16_t));
+    CHECK(ogg_buf && pkt_scratch && pcm_rhn && pcm_stream && pcm_i16 && pcm_i16_s);
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        size_t olen = build_floor0_ogg(
+            ogg_buf, 16384, cases[ci].channels, cases[ci].order, cases[ci].rate,
+            cases[ci].bms, cases[ci].amp_bits, cases[ci].amp_off, cases[ci].num_books,
+            cases[ci].seq_p, cases[ci].amp, cases[ci].book_sel);
+        char ogg_path[256], ref_path[256], cmd[640];
+        snprintf(ogg_path, sizeof(ogg_path), "%s/%s.ogg", tmpdir, cases[ci].name);
+        snprintf(ref_path, sizeof(ref_path), "%s/%s.f32", tmpdir, cases[ci].name);
+        FILE* f = fopen(ogg_path, "wb");
+        CHECK(f && fwrite(ogg_buf, 1, olen, f) == olen);
+        fclose(f);
+
+        snprintf(cmd, sizeof(cmd),
+                 "ffmpeg -hide_banner -loglevel error -y -c:a vorbis -i \"%s\" -f f32le -acodec pcm_f32le \"%s\"",
+                 ogg_path, ref_path);
+        CHECK(system(cmd) == 0);
+
+        size_t ref_bytes = 0;
+        uint8_t* ref_raw = slurp_file(ref_path, &ref_bytes);
+        CHECK(ref_raw && ref_bytes > 0 && (ref_bytes % sizeof(float)) == 0);
+        size_t ref_samples = ref_bytes / sizeof(float);
+        const float* ref_f32 = (const float*)ref_raw;
+
+        VorbisStreamInfo info;
+        CHECK(rhn_vorbis_decode_ogg_f32(dec, ogg_buf, olen, pkt_scratch, 65536, pcm_rhn, 4096, &info) == V_OK);
+        size_t n_samps = (size_t)info.total_frames * info.channels;
+        CHECK(n_samps == ref_samples);
+        CHECK(info.channels == cases[ci].channels && info.sample_rate == (uint32_t)cases[ci].rate);
+
+        double sum_sq = 0.0, ref_sq = 0.0, dot = 0.0, our_sq = 0.0, max_e = 0.0;
+        for (size_t i = 0; i < n_samps; i++) {
+            CHECK(isfinite(pcm_rhn[i]));
+            double a = (double)pcm_rhn[i], b = (double)ref_f32[i];
+            double d = a - b;
+            sum_sq += d * d;
+            ref_sq += b * b;
+            our_sq += a * a;
+            dot += a * b;
+            if (fabs(d) > max_e) max_e = fabs(d);
+        }
+        double rms = sqrt(sum_sq / (double)n_samps);
+        double ref_rms = sqrt(ref_sq / (double)n_samps);
+        double rel_rms = (ref_rms > 0.0) ? (rms / ref_rms) : rms;
+        double corr = (our_sq > 0.0 && ref_sq > 0.0) ? (dot / sqrt(our_sq * ref_sq)) : 0.0;
+        printf("  [floor0 %s] frames=%llu ch=%u rms=%.3e rel_rms=%.3e corr=%.10f\n",
+               cases[ci].name, (unsigned long long)info.total_frames, info.channels, rms, rel_rms, corr);
+        CHECK(rel_rms <= cases[ci].rel_tol);
+        CHECK(corr >= 0.99999999);
+
+        /* Also verify bit-exact parity via 17-byte chunked VorbisStreamDecoder (f32 & pcm16)! */
+        CHECK(rhn_vorbis_decode_ogg_pcm16(dec, ogg_buf, olen, pkt_scratch, 65536, pcm_i16, 4096, &info) == V_OK);
+        uint32_t nlinks = 0;
+        uint64_t lframes[4] = {0};
+        uint32_t lsr[4] = {0}, lch[4] = {0};
+        size_t s_samps = stream_decode_all_f32(
+            st, pkt_scratch, 65536, ogg_buf, olen, 17, 13, 0,
+            pcm_stream, 4096, &nlinks, lframes, lsr, lch);
+        CHECK(nlinks == 1u && s_samps == n_samps && lframes[0] == info.total_frames);
+        CHECK(memcmp(pcm_stream, pcm_rhn, n_samps * sizeof(float)) == 0);
+        size_t s_i16 = stream_decode_all_pcm16(
+            st, pkt_scratch, 65536, ogg_buf, olen, 17, 13,
+            pcm_i16_s, 4096, &nlinks, lframes);
+        CHECK(nlinks == 1u && s_i16 == n_samps && lframes[0] == info.total_frames);
+        CHECK(memcmp(pcm_i16_s, pcm_i16, n_samps * sizeof(int16_t)) == 0);
+
+        free(ref_raw);
+        unlink(ogg_path);
+        unlink(ref_path);
+    }
+
+    free(ogg_buf); free(pkt_scratch); free(pcm_rhn); free(pcm_stream); free(pcm_i16); free(pcm_i16_s);
+    rmdir(tmpdir);
+    printf("PASS: vorbis.decoder Vorbis I §6.2 Floor 0 differential suite (even/odd/seq_p/ord2/stereo vs ffmpeg)\n");
 }
 
 /* Independent direct O(N^2) Vorbis I §4.3.6 IMDCT + Vorbis slope window for exact synthetic check */
@@ -944,11 +1710,89 @@ static void test_55_adversarial_cves(VorbisDecoder* dec) {
     bw_write(&bw, 0, 6); bw_write(&bw, 1, 16); /* time[0] = 1 != 0! */
     CHECK(feed_setup_cve(dec, 2, pkt, bw_bytes(&bw)) == V_ERR_INVALID_HEADER); cve_count++;
 
-    /* --- C. Floor 1 CVEs (31..38) --- */
-    /* 31. Unsupported Floor 0 */
+    /* --- C. Floor 0 & Floor 1 CVEs (31..45) --- */
+    /* 31a. Floor 0 truncated header */
     bw_init(&bw, pkt, sizeof(pkt)); bw_write_setup_header_and_1cb(&bw, 1, 1);
     bw_write(&bw, 0, 6); bw_write(&bw, 0, 16);
-    CHECK(feed_setup_cve(dec, 2, pkt, bw_bytes(&bw)) == V_ERR_UNSUPPORTED_FORMAT); cve_count++;
+    CHECK(feed_setup_cve(dec, 2, pkt, bw_bytes(&bw)) == V_ERR_TRUNCATED); cve_count++;
+
+    /* 31b. Floor 0 order == 0 */
+    bw_init(&bw, pkt, sizeof(pkt)); bw_write_setup_header_and_1cb(&bw, 1, 1);
+    bw_write(&bw, 0, 6); bw_write(&bw, 0, 16);
+    bw_write(&bw, 0, 8); bw_write(&bw, 44100, 16); bw_write(&bw, 128, 16);
+    bw_write(&bw, 8, 6); bw_write(&bw, 60, 8); bw_write(&bw, 0, 4); bw_write(&bw, 0, 8);
+    CHECK(feed_setup_cve(dec, 2, pkt, bw_bytes(&bw)) == V_ERR_INVALID_FLOOR); cve_count++;
+
+    /* 31c. Floor 0 rate == 0 */
+    bw_init(&bw, pkt, sizeof(pkt)); bw_write_setup_header_and_1cb(&bw, 1, 1);
+    bw_write(&bw, 0, 6); bw_write(&bw, 0, 16);
+    bw_write(&bw, 4, 8); bw_write(&bw, 0, 16); bw_write(&bw, 128, 16);
+    bw_write(&bw, 8, 6); bw_write(&bw, 60, 8); bw_write(&bw, 0, 4); bw_write(&bw, 0, 8);
+    CHECK(feed_setup_cve(dec, 2, pkt, bw_bytes(&bw)) == V_ERR_INVALID_FLOOR); cve_count++;
+
+    /* 31d. Floor 0 bark_map_size == 0 */
+    bw_init(&bw, pkt, sizeof(pkt)); bw_write_setup_header_and_1cb(&bw, 1, 1);
+    bw_write(&bw, 0, 6); bw_write(&bw, 0, 16);
+    bw_write(&bw, 4, 8); bw_write(&bw, 44100, 16); bw_write(&bw, 0, 16);
+    bw_write(&bw, 8, 6); bw_write(&bw, 60, 8); bw_write(&bw, 0, 4); bw_write(&bw, 0, 8);
+    CHECK(feed_setup_cve(dec, 2, pkt, bw_bytes(&bw)) == V_ERR_INVALID_FLOOR); cve_count++;
+
+    /* 31e. Floor 0 book >= num_cbs */
+    bw_init(&bw, pkt, sizeof(pkt)); bw_write_setup_header_and_1cb(&bw, 1, 1);
+    bw_write(&bw, 0, 6); bw_write(&bw, 0, 16);
+    bw_write(&bw, 4, 8); bw_write(&bw, 44100, 16); bw_write(&bw, 128, 16);
+    bw_write(&bw, 8, 6); bw_write(&bw, 60, 8); bw_write(&bw, 0, 4); bw_write(&bw, 5, 8);
+    CHECK(feed_setup_cve(dec, 2, pkt, bw_bytes(&bw)) == V_ERR_INVALID_FLOOR); cve_count++;
+
+    /* 31f. Floor 0 book.dim == 0 */
+    bw_init(&bw, pkt, sizeof(pkt)); bw_write_setup_header_and_1cb(&bw, 0, 0);
+    bw_write(&bw, 0, 6); bw_write(&bw, 0, 16);
+    bw_write(&bw, 4, 8); bw_write(&bw, 44100, 16); bw_write(&bw, 128, 16);
+    bw_write(&bw, 8, 6); bw_write(&bw, 60, 8); bw_write(&bw, 0, 4); bw_write(&bw, 0, 8);
+    CHECK(feed_setup_cve(dec, 2, pkt, bw_bytes(&bw)) == V_ERR_INVALID_FLOOR); cve_count++;
+
+    /* 31g. Floor 0 book.lookup_type == 0 */
+    bw_init(&bw, pkt, sizeof(pkt)); bw_write_setup_header_and_1cb(&bw, 1, 0);
+    bw_write(&bw, 0, 6); bw_write(&bw, 0, 16);
+    bw_write(&bw, 4, 8); bw_write(&bw, 44100, 16); bw_write(&bw, 128, 16);
+    bw_write(&bw, 8, 6); bw_write(&bw, 60, 8); bw_write(&bw, 0, 4); bw_write(&bw, 0, 8);
+    CHECK(feed_setup_cve(dec, 2, pkt, bw_bytes(&bw)) == V_ERR_INVALID_FLOOR); cve_count++;
+
+    /* 31h. Floor 0 packet amp==0 (silent) & book_sel >= num_books & max order=255 finiteness */
+    {
+        uint8_t f0_setup[512];
+        bw_init(&bw, f0_setup, sizeof(f0_setup));
+        bw_write_setup_header_and_1cb(&bw, 1, 1);
+        bw_write(&bw, 0, 6); bw_write(&bw, 0, 16); /* Floor 0 */
+        bw_write(&bw, 255, 8); bw_write(&bw, 48000, 16); bw_write(&bw, 128, 16);
+        bw_write(&bw, 6, 6); bw_write(&bw, 255, 8); bw_write(&bw, 0, 4); bw_write(&bw, 0, 8);
+        bw_write(&bw, 0, 6); bw_write(&bw, 0, 16); bw_write(&bw, 0, 24); bw_write(&bw, 32, 24);
+        bw_write(&bw, 15, 24); bw_write(&bw, 0, 6); bw_write(&bw, 0, 8);
+        bw_write(&bw, 1, 3); bw_write(&bw, 0, 1); bw_write(&bw, 0, 8);
+        bw_write(&bw, 0, 6); bw_write(&bw, 0, 16); bw_write(&bw, 0, 1); bw_write(&bw, 0, 1); bw_write(&bw, 0, 2);
+        bw_write(&bw, 0, 8); bw_write(&bw, 0, 8); bw_write(&bw, 0, 8);
+        bw_write(&bw, 0, 6); bw_write(&bw, 0, 1); bw_write(&bw, 0, 16); bw_write(&bw, 0, 16); bw_write(&bw, 0, 8);
+        bw_write(&bw, 1, 1);
+        CHECK(feed_setup_cve(dec, 1, f0_setup, bw_bytes(&bw)) == V_OK);
+        uint8_t f0_pkt[64];
+        /* Packet 1: amp == 0 (silent) */
+        bw_init(&bw, f0_pkt, sizeof(f0_pkt));
+        bw_write(&bw, 0, 1); bw_write(&bw, 0, 6);
+        float f0_out[64]; size_t f0_nf = 0;
+        CHECK(rhn_vorbis_decode_packet_f32(dec, f0_pkt, bw_bytes(&bw), f0_out, 64, &f0_nf) == V_OK);
+        /* Packet 2: amp > 0, book_sel = 1 >= num_books(1) -> must silently zero floor */
+        bw_init(&bw, f0_pkt, sizeof(f0_pkt));
+        bw_write(&bw, 0, 1); bw_write(&bw, 63, 6); bw_write(&bw, 1, 1);
+        CHECK(rhn_vorbis_decode_packet_f32(dec, f0_pkt, bw_bytes(&bw), f0_out, 64, &f0_nf) == V_OK);
+        for (size_t i = 0; i < f0_nf; i++) { CHECK(f0_out[i] == 0.0f); }
+        /* Packet 3: amp = 63, book_sel = 0, order = 255 -> strictly finite output (no NaN/Inf) */
+        bw_init(&bw, f0_pkt, sizeof(f0_pkt));
+        bw_write(&bw, 0, 1); bw_write(&bw, 63, 6); bw_write(&bw, 0, 1);
+        for (int i = 0; i < 300; i++) bw_write(&bw, (uint32_t)(i & 1), 1);
+        CHECK(rhn_vorbis_decode_packet_f32(dec, f0_pkt, bw_bytes(&bw), f0_out, 64, &f0_nf) == V_OK);
+        for (size_t i = 0; i < f0_nf; i++) { CHECK(isfinite(f0_out[i])); }
+        cve_count++;
+    }
 
     /* 32. Invalid Floor type 2 */
     bw_init(&bw, pkt, sizeof(pkt)); bw_write_setup_header_and_1cb(&bw, 1, 1);
@@ -1163,10 +2007,13 @@ static void test_55_adversarial_cves(VorbisDecoder* dec) {
 
 int main(void) {
     VorbisDecoder* dec = (VorbisDecoder*)malloc(sizeof(VorbisDecoder));
-    CHECK(dec != NULL);
+    VorbisStreamDecoder* st = (VorbisStreamDecoder*)malloc(sizeof(VorbisStreamDecoder));
+    CHECK(dec != NULL && st != NULL);
     test_ffmpeg_differential_suite(dec);
+    test_floor0_differential_suite(dec, st);
     test_synthetic_residue0_and_lookup2(dec);
     test_55_adversarial_cves(dec);
+    free(st);
     free(dec);
     printf("ALL VORBIS TESTS PASSED (%llu assertions)\n", (unsigned long long)g_checks);
     return 0;

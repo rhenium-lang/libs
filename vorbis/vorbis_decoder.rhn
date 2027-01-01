@@ -1,8 +1,9 @@
-//! Hardened pure-Rhenium zero-allocation Xiph Ogg Vorbis I audio decoder (`vorbis.decoder`).
+//! Pure-Rhenium zero-allocation Xiph Ogg Vorbis I audio decoder (`vorbis.decoder`).
 //!
-//! Xiph Vorbis I 1.0 audio decoder importing `ogg.stream` (1..8 channels, Floor 1,
-//! Residue 0/1/2, polar stereo coupling; legacy Vorbis 1.0 beta Floor 0 returns
-//! `ERR_UNSUPPORTED_FORMAT`):
+//! Full Xiph Vorbis I 1.0 audio decoder importing `ogg.stream` (1..8 channels,
+//! Floor 0 & Floor 1, Residue 0/1/2, polar stereo coupling, SIMD AVX2+FMA &
+//! SSE2/NEON FFT-IMDCT, fast 64-bit LSB bit-reader + direct Huffman LUT +
+//! pre-expanded flat VQ, and zero-alloc arbitrary-chunk `VorbisStreamDecoder`):
 //!   - Header pipeline (`vorbis_decode_header`):
 //!     - Identification (`\x01vorbis`): version 0, channels `1..8`, sample rate `>= 1`,
 //!       `blocksize_0 <= blocksize_1` in `{64, 128, 256, 512, 1024, 2048, 4096, 8192}`,
@@ -10,35 +11,37 @@
 //!     - Comment (`\x03vorbis`): bounds-checked vendor/comment list & framing bit via `ogg.stream`.
 //!     - Setup (`\x05vorbis`): Codebooks (sparse/dense/ordered lengths, strict Vorbis I §3.2.1
 //!       prefix-tree + exact Kraft-sum oversubscribed/undersubscribed rejection, Errata 20150226
-//!       single-entry length-1 acceptance of both `0` and `1` bits, `lookup_type` `0/1/2` VQ
-//!       unpacking & overflow-clamped `float32_unpack`); Time-domain transforms;
+//!       single-entry length-1 acceptance of both `0` and `1` bits, adaptive direct Huffman LUTs,
+//!       `lookup_type` `0/1/2` VQ unpacking with pre-expanded flat VQ & overflow-clamped
+//!       `float32_unpack`); Time-domain transforms; Floor 0 (§6.2 Bark-scale LSP floor);
 //!       Floor 1 (partition classes, subclasses, master/subclass book validation, strictly
 //!       unique `x_list <= 65` points, precomputed neighbors & sorted order);
 //!       Residue 0, 1, and 2 (`begin <= end`, `part_size <= 65536`, `classifications <= 64`,
 //!       `classifications^classbook_dim <= entries`, classbook `dim <= 64`, stage book
 //!       `dim <= part_size`); Mappings (submaps, mux, polar coupling with `magnitude != angle`);
 //!       Modes (`blockflag`, `windowtype == 0`, `transformtype == 0`, `mapping`); and framing bit.
-//!   - Audio packet synthesis (`vorbis_decode_packet_f32`, `vorbis_decode_packet_pcm16`) &
-//!     full Ogg Vorbis stream decoding (`vorbis_decode_ogg_f32`, `vorbis_decode_ogg_pcm16`):
-//!     - Mode & short/long window selection, Floor 1 piecewise-linear curve + `FLOOR1_fromdB_LOOKUP`,
-//!       Residue 0/1/2 VQ decoding with spec-compliant EOP & 0-entry stage-book handling, inverse
-//!       polar channel coupling, Floor × Residue dot product, O(N log N) pure-Rhenium `float64`
-//!       radix-2 FFT-IMDCT (power-of-2 `64..8192`, zero `libm`), precomputed Vorbis slope
-//!       windows, overlap-add, Appendix A.2 positive/negative start & backdated/nil-EOS granule
-//!       trimming, §4.3.1 undecodable-packet discard, chained-stream signaling (`ERR_CHAINED_STREAM`
-//!       + `out_info.bytes_consumed`), and pure-integer F32->PCM16.
-//!     - Note: whole-file decode buffers require up to `blocksize_1 / 2` (at most 4,096) frames of
-//!       headroom for untrimmed leading/EOS packets before trimming.
-//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), kernel-only proofs (`domain_step=0`),
-//!     `--verify-translation`, `--checked-exports`, zero libc/libm/runtime calls, zero traps,
-//!     and `<= 4096 B` call-graph stack budget.
+//!   - Audio packet synthesis (`vorbis_decode_packet_f32`, `vorbis_decode_packet_pcm16`),
+//!     one-shot Ogg Vorbis decoding (`vorbis_decode_ogg_f32`, `vorbis_decode_ogg_pcm16`), and
+//!     arbitrary-chunk incremental streaming (`VorbisStreamDecoder`):
+//!     - Mode & short/long window selection, Floor 0 LSP curve synthesis & Floor 1 piecewise-linear
+//!       curve + `FLOOR1_fromdB_LOOKUP`, Residue 0/1/2 VQ decoding with spec-compliant EOP &
+//!       0-entry stage-book handling, SIMD branchless inverse polar channel coupling, Floor ×
+//!       Residue dot product, O(N log N) precomputed-twiddle SIMD Radix-4/Radix-2 FFT-IMDCT
+//!       (power-of-2 `64..8192`, zero `libm`), SIMD Vorbis slope windowing, SIMD overlap-add,
+//!       Appendix A.2 positive/negative start & backdated/nil-EOS granule trimming, §4.3.1
+//!       undecodable-packet discard, chained-stream signaling (`ERR_CHAINED_STREAM`), and
+//!       SIMD F32->PCM16 (`vnarrow_sat`).
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), kernel-only proof
+//!     certificates (`domain_step=0`), `--verify-translation`, `--checked-exports`, zero
+//!     libc/libm/runtime calls, zero traps, and `<= 4096 B` call-graph stack budget.
 //!
-//! Portions of the algorithmic design and specification lookup table (`FLOOR1_fromdB_LOOKUP`)
-//! follow the Xiph.Org Foundation Vorbis I Specification and BSD-3-Clause `libvorbis` reference.
+//! Attribution:
+//!   Decoding algorithms and the `FLOOR1_fromdB_LOOKUP` table follow the Xiph.Org
+//!   Foundation Vorbis I Specification and BSD-3-Clause `libvorbis` reference.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
 //
-// Verbatim Xiph.Org Foundation BSD-3-Clause notice (`libvorbis` / Vorbis I):
+// Xiph.Org Foundation BSD-3-Clause notice (`libvorbis` / Vorbis I):
 //
 //   Copyright (c) 2002-2020 Xiph.org Foundation
 //
@@ -71,7 +74,9 @@
 module vorbis.decoder;
 import ogg.stream as ogg;
 pub const i32 ERR_OK = 0;
-pub const i32 ERR_CHAINED_STREAM = 1; // Positive status: link decoded cleanly; next link at `out_info.bytes_consumed`
+pub const i32 ERR_CHAINED_STREAM = 1; // Positive status: link decoded cleanly; next link follows
+pub const i32 ERR_NEED_MORE_DATA = 2; // Positive status: feed more chunks or signal EOF
+pub const i32 ERR_EOF = 3; // Positive status: end-of-stream cleanly reached
 pub const i32 ERR_INVALID_ARG = -1;
 pub const i32 ERR_INVALID_STATE = -2;
 pub const i32 ERR_TRUNCATED = -3;
@@ -99,7 +104,9 @@ pub const u32 MAX_MAPPINGS = 64u32;
 pub const u32 MAX_MODES = 64u32;
 pub const u32 MAX_FLOOR1_VALUES = 65u32;
 pub const u32 MAX_HUFF_NODES = 65_536u32;
+pub const u32 MAX_HUFF_LUT = 65_536u32;
 pub const u32 MAX_VQ_POOL = 65_536u32;
+pub const u32 MAX_VQ_FLAT = 131_072u32;
 pub const u32 MAX_PART_CLASS = 32_768u32;
 pub const usize MAX_VORBIS_PACKET = 16_777_216; // 16 MiB
 pub const u32 MAX_OGG_AUDIO_PACKETS = 16_777_216u32;
@@ -111,9 +118,16 @@ const u32 STATE_READY = 4u32;
 const u32 HUFF_EMPTY = 0xffff_ffffu32;
 const u32 HUFF_LEAF_BIT = 0x8000_0000u32;
 const float64 PI_F64 = 3.14159265358979323846float64;
+const float64 TWO_PI_F64 = 6.28318530717958647692float64;
+const float64 INV_2PI_F64 = 0.15915494309189533577float64;
 const float64 PI_2_F64 = 1.57079632679489661923float64;
 const float64 PI_4_F64 = 0.78539816339744830962float64;
+const float64 PI_6_F64 = 0.52359877559829887308float64;
 const float64 THREE_PI_4_F64 = 2.35619449019234492885float64;
+const float64 SQRT3_F64 = 1.73205080756887729353float64;
+const float64 TAN_PI_12_F64 = 0.26794919243112270647float64;
+const float64 LN2_F64 = 0.69314718055994530942float64;
+const float64 INV_LN2_F64 = 1.44269504088896340736float64;
 const u32[4] kFloor1Range = { 256u32, 128u32, 86u32, 64u32 };
 const u32[4] kFloor1RangeBits = { 8u32, 7u32, 7u32, 6u32 };
 const u32[4] kPow2Sub = { 1u32, 2u32, 4u32, 8u32 };
@@ -182,7 +196,7 @@ pub struct VorbisStreamInfo {
     u32 reserved;
 }
 
-/// Caller-owned zero-allocation Vorbis I decoder and synthesis workspace (~1.45 MiB).
+/// Caller-owned zero-allocation Vorbis I decoder and synthesis workspace (~2.3 MiB).
 pub struct VorbisDecoder {
     u64 total_frames;
     u32 magic;
@@ -201,21 +215,35 @@ pub struct VorbisDecoder {
     u32 num_modes;
     u32 mode_bits;
     u32 huff_nodes_used;
+    u32 huff_lut_used;
     u32 vq_used;
+    u32 vq_flat_used;
     u32 has_prev;
     u32 prev_n;
     u32 packets_decoded;
     // Codebooks (256 max)
     u32[256] cb_entries;
     u32[256] cb_huff_root;
+    u32[256] cb_lut_off;
     u32[256] cb_vq_offset;
     u32[256] cb_vq_len;
+    u32[256] cb_flat_off;
     u32[256] cb_lookup_values;
     u16[256] cb_dim;
+    u8[256] cb_lut_bits;
+    u8[256] cb_is_flat;
     u8[256] cb_lookup_type;
     u8[256] cb_seq_p;
     u8[256] cb_used_flag;
-    // Floor 1 descriptors (64 max)
+    // Floor 0 & Floor 1 descriptors (64 max)
+    u8[64] fl_type;
+    u8[64] fl0_order;
+    u16[64] fl0_rate;
+    u16[64] fl0_bark_map_size;
+    u8[64] fl0_amp_bits;
+    u8[64] fl0_amp_offset;
+    u8[64] fl0_num_books;
+    u8[1024] fl0_books; // 64 * 16
     u8[64] fl_partitions;
     u8[2048] fl_part_class; // 64 * 32
     u8[1024] fl_class_dim; // 64 * 16
@@ -249,18 +277,33 @@ pub struct VorbisDecoder {
     // Modes (64 max)
     u8[64] mode_blockflag;
     u8[64] mode_mapping;
-    // Huffman trie pool & VQ multiplicand pool
+    // Huffman trie + direct LUT pool & VQ pools
     u32[131072] huff_nodes; // 65,536 internal nodes * 2 children
+    u32[65536] huff_lut; // Adaptive 1..9-bit direct Huffman LUT pool
     float32[65536] vq_pool;
-    // Precomputed Vorbis slope windows & synthesis scratch buffers
+    float32[131072] vq_flat; // Pre-expanded division-free flat VQ pool
+    // Precomputed Vorbis slope windows & FFT-IMDCT twiddle / bitrev plans
     float32[4096] win_short;
     float32[4096] win_long;
+    float32[2048] imdct_tw0_re;
+    float32[2048] imdct_tw0_im;
+    float32[2048] imdct_tw1_re;
+    float32[2048] imdct_tw1_im;
+    float32[2048] fft_tw_re;
+    float32[2048] fft_tw_im;
+    u16[2048] bitrev0;
+    u16[2048] bitrev1;
+    // Synthesis scratch buffers
     float32[32768] prev_right; // 8 * 4096
     float32[32768] spec_buf; // 8 * 4096
     float32[32768] res2_buf; // 8 * 4096
     float32[8192] td_buf;
-    float64[4096] fft_re;
-    float64[2048] fft_im;
+    float32[8192] td_buf2; // Stereo second channel scratch for SIMD interleave
+    float32[2048] fft_f32_re;
+    float32[2048] fft_f32_im;
+    float64[256] fl0_cos_lsp;
+    float32[2048] fl0_lsp; // 8 * 256
+    u64[8] fl0_amp;
     i32[4096] floor_curve;
     i32[520] floor_y; // 8 * 65
     u8[8] floor_nonzero;
@@ -268,9 +311,43 @@ pub struct VorbisDecoder {
     u8[32768] part_class; // 8 * 4096
 }
 
+pub const u32 VORBIS_STREAM_MAGIC = 0x5642_5354u32; // 'VBST'
+pub const usize VORBIS_STREAM_PEND_SAMPLES = 262144; // 1 MiB caller-owned pending PCM ring (>= 32768 8-ch / 131072 stereo frames)
+const u8 VSTREAM_PHASE_HEADERS = 0u8;
+const u8 VSTREAM_PHASE_AUDIO = 1u8;
+const u8 VSTREAM_PHASE_DRAIN_EOS = 2u8;
+const u8 VSTREAM_PHASE_EOS_WAIT = 3u8;
+
+/// Zero-allocation incremental chunk-streaming Ogg Vorbis I decoder.
+///
+/// Supports arbitrary chunk sizes (1 B, 17 B, 256 B, 4 KiB, etc.), exact Vorbis I
+/// Appendix A.2 leading/trailing granule trimming, §4.3.1 undecodable-packet discard,
+/// Floor 0 & Floor 1, and multi-link chained Ogg Vorbis streams with zero heap allocation.
+pub struct VorbisStreamDecoder {
+    VorbisDecoder dec;
+    ogg.OggStreamDemuxer ogg;
+    float32[262144] pend_pcm;
+    i64 base_pos;
+    u64 link_frames_decoded;
+    u64 link_emitted_frames;
+    u64 eos_granule;
+    u64 pending_lead_drop;
+    usize pend_read_frame;
+    usize pend_write_frame;
+    usize last_pkt_frames;
+    u32 stream_magic;
+    i32 sticky_err;
+    u8 phase;
+    u8 hdr_idx;
+    u8 has_start;
+    u8 eof_flag;
+}
+
 struct VorbisBitReader {
-    usize bit_pos;
-    usize total_bits;
+    u64 bits;
+    usize byte_pos;
+    usize pkt_len;
+    u32 avail;
     u8 eof;
 }
 
@@ -295,6 +372,29 @@ inline float32 bits_to_f32(u32 bits) {
 inline float64 bits_to_f64(u64 bits) {
     const u64x2 v = u64x2{ bits, 0u64 };
     return vbitcast(f64x2, v)[0];
+}
+
+inline u64 f64_to_bits(float64 x) {
+    const f64x2 v = f64x2{ x, 0.0float64 };
+    return vbitcast(u64x2, v)[0];
+}
+
+// Pure-integer IEEE-754 trunc-toward-zero float64 -> i64 for |x| < 2^52 (zero libm).
+inline i64 f64_trunc_i64(float64 x)
+ensures result >= -4_503_599_627_370_496i64 && result <= 4_503_599_627_370_496i64
+{
+    const u64 bits = f64_to_bits(x);
+    const u64 sign = bits >> 63u64;
+    const u32 exp = u32((bits >> 52u64) & 0x7ffu64);
+    const u64 mant = bits & 0x000f_ffff_ffff_ffffu64;
+    if (exp < 1023u32 || exp >= 1075u32) {
+        return 0i64;
+    }
+    const u32 rshift = 1075u32 - exp;
+    const u64 sig = 0x0010_0000_0000_0000u64 | mant;
+    const u64 mag_u = sig >> u64(rshift);
+    const i64 mag = i64(mag_u);
+    return (sign != 0u64) ? -mag : mag;
 }
 
 // Pure-integer ilog(v) = floor(log2(v)) + 1 for v > 0, 0 for v == 0.
@@ -435,52 +535,284 @@ modifies out_s, out_c
     out_c = -cos_reduced_f64(t);
 }
 
-// Pure-integer IEEE-754 float32 -> signed 16-bit PCM [-32768, 32767] (round-half-away-from-zero, NaN -> 0).
-inline i16 f32_to_pcm16(float32 x) {
-    const u32 bits = f32_to_bits(x);
-    const u32 sign = (bits >> 31u32) & 1u32;
-    const u32 exp = (bits >> 23u32) & 0xffu32;
-    const u32 mant = bits & 0x007f_ffffu32;
-    if (exp == 0xffu32) {
-        if (mant != 0u32) {
-            return 0i16;
-        }
-        return (sign == 1u32) ? -32768i16 : 32767i16;
-    }
-    if (exp < 111u32) {
-        return 0i16;
-    }
-    if (exp >= 127u32) {
-        return (sign == 1u32) ? -32768i16 : 32767i16;
-    }
-    const u32 rshift = 135u32 - exp;
-    u32 mag = 0u32;
-    wrapping {
-        const u32 sig = 0x0080_0000u32 | mant;
-        const u32 half = 1u32 << (rshift - 1u32);
-        mag = (sig + half) >> rshift;
-    }
-    if (sign == 1u32) {
-        if (mag >= 32768u32) {
-            return -32768i16;
-        }
-        return i16(-i32(mag));
-    }
-    if (mag >= 32767u32) {
-        return 32767i16;
-    }
-    return i16(mag);
+// High-precision pure-Rhenium atan(x) for x >= 0 (zero libm, error < 1e-13).
+float64 atan_small_f64(float64 t) {
+    const float64 t2 = t * t;
+    float64 p = -1.0float64 / 19.0float64;
+    p = p * t2 + (1.0float64 / 17.0float64);
+    p = p * t2 - (1.0float64 / 15.0float64);
+    p = p * t2 + (1.0float64 / 13.0float64);
+    p = p * t2 - (1.0float64 / 11.0float64);
+    p = p * t2 + (1.0float64 / 9.0float64);
+    p = p * t2 - (1.0float64 / 7.0float64);
+    p = p * t2 + (1.0float64 / 5.0float64);
+    p = p * t2 - (1.0float64 / 3.0float64);
+    return t + t * t2 * p;
 }
 
-inline void zero_f32_slice(float32[] dst, usize count)
+float64 atan_pos_f64(float64 x) {
+    if (!(x > 0.0float64)) {
+        return 0.0float64;
+    }
+    if (x > 1.0e16float64) {
+        return PI_2_F64;
+    }
+    bool inv = false;
+    float64 t = x;
+    if (t > 1.0float64) {
+        inv = true;
+        t = 1.0float64 / t;
+    }
+    float64 res = 0.0float64;
+    if (t > TAN_PI_12_F64) {
+        const float64 denom = t + SQRT3_F64;
+        const float64 u = (t * SQRT3_F64 - 1.0float64) / denom;
+        res = PI_6_F64 + atan_small_f64(u);
+    } else {
+        res = atan_small_f64(t);
+    }
+    return inv ? (PI_2_F64 - res) : res;
+}
+
+// Vorbis I §6.2.3 Bark scale map function (zero libm).
+float64 bark_f64(float64 x) {
+    if (!(x > 0.0float64)) {
+        return 0.0float64;
+    }
+    const float64 a1 = 13.1float64 * atan_pos_f64(0.00074float64 * x);
+    const float64 a2 = 2.24float64 * atan_pos_f64(1.85e-8float64 * x * x);
+    return a1 + a2 + 1.0e-4float64 * x;
+}
+
+// Pure-Rhenium cos(x) for arbitrary finite x (zero libm, full float64 precision).
+float64 cos_any_f64(float64 x) {
+    const u64 bits = f64_to_bits(x);
+    if ((bits & 0x7ff0_0000_0000_0000u64) == 0x7ff0_0000_0000_0000u64) {
+        return 1.0float64;
+    }
+    float64 ax = (x < 0.0float64) ? -x : x;
+    if (ax > 1.0e9float64) {
+        return 1.0float64;
+    }
+    const float64 kf = ax * INV_2PI_F64;
+    const i64 k = f64_trunc_i64(kf);
+    float64 r = ax - float64(k) * TWO_PI_F64;
+    if (r < 0.0float64) {
+        r += TWO_PI_F64;
+    }
+    if (r >= TWO_PI_F64) {
+        r -= TWO_PI_F64;
+    }
+    if (r > PI_F64) {
+        r = TWO_PI_F64 - r;
+    }
+    if (r < 0.0float64) {
+        r = 0.0float64;
+    }
+    if (r > PI_F64) {
+        r = PI_F64;
+    }
+    float64 s = 0.0float64;
+    float64 c = 1.0float64;
+    sincos_0_to_pi_f64(r, s, c);
+    return c;
+}
+
+// Pure-Rhenium IEEE-754 float64 sqrt(x) via bit initial guess + 6 Newton iterations (zero libm).
+float64 sqrt_f64(float64 x) {
+    if (!(x > 0.0float64)) {
+        return 0.0float64;
+    }
+    const u64 bits = f64_to_bits(x);
+    if (bits >= 0x7ff0_0000_0000_0000u64) {
+        return 0.0float64;
+    }
+    float64 y = bits_to_f64((bits >> 1u64) + 0x1ff8_0000_0000_0000u64);
+    for (u32 iter = 0u32; iter < 6u32; iter++)
+    invariant iter <= 6u32
+    decreases 6u32 - iter {
+        if (!(y > 0.0float64)) {
+            return 0.0float64;
+        }
+        y = 0.5float64 * (y + x / y);
+    }
+    return y;
+}
+
+// Pure-Rhenium exp(x) clamped to strictly finite float32 range [-88, +88] (zero libm, error < 1e-14).
+float64 exp_clamped_f64(float64 x) {
+    if (!(x > -88.0float64)) {
+        return 0.0float64;
+    }
+    float64 xc = (x > 88.0float64) ? 88.0float64 : x;
+    const float64 scaled = xc * INV_LN2_F64;
+    const i64 k64 = f64_trunc_i64((scaled >= 0.0float64) ? (scaled + 0.5float64) : (scaled - 0.5float64));
+    i32 kc = 0i32;
+    if (k64 < -127i64) {
+        kc = -127i32;
+    } else if (k64 > 127i64) {
+        kc = 127i32;
+    } else {
+        kc = i32(k64);
+    }
+    const float64 r = xc - float64(kc) * LN2_F64;
+    float64 p = 1.0float64 / 39_916_800.0float64; // 1/11!
+    p = p * r + (1.0float64 / 3_628_800.0float64);
+    p = p * r + (1.0float64 / 362_880.0float64);
+    p = p * r + (1.0float64 / 40_320.0float64);
+    p = p * r + (1.0float64 / 5_040.0float64);
+    p = p * r + (1.0float64 / 720.0float64);
+    p = p * r + (1.0float64 / 120.0float64);
+    p = p * r + (1.0float64 / 24.0float64);
+    p = p * r + (1.0float64 / 6.0float64);
+    p = p * r + 0.5float64;
+    p = p * r + 1.0float64;
+    p = p * r + 1.0float64;
+    const u64 pow2_bits = u64(i64(kc) + 1023i64) << 52u64;
+    return p * bits_to_f64(pow2_bits);
+}
+
+// Pure-Rhenium IEEE-754 float32 -> signed 16-bit PCM [-32768, 32767]
+// (round-to-nearest-even, NaN -> 0; bit-identical to SIMD f32_slice_to_pcm16_*).
+i16 f32_to_pcm16(float32 x) {
+    if (!(x == x)) {
+        return 0i16;
+    }
+    const float32 s = x * 32768.0float32;
+    if (s <= -32768.0float32) {
+        return -32768i16;
+    }
+    if (s >= 32767.0float32) {
+        return 32767i16;
+    }
+    const u32 rb = f32_to_bits(s + 12582912.0float32);
+    i32 v = 0i32;
+    wrapping {
+        v = i32(rb) - 0x4b40_0000i32;
+    }
+    if (v <= -32768i32) {
+        return -32768i16;
+    }
+    if (v >= 32767i32) {
+        return 32767i16;
+    }
+    return i16(v);
+}
+
+// SIMD IEEE-754 magic-bias float32 -> i16 PCM conversion (zero libm, zero traps).
+target_feature("avx2,fma") void f32_slice_to_pcm16_avx2(const float32[] src, i16[] dst, usize count)
+requires count <= src.len
+requires count <= dst.len
+modifies dst
+{
+    const f32x8 scale = f32x8(32768.0float32);
+    const f32x8 lo = f32x8(-32768.0float32);
+    const f32x8 hi = f32x8(32767.0float32);
+    const f32x8 bias = f32x8(12582912.0float32);
+    const i32x8 bias_i = i32x8(0x4b40_0000i32);
+    const f32x8 zero = f32x8(0.0float32);
+    usize i = 0;
+    while (count - i >= 16)
+    invariant i <= count
+    decreases count - i {
+        const f32x8 a0 = vload(f32x8, src, i);
+        const f32x8 a1 = vload(f32x8, src, i + 8);
+        const f32x8 c0 = vmin(vmax(vselect(a0 == a0, a0 * scale, zero), lo), hi);
+        const f32x8 c1 = vmin(vmax(vselect(a1 == a1, a1 * scale, zero), lo), hi);
+        i32x8 i0 = i32x8(0i32);
+        i32x8 i1 = i32x8(0i32);
+        wrapping {
+            i0 = vbitcast(i32x8, c0 + bias) - bias_i;
+            i1 = vbitcast(i32x8, c1 + bias) - bias_i;
+        }
+        vstore(dst, i, vnarrow_sat(i0, i1));
+        i += 16;
+    }
+    while (i < count)
+    invariant i <= count
+    decreases count - i {
+        dst[i] = f32_to_pcm16(src[i]);
+        i += 1;
+    }
+}
+
+void f32_slice_to_pcm16_sse(const float32[] src, i16[] dst, usize count)
+requires count <= src.len
+requires count <= dst.len
+modifies dst
+{
+    const f32x4 scale = f32x4(32768.0float32);
+    const f32x4 lo = f32x4(-32768.0float32);
+    const f32x4 hi = f32x4(32767.0float32);
+    const f32x4 bias = f32x4(12582912.0float32);
+    const i32x4 bias_i = i32x4(0x4b40_0000i32);
+    const f32x4 zero = f32x4(0.0float32);
+    usize i = 0;
+    while (count - i >= 8)
+    invariant i <= count
+    decreases count - i {
+        const f32x4 a0 = vload(f32x4, src, i);
+        const f32x4 a1 = vload(f32x4, src, i + 4);
+        const f32x4 c0 = vmin(vmax(vselect(a0 == a0, a0 * scale, zero), lo), hi);
+        const f32x4 c1 = vmin(vmax(vselect(a1 == a1, a1 * scale, zero), lo), hi);
+        i32x4 i0 = i32x4(0i32);
+        i32x4 i1 = i32x4(0i32);
+        wrapping {
+            i0 = vbitcast(i32x4, c0 + bias) - bias_i;
+            i1 = vbitcast(i32x4, c1 + bias) - bias_i;
+        }
+        vstore(dst, i, vnarrow_sat(i0, i1));
+        i += 8;
+    }
+    while (i < count)
+    invariant i <= count
+    decreases count - i {
+        dst[i] = f32_to_pcm16(src[i]);
+        i += 1;
+    }
+}
+
+void zero_f32_slice(float32[] dst, usize count)
 requires count <= dst.len
 modifies dst
 {
     const u32 z = opaque_zero_u32();
-    for (usize i = 0; i < count; i++)
+    const f32x4 zv = vbitcast(f32x4, u32x4(z));
+    usize i = 0;
+    while (count - i >= 4)
+    invariant i <= count
+    decreases count - i {
+        vstore(dst, i, zv);
+        i += 4;
+    }
+    while (i < count)
     invariant i <= count
     decreases count - i {
         dst[i] = bits_to_f32(z & u32(i & 1));
+        i += 1;
+    }
+}
+
+void copy_f32_slice(const float32[] src, usize src_off, float32[] dst, usize dst_off, usize count)
+requires src_off <= src.len && count <= src.len - src_off
+requires dst_off <= dst.len && count <= dst.len - dst_off
+modifies dst
+{
+    const u32 z = opaque_zero_u32();
+    const u32x4 zv = u32x4(z);
+    usize i = 0;
+    while (count - i >= 4)
+    invariant i <= count
+    decreases count - i {
+        const f32x4 v = vload(f32x4, src, src_off + i);
+        vstore(dst, dst_off + i, vbitcast(f32x4, vbitcast(u32x4, v) ^ zv));
+        i += 4;
+    }
+    while (i < count)
+    invariant i <= count
+    decreases count - i {
+        dst[dst_off + i] = bits_to_f32(f32_to_bits(src[src_off + i]) ^ (z & u32(i & 1)));
+        i += 1;
     }
 }
 
@@ -498,87 +830,185 @@ modifies info
 }
 
 // ============================================================================
-// Vorbis LSB-First Bit Reader
+// Fast 64-Bit LSB-First Vorbis Bit Reader (`load_le64` Refill)
 // ============================================================================
 inline void br_init(const u8[] pkt, out VorbisBitReader br)
 requires pkt.len <= MAX_VORBIS_PACKET
-ensures br.bit_pos == 0 && br.total_bits == pkt.len * 8 && br.eof == 0u8
+ensures br.pkt_len == pkt.len && br.byte_pos == 0 && br.avail == 0u32 && br.eof == 0u8
 modifies br
 {
-    br.bit_pos = 0;
-    br.total_bits = pkt.len * 8;
+    br.bits = 0u64;
+    br.byte_pos = 0;
+    br.pkt_len = pkt.len;
+    br.avail = 0u32;
     br.eof = 0u8;
+}
+
+inline u64 br_remaining_bits(const VorbisBitReader br)
+requires br.byte_pos <= br.pkt_len
+requires br.pkt_len <= MAX_VORBIS_PACKET
+requires br.avail <= 64u32
+{
+    return u64(br.avail) + u64(br.pkt_len - br.byte_pos) * 8u64;
+}
+
+void br_refill(const u8[] pkt, out VorbisBitReader br)
+requires pkt.len <= MAX_VORBIS_PACKET
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
+modifies br
+{
+    if (br.avail > 56u32 || br.byte_pos >= pkt.len) {
+        return;
+    }
+    if (pkt.len - br.byte_pos >= 8) {
+        const u64 w = load_le64(pkt, br.byte_pos);
+        const u32 av = br.avail;
+        if (av == 0u32) {
+            br.bits = w;
+            br.byte_pos += 8;
+            br.avail = 64u32;
+            return;
+        }
+        const u32 need = 64u32 - av;
+        const u32 rem = need % 8u32;
+        const u32 adv_bits = need - rem;
+        const u32 adv = adv_bits / 8u32;
+        const u64 mask = (1u64 << u64(adv_bits)) - 1u64;
+        wrapping {
+            br.bits |= (w & mask) << u64(av);
+        }
+        br.byte_pos += usize(adv);
+        br.avail = 64u32 - rem;
+        return;
+    }
+    for (u32 k = 0u32; k < 7u32; k++)
+    invariant k <= 7u32
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
+    decreases 7u32 - k {
+        if (br.avail > 56u32 || br.byte_pos >= pkt.len) {
+            return;
+        }
+        const u64 b = u64(pkt[br.byte_pos]);
+        const u32 av = br.avail;
+        wrapping {
+            br.bits |= b << u64(av);
+        }
+        br.byte_pos += 1;
+        br.avail = av + 8u32;
+    }
 }
 
 bool br_read1(const u8[] pkt, out VorbisBitReader br, out u32 out_bit)
 requires pkt.len <= MAX_VORBIS_PACKET
-requires br.total_bits == pkt.len * 8
-requires br.bit_pos <= br.total_bits
-ensures br.total_bits == pkt.len * 8
-ensures br.bit_pos <= br.total_bits
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
 ensures out_bit <= 1u32
 modifies br, out_bit
 {
     out_bit = 0u32;
-    if (br.eof != 0u8 || br.bit_pos >= br.total_bits) {
-        br.eof = 1u8;
+    if (br.eof != 0u8) {
         return false;
     }
-    const usize byte_i = br.bit_pos / 8;
-    const u32 bit_i = u32(br.bit_pos % 8);
-    if (byte_i >= pkt.len) {
-        br.eof = 1u8;
-        return false;
+    if (br.avail == 0u32) {
+        br_refill(pkt, br);
+        if (br.avail == 0u32) {
+            br.eof = 1u8;
+            return false;
+        }
     }
-    out_bit = (u32(pkt[byte_i]) >> bit_i) & 1u32;
-    br.bit_pos += 1;
+    out_bit = u32(br.bits & 1u64);
+    br.bits >>= 1u64;
+    br.avail -= 1u32;
     return true;
 }
 
 bool br_read_bits(const u8[] pkt, out VorbisBitReader br, u32 n, out u32 out_val)
 requires pkt.len <= MAX_VORBIS_PACKET
-requires br.total_bits == pkt.len * 8
-requires br.bit_pos <= br.total_bits
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
 requires n <= 32u32
-ensures br.total_bits == pkt.len * 8
-ensures br.bit_pos <= br.total_bits
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
 modifies br, out_val
 {
     out_val = 0u32;
     if (n == 0u32) {
         return true;
     }
-    if (br.eof != 0u8 || usize(n) > br.total_bits - br.bit_pos) {
-        br.eof = 1u8;
+    if (br.eof != 0u8) {
         return false;
     }
-    u32 acc = 0u32;
-    for (u32 i = 0u32; i < n; i++)
-    invariant i <= n
-    invariant br.bit_pos <= br.total_bits
-    invariant usize(n - i) <= br.total_bits - br.bit_pos
-    decreases n - i {
-        const usize byte_i = br.bit_pos / 8;
-        const u32 bit_i = u32(br.bit_pos % 8);
-        if (byte_i >= pkt.len) {
+    if (br.avail < n) {
+        br_refill(pkt, br);
+        if (br.avail < n) {
             br.eof = 1u8;
             return false;
         }
-        const u32 bit = (u32(pkt[byte_i]) >> bit_i) & 1u32;
-        acc |= bit << i;
-        br.bit_pos += 1;
     }
-    out_val = acc;
+    if (n == 32u32) {
+        out_val = u32(br.bits & 0xffff_ffffu64);
+    } else {
+        out_val = u32(br.bits & ((1u64 << u64(n)) - 1u64));
+    }
+    br.bits >>= u64(n);
+    br.avail -= n;
+    return true;
+}
+
+bool br_read_u64(const u8[] pkt, out VorbisBitReader br, u32 n, out u64 out_val)
+requires pkt.len <= MAX_VORBIS_PACKET
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
+requires n <= 63u32
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
+modifies br, out_val
+{
+    out_val = 0u64;
+    if (n == 0u32) {
+        return true;
+    }
+    if (n <= 32u32) {
+        u32 lo = 0u32;
+        if (!br_read_bits(pkt, br, n, lo)) {
+            return false;
+        }
+        out_val = u64(lo);
+        return true;
+    }
+    u32 lo = 0u32;
+    u32 hi = 0u32;
+    if (!br_read_bits(pkt, br, 32u32, lo) || !br_read_bits(pkt, br, n - 32u32, hi)) {
+        return false;
+    }
+    out_val = u64(lo) | (u64(hi) << 32u64);
     return true;
 }
 
 bool br_read_bounded(const u8[] pkt, out VorbisBitReader br, u32 n, u32 max_v, out u32 out_val)
 requires pkt.len <= MAX_VORBIS_PACKET
-requires br.total_bits == pkt.len * 8
-requires br.bit_pos <= br.total_bits
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
 requires n <= 32u32
-ensures br.total_bits == pkt.len * 8
-ensures br.bit_pos <= br.total_bits
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
 ensures out_val <= max_v
 modifies br, out_val
 {
@@ -600,12 +1030,16 @@ modifies br, out_val
 i32 huff_insert_symbol(out VorbisDecoder dec, u32 root_node, u32 sym, u32 len, u64[] marker, out u64 kraft_sum)
 requires root_node < MAX_HUFF_NODES
 requires dec.huff_nodes_used <= MAX_HUFF_NODES
+requires dec.huff_lut_used <= MAX_HUFF_LUT
 requires dec.vq_used <= MAX_VQ_POOL
+requires dec.vq_flat_used <= MAX_VQ_FLAT
 requires len >= 1u32 && len <= 32u32
 requires sym <= 0x00ff_ffffu32
 requires marker.len == 33
 ensures dec.huff_nodes_used <= MAX_HUFF_NODES
+ensures dec.huff_lut_used <= MAX_HUFF_LUT
 ensures dec.vq_used <= MAX_VQ_POOL
+ensures dec.vq_flat_used <= MAX_VQ_FLAT
 modifies dec, marker, kraft_sum
 {
     const u64 entry = marker[usize(len)];
@@ -694,31 +1128,141 @@ modifies dec, marker, kraft_sum
     return ERR_OK;
 }
 
-// Decodes one Huffman symbol from codebook `cb_idx`.
+// Builds an adaptive 1..9-bit LSB-indexed direct Huffman LUT from the validated
+// binary trie rooted at `root_node`. Falls back cleanly (cb_lut_bits = 0) if pool is full.
+void huff_build_lut(out VorbisDecoder dec, u32 cb_idx, u32 root_node, u32 max_len)
+requires cb_idx < MAX_CODEBOOKS
+requires root_node < MAX_HUFF_NODES
+requires dec.huff_nodes_used <= MAX_HUFF_NODES
+requires dec.huff_lut_used <= MAX_HUFF_LUT
+requires dec.vq_used <= MAX_VQ_POOL
+requires dec.vq_flat_used <= MAX_VQ_FLAT
+ensures dec.huff_nodes_used <= MAX_HUFF_NODES
+ensures dec.huff_lut_used <= MAX_HUFF_LUT
+ensures dec.vq_used <= MAX_VQ_POOL
+ensures dec.vq_flat_used <= MAX_VQ_FLAT
+modifies dec
+{
+    dec.cb_lut_bits[usize(cb_idx)] = 0u8;
+    dec.cb_lut_off[usize(cb_idx)] = 0u32;
+    if (max_len == 0u32) {
+        return;
+    }
+    const u32 lb = (max_len > 9u32) ? 9u32 : max_len;
+    const u32 lut_sz = 1u32 << lb;
+    const u32 lut_off = dec.huff_lut_used;
+    if (lut_sz > MAX_HUFF_LUT - lut_off) {
+        return;
+    }
+    for (u32 idx = 0u32; idx < lut_sz; idx++)
+    invariant idx <= lut_sz
+    invariant dec.huff_nodes_used <= MAX_HUFF_NODES
+    invariant dec.huff_lut_used == lut_off
+    invariant dec.vq_used <= MAX_VQ_POOL
+    invariant dec.vq_flat_used <= MAX_VQ_FLAT
+    decreases lut_sz - idx {
+        u32 cur = root_node;
+        u32 val = 0u32;
+        bool resolved = false;
+        for (u32 step = 0u32; step < lb; step++)
+        invariant step <= lb
+        invariant cur < MAX_HUFF_NODES
+        decreases lb - step {
+            const u32 bit = (idx >> step) & 1u32;
+            const u32 child = dec.huff_nodes[usize(cur) * 2 + usize(bit)];
+            if (child == HUFF_EMPTY) {
+                val = 0u32;
+                resolved = true;
+                break;
+            }
+            if ((child & HUFF_LEAF_BIT) != 0u32) {
+                const u32 sym = child & 0x00ff_ffffu32;
+                val = ((step + 1u32) << 24u32) | sym;
+                resolved = true;
+                break;
+            }
+            if (child >= MAX_HUFF_NODES) {
+                val = 0u32;
+                resolved = true;
+                break;
+            }
+            cur = child;
+        }
+        if (!resolved) {
+            val = 0x8000_0000u32 | cur;
+        }
+        dec.huff_lut[usize(lut_off) + usize(idx)] = val;
+    }
+    dec.huff_lut_used = lut_off + lut_sz;
+    dec.cb_lut_off[usize(cb_idx)] = lut_off;
+    dec.cb_lut_bits[usize(cb_idx)] = u8(lb);
+}
+
+// Decodes one Huffman symbol from codebook `cb_idx` using adaptive direct LUT + trie fallback.
 // Returns: `0` (ERR_OK) on success, `1` on EOP, `< 0` on invalid codeword/codebook.
 i32 huff_decode(out VorbisDecoder dec, const u8[] pkt, out VorbisBitReader br, u32 cb_idx, out u32 out_sym)
 requires pkt.len <= MAX_VORBIS_PACKET
-requires br.total_bits == pkt.len * 8
-requires br.bit_pos <= br.total_bits
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
 requires cb_idx < MAX_CODEBOOKS
-ensures br.total_bits == pkt.len * 8
-ensures br.bit_pos <= br.total_bits
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
 modifies br, out_sym
 {
     out_sym = 0u32;
     if (dec.cb_used_flag[usize(cb_idx)] == 0u8) {
         return ERR_CORRUPT_DATA;
     }
+    if (br.eof != 0u8) {
+        return 1i32;
+    }
+    if (br.avail < 16u32) {
+        br_refill(pkt, br);
+    }
+    if (br.avail == 0u32) {
+        br.eof = 1u8;
+        return 1i32;
+    }
+    const u32 max_entries = dec.cb_entries[usize(cb_idx)];
+    const u32 lb = u32(dec.cb_lut_bits[usize(cb_idx)]);
     u32 cur = dec.cb_huff_root[usize(cb_idx)];
+    if (lb >= 1u32 && lb <= 9u32 && br.avail >= lb) {
+        const u32 lut_off = dec.cb_lut_off[usize(cb_idx)];
+        const u32 mask = (1u32 << lb) - 1u32;
+        const u32 idx = u32(br.bits & u64(mask));
+        if (lut_off < MAX_HUFF_LUT && idx < MAX_HUFF_LUT - lut_off) {
+            const u32 entry = dec.huff_lut[usize(lut_off) + usize(idx)];
+            if ((entry & 0x8000_0000u32) == 0u32) {
+                const u32 clen = entry >> 24u32;
+                if (clen == 0u32 || clen > lb) {
+                    return ERR_CORRUPT_DATA;
+                }
+                const u32 sym = entry & 0x00ff_ffffu32;
+                if (sym >= max_entries) {
+                    return ERR_CORRUPT_DATA;
+                }
+                br.bits >>= u64(clen);
+                br.avail -= clen;
+                out_sym = sym;
+                return ERR_OK;
+            }
+            // Long codeword (> lb bits): consume `lb` bits and finish in trie.
+            br.bits >>= u64(lb);
+            br.avail -= lb;
+            cur = entry & 0x7fff_ffffu32;
+        }
+    }
     if (cur >= MAX_HUFF_NODES) {
         return ERR_CORRUPT_DATA;
     }
-    const u32 max_entries = dec.cb_entries[usize(cb_idx)];
     for (u32 step = 0u32; step < 32u32; step++)
     invariant step <= 32u32
     invariant cur < MAX_HUFF_NODES
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases 32u32 - step {
         u32 bit = 0u32;
         if (!br_read1(pkt, br, bit)) {
@@ -748,17 +1292,115 @@ modifies br, out_sym
 // ============================================================================
 // Setup Header Parsing (`\x05vorbis`)
 // ============================================================================
-i32 parse_one_codebook(out VorbisDecoder dec, const u8[] pkt, out VorbisBitReader br, u32 cb_idx)
-requires pkt.len <= MAX_VORBIS_PACKET
-requires br.total_bits == pkt.len * 8
-requires br.bit_pos <= br.total_bits
+void cb_try_expand_flat(out VorbisDecoder dec, u32 cb_idx, u32 entries, u32 dim, u32 ltype, u32 vq_off, u32 vq_len, u32 lvals, u8 seq_p)
 requires cb_idx < MAX_CODEBOOKS
 requires dec.huff_nodes_used <= MAX_HUFF_NODES
+requires dec.huff_lut_used <= MAX_HUFF_LUT
 requires dec.vq_used <= MAX_VQ_POOL
-ensures br.total_bits == pkt.len * 8
-ensures br.bit_pos <= br.total_bits
+requires dec.vq_flat_used <= MAX_VQ_FLAT
+requires vq_off <= MAX_VQ_POOL && vq_len <= MAX_VQ_POOL - vq_off
 ensures dec.huff_nodes_used <= MAX_HUFF_NODES
+ensures dec.huff_lut_used <= MAX_HUFF_LUT
 ensures dec.vq_used <= MAX_VQ_POOL
+ensures dec.vq_flat_used <= MAX_VQ_FLAT
+modifies dec
+{
+    dec.cb_is_flat[usize(cb_idx)] = 0u8;
+    dec.cb_flat_off[usize(cb_idx)] = 0u32;
+    if ((ltype != 1u32 && ltype != 2u32) || dim == 0u32 || entries == 0u32 || vq_len == 0u32) {
+        return;
+    }
+    if (ltype == 1u32 && (lvals == 0u32 || lvals > vq_len)) {
+        return;
+    }
+    const u64 total_u64 = u64(entries) * u64(dim);
+    const u32 flat_off = dec.vq_flat_used;
+    if (total_u64 > u64(MAX_VQ_FLAT - flat_off)) {
+        return;
+    }
+    const u32 total_u32 = u32(total_u64);
+    for (u32 e = 0u32; e < entries; e++)
+    invariant e <= entries
+    invariant dec.huff_nodes_used <= MAX_HUFF_NODES
+    invariant dec.huff_lut_used <= MAX_HUFF_LUT
+    invariant dec.vq_used <= MAX_VQ_POOL
+    invariant dec.vq_flat_used == flat_off
+    decreases entries - e {
+        const u64 dst_base64 = u64(flat_off) + u64(e) * u64(dim);
+        if (dst_base64 + u64(dim) > u64(MAX_VQ_FLAT)) {
+            return;
+        }
+        const usize dst_base = usize(dst_base64);
+        float32 last = 0.0float32;
+        if (ltype == 1u32) {
+            if (lvals == 0u32 || lvals > vq_len) {
+                return;
+            }
+            u32 idx_rem = e;
+            for (u32 d = 0u32; d < dim; d++)
+            invariant d <= dim
+            invariant dec.huff_nodes_used <= MAX_HUFF_NODES
+            invariant dec.huff_lut_used <= MAX_HUFF_LUT
+            invariant dec.vq_used <= MAX_VQ_POOL
+            invariant dec.vq_flat_used == flat_off
+            decreases dim - d {
+                const u32 off_m = idx_rem % lvals;
+                idx_rem = idx_rem / lvals;
+                const usize p_idx = usize(vq_off) + usize(off_m);
+                if (p_idx >= usize(MAX_VQ_POOL)) {
+                    return;
+                }
+                float32 val = dec.vq_pool[p_idx];
+                if (seq_p != 0u8) {
+                    val += last;
+                    last = val;
+                }
+                dec.vq_flat[dst_base + usize(d)] = val;
+            }
+        } else {
+            const u64 src_base64 = u64(e) * u64(dim);
+            if (src_base64 + u64(dim) > u64(vq_len)) {
+                return;
+            }
+            const usize src_base = usize(vq_off) + usize(src_base64);
+            for (u32 d = 0u32; d < dim; d++)
+            invariant d <= dim
+            invariant dec.huff_nodes_used <= MAX_HUFF_NODES
+            invariant dec.huff_lut_used <= MAX_HUFF_LUT
+            invariant dec.vq_used <= MAX_VQ_POOL
+            invariant dec.vq_flat_used == flat_off
+            decreases dim - d {
+                float32 val = dec.vq_pool[src_base + usize(d)];
+                if (seq_p != 0u8) {
+                    val += last;
+                    last = val;
+                }
+                dec.vq_flat[dst_base + usize(d)] = val;
+            }
+        }
+    }
+    dec.vq_flat_used = flat_off + total_u32;
+    dec.cb_flat_off[usize(cb_idx)] = flat_off;
+    dec.cb_is_flat[usize(cb_idx)] = 1u8;
+}
+
+i32 parse_one_codebook(out VorbisDecoder dec, const u8[] pkt, out VorbisBitReader br, u32 cb_idx)
+requires pkt.len <= MAX_VORBIS_PACKET
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
+requires cb_idx < MAX_CODEBOOKS
+requires dec.huff_nodes_used <= MAX_HUFF_NODES
+requires dec.huff_lut_used <= MAX_HUFF_LUT
+requires dec.vq_used <= MAX_VQ_POOL
+requires dec.vq_flat_used <= MAX_VQ_FLAT
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
+ensures dec.huff_nodes_used <= MAX_HUFF_NODES
+ensures dec.huff_lut_used <= MAX_HUFF_LUT
+ensures dec.vq_used <= MAX_VQ_POOL
+ensures dec.vq_flat_used <= MAX_VQ_FLAT
 modifies dec, br
 {
     u32 sync = 0u32;
@@ -798,22 +1440,27 @@ modifies dec, br
     u64 kraft_sum = 0u64;
     u32 used_count = 0u32;
     u32 first_len = 0u32;
+    u32 max_len = 0u32;
     if (ordered == 0u32) {
         u32 sparse = 0u32;
         if (!br_read1(pkt, br, sparse)) {
             return ERR_TRUNCATED;
         }
         // Anti-DoS bound: each entry consumes >= 1 bit (sparse) or 5 bits (dense).
-        if (usize(entries) > br.total_bits - br.bit_pos) {
+        if (u64(entries) > br_remaining_bits(br)) {
             return ERR_TRUNCATED;
         }
         for (u32 e = 0u32; e < entries; e++)
         invariant e <= entries
         invariant used_count <= MAX_HUFF_NODES
-        invariant br.total_bits == pkt.len * 8
-        invariant br.bit_pos <= br.total_bits
+        invariant max_len <= 32u32
+        invariant br.pkt_len == pkt.len
+        invariant br.byte_pos <= br.pkt_len
+        invariant br.avail <= 64u32
         invariant dec.huff_nodes_used <= MAX_HUFF_NODES
+        invariant dec.huff_lut_used <= MAX_HUFF_LUT
         invariant dec.vq_used <= MAX_VQ_POOL
+        invariant dec.vq_flat_used <= MAX_VQ_FLAT
         decreases entries - e {
             bool present = true;
             if (sparse != 0u32) {
@@ -835,6 +1482,9 @@ modifies dec, br
                 if (used_count == 0u32) {
                     first_len = lval;
                 }
+                if (lval > max_len) {
+                    max_len = lval;
+                }
                 used_count += 1u32;
                 const i32 irc = huff_insert_symbol(dec, root_node, e, lval, marker, kraft_sum);
                 if (irc != ERR_OK) {
@@ -852,11 +1502,15 @@ modifies dec, br
         while (cur_entry < entries)
         invariant cur_entry <= entries
         invariant used_count <= MAX_HUFF_NODES
+        invariant max_len <= 32u32
         invariant cur_len >= 1u32 && cur_len <= 33u32
-        invariant br.total_bits == pkt.len * 8
-        invariant br.bit_pos <= br.total_bits
+        invariant br.pkt_len == pkt.len
+        invariant br.byte_pos <= br.pkt_len
+        invariant br.avail <= 64u32
         invariant dec.huff_nodes_used <= MAX_HUFF_NODES
+        invariant dec.huff_lut_used <= MAX_HUFF_LUT
         invariant dec.vq_used <= MAX_VQ_POOL
+        invariant dec.vq_flat_used <= MAX_VQ_FLAT
         decreases 33u32 - cur_len {
             if (cur_len > 32u32) {
                 return ERR_INVALID_CODEBOOK;
@@ -874,8 +1528,11 @@ modifies dec, br
             invariant k <= num
             invariant cur_entry <= entries
             invariant used_count <= MAX_HUFF_NODES
+            invariant max_len <= 32u32
             invariant dec.huff_nodes_used <= MAX_HUFF_NODES
+            invariant dec.huff_lut_used <= MAX_HUFF_LUT
             invariant dec.vq_used <= MAX_VQ_POOL
+            invariant dec.vq_flat_used <= MAX_VQ_FLAT
             decreases num - k {
                 if (cur_entry >= entries) {
                     return ERR_INVALID_CODEBOOK;
@@ -885,6 +1542,9 @@ modifies dec, br
                 }
                 if (used_count == 0u32) {
                     first_len = cur_len;
+                }
+                if (cur_len > max_len) {
+                    max_len = cur_len;
                 }
                 used_count += 1u32;
                 const i32 irc = huff_insert_symbol(dec, root_node, cur_entry, cur_len, marker, kraft_sum);
@@ -922,6 +1582,8 @@ modifies dec, br
         }
         uflag = 2u8;
     }
+    // Build direct adaptive 1..9-bit Huffman LUT for fast decode.
+    huff_build_lut(dec, cb_idx, root_node, (uflag == 0u8) ? 0u32 : max_len);
     // Codebook VQ lookup table (`lookup_type` in 0, 1, 2).
     u32 ltype = 0u32;
     if (!br_read_bounded(pkt, br, 4u32, 15u32, ltype)) {
@@ -975,15 +1637,19 @@ modifies dec, br
             return ERR_WORKSPACE_TOO_SMALL;
         }
         // Check remaining bits before reading multiplicands.
-        if (u64(vq_len) * u64(vbits) > u64(br.total_bits - br.bit_pos)) {
+        if (u64(vq_len) * u64(vbits) > br_remaining_bits(br)) {
             return ERR_TRUNCATED;
         }
         for (u32 i = 0u32; i < vq_len; i++)
         invariant i <= vq_len
         invariant dec.vq_used == vq_off
+        invariant dec.huff_nodes_used <= MAX_HUFF_NODES
+        invariant dec.huff_lut_used <= MAX_HUFF_LUT
         invariant dec.vq_used <= MAX_VQ_POOL
-        invariant br.total_bits == pkt.len * 8
-        invariant br.bit_pos <= br.total_bits
+        invariant dec.vq_flat_used <= MAX_VQ_FLAT
+        invariant br.pkt_len == pkt.len
+        invariant br.byte_pos <= br.pkt_len
+        invariant br.avail <= 64u32
         decreases vq_len - i {
             u32 mult_u = 0u32;
             if (!br_read_bits(pkt, br, vbits, mult_u)) {
@@ -1005,29 +1671,94 @@ modifies dec, br
     dec.cb_lookup_type[usize(cb_idx)] = u8(ltype);
     dec.cb_seq_p[usize(cb_idx)] = seq_p_u8;
     dec.cb_used_flag[usize(cb_idx)] = uflag;
+    cb_try_expand_flat(dec, cb_idx, entries, dim, ltype, vq_off, vq_len, lvals, seq_p_u8);
     return ERR_OK;
 }
 
-i32 parse_one_floor1(out VorbisDecoder dec, const u8[] pkt, out VorbisBitReader br, u32 f_idx, u32 num_cbs)
+// Vorbis I §6.2.2 Floor 0 setup header parser.
+i32 parse_one_floor0(out VorbisDecoder dec, const u8[] pkt, out VorbisBitReader br, u32 f_idx, u32 num_cbs)
 requires pkt.len <= MAX_VORBIS_PACKET
-requires br.total_bits == pkt.len * 8
-requires br.bit_pos <= br.total_bits
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
 requires f_idx < MAX_FLOORS
 requires num_cbs >= 1u32 && num_cbs <= MAX_CODEBOOKS
-ensures br.total_bits == pkt.len * 8
-ensures br.bit_pos <= br.total_bits
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
 modifies dec, br
 {
-    u32 ftype = 0u32;
-    if (!br_read_bits(pkt, br, 16u32, ftype)) {
+    u32 order = 0u32;
+    u32 rate = 0u32;
+    u32 bms = 0u32;
+    u32 amp_bits = 0u32;
+    u32 amp_off = 0u32;
+    u32 nb_raw = 0u32;
+    if (
+        !br_read_bounded(pkt, br, 8u32, 255u32, order) || !br_read_bounded(pkt, br, 16u32, 65535u32, rate) || !br_read_bounded(
+            pkt,
+            br,
+            16u32,
+            65535u32,
+            bms
+        ) || !br_read_bounded(pkt, br, 6u32, 63u32, amp_bits) || !br_read_bounded(
+            pkt,
+            br,
+            8u32,
+            255u32,
+            amp_off
+        ) || !br_read_bounded(pkt, br, 4u32, 15u32, nb_raw)
+    ) {
         return ERR_TRUNCATED;
     }
-    if (ftype == 0u32) {
-        return ERR_UNSUPPORTED_FORMAT;
-    }
-    if (ftype != 1u32) {
+    if (order == 0u32 || rate == 0u32 || bms == 0u32) {
         return ERR_INVALID_FLOOR;
     }
+    const u32 num_books = nb_raw + 1u32;
+    const usize bk_base = usize(f_idx) * 16;
+    for (u32 i = 0u32; i < num_books; i++)
+    invariant i <= num_books
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
+    decreases num_books - i {
+        u32 bk = 0u32;
+        if (!br_read_bounded(pkt, br, 8u32, 255u32, bk)) {
+            return ERR_TRUNCATED;
+        }
+        if (bk >= num_cbs) {
+            return ERR_INVALID_FLOOR;
+        }
+        const u16 bdim = dec.cb_dim[usize(bk)];
+        const u8 blt = dec.cb_lookup_type[usize(bk)];
+        if (bdim == 0u16 || blt == 0u8) {
+            return ERR_INVALID_FLOOR;
+        }
+        dec.fl0_books[bk_base + usize(i)] = u8(bk);
+    }
+    dec.fl_type[usize(f_idx)] = 0u8;
+    dec.fl0_order[usize(f_idx)] = u8(order);
+    dec.fl0_rate[usize(f_idx)] = u16(rate);
+    dec.fl0_bark_map_size[usize(f_idx)] = u16(bms);
+    dec.fl0_amp_bits[usize(f_idx)] = u8(amp_bits);
+    dec.fl0_amp_offset[usize(f_idx)] = u8(amp_off);
+    dec.fl0_num_books[usize(f_idx)] = u8(num_books);
+    return ERR_OK;
+}
+
+i32 parse_one_floor1_body(out VorbisDecoder dec, const u8[] pkt, out VorbisBitReader br, u32 f_idx, u32 num_cbs)
+requires pkt.len <= MAX_VORBIS_PACKET
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
+requires f_idx < MAX_FLOORS
+requires num_cbs >= 1u32 && num_cbs <= MAX_CODEBOOKS
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
+modifies dec, br
+{
+    dec.fl_type[usize(f_idx)] = 1u8;
     u32 parts = 0u32;
     if (!br_read_bits(pkt, br, 5u32, parts)) {
         return ERR_TRUNCATED;
@@ -1044,8 +1775,9 @@ modifies dec, br
     for (u32 i = 0u32; i < parts; i++)
     invariant i <= parts
     invariant max_cls <= 15u32
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases parts - i {
         u32 pc = 0u32;
         if (!br_read_bits(pkt, br, 4u32, pc)) {
@@ -1064,8 +1796,9 @@ modifies dec, br
         const u32 n_classes = max_cls + 1u32;
         for (u32 c = 0u32; c < n_classes; c++)
         invariant c <= n_classes
-        invariant br.total_bits == pkt.len * 8
-        invariant br.bit_pos <= br.total_bits
+        invariant br.pkt_len == pkt.len
+        invariant br.byte_pos <= br.pkt_len
+        invariant br.avail <= 64u32
         decreases n_classes - c {
             u32 cdim_r = 0u32;
             u32 csub = 0u32;
@@ -1091,8 +1824,9 @@ modifies dec, br
             const u32 nsub = kPow2Sub[usize(csub)];
             for (u32 s = 0u32; s < nsub; s++)
             invariant s <= nsub
-            invariant br.total_bits == pkt.len * 8
-            invariant br.bit_pos <= br.total_bits
+            invariant br.pkt_len == pkt.len
+            invariant br.byte_pos <= br.pkt_len
+            invariant br.avail <= 64u32
             decreases nsub - s {
                 u32 sb_raw = 0u32;
                 if (!br_read_bounded(pkt, br, 8u32, 255u32, sb_raw)) {
@@ -1121,8 +1855,9 @@ modifies dec, br
     for (u32 p = 0u32; p < parts; p++)
     invariant p <= parts
     invariant nval >= 2u32 && nval <= MAX_FLOOR1_VALUES
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases parts - p {
         const u8 pc = dec.fl_part_class[pc_base + usize(p)];
         if (pc > 15u8) {
@@ -1139,8 +1874,9 @@ modifies dec, br
         invariant k <= cdim
         invariant nval <= MAX_FLOOR1_VALUES
         invariant cdim - k <= MAX_FLOOR1_VALUES - nval
-        invariant br.total_bits == pkt.len * 8
-        invariant br.bit_pos <= br.total_bits
+        invariant br.pkt_len == pkt.len
+        invariant br.byte_pos <= br.pkt_len
+        invariant br.avail <= 64u32
         decreases cdim - k {
             u32 xv = 0u32;
             if (!br_read_bits(pkt, br, rbits, xv)) {
@@ -1240,14 +1976,41 @@ modifies dec, br
     return ERR_OK;
 }
 
+i32 parse_one_floor(out VorbisDecoder dec, const u8[] pkt, out VorbisBitReader br, u32 f_idx, u32 num_cbs)
+requires pkt.len <= MAX_VORBIS_PACKET
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
+requires f_idx < MAX_FLOORS
+requires num_cbs >= 1u32 && num_cbs <= MAX_CODEBOOKS
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
+modifies dec, br
+{
+    u32 ftype = 0u32;
+    if (!br_read_bits(pkt, br, 16u32, ftype)) {
+        return ERR_TRUNCATED;
+    }
+    if (ftype == 0u32) {
+        return parse_one_floor0(dec, pkt, br, f_idx, num_cbs);
+    }
+    if (ftype == 1u32) {
+        return parse_one_floor1_body(dec, pkt, br, f_idx, num_cbs);
+    }
+    return ERR_INVALID_FLOOR;
+}
+
 i32 parse_one_residue(out VorbisDecoder dec, const u8[] pkt, out VorbisBitReader br, u32 r_idx, u32 num_cbs)
 requires pkt.len <= MAX_VORBIS_PACKET
-requires br.total_bits == pkt.len * 8
-requires br.bit_pos <= br.total_bits
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
 requires r_idx < MAX_RESIDUES
 requires num_cbs >= 1u32 && num_cbs <= MAX_CODEBOOKS
-ensures br.total_bits == pkt.len * 8
-ensures br.bit_pos <= br.total_bits
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
 modifies dec, br
 {
     u32 rtype = 0u32;
@@ -1307,8 +2070,9 @@ modifies dec, br
     const usize bk_base = usize(r_idx) * 512;
     for (u32 c = 0u32; c < cls; c++)
     invariant c <= cls
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases cls - c {
         u32 lo = 0u32;
         u32 has_hi = 0u32;
@@ -1325,14 +2089,16 @@ modifies dec, br
     }
     for (u32 c = 0u32; c < cls; c++)
     invariant c <= cls
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases cls - c {
         const u8 casc = dec.res_cascade[casc_base + usize(c)];
         for (u32 s = 0u32; s < 8u32; s++)
         invariant s <= 8u32
-        invariant br.total_bits == pkt.len * 8
-        invariant br.bit_pos <= br.total_bits
+        invariant br.pkt_len == pkt.len
+        invariant br.byte_pos <= br.pkt_len
+        invariant br.avail <= 64u32
         decreases 8u32 - s {
             if ((u32(casc) & (1u32 << s)) != 0u32) {
                 u32 bk = 0u32;
@@ -1372,14 +2138,16 @@ i32 parse_one_mapping(
     u32 num_residues
 )
 requires pkt.len <= MAX_VORBIS_PACKET
-requires br.total_bits == pkt.len * 8
-requires br.bit_pos <= br.total_bits
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
 requires m_idx < MAX_MAPPINGS
 requires channels >= 1u32 && channels <= MAX_CHANNELS
 requires num_floors >= 1u32 && num_floors <= MAX_FLOORS
 requires num_residues >= 1u32 && num_residues <= MAX_RESIDUES
-ensures br.total_bits == pkt.len * 8
-ensures br.bit_pos <= br.total_bits
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
 modifies dec, br
 {
     u32 mtype = 0u32;
@@ -1416,8 +2184,9 @@ modifies dec, br
         const u32 ch_bits = ilog32(channels - 1u32);
         for (u32 s = 0u32; s < csteps; s++)
         invariant s <= csteps
-        invariant br.total_bits == pkt.len * 8
-        invariant br.bit_pos <= br.total_bits
+        invariant br.pkt_len == pkt.len
+        invariant br.byte_pos <= br.pkt_len
+        invariant br.avail <= 64u32
         decreases csteps - s {
             u32 mag = 0u32;
             u32 ang = 0u32;
@@ -1442,8 +2211,9 @@ modifies dec, br
     const usize mux_base = usize(m_idx) * 8;
     for (u32 c = 0u32; c < channels; c++)
     invariant c <= channels
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases channels - c {
         if (submaps > 1u32) {
             u32 mux = 0u32;
@@ -1461,8 +2231,9 @@ modifies dec, br
     const usize sub_base = usize(m_idx) * 16;
     for (u32 s = 0u32; s < submaps; s++)
     invariant s <= submaps
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases submaps - s {
         u32 time_idx = 0u32;
         u32 floor_idx = 0u32;
@@ -1509,6 +2280,75 @@ modifies win_dst
     }
 }
 
+inline u32 bit_reverse_width(u32 x, u32 bits)
+requires bits >= 1u32 && bits <= 16u32
+{
+    return bitreverse32(x) >> (32u32 - bits);
+}
+
+void precompute_imdct_tables(
+    float32[] tw_re,
+    float32[] tw_im,
+    u16[] bitrev,
+    u32 n
+)
+requires n >= MIN_BLOCKSIZE && n <= MAX_BLOCKSIZE
+requires tw_re.len == 2048 && tw_im.len == 2048 && bitrev.len == 2048
+modifies tw_re, tw_im, bitrev
+{
+    const u32 m = n / 4u32;
+    const u32 il = ilog32(m);
+    if (m * 4u32 != n || il < 5u32 || il > 12u32) {
+        return;
+    }
+    const u32 log2_m = il - 1u32;
+    const float64 base_ang = (2.0float64 * PI_F64) / float64(n);
+    for (u32 k = 0u32; k < m; k++)
+    invariant k <= m
+    decreases m - k {
+        // Exact float64 angle (k + 0.125) * 2*pi / n in [0, pi/2] -> cast to float32.
+        const float64 ang = (float64(k) + 0.125float64) * base_ang;
+        float64 s = 0.0float64;
+        float64 c = 1.0float64;
+        sincos_0_to_pi_f64(ang, s, c);
+        tw_re[usize(k)] = float32(c);
+        tw_im[usize(k)] = float32(-s);
+        const u32 rev = bit_reverse_width(k, log2_m);
+        bitrev[usize(k)] = (rev < m) ? u16(rev) : 0u16;
+    }
+}
+
+void precompute_fft_stage_twiddles(float32[] fft_tw_re, float32[] fft_tw_im, u32 max_m)
+requires max_m >= 16u32 && max_m <= 2048u32
+requires fft_tw_re.len == 2048 && fft_tw_im.len == 2048
+modifies fft_tw_re, fft_tw_im
+{
+    u32 half = 4u32;
+    for (u32 stage = 0u32; stage < 10u32; stage++)
+    invariant stage <= 10u32
+    invariant half >= 4u32 && half <= 2048u32
+    decreases 10u32 - stage {
+        if (half * 2u32 > max_m) {
+            break;
+        }
+        const float64 step_ang = PI_F64 / float64(half);
+        for (u32 k = 0u32; k < half; k++)
+        invariant k <= half
+        decreases half - k {
+            const float64 ang = float64(k) * step_ang;
+            float64 s = 0.0float64;
+            float64 c = 1.0float64;
+            sincos_0_to_pi_f64(ang, s, c);
+            const usize idx = usize(half) + usize(k);
+            if (idx < 2048) {
+                fft_tw_re[idx] = float32(c);
+                fft_tw_im[idx] = float32(-s);
+            }
+        }
+        half *= 2u32;
+    }
+}
+
 i32 parse_setup_packet(out VorbisDecoder dec, const u8[] pkt)
 requires pkt.len <= MAX_VORBIS_PACKET
 requires dec.channels >= 1u32 && dec.channels <= MAX_CHANNELS
@@ -1525,8 +2365,10 @@ modifies dec
         return ERR_INVALID_HEADER;
     }
     const u32 ch = dec.channels;
-    const u32 bs0_half = dec.blocksize_0 / 2u32;
-    const u32 bs1_half = dec.blocksize_1 / 2u32;
+    const u32 bs0 = dec.blocksize_0;
+    const u32 bs1 = dec.blocksize_1;
+    const u32 bs0_half = bs0 / 2u32;
+    const u32 bs1_half = bs1 / 2u32;
     VorbisBitReader br;
     br_init(pkt, br);
     // Skip 7 header bytes (56 bits).
@@ -1542,13 +2384,18 @@ modifies dec
     }
     const u32 num_cbs = cb_raw + 1u32;
     dec.huff_nodes_used = 0u32;
+    dec.huff_lut_used = 0u32;
     dec.vq_used = 0u32;
+    dec.vq_flat_used = 0u32;
     for (u32 c = 0u32; c < num_cbs; c++)
     invariant c <= num_cbs
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     invariant dec.huff_nodes_used <= MAX_HUFF_NODES
+    invariant dec.huff_lut_used <= MAX_HUFF_LUT
     invariant dec.vq_used <= MAX_VQ_POOL
+    invariant dec.vq_flat_used <= MAX_VQ_FLAT
     decreases num_cbs - c {
         const i32 crc = parse_one_codebook(dec, pkt, br, c);
         if (crc != ERR_OK) {
@@ -1564,8 +2411,9 @@ modifies dec
     const u32 time_cnt = tc_raw + 1u32;
     for (u32 t = 0u32; t < time_cnt; t++)
     invariant t <= time_cnt
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases time_cnt - t {
         u32 tv = 0u32;
         if (!br_read_bits(pkt, br, 16u32, tv)) {
@@ -1583,10 +2431,11 @@ modifies dec
     const u32 num_floors = fl_raw + 1u32;
     for (u32 f = 0u32; f < num_floors; f++)
     invariant f <= num_floors
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases num_floors - f {
-        const i32 frc = parse_one_floor1(dec, pkt, br, f, num_cbs);
+        const i32 frc = parse_one_floor(dec, pkt, br, f, num_cbs);
         if (frc != ERR_OK) {
             return frc;
         }
@@ -1600,8 +2449,9 @@ modifies dec
     const u32 num_res = res_raw + 1u32;
     for (u32 r = 0u32; r < num_res; r++)
     invariant r <= num_res
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases num_res - r {
         const i32 rrc = parse_one_residue(dec, pkt, br, r, num_cbs);
         if (rrc != ERR_OK) {
@@ -1617,8 +2467,9 @@ modifies dec
     const u32 num_maps = map_raw + 1u32;
     for (u32 m = 0u32; m < num_maps; m++)
     invariant m <= num_maps
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases num_maps - m {
         const i32 mrc = parse_one_mapping(dec, pkt, br, m, ch, num_floors, num_res);
         if (mrc != ERR_OK) {
@@ -1634,8 +2485,9 @@ modifies dec
     const u32 num_modes = mode_raw + 1u32;
     for (u32 m = 0u32; m < num_modes; m++)
     invariant m <= num_modes
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases num_modes - m {
         u32 bf = 0u32;
         u32 wt = 0u32;
@@ -1667,9 +2519,15 @@ modifies dec
     if (framing != 1u32) {
         return ERR_INVALID_HEADER;
     }
-    // Precompute Vorbis slope windows for bs0/2 and bs1/2.
+    // Precompute Vorbis slope windows and FFT-IMDCT plans for bs0 and bs1.
     precompute_vorbis_window(dec.win_short, bs0_half);
     precompute_vorbis_window(dec.win_long, bs1_half);
+    precompute_imdct_tables(dec.imdct_tw0_re, dec.imdct_tw0_im, dec.bitrev0, bs0);
+    precompute_imdct_tables(dec.imdct_tw1_re, dec.imdct_tw1_im, dec.bitrev1, bs1);
+    const u32 max_m = bs1 / 4u32;
+    if (max_m >= 16u32 && max_m <= 2048u32) {
+        precompute_fft_stage_twiddles(dec.fft_tw_re, dec.fft_tw_im, max_m);
+    }
     return ERR_OK;
 }
 
@@ -1747,12 +2605,14 @@ modifies out_curve
 
 void decode_channel_floor1(out VorbisDecoder dec, const u8[] pkt, out VorbisBitReader br, u32 ch_idx, u32 f_idx)
 requires pkt.len <= MAX_VORBIS_PACKET
-requires br.total_bits == pkt.len * 8
-requires br.bit_pos <= br.total_bits
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
 requires ch_idx < MAX_CHANNELS
 requires f_idx < MAX_FLOORS
-ensures br.total_bits == pkt.len * 8
-ensures br.bit_pos <= br.total_bits
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
 modifies dec, br
 {
     dec.floor_nonzero[usize(ch_idx)] = 0u8;
@@ -1782,8 +2642,9 @@ modifies dec, br
     for (u32 p = 0u32; p < parts && p < 32u32; p++)
     invariant p <= 32u32
     invariant offset <= MAX_FLOOR1_VALUES
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases 32u32 - p {
         const u8 pc = dec.fl_part_class[pc_base + usize(p)];
         if (pc > 15u8) {
@@ -1806,8 +2667,9 @@ modifies dec, br
         for (u32 k = 0u32; k < cdim; k++)
         invariant k <= cdim
         invariant offset <= MAX_FLOOR1_VALUES
-        invariant br.total_bits == pkt.len * 8
-        invariant br.bit_pos <= br.total_bits
+        invariant br.pkt_len == pkt.len
+        invariant br.byte_pos <= br.pkt_len
+        invariant br.avail <= 64u32
         decreases cdim - k {
             if (offset >= MAX_FLOOR1_VALUES) {
                 return;
@@ -2004,6 +2866,237 @@ modifies dec
 }
 
 // ============================================================================
+// Floor 0 Packet Decode & LSP Curve Synthesis (Vorbis I §6.2)
+// ============================================================================
+void decode_channel_floor0(out VorbisDecoder dec, const u8[] pkt, out VorbisBitReader br, u32 ch_idx, u32 f_idx)
+requires pkt.len <= MAX_VORBIS_PACKET
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
+requires ch_idx < MAX_CHANNELS
+requires f_idx < MAX_FLOORS
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
+modifies dec, br
+{
+    dec.floor_nonzero[usize(ch_idx)] = 0u8;
+    dec.no_residue[usize(ch_idx)] = 1u8;
+    dec.fl0_amp[usize(ch_idx)] = 0u64;
+    const u32 amp_bits = u32(dec.fl0_amp_bits[usize(f_idx)]);
+    const u32 order = u32(dec.fl0_order[usize(f_idx)]);
+    const u32 num_books = u32(dec.fl0_num_books[usize(f_idx)]);
+    if (amp_bits == 0u32 || amp_bits > 63u32 || order == 0u32 || num_books == 0u32 || num_books > 16u32) {
+        return;
+    }
+    u64 amp = 0u64;
+    if (!br_read_u64(pkt, br, amp_bits, amp) || amp == 0u64) {
+        return;
+    }
+    const u32 nb_bits = ilog32(num_books);
+    u32 book_sel = 0u32;
+    if (!br_read_bits(pkt, br, nb_bits, book_sel) || book_sel >= num_books) {
+        return;
+    }
+    const u32 cb_idx = u32(dec.fl0_books[usize(f_idx) * 16 + usize(book_sel)]);
+    if (dec.cb_used_flag[usize(cb_idx)] == 0u8) {
+        return;
+    }
+    const u32 dim = u32(dec.cb_dim[usize(cb_idx)]);
+    const u8 ltype = dec.cb_lookup_type[usize(cb_idx)];
+    const u32 vq_off = dec.cb_vq_offset[usize(cb_idx)];
+    const u32 vq_len = dec.cb_vq_len[usize(cb_idx)];
+    const u32 lvals = dec.cb_lookup_values[usize(cb_idx)];
+    const u8 seq_p = dec.cb_seq_p[usize(cb_idx)];
+    if (dim == 0u32 || (ltype != 1u8 && ltype != 2u8) || vq_len == 0u32 || vq_off > MAX_VQ_POOL || vq_len > MAX_VQ_POOL - vq_off) {
+        return;
+    }
+    const usize lsp_base = usize(ch_idx) * 256;
+    float32 last = 0.0float32;
+    u32 pos = 0u32;
+    for (u32 step = 0u32; step < 256u32; step++)
+    invariant step <= 256u32
+    invariant pos <= order
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
+    decreases 256u32 - step {
+        if (pos >= order) {
+            break;
+        }
+        u32 sym = 0u32;
+        const i32 hrc = huff_decode(dec, pkt, br, cb_idx, sym);
+        if (hrc != ERR_OK) {
+            return;
+        }
+        float32 v_seq = 0.0float32;
+        float32 vec_last = last;
+        if (ltype == 1u8) {
+            if (lvals == 0u32 || lvals > vq_len) {
+                return;
+            }
+            u32 idx_rem = sym;
+            for (u32 d = 0u32; d < dim; d++)
+            invariant d <= dim
+            invariant pos <= order
+            decreases dim - d {
+                const u32 off_m = idx_rem % lvals;
+                idx_rem = idx_rem / lvals;
+                const usize p_idx = usize(vq_off) + usize(off_m);
+                if (p_idx >= usize(MAX_VQ_POOL)) {
+                    return;
+                }
+                float32 val = dec.vq_pool[p_idx];
+                if (seq_p != 0u8) {
+                    val += v_seq;
+                    v_seq = val;
+                }
+                const float32 coeff = val + last;
+                vec_last = coeff;
+                if (pos < order) {
+                    dec.fl0_lsp[lsp_base + usize(pos)] = coeff;
+                    pos += 1u32;
+                }
+            }
+        } else {
+            const u64 s64 = u64(sym) * u64(dim);
+            if (s64 + u64(dim) > u64(vq_len)) {
+                return;
+            }
+            const usize s_off = usize(vq_off) + usize(s64);
+            for (u32 d = 0u32; d < dim; d++)
+            invariant d <= dim
+            invariant pos <= order
+            decreases dim - d {
+                float32 val = dec.vq_pool[s_off + usize(d)];
+                if (seq_p != 0u8) {
+                    val += v_seq;
+                    v_seq = val;
+                }
+                const float32 coeff = val + last;
+                vec_last = coeff;
+                if (pos < order) {
+                    dec.fl0_lsp[lsp_base + usize(pos)] = coeff;
+                    pos += 1u32;
+                }
+            }
+        }
+        last = vec_last;
+    }
+    dec.fl0_amp[usize(ch_idx)] = amp;
+    dec.floor_nonzero[usize(ch_idx)] = 1u8;
+    dec.no_residue[usize(ch_idx)] = 0u8;
+}
+
+void synthesize_and_apply_floor0(out VorbisDecoder dec, u32 ch_idx, u32 f_idx, u32 n2)
+requires ch_idx < MAX_CHANNELS
+requires f_idx < MAX_FLOORS
+requires n2 >= 32u32 && n2 <= MAX_HALF_BLOCK
+modifies dec
+{
+    const usize spec_base = usize(ch_idx) * usize(MAX_HALF_BLOCK);
+    if (dec.floor_nonzero[usize(ch_idx)] == 0u8) {
+        zero_f32_slice(dec.spec_buf[spec_base..spec_base + usize(n2)], usize(n2));
+        return;
+    }
+    const u32 order = u32(dec.fl0_order[usize(f_idx)]);
+    const u32 rate = u32(dec.fl0_rate[usize(f_idx)]);
+    const u32 bms = u32(dec.fl0_bark_map_size[usize(f_idx)]);
+    const u32 amp_bits = u32(dec.fl0_amp_bits[usize(f_idx)]);
+    const u32 amp_off = u32(dec.fl0_amp_offset[usize(f_idx)]);
+    const u64 amp = dec.fl0_amp[usize(ch_idx)];
+    if (order == 0u32 || rate == 0u32 || bms == 0u32 || amp_bits == 0u32 || amp_bits > 63u32 || amp == 0u64) {
+        zero_f32_slice(dec.spec_buf[spec_base..spec_base + usize(n2)], usize(n2));
+        return;
+    }
+    const float64 bark_nyq = bark_f64(0.5float64 * float64(rate));
+    if (!(bark_nyq > 0.0float64)) {
+        zero_f32_slice(dec.spec_buf[spec_base..spec_base + usize(n2)], usize(n2));
+        return;
+    }
+    const float64 bark_scale = float64(bms) / bark_nyq;
+    const float64 rate_step = float64(rate) / float64(2u32 * n2);
+    const u64 denom_u64 = (1u64 << u64(amp_bits)) - 1u64;
+    const float64 amp_db = float64(amp) * float64(amp_off) / float64(denom_u64);
+    const float64 amp_off_f64 = float64(amp_off);
+    // Precompute cos(lsp[0..order-1]) once for the channel.
+    const usize lsp_base = usize(ch_idx) * 256;
+    for (u32 k = 0u32; k < order; k++)
+    invariant k <= order
+    decreases order - k {
+        dec.fl0_cos_lsp[usize(k)] = cos_any_f64(float64(dec.fl0_lsp[lsp_base + usize(k)]));
+    }
+    const bool is_odd = (order & 1u32) != 0u32;
+    const u32 p_cnt = is_odd ? ((order - 1u32) / 2u32) : (order / 2u32);
+    const u32 q_cnt = is_odd ? ((order + 1u32) / 2u32) : (order / 2u32);
+    const float64 pi_over_bms = PI_F64 / float64(bms);
+    u32 prev_bm = 0xffff_ffffu32;
+    float32 prev_lin = 0.0float32;
+    for (u32 i = 0u32; i < n2; i++)
+    invariant i <= n2
+    decreases n2 - i {
+        const float64 bf = bark_f64(rate_step * float64(i)) * bark_scale;
+        u32 bm = 0u32;
+        if (bf >= float64(bms - 1u32)) {
+            bm = bms - 1u32;
+        } else if (bf > 0.0float64) {
+            const i64 bfi = f64_trunc_i64(bf);
+            if (bfi > 0i64) {
+                if (bfi >= i64(bms)) {
+                    bm = bms - 1u32;
+                } else {
+                    bm = u32(bfi);
+                }
+            }
+        }
+        float32 lin = prev_lin;
+        if (bm != prev_bm) {
+            float64 ws = 0.0float64;
+            float64 wc = 1.0float64;
+            sincos_0_to_pi_f64(pi_over_bms * float64(bm), ws, wc);
+            float64 p = 1.0float64;
+            float64 q = 1.0float64;
+            for (u32 j = 0u32; j < p_cnt; j++)
+            invariant j <= p_cnt
+            decreases p_cnt - j {
+                const u32 idx_p = j * 2u32 + 1u32;
+                if (idx_p < 256u32) {
+                    const float64 d = dec.fl0_cos_lsp[usize(idx_p)] - wc;
+                    p *= 4.0float64 * d * d;
+                }
+            }
+            for (u32 j = 0u32; j < q_cnt; j++)
+            invariant j <= q_cnt
+            decreases q_cnt - j {
+                const u32 idx_q = j * 2u32;
+                if (idx_q < 256u32) {
+                    const float64 d = dec.fl0_cos_lsp[usize(idx_q)] - wc;
+                    q *= 4.0float64 * d * d;
+                }
+            }
+            if (is_odd) {
+                p *= (1.0float64 - wc * wc);
+                q *= 0.25float64;
+            } else {
+                p *= 0.5float64 * (1.0float64 - wc);
+                q *= 0.5float64 * (1.0float64 + wc);
+            }
+            const float64 pq = p + q;
+            const float64 denom_lsp = sqrt_f64(pq);
+            if (denom_lsp > 1.0e-30float64) {
+                const float64 expo = 0.11512925float64 * (amp_db / denom_lsp - amp_off_f64);
+                lin = float32(exp_clamped_f64(expo));
+            } else {
+                lin = float32(exp_clamped_f64(88.0float64));
+            }
+            prev_bm = bm;
+            prev_lin = lin;
+        }
+        dec.spec_buf[spec_base + usize(i)] *= lin;
+    }
+}
+
+// ============================================================================
 // Residue 0, 1, and 2 Decoding (Vorbis I §8.6)
 // ============================================================================
 void vq_add_vector(
@@ -2021,12 +3114,132 @@ requires limit_end <= 32768
 modifies dec
 {
     const u32 dim = u32(dec.cb_dim[usize(cb_idx)]);
+    if (dim == 0u32) {
+        return;
+    }
+    // Fast division-free flat pre-expanded VQ path (seq_p already accumulated!).
+    if (dec.cb_is_flat[usize(cb_idx)] != 0u8) {
+        const u32 flat_off = dec.cb_flat_off[usize(cb_idx)];
+        const u64 src64 = u64(flat_off) + u64(sym) * u64(dim);
+        if (src64 + u64(dim) > u64(MAX_VQ_FLAT)) {
+            return;
+        }
+        const usize src = usize(src64);
+        if (stride == 1 && base_off <= limit_end && usize(dim) <= limit_end - base_off) {
+            if (target_res2) {
+                if (dim == 2u32) {
+                    dec.res2_buf[base_off] += dec.vq_flat[src];
+                    dec.res2_buf[base_off + 1] += dec.vq_flat[src + 1];
+                    return;
+                }
+                if (dim == 4u32) {
+                    vstore(
+                        dec.res2_buf,
+                        base_off,
+                        vload(f32x4, dec.res2_buf, base_off) + vload(f32x4, dec.vq_flat, src)
+                    );
+                    return;
+                }
+                if (dim == 8u32) {
+                    vstore(
+                        dec.res2_buf,
+                        base_off,
+                        vload(f32x4, dec.res2_buf, base_off) + vload(f32x4, dec.vq_flat, src)
+                    );
+                    vstore(
+                        dec.res2_buf,
+                        base_off + 4,
+                        vload(f32x4, dec.res2_buf, base_off + 4) + vload(f32x4, dec.vq_flat, src + 4)
+                    );
+                    return;
+                }
+                usize d = 0;
+                const usize dim_sz = usize(dim);
+                while (dim_sz - d >= 4)
+                invariant d <= dim_sz
+                decreases dim_sz - d {
+                    vstore(
+                        dec.res2_buf,
+                        base_off + d,
+                        vload(f32x4, dec.res2_buf, base_off + d) + vload(f32x4, dec.vq_flat, src + d)
+                    );
+                    d += 4;
+                }
+                while (d < dim_sz)
+                invariant d <= dim_sz
+                decreases dim_sz - d {
+                    dec.res2_buf[base_off + d] += dec.vq_flat[src + d];
+                    d += 1;
+                }
+                return;
+            }
+            if (dim == 2u32) {
+                dec.spec_buf[base_off] += dec.vq_flat[src];
+                dec.spec_buf[base_off + 1] += dec.vq_flat[src + 1];
+                return;
+            }
+            if (dim == 4u32) {
+                vstore(
+                    dec.spec_buf,
+                    base_off,
+                    vload(f32x4, dec.spec_buf, base_off) + vload(f32x4, dec.vq_flat, src)
+                );
+                return;
+            }
+            if (dim == 8u32) {
+                vstore(
+                    dec.spec_buf,
+                    base_off,
+                    vload(f32x4, dec.spec_buf, base_off) + vload(f32x4, dec.vq_flat, src)
+                );
+                vstore(
+                    dec.spec_buf,
+                    base_off + 4,
+                    vload(f32x4, dec.spec_buf, base_off + 4) + vload(f32x4, dec.vq_flat, src + 4)
+                );
+                return;
+            }
+            usize d = 0;
+            const usize dim_sz = usize(dim);
+            while (dim_sz - d >= 4)
+            invariant d <= dim_sz
+            decreases dim_sz - d {
+                vstore(
+                    dec.spec_buf,
+                    base_off + d,
+                    vload(f32x4, dec.spec_buf, base_off + d) + vload(f32x4, dec.vq_flat, src + d)
+                );
+                d += 4;
+            }
+            while (d < dim_sz)
+            invariant d <= dim_sz
+            decreases dim_sz - d {
+                dec.spec_buf[base_off + d] += dec.vq_flat[src + d];
+                d += 1;
+            }
+            return;
+        }
+        for (u32 d = 0u32; d < dim; d++)
+        invariant d <= dim
+        decreases dim - d {
+            const usize step_off = usize(d) * stride;
+            if (base_off <= limit_end && step_off < limit_end - base_off) {
+                const usize pos = base_off + step_off;
+                if (target_res2) {
+                    dec.res2_buf[pos] += dec.vq_flat[src + usize(d)];
+                } else {
+                    dec.spec_buf[pos] += dec.vq_flat[src + usize(d)];
+                }
+            }
+        }
+        return;
+    }
     const u8 ltype = dec.cb_lookup_type[usize(cb_idx)];
     const u32 vq_off = dec.cb_vq_offset[usize(cb_idx)];
     const u32 vq_len = dec.cb_vq_len[usize(cb_idx)];
     const u32 lvals = dec.cb_lookup_values[usize(cb_idx)];
     const u8 seq_p = dec.cb_seq_p[usize(cb_idx)];
-    if (dim == 0u32 || vq_len == 0u32 || vq_off > MAX_VQ_POOL || vq_len > MAX_VQ_POOL - vq_off) {
+    if (vq_len == 0u32 || vq_off > MAX_VQ_POOL || vq_len > MAX_VQ_POOL - vq_off) {
         return;
     }
     float32 last = 0.0float32;
@@ -2096,14 +3309,16 @@ void decode_residue_type2(
     u32 n2
 )
 requires pkt.len <= MAX_VORBIS_PACKET
-requires br.total_bits == pkt.len * 8
-requires br.bit_pos <= br.total_bits
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
 requires r_idx < MAX_RESIDUES
 requires ch_map.len >= 8
 requires sub_ch >= 1u32 && sub_ch <= MAX_CHANNELS
 requires n2 >= 32u32 && n2 <= MAX_HALF_BLOCK
-ensures br.total_bits == pkt.len * 8
-ensures br.bit_pos <= br.total_bits
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
 modifies dec, br
 {
     bool any_active = false;
@@ -2141,8 +3356,9 @@ modifies dec, br
     bool eop = false;
     for (u32 pass_i = 0u32; pass_i < 8u32; pass_i++)
     invariant pass_i <= 8u32
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases 8u32 - pass_i {
         if (eop) {
             break;
@@ -2151,8 +3367,9 @@ modifies dec, br
         for (u32 p_iter = 0u32; p_iter < p_to_read; p_iter++)
         invariant p_iter <= p_to_read
         invariant p <= p_to_read
-        invariant br.total_bits == pkt.len * 8
-        invariant br.bit_pos <= br.total_bits
+        invariant br.pkt_len == pkt.len
+        invariant br.byte_pos <= br.pkt_len
+        invariant br.avail <= 64u32
         decreases p_to_read - p_iter {
             if (p >= p_to_read || eop) {
                 break;
@@ -2178,8 +3395,9 @@ modifies dec, br
             for (u32 k = 0u32; k < cpw && p < p_to_read; k++)
             invariant k <= cpw
             invariant p <= p_to_read
-            invariant br.total_bits == pkt.len * 8
-            invariant br.bit_pos <= br.total_bits
+            invariant br.pkt_len == pkt.len
+            invariant br.byte_pos <= br.pkt_len
+            invariant br.avail <= 64u32
             decreases cpw - k {
                 const u8 pc = dec.part_class[usize(p)];
                 if (u32(pc) < cls) {
@@ -2191,8 +3409,9 @@ modifies dec, br
                             u32 s = 0u32;
                             while (s < psize)
                             invariant s <= psize
-                            invariant br.total_bits == pkt.len * 8
-                            invariant br.bit_pos <= br.total_bits
+                            invariant br.pkt_len == pkt.len
+                            invariant br.byte_pos <= br.pkt_len
+                            invariant br.avail <= 64u32
                             decreases psize - s {
                                 u32 sym = 0u32;
                                 const i32 hrc = huff_decode(dec, pkt, br, u32(bk), sym);
@@ -2217,7 +3436,36 @@ modifies dec, br
             }
         }
     }
-    // De-interleave `res2_buf` into per-channel `spec_buf`.
+    // De-interleave `res2_buf` into per-channel `spec_buf` (SIMD fast path for stereo).
+    if (sub_ch == 2u32) {
+        const u8 c0 = ch_map[0];
+        const u8 c1 = ch_map[1];
+        if (u32(c0) < MAX_CHANNELS && u32(c1) < MAX_CHANNELS) {
+            const usize b0 = usize(c0) * usize(MAX_HALF_BLOCK);
+            const usize b1 = usize(c1) * usize(MAX_HALF_BLOCK);
+            const usize n2_sz = usize(n2);
+            if (b0 + n2_sz <= 32768 && b1 + n2_sz <= 32768 && n2_sz * 2 <= 32768) {
+                usize i = 0;
+                while (n2_sz - i >= 4)
+                invariant i <= n2_sz
+                decreases n2_sz - i {
+                    const f32x4 v0 = vload(f32x4, dec.res2_buf, i * 2);
+                    const f32x4 v1 = vload(f32x4, dec.res2_buf, i * 2 + 4);
+                    vstore(dec.spec_buf, b0 + i, vshuffle(v0, v1, 0, 2, 4, 6));
+                    vstore(dec.spec_buf, b1 + i, vshuffle(v0, v1, 1, 3, 5, 7));
+                    i += 4;
+                }
+                while (i < n2_sz)
+                invariant i <= n2_sz
+                decreases n2_sz - i {
+                    dec.spec_buf[b0 + i] = dec.res2_buf[i * 2];
+                    dec.spec_buf[b1 + i] = dec.res2_buf[i * 2 + 1];
+                    i += 1;
+                }
+                return;
+            }
+        }
+    }
     for (u32 j = 0u32; j < sub_ch; j++)
     invariant j <= sub_ch
     decreases sub_ch - j {
@@ -2244,14 +3492,16 @@ void decode_residue_type01(
     u32 n2
 )
 requires pkt.len <= MAX_VORBIS_PACKET
-requires br.total_bits == pkt.len * 8
-requires br.bit_pos <= br.total_bits
+requires br.pkt_len == pkt.len
+requires br.byte_pos <= br.pkt_len
+requires br.avail <= 64u32
 requires r_idx < MAX_RESIDUES
 requires ch_map.len >= 8
 requires sub_ch >= 1u32 && sub_ch <= MAX_CHANNELS
 requires n2 >= 32u32 && n2 <= MAX_HALF_BLOCK
-ensures br.total_bits == pkt.len * 8
-ensures br.bit_pos <= br.total_bits
+ensures br.pkt_len == pkt.len
+ensures br.byte_pos <= br.pkt_len
+ensures br.avail <= 64u32
 modifies dec, br
 {
     const u32 beg = dec.res_begin[usize(r_idx)];
@@ -2275,8 +3525,9 @@ modifies dec, br
     bool eop = false;
     for (u32 pass_i = 0u32; pass_i < 8u32; pass_i++)
     invariant pass_i <= 8u32
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases 8u32 - pass_i {
         if (eop) {
             break;
@@ -2285,8 +3536,9 @@ modifies dec, br
         for (u32 p_iter = 0u32; p_iter < p_to_read; p_iter++)
         invariant p_iter <= p_to_read
         invariant p <= p_to_read
-        invariant br.total_bits == pkt.len * 8
-        invariant br.bit_pos <= br.total_bits
+        invariant br.pkt_len == pkt.len
+        invariant br.byte_pos <= br.pkt_len
+        invariant br.avail <= 64u32
         decreases p_to_read - p_iter {
             if (p >= p_to_read || eop) {
                 break;
@@ -2294,8 +3546,9 @@ modifies dec, br
             if (pass_i == 0u32) {
                 for (u32 j = 0u32; j < sub_ch; j++)
                 invariant j <= sub_ch
-                invariant br.total_bits == pkt.len * 8
-                invariant br.bit_pos <= br.total_bits
+                invariant br.pkt_len == pkt.len
+                invariant br.byte_pos <= br.pkt_len
+                invariant br.avail <= 64u32
                 decreases sub_ch - j {
                     const u8 c = ch_map[usize(j)];
                     if (u32(c) >= MAX_CHANNELS || dec.no_residue[usize(c)] != 0u8) {
@@ -2326,13 +3579,15 @@ modifies dec, br
             for (u32 k = 0u32; k < cpw && p < p_to_read; k++)
             invariant k <= cpw
             invariant p <= p_to_read
-            invariant br.total_bits == pkt.len * 8
-            invariant br.bit_pos <= br.total_bits
+            invariant br.pkt_len == pkt.len
+            invariant br.byte_pos <= br.pkt_len
+            invariant br.avail <= 64u32
             decreases cpw - k {
                 for (u32 j = 0u32; j < sub_ch; j++)
                 invariant j <= sub_ch
-                invariant br.total_bits == pkt.len * 8
-                invariant br.bit_pos <= br.total_bits
+                invariant br.pkt_len == pkt.len
+                invariant br.byte_pos <= br.pkt_len
+                invariant br.avail <= 64u32
                 decreases sub_ch - j {
                     const u8 c = ch_map[usize(j)];
                     if (u32(c) >= MAX_CHANNELS || dec.no_residue[usize(c)] != 0u8) {
@@ -2358,8 +3613,9 @@ modifies dec, br
                         if (step > 0u32 && step <= 65536u32 && ch_limit <= 32768) {
                             for (u32 s = 0u32; s < step; s++)
                             invariant s <= step
-                            invariant br.total_bits == pkt.len * 8
-                            invariant br.bit_pos <= br.total_bits
+                            invariant br.pkt_len == pkt.len
+                            invariant br.byte_pos <= br.pkt_len
+                            invariant br.avail <= 64u32
                             decreases step - s {
                                 u32 sym = 0u32;
                                 const i32 hrc = huff_decode(dec, pkt, br, u32(bk), sym);
@@ -2382,8 +3638,9 @@ modifies dec, br
                         u32 s = 0u32;
                         while (s < psize)
                         invariant s <= psize
-                        invariant br.total_bits == pkt.len * 8
-                        invariant br.bit_pos <= br.total_bits
+                        invariant br.pkt_len == pkt.len
+                        invariant br.byte_pos <= br.pkt_len
+                        invariant br.avail <= 64u32
                         decreases psize - s {
                             u32 sym = 0u32;
                             const i32 hrc = huff_decode(dec, pkt, br, u32(bk), sym);
@@ -2413,21 +3670,303 @@ modifies dec, br
 }
 
 // ============================================================================
-// Pure-Rhenium O(N log N) Radix-2 FFT-IMDCT (N in {64..8192}, Zero `libm`)
+// Precomputed-Twiddle SIMD Radix-4 / Radix-2 Float32 FFT-IMDCT (64..8192)
 // ============================================================================
-inline u32 bit_reverse_width(u32 x, u32 bits)
-requires bits >= 1u32 && bits <= 16u32
+target_feature("avx2,fma") void vorbis_fft_stages_avx2(
+    float32[] re,
+    float32[] im,
+    const float32[] tw_re,
+    const float32[] tw_im,
+    u32 m,
+    u32 log2_m
+)
+requires re.len == 2048 && im.len == 2048
+requires tw_re.len == 2048 && tw_im.len == 2048
+requires m >= 16u32 && m <= 2048u32
+requires log2_m >= 4u32 && log2_m <= 11u32
+modifies re, im
 {
-    return bitreverse32(x) >> (32u32 - bits);
+    // 1. Fused Radix-4 stages 0 & 1 (half=1,2; len=4): zero twiddle multiplies!
+    u32 b4 = 0u32;
+    while (b4 + 4u32 <= m)
+    invariant b4 <= m
+    decreases m - b4 {
+        const usize o = usize(b4);
+        const float32 r0 = re[o];
+        const float32 i0 = im[o];
+        const float32 r1 = re[o + 1];
+        const float32 i1 = im[o + 1];
+        const float32 r2 = re[o + 2];
+        const float32 i2 = im[o + 2];
+        const float32 r3 = re[o + 3];
+        const float32 i3 = im[o + 3];
+        const float32 a0r = r0 + r1;
+        const float32 a0i = i0 + i1;
+        const float32 a1r = r0 - r1;
+        const float32 a1i = i0 - i1;
+        const float32 a2r = r2 + r3;
+        const float32 a2i = i2 + i3;
+        const float32 a3r = r2 - r3;
+        const float32 a3i = i2 - i3;
+        re[o] = a0r + a2r;
+        im[o] = a0i + a2i;
+        re[o + 2] = a0r - a2r;
+        im[o + 2] = a0i - a2i;
+        re[o + 1] = a1r + a3i;
+        im[o + 1] = a1i - a3r;
+        re[o + 3] = a1r - a3i;
+        im[o + 3] = a1i + a3r;
+        b4 += 4u32;
+    }
+    // 2. Stage 2 (half=4, len=8): 4-wide SIMD complex butterflies.
+    if (m >= 8u32) {
+        const f32x4 wr4 = vload(f32x4, tw_re, 4);
+        const f32x4 wi4 = vload(f32x4, tw_im, 4);
+        u32 b8 = 0u32;
+        while (b8 + 8u32 <= m)
+        invariant b8 <= m
+        decreases m - b8 {
+            const usize u_i = usize(b8);
+            const usize v_i = usize(b8) + 4;
+            const f32x4 ur = vload(f32x4, re, u_i);
+            const f32x4 ui = vload(f32x4, im, u_i);
+            const f32x4 vr0 = vload(f32x4, re, v_i);
+            const f32x4 vi0 = vload(f32x4, im, v_i);
+            const f32x4 vr = vfma(vr0, wr4, -(vi0 * wi4));
+            const f32x4 vi = vfma(vr0, wi4, vi0 * wr4);
+            vstore(re, u_i, ur + vr);
+            vstore(im, u_i, ui + vi);
+            vstore(re, v_i, ur - vr);
+            vstore(im, v_i, ui - vi);
+            b8 += 8u32;
+        }
+    }
+    // 3. Stages 3..log2_m-1 (half >= 8): AVX2+FMA f32x8 vectorized complex butterflies!
+    u32 half = 8u32;
+    for (u32 stage = 3u32; stage < log2_m; stage++)
+    invariant stage >= 3u32 && stage <= log2_m
+    invariant half >= 8u32 && half <= m
+    decreases log2_m - stage {
+        const u32 len = half * 2u32;
+        if (len > m) {
+            break;
+        }
+        u32 base = 0u32;
+        while (base + len <= m)
+        invariant base <= m
+        decreases m - base {
+            u32 k = 0u32;
+            while (k + 8u32 <= half)
+            invariant k <= half
+            decreases half - k {
+                const usize u_i = usize(base + k);
+                const usize v_i = usize(base + k + half);
+                const usize tw_i = usize(half + k);
+                if (u_i + 8 > 2048 || v_i + 8 > 2048 || tw_i + 8 > 2048) {
+                    break;
+                }
+                const f32x8 ur = vload(f32x8, re, u_i);
+                const f32x8 ui = vload(f32x8, im, u_i);
+                const f32x8 vr0 = vload(f32x8, re, v_i);
+                const f32x8 vi0 = vload(f32x8, im, v_i);
+                const f32x8 wr = vload(f32x8, tw_re, tw_i);
+                const f32x8 wi = vload(f32x8, tw_im, tw_i);
+                const f32x8 vr = vfma(vr0, wr, -(vi0 * wi));
+                const f32x8 vi = vfma(vr0, wi, vi0 * wr);
+                vstore(re, u_i, ur + vr);
+                vstore(im, u_i, ui + vi);
+                vstore(re, v_i, ur - vr);
+                vstore(im, v_i, ui - vi);
+                k += 8u32;
+            }
+            base += len;
+        }
+        half = len;
+    }
 }
 
-void imdct_channel_fft(out VorbisDecoder dec, u32 ch_idx, u32 n)
+void vorbis_fft_stages_sse(
+    float32[] re,
+    float32[] im,
+    const float32[] tw_re,
+    const float32[] tw_im,
+    u32 m,
+    u32 log2_m
+)
+requires re.len == 2048 && im.len == 2048
+requires tw_re.len == 2048 && tw_im.len == 2048
+requires m >= 16u32 && m <= 2048u32
+requires log2_m >= 4u32 && log2_m <= 11u32
+modifies re, im
+{
+    // 1. Fused Radix-4 stages 0 & 1 (half=1,2; len=4).
+    u32 b4 = 0u32;
+    while (b4 + 4u32 <= m)
+    invariant b4 <= m
+    decreases m - b4 {
+        const usize o = usize(b4);
+        const float32 r0 = re[o];
+        const float32 i0 = im[o];
+        const float32 r1 = re[o + 1];
+        const float32 i1 = im[o + 1];
+        const float32 r2 = re[o + 2];
+        const float32 i2 = im[o + 2];
+        const float32 r3 = re[o + 3];
+        const float32 i3 = im[o + 3];
+        const float32 a0r = r0 + r1;
+        const float32 a0i = i0 + i1;
+        const float32 a1r = r0 - r1;
+        const float32 a1i = i0 - i1;
+        const float32 a2r = r2 + r3;
+        const float32 a2i = i2 + i3;
+        const float32 a3r = r2 - r3;
+        const float32 a3i = i2 - i3;
+        re[o] = a0r + a2r;
+        im[o] = a0i + a2i;
+        re[o + 2] = a0r - a2r;
+        im[o + 2] = a0i - a2i;
+        re[o + 1] = a1r + a3i;
+        im[o + 1] = a1i - a3r;
+        re[o + 3] = a1r - a3i;
+        im[o + 3] = a1i + a3r;
+        b4 += 4u32;
+    }
+    // 2. Stages 2..log2_m-1 (half >= 4): SSE2/NEON f32x4 complex butterflies.
+    u32 half = 4u32;
+    for (u32 stage = 2u32; stage < log2_m; stage++)
+    invariant stage >= 2u32 && stage <= log2_m
+    invariant half >= 4u32 && half <= m
+    decreases log2_m - stage {
+        const u32 len = half * 2u32;
+        if (len > m) {
+            break;
+        }
+        u32 base = 0u32;
+        while (base + len <= m)
+        invariant base <= m
+        decreases m - base {
+            u32 k = 0u32;
+            while (k + 4u32 <= half)
+            invariant k <= half
+            decreases half - k {
+                const usize u_i = usize(base + k);
+                const usize v_i = usize(base + k + half);
+                const usize tw_i = usize(half + k);
+                if (u_i + 4 > 2048 || v_i + 4 > 2048 || tw_i + 4 > 2048) {
+                    break;
+                }
+                const f32x4 ur = vload(f32x4, re, u_i);
+                const f32x4 ui = vload(f32x4, im, u_i);
+                const f32x4 vr0 = vload(f32x4, re, v_i);
+                const f32x4 vi0 = vload(f32x4, im, v_i);
+                const f32x4 wr = vload(f32x4, tw_re, tw_i);
+                const f32x4 wi = vload(f32x4, tw_im, tw_i);
+                const f32x4 vr = vr0 * wr - vi0 * wi;
+                const f32x4 vi = vr0 * wi + vi0 * wr;
+                vstore(re, u_i, ur + vr);
+                vstore(im, u_i, ui + vi);
+                vstore(re, v_i, ur - vr);
+                vstore(im, v_i, ui - vi);
+                k += 4u32;
+            }
+            base += len;
+        }
+        half = len;
+    }
+}
+
+void imdct_core_plan(
+    const float32[] sbuf,
+    usize spec_base,
+    const float32[] tw_re,
+    const float32[] tw_im,
+    const float32[] fft_tw_re,
+    const float32[] fft_tw_im,
+    const u16[] bitrev,
+    float32[] re,
+    float32[] im,
+    float32[] td_dst,
+    u32 n,
+    u32 log2_m
+)
+requires sbuf.len == 32768 && spec_base <= 28672
+requires tw_re.len == 2048 && tw_im.len == 2048
+requires fft_tw_re.len == 2048 && fft_tw_im.len == 2048
+requires bitrev.len == 2048
+requires re.len == 2048 && im.len == 2048 && td_dst.len == 8192
+requires n >= MIN_BLOCKSIZE && n <= MAX_BLOCKSIZE
+requires log2_m >= 4u32 && log2_m <= 11u32
+modifies re, im, td_dst
+{
+    const u32 m = n / 4u32;
+    const u32 n2 = n / 2u32;
+    const u32 m2 = m / 2u32;
+    if (m * 4u32 != n || m2 * 2u32 != m || m < 16u32 || m > 2048u32) {
+        return;
+    }
+    // 1. Pre-twiddle + precomputed bit-reversal permutation.
+    for (u32 k = 0u32; k < m; k++)
+    invariant k <= m
+    decreases m - k {
+        const u32 i0 = k * 2u32;
+        const u32 i1 = (n2 - 1u32) - i0;
+        const float32 xr = sbuf[spec_base + usize(i0)];
+        const float32 xi = sbuf[spec_base + usize(i1)];
+        const float32 tr = tw_re[usize(k)];
+        const float32 ti = tw_im[usize(k)];
+        const u32 rev = u32(bitrev[usize(k)]);
+        if (rev < m) {
+            re[usize(rev)] = xr * tr - xi * ti;
+            im[usize(rev)] = xr * ti + xi * tr;
+        }
+    }
+    // 2. SIMD Radix-4 + Radix-2 FFT of length m.
+    if (cpu_has("avx2,fma")) {
+        vorbis_fft_stages_avx2(re, im, fft_tw_re, fft_tw_im, m, log2_m);
+    } else {
+        vorbis_fft_stages_sse(re, im, fft_tw_re, fft_tw_im, m, log2_m);
+    }
+    // 3. Branch-free split post-twiddle directly into td_dst[0..n-1].
+    for (u32 p = 0u32; p < m2; p++)
+    invariant p <= m2
+    decreases m2 - p {
+        const float32 br = re[usize(p)];
+        const float32 bi = im[usize(p)];
+        const float32 tr = tw_re[usize(p)];
+        const float32 ti = tw_im[usize(p)];
+        const float32 c_even = br * tr - bi * ti;
+        const float32 c_odd = -(br * ti + bi * tr);
+        const u32 idx_e = p * 2u32;
+        const u32 q_o = (m - 1u32) - idx_e;
+        td_dst[usize(q_o)] = c_odd;
+        td_dst[usize(n2 - 1u32 - q_o)] = -c_odd;
+        td_dst[usize(n2 + m - 1u32 - idx_e)] = -c_even;
+        td_dst[usize(n2 + m + idx_e)] = -c_even;
+    }
+    for (u32 p = m2; p < m; p++)
+    invariant p >= m2 && p <= m
+    decreases m - p {
+        const float32 br = re[usize(p)];
+        const float32 bi = im[usize(p)];
+        const float32 tr = tw_re[usize(p)];
+        const float32 ti = tw_im[usize(p)];
+        const float32 c_even = br * tr - bi * ti;
+        const float32 c_odd = -(br * ti + bi * tr);
+        const u32 q_e = p * 2u32 - m;
+        const u32 idx_o = (m - 1u32) - q_e;
+        td_dst[usize(q_e)] = c_even;
+        td_dst[usize(n2 - 1u32 - q_e)] = -c_even;
+        td_dst[usize(n2 + m - 1u32 - idx_o)] = -c_odd;
+        td_dst[usize(n2 + m + idx_o)] = -c_odd;
+    }
+}
+
+void imdct_channel_fft(out VorbisDecoder dec, u32 ch_idx, u32 n, bool use_td2)
 requires ch_idx < MAX_CHANNELS
 requires n >= MIN_BLOCKSIZE && n <= MAX_BLOCKSIZE
 modifies dec
 {
     const u32 m = n / 4u32;
-    const u32 n2 = n / 2u32;
     if (m * 4u32 != n) {
         return;
     }
@@ -2437,137 +3976,201 @@ modifies dec
     }
     const u32 log2_m = il - 1u32;
     const usize spec_base = usize(ch_idx) * usize(MAX_HALF_BLOCK);
-    // 1. Pre-twiddle + bit-reversal permutation into fft_re/fft_im[0..m-1].
-    const float64 base_ang = (2.0float64 * PI_F64) / float64(n);
-    float64 w0_s = 0.0float64;
-    float64 w0_c = 0.0float64;
-    sincos_0_to_pi_f64(base_ang * 0.125float64, w0_s, w0_c);
-    float64 ws_s = 0.0float64;
-    float64 ws_c = 0.0float64;
-    sincos_0_to_pi_f64(base_ang, ws_s, ws_c);
-    // Twiddle exp(-i * angle) = (c, -s).
-    float64 tr = w0_c;
-    float64 ti = -w0_s;
-    const float64 sr = ws_c;
-    const float64 si = -ws_s;
-    for (u32 k = 0u32; k < m; k++)
-    invariant k <= m
-    decreases m - k {
-        const u32 i0 = k * 2u32;
-        const u32 i1 = (n2 - 1u32) - i0;
-        const float64 xr = float64(dec.spec_buf[spec_base + usize(i0)]);
-        const float64 xi = float64(dec.spec_buf[spec_base + usize(i1)]);
-        const u32 rev = bit_reverse_width(k, log2_m);
-        if (rev < m) {
-            dec.fft_re[usize(rev)] = xr * tr - xi * ti;
-            dec.fft_im[usize(rev)] = xr * ti + xi * tr;
-        }
-        const float64 ntr = tr * sr - ti * si;
-        const float64 nti = tr * si + ti * sr;
-        tr = ntr;
-        ti = nti;
-    }
-    // 2. Iterative in-place radix-2 Cooley-Tukey FFT of length m.
-    u32 half = 1u32;
-    for (u32 stage = 0u32; stage < log2_m; stage++)
-    invariant stage <= log2_m
-    invariant half >= 1u32 && half <= m
-    decreases log2_m - stage {
-        const u32 len = half * 2u32;
-        if (len > m) {
-            break;
-        }
-        const float64 stage_ang = (2.0float64 * PI_F64) / float64(len);
-        float64 wlen_s = 0.0float64;
-        float64 wlen_c = 0.0float64;
-        sincos_0_to_pi_f64(stage_ang, wlen_s, wlen_c);
-        const float64 wlr = wlen_c;
-        const float64 wli = -wlen_s;
-        u32 base = 0u32;
-        while (base + len <= m)
-        invariant base <= m
-        decreases m - base {
-            float64 wr = 1.0float64;
-            float64 wi = 0.0float64;
-            for (u32 k = 0u32; k < half; k++)
-            invariant k <= half
-            decreases half - k {
-                const usize u_i = usize(base + k);
-                const usize v_i = usize(base + k + half);
-                if (u_i >= 2048 || v_i >= 2048) {
-                    break;
-                }
-                const float64 ur = dec.fft_re[u_i];
-                const float64 ui = dec.fft_im[u_i];
-                const float64 vr0 = dec.fft_re[v_i];
-                const float64 vi0 = dec.fft_im[v_i];
-                const float64 vr = vr0 * wr - vi0 * wi;
-                const float64 vi = vr0 * wi + vi0 * wr;
-                dec.fft_re[u_i] = ur + vr;
-                dec.fft_im[u_i] = ui + vi;
-                dec.fft_re[v_i] = ur - vr;
-                dec.fft_im[v_i] = ui - vi;
-                const float64 nwr = wr * wlr - wi * wli;
-                const float64 nwi = wr * wli + wi * wlr;
-                wr = nwr;
-                wi = nwi;
-            }
-            base += len;
-        }
-        half = len;
-    }
-    // 3. Post-twiddle -> temporary DCT-IV C[0..2m-1] stored in td_buf[0..2m-1] (float32).
-    // Wait: keep full float64 precision in fft_re[2048..4095]? Wait: m <= 2048, so 2m <= 4096!
-    // Write C[0..2m-1] directly into td_buf? Wait: we only need C[q] and C[m + q] to populate
-    // all 4 quarters of td_buf directly! Store C[2p] and C[2m-1-2p] straight into td_buf's final slots!
-    tr = w0_c;
-    ti = -w0_s;
-    for (u32 p = 0u32; p < m; p++)
-    invariant p <= m
-    decreases m - p {
-        const float64 br = dec.fft_re[usize(p)];
-        const float64 bi = dec.fft_im[usize(p)];
-        const float32 c_even = float32(br * tr - bi * ti);
-        const float32 c_odd = float32(-(br * ti + bi * tr));
-        const float64 ntr = tr * sr - ti * si;
-        const float64 nti = tr * si + ti * sr;
-        tr = ntr;
-        ti = nti;
-        // c_even == C[idx_e] where idx_e = 2 * p (in 0 .. 2m-2).
-        const u32 idx_e = p * 2u32;
-        if (idx_e >= m) {
-            const u32 q = idx_e - m;
-            dec.td_buf[usize(q)] = c_even;
-            dec.td_buf[usize(n2 - 1u32 - q)] = -c_even;
+    const bool is_long = (n == dec.blocksize_1);
+    if (use_td2) {
+        if (is_long) {
+            imdct_core_plan(
+                dec.spec_buf,
+                spec_base,
+                dec.imdct_tw1_re,
+                dec.imdct_tw1_im,
+                dec.fft_tw_re,
+                dec.fft_tw_im,
+                dec.bitrev1,
+                dec.fft_f32_re,
+                dec.fft_f32_im,
+                dec.td_buf2,
+                n,
+                log2_m
+            );
         } else {
-            dec.td_buf[usize(n2 + (m - 1u32 - idx_e))] = -c_even;
-            dec.td_buf[usize(n2 + m + idx_e)] = -c_even;
+            imdct_core_plan(
+                dec.spec_buf,
+                spec_base,
+                dec.imdct_tw0_re,
+                dec.imdct_tw0_im,
+                dec.fft_tw_re,
+                dec.fft_tw_im,
+                dec.bitrev0,
+                dec.fft_f32_re,
+                dec.fft_f32_im,
+                dec.td_buf2,
+                n,
+                log2_m
+            );
         }
-        // c_odd == C[idx_o] where idx_o = 2m - 1 - 2 * p (in 1 .. 2m-1).
-        const u32 idx_o = (n2 - 1u32) - idx_e;
-        if (idx_o >= m) {
-            const u32 q = idx_o - m;
-            dec.td_buf[usize(q)] = c_odd;
-            dec.td_buf[usize(n2 - 1u32 - q)] = -c_odd;
-        } else {
-            dec.td_buf[usize(n2 + (m - 1u32 - idx_o))] = -c_odd;
-            dec.td_buf[usize(n2 + m + idx_o)] = -c_odd;
-        }
+        return;
+    }
+    if (is_long) {
+        imdct_core_plan(
+            dec.spec_buf,
+            spec_base,
+            dec.imdct_tw1_re,
+            dec.imdct_tw1_im,
+            dec.fft_tw_re,
+            dec.fft_tw_im,
+            dec.bitrev1,
+            dec.fft_f32_re,
+            dec.fft_f32_im,
+            dec.td_buf,
+            n,
+            log2_m
+        );
+    } else {
+        imdct_core_plan(
+            dec.spec_buf,
+            spec_base,
+            dec.imdct_tw0_re,
+            dec.imdct_tw0_im,
+            dec.fft_tw_re,
+            dec.fft_tw_im,
+            dec.bitrev0,
+            dec.fft_f32_re,
+            dec.fft_f32_im,
+            dec.td_buf,
+            n,
+            log2_m
+        );
     }
 }
 
-void apply_vorbis_window(
-    out VorbisDecoder dec,
+target_feature("avx2,fma") void apply_window_slices_avx2(
+    float32[] td,
+    const float32[] lwin,
+    const float32[] rwin,
+    u32 n,
+    u32 ls,
+    u32 left_n,
+    u32 rs,
+    u32 right_n,
+    u32 re
+)
+requires td.len == 8192 && lwin.len == 4096 && rwin.len == 4096
+requires n <= 8192u32 && ls <= n && left_n <= 4096u32 && ls + left_n <= n
+requires rs <= n && right_n <= 4096u32 && rs + right_n <= n && re <= n
+modifies td
+{
+    if (ls > 0u32) {
+        zero_f32_slice(td, usize(ls));
+    }
+    const usize ln = usize(left_n);
+    const usize ls_sz = usize(ls);
+    usize i = 0;
+    while (ln - i >= 8)
+    invariant i <= ln
+    decreases ln - i {
+        vstore(td, ls_sz + i, vload(f32x8, td, ls_sz + i) * vload(f32x8, lwin, i));
+        i += 8;
+    }
+    while (i < ln)
+    invariant i <= ln
+    decreases ln - i {
+        td[ls_sz + i] *= lwin[i];
+        i += 1;
+    }
+    const usize rn = usize(right_n);
+    const usize rs_sz = usize(rs);
+    i = 0;
+    while (rn - i >= 8)
+    invariant i <= rn
+    decreases rn - i {
+        const f32x8 w_raw = vload(f32x8, rwin, rn - 8 - i);
+        const f32x8 w_rev = vshuffle(w_raw, w_raw, 7, 6, 5, 4, 3, 2, 1, 0);
+        vstore(td, rs_sz + i, vload(f32x8, td, rs_sz + i) * w_rev);
+        i += 8;
+    }
+    while (i < rn)
+    invariant i <= rn
+    decreases rn - i {
+        td[rs_sz + i] *= rwin[rn - 1 - i];
+        i += 1;
+    }
+    if (re < n) {
+        zero_f32_slice(td[usize(re)..usize(n)], usize(n - re));
+    }
+}
+
+void apply_window_slices_sse(
+    float32[] td,
+    const float32[] lwin,
+    const float32[] rwin,
+    u32 n,
+    u32 ls,
+    u32 left_n,
+    u32 rs,
+    u32 right_n,
+    u32 re
+)
+requires td.len == 8192 && lwin.len == 4096 && rwin.len == 4096
+requires n <= 8192u32 && ls <= n && left_n <= 4096u32 && ls + left_n <= n
+requires rs <= n && right_n <= 4096u32 && rs + right_n <= n && re <= n
+modifies td
+{
+    if (ls > 0u32) {
+        zero_f32_slice(td, usize(ls));
+    }
+    const usize ln = usize(left_n);
+    const usize ls_sz = usize(ls);
+    usize i = 0;
+    while (ln - i >= 4)
+    invariant i <= ln
+    decreases ln - i {
+        vstore(td, ls_sz + i, vload(f32x4, td, ls_sz + i) * vload(f32x4, lwin, i));
+        i += 4;
+    }
+    while (i < ln)
+    invariant i <= ln
+    decreases ln - i {
+        td[ls_sz + i] *= lwin[i];
+        i += 1;
+    }
+    const usize rn = usize(right_n);
+    const usize rs_sz = usize(rs);
+    i = 0;
+    while (rn - i >= 4)
+    invariant i <= rn
+    decreases rn - i {
+        const f32x4 w_raw = vload(f32x4, rwin, rn - 4 - i);
+        const f32x4 w_rev = vshuffle(w_raw, w_raw, 3, 2, 1, 0);
+        vstore(td, rs_sz + i, vload(f32x4, td, rs_sz + i) * w_rev);
+        i += 4;
+    }
+    while (i < rn)
+    invariant i <= rn
+    decreases rn - i {
+        td[rs_sz + i] *= rwin[rn - 1 - i];
+        i += 1;
+    }
+    if (re < n) {
+        zero_f32_slice(td[usize(re)..usize(n)], usize(n - re));
+    }
+}
+
+void apply_vorbis_window_buf(
+    float32[] td,
+    const float32[] win_short,
+    const float32[] win_long,
     u32 n,
     u32 left_n,
     u32 right_n,
     bool left_is_long,
     bool right_is_long
 )
+requires td.len == 8192 && win_short.len == 4096 && win_long.len == 4096
 requires n >= MIN_BLOCKSIZE && n <= MAX_BLOCKSIZE
 requires left_n >= 32u32 && left_n <= MAX_HALF_BLOCK
 requires right_n >= 32u32 && right_n <= MAX_HALF_BLOCK
-modifies dec
+modifies td
 {
     const u32 n4 = n / 4u32;
     const u32 n34 = n4 * 3u32;
@@ -2582,25 +4185,267 @@ modifies dec
     if (ls + left_n > n || rs + right_n > n) {
         return;
     }
-    zero_f32_slice(dec.td_buf, usize(ls));
-    for (u32 i = 0u32; i < left_n; i++)
-    invariant i <= left_n
-    decreases left_n - i {
-        const float32 w = left_is_long ? dec.win_long[usize(i)] : dec.win_short[usize(i)];
-        dec.td_buf[usize(ls + i)] *= w;
+    if (cpu_has("avx2,fma")) {
+        if (left_is_long && right_is_long) {
+            apply_window_slices_avx2(td, win_long, win_long, n, ls, left_n, rs, right_n, re);
+        } else if (left_is_long) {
+            apply_window_slices_avx2(td, win_long, win_short, n, ls, left_n, rs, right_n, re);
+        } else if (right_is_long) {
+            apply_window_slices_avx2(td, win_short, win_long, n, ls, left_n, rs, right_n, re);
+        } else {
+            apply_window_slices_avx2(td, win_short, win_short, n, ls, left_n, rs, right_n, re);
+        }
+        return;
     }
-    for (u32 i = 0u32; i < right_n; i++)
-    invariant i <= right_n
-    decreases right_n - i {
-        const u32 wi = (right_n - 1u32) - i;
-        const float32 w = right_is_long ? dec.win_long[usize(wi)] : dec.win_short[usize(wi)];
-        dec.td_buf[usize(rs + i)] *= w;
+    if (left_is_long && right_is_long) {
+        apply_window_slices_sse(td, win_long, win_long, n, ls, left_n, rs, right_n, re);
+    } else if (left_is_long) {
+        apply_window_slices_sse(td, win_long, win_short, n, ls, left_n, rs, right_n, re);
+    } else if (right_is_long) {
+        apply_window_slices_sse(td, win_short, win_long, n, ls, left_n, rs, right_n, re);
+    } else {
+        apply_window_slices_sse(td, win_short, win_short, n, ls, left_n, rs, right_n, re);
     }
-    const u32 z = opaque_zero_u32();
-    for (u32 i = re; i < n; i++)
-    invariant i >= re && i <= n
-    decreases n - i {
-        dec.td_buf[usize(i)] = bits_to_f32(z & (i & 1u32));
+}
+
+void apply_vorbis_window(
+    out VorbisDecoder dec,
+    u32 n,
+    u32 left_n,
+    u32 right_n,
+    bool left_is_long,
+    bool right_is_long,
+    bool use_td2
+)
+requires n >= MIN_BLOCKSIZE && n <= MAX_BLOCKSIZE
+requires left_n >= 32u32 && left_n <= MAX_HALF_BLOCK
+requires right_n >= 32u32 && right_n <= MAX_HALF_BLOCK
+modifies dec
+{
+    if (use_td2) {
+        apply_vorbis_window_buf(dec.td_buf2, dec.win_short, dec.win_long, n, left_n, right_n, left_is_long, right_is_long);
+    } else {
+        apply_vorbis_window_buf(dec.td_buf, dec.win_short, dec.win_long, n, left_n, right_n, left_is_long, right_is_long);
+    }
+}
+
+// Branchless SIMD inverse polar stereo coupling (Vorbis I §4.3.4).
+target_feature("avx2,fma") void polar_couple_avx2(float32[] sbuf, usize m_base, usize a_base, usize n2)
+requires sbuf.len == 32768
+requires m_base <= 32768 && n2 <= 32768 - m_base
+requires a_base <= 32768 && n2 <= 32768 - a_base
+modifies sbuf
+{
+    const f32x8 z = f32x8(0.0float32);
+    usize i = 0;
+    while (n2 - i >= 8)
+    invariant i <= n2
+    decreases n2 - i {
+        const f32x8 m = vload(f32x8, sbuf, m_base + i);
+        const f32x8 a = vload(f32x8, sbuf, a_base + i);
+        const f32x8 s_a = vselect(m > z, a, -a);
+        vstore(sbuf, m_base + i, vselect(a > z, m, m + s_a));
+        vstore(sbuf, a_base + i, vselect(a > z, m - s_a, m));
+        i += 8;
+    }
+    while (i < n2)
+    invariant i <= n2
+    decreases n2 - i {
+        const float32 m_val = sbuf[m_base + i];
+        const float32 a_val = sbuf[a_base + i];
+        const float32 s_a = (m_val > 0.0float32) ? a_val : -a_val;
+        sbuf[m_base + i] = (a_val > 0.0float32) ? m_val : (m_val + s_a);
+        sbuf[a_base + i] = (a_val > 0.0float32) ? (m_val - s_a) : m_val;
+        i += 1;
+    }
+}
+
+void polar_couple_sse(float32[] sbuf, usize m_base, usize a_base, usize n2)
+requires sbuf.len == 32768
+requires m_base <= 32768 && n2 <= 32768 - m_base
+requires a_base <= 32768 && n2 <= 32768 - a_base
+modifies sbuf
+{
+    const f32x4 z = f32x4(0.0float32);
+    usize i = 0;
+    while (n2 - i >= 4)
+    invariant i <= n2
+    decreases n2 - i {
+        const f32x4 m = vload(f32x4, sbuf, m_base + i);
+        const f32x4 a = vload(f32x4, sbuf, a_base + i);
+        const f32x4 s_a = vselect(m > z, a, -a);
+        vstore(sbuf, m_base + i, vselect(a > z, m, m + s_a));
+        vstore(sbuf, a_base + i, vselect(a > z, m - s_a, m));
+        i += 4;
+    }
+    while (i < n2)
+    invariant i <= n2
+    decreases n2 - i {
+        const float32 m_val = sbuf[m_base + i];
+        const float32 a_val = sbuf[a_base + i];
+        const float32 s_a = (m_val > 0.0float32) ? a_val : -a_val;
+        sbuf[m_base + i] = (a_val > 0.0float32) ? m_val : (m_val + s_a);
+        sbuf[a_base + i] = (a_val > 0.0float32) ? (m_val - s_a) : m_val;
+        i += 1;
+    }
+}
+
+// SIMD stereo overlap-add + interleave (`prev_n == n`, the dominant stereo steady-state).
+target_feature("avx2,fma") void stereo_overlap_interleave_f32_avx2(
+    const float32[] td0,
+    const float32[] td1,
+    const float32[] prev_right,
+    noalias float32[] out_pcm,
+    usize n_frames
+)
+requires td0.len == 8192 && td1.len == 8192 && prev_right.len == 32768
+requires n_frames <= 4096
+requires n_frames * 2 <= out_pcm.len
+modifies out_pcm
+{
+    const usize pr1 = usize(MAX_HALF_BLOCK);
+    usize i = 0;
+    while (n_frames - i >= 4)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        const f32x4 l = vload(f32x4, td0, i) + vload(f32x4, prev_right, i);
+        const f32x4 r = vload(f32x4, td1, i) + vload(f32x4, prev_right, pr1 + i);
+        vstore(out_pcm, i * 2, vshuffle(l, r, 0, 4, 1, 5));
+        vstore(out_pcm, i * 2 + 4, vshuffle(l, r, 2, 6, 3, 7));
+        i += 4;
+    }
+    while (i < n_frames)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        out_pcm[i * 2] = td0[i] + prev_right[i];
+        out_pcm[i * 2 + 1] = td1[i] + prev_right[pr1 + i];
+        i += 1;
+    }
+}
+
+void stereo_overlap_interleave_f32_sse(
+    const float32[] td0,
+    const float32[] td1,
+    const float32[] prev_right,
+    noalias float32[] out_pcm,
+    usize n_frames
+)
+requires td0.len == 8192 && td1.len == 8192 && prev_right.len == 32768
+requires n_frames <= 4096
+requires n_frames * 2 <= out_pcm.len
+modifies out_pcm
+{
+    const usize pr1 = usize(MAX_HALF_BLOCK);
+    usize i = 0;
+    while (n_frames - i >= 4)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        const f32x4 l = vload(f32x4, td0, i) + vload(f32x4, prev_right, i);
+        const f32x4 r = vload(f32x4, td1, i) + vload(f32x4, prev_right, pr1 + i);
+        vstore(out_pcm, i * 2, vshuffle(l, r, 0, 4, 1, 5));
+        vstore(out_pcm, i * 2 + 4, vshuffle(l, r, 2, 6, 3, 7));
+        i += 4;
+    }
+    while (i < n_frames)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        out_pcm[i * 2] = td0[i] + prev_right[i];
+        out_pcm[i * 2 + 1] = td1[i] + prev_right[pr1 + i];
+        i += 1;
+    }
+}
+
+target_feature("avx2,fma") void stereo_overlap_interleave_pcm16_avx2(
+    const float32[] td0,
+    const float32[] td1,
+    const float32[] prev_right,
+    noalias i16[] out_pcm,
+    usize n_frames
+)
+requires td0.len == 8192 && td1.len == 8192 && prev_right.len == 32768
+requires n_frames <= 4096
+requires n_frames * 2 <= out_pcm.len
+modifies out_pcm
+{
+    const usize pr1 = usize(MAX_HALF_BLOCK);
+    const f32x4 scale = f32x4(32768.0float32);
+    const f32x4 lo = f32x4(-32768.0float32);
+    const f32x4 hi = f32x4(32767.0float32);
+    const f32x4 bias = f32x4(12582912.0float32);
+    const i32x4 bias_i = i32x4(0x4b40_0000i32);
+    const f32x4 zero = f32x4(0.0float32);
+    usize i = 0;
+    while (n_frames - i >= 4)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        const f32x4 l = vload(f32x4, td0, i) + vload(f32x4, prev_right, i);
+        const f32x4 r = vload(f32x4, td1, i) + vload(f32x4, prev_right, pr1 + i);
+        const f32x4 a0 = vshuffle(l, r, 0, 4, 1, 5);
+        const f32x4 a1 = vshuffle(l, r, 2, 6, 3, 7);
+        const f32x4 c0 = vmin(vmax(vselect(a0 == a0, a0 * scale, zero), lo), hi);
+        const f32x4 c1 = vmin(vmax(vselect(a1 == a1, a1 * scale, zero), lo), hi);
+        i32x4 i0 = i32x4(0i32);
+        i32x4 i1 = i32x4(0i32);
+        wrapping {
+            i0 = vbitcast(i32x4, c0 + bias) - bias_i;
+            i1 = vbitcast(i32x4, c1 + bias) - bias_i;
+        }
+        vstore(out_pcm, i * 2, vnarrow_sat(i0, i1));
+        i += 4;
+    }
+    while (i < n_frames)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        out_pcm[i * 2] = f32_to_pcm16(td0[i] + prev_right[i]);
+        out_pcm[i * 2 + 1] = f32_to_pcm16(td1[i] + prev_right[pr1 + i]);
+        i += 1;
+    }
+}
+
+void stereo_overlap_interleave_pcm16_sse(
+    const float32[] td0,
+    const float32[] td1,
+    const float32[] prev_right,
+    noalias i16[] out_pcm,
+    usize n_frames
+)
+requires td0.len == 8192 && td1.len == 8192 && prev_right.len == 32768
+requires n_frames <= 4096
+requires n_frames * 2 <= out_pcm.len
+modifies out_pcm
+{
+    const usize pr1 = usize(MAX_HALF_BLOCK);
+    const f32x4 scale = f32x4(32768.0float32);
+    const f32x4 lo = f32x4(-32768.0float32);
+    const f32x4 hi = f32x4(32767.0float32);
+    const f32x4 bias = f32x4(12582912.0float32);
+    const i32x4 bias_i = i32x4(0x4b40_0000i32);
+    const f32x4 zero = f32x4(0.0float32);
+    usize i = 0;
+    while (n_frames - i >= 4)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        const f32x4 l = vload(f32x4, td0, i) + vload(f32x4, prev_right, i);
+        const f32x4 r = vload(f32x4, td1, i) + vload(f32x4, prev_right, pr1 + i);
+        const f32x4 a0 = vshuffle(l, r, 0, 4, 1, 5);
+        const f32x4 a1 = vshuffle(l, r, 2, 6, 3, 7);
+        const f32x4 c0 = vmin(vmax(vselect(a0 == a0, a0 * scale, zero), lo), hi);
+        const f32x4 c1 = vmin(vmax(vselect(a1 == a1, a1 * scale, zero), lo), hi);
+        i32x4 i0 = i32x4(0i32);
+        i32x4 i1 = i32x4(0i32);
+        wrapping {
+            i0 = vbitcast(i32x4, c0 + bias) - bias_i;
+            i1 = vbitcast(i32x4, c1 + bias) - bias_i;
+        }
+        vstore(out_pcm, i * 2, vnarrow_sat(i0, i1));
+        i += 4;
+    }
+    while (i < n_frames)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        out_pcm[i * 2] = f32_to_pcm16(td0[i] + prev_right[i]);
+        out_pcm[i * 2 + 1] = f32_to_pcm16(td1[i] + prev_right[pr1 + i]);
+        i += 1;
     }
 }
 
@@ -2628,7 +4473,9 @@ modifies dec
     dec.num_modes = 0u32;
     dec.mode_bits = 0u32;
     dec.huff_nodes_used = 0u32;
+    dec.huff_lut_used = 0u32;
     dec.vq_used = 0u32;
+    dec.vq_flat_used = 0u32;
     dec.has_prev = 0u32;
     dec.prev_n = 0u32;
     dec.packets_decoded = 0u32;
@@ -2743,11 +4590,6 @@ i32 decode_audio_spectrum(
     out u8 out_right_long
 )
 requires pkt.len <= MAX_VORBIS_PACKET
-requires dec.channels >= 1u32 && dec.channels <= MAX_CHANNELS
-requires dec.blocksize_0 >= MIN_BLOCKSIZE && dec.blocksize_0 <= MAX_BLOCKSIZE
-requires dec.blocksize_1 >= dec.blocksize_0 && dec.blocksize_1 <= MAX_BLOCKSIZE
-requires dec.num_modes >= 1u32 && dec.num_modes <= MAX_MODES
-requires dec.mode_bits <= 6u32
 ensures out_n <= MAX_BLOCKSIZE
 ensures out_left_n <= MAX_HALF_BLOCK
 ensures out_right_n <= MAX_HALF_BLOCK
@@ -2758,6 +4600,11 @@ modifies dec, out_n, out_left_n, out_right_n, out_left_long, out_right_long
     out_right_n = 0u32;
     out_left_long = 0u8;
     out_right_long = 0u8;
+    if (
+        dec.channels < 1u32 || dec.channels > MAX_CHANNELS || dec.blocksize_0 < MIN_BLOCKSIZE || dec.blocksize_0 > MAX_BLOCKSIZE || dec.blocksize_1 < dec.blocksize_0 || dec.blocksize_1 > MAX_BLOCKSIZE || dec.num_modes < 1u32 || dec.num_modes > MAX_MODES || dec.mode_bits > 6u32
+    ) {
+        return ERR_INVALID_STATE;
+    }
     if (pkt.len == 0) {
         return ERR_TRUNCATED;
     }
@@ -2802,11 +4649,12 @@ modifies dec, out_n, out_left_n, out_right_n, out_left_long, out_right_long
     const usize mux_base = usize(mp) * 8;
     const usize sub_base = usize(mp) * 16;
     const usize coup_base = usize(mp) * 256;
-    // 1. Floor 1 packet decode per channel.
+    // 1. Floor 0 / Floor 1 packet decode per channel.
     for (u32 c = 0u32; c < ch; c++)
     invariant c <= ch
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases ch - c {
         const u8 sm = dec.map_ch_mux[mux_base + usize(c)];
         if (u32(sm) >= submaps) {
@@ -2816,7 +4664,11 @@ modifies dec, out_n, out_left_n, out_right_n, out_left_long, out_right_long
         if (u32(fidx) >= MAX_FLOORS) {
             return ERR_INVALID_STATE;
         }
-        decode_channel_floor1(dec, pkt, br, c, u32(fidx));
+        if (dec.fl_type[usize(fidx)] == 0u8) {
+            decode_channel_floor0(dec, pkt, br, c, u32(fidx));
+        } else {
+            decode_channel_floor1(dec, pkt, br, c, u32(fidx));
+        }
     }
     // 2. Nonzero propagation across polar coupling pairs.
     for (u32 s = 0u32; s < csteps; s++)
@@ -2840,8 +4692,9 @@ modifies dec, out_n, out_left_n, out_right_n, out_left_long, out_right_long
     }
     for (u32 sm = 0u32; sm < submaps; sm++)
     invariant sm <= submaps
-    invariant br.total_bits == pkt.len * 8
-    invariant br.bit_pos <= br.total_bits
+    invariant br.pkt_len == pkt.len
+    invariant br.byte_pos <= br.pkt_len
+    invariant br.avail <= 64u32
     decreases submaps - sm {
         u8[8] ch_map = { 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8 };
         u32 sub_ch = 0u32;
@@ -2867,7 +4720,7 @@ modifies dec, out_n, out_left_n, out_right_n, out_left_long, out_right_long
             }
         }
     }
-    // 4. Inverse polar channel coupling (reverse order per Vorbis I §4.3.4).
+    // 4. Inverse polar channel coupling (SIMD branchless, reverse order per Vorbis I §4.3.4).
     u32 cs = csteps;
     while (cs > 0u32)
     invariant cs <= csteps
@@ -2879,35 +4732,15 @@ modifies dec, out_n, out_left_n, out_right_n, out_left_long, out_right_long
             const usize m_base = usize(mag) * usize(MAX_HALF_BLOCK);
             const usize a_base = usize(ang) * usize(MAX_HALF_BLOCK);
             if (m_base + usize(n2) <= 32768 && a_base + usize(n2) <= 32768) {
-                for (u32 i = 0u32; i < n2; i++)
-                invariant i <= n2
-                decreases n2 - i {
-                    const float32 m_val = dec.spec_buf[m_base + usize(i)];
-                    const float32 a_val = dec.spec_buf[a_base + usize(i)];
-                    float32 nm = m_val;
-                    float32 na = a_val;
-                    if (m_val > 0.0float32) {
-                        if (a_val > 0.0float32) {
-                            na = m_val - a_val;
-                        } else {
-                            nm = m_val + a_val;
-                            na = m_val;
-                        }
-                    } else {
-                        if (a_val > 0.0float32) {
-                            na = m_val + a_val;
-                        } else {
-                            nm = m_val - a_val;
-                            na = m_val;
-                        }
-                    }
-                    dec.spec_buf[m_base + usize(i)] = nm;
-                    dec.spec_buf[a_base + usize(i)] = na;
+                if (cpu_has("avx2,fma")) {
+                    polar_couple_avx2(dec.spec_buf, m_base, a_base, usize(n2));
+                } else {
+                    polar_couple_sse(dec.spec_buf, m_base, a_base, usize(n2));
                 }
             }
         }
     }
-    // 5. Floor 1 synthesis & dot-product Floor * Residue.
+    // 5. Floor 0 / Floor 1 synthesis & dot-product Floor * Residue.
     for (u32 c = 0u32; c < ch; c++)
     invariant c <= ch
     decreases ch - c {
@@ -2915,7 +4748,11 @@ modifies dec, out_n, out_left_n, out_right_n, out_left_long, out_right_long
         if (u32(sm) < submaps) {
             const u8 fidx = dec.map_sub_floor[sub_base + usize(sm)];
             if (u32(fidx) < MAX_FLOORS) {
-                synthesize_and_apply_floor1(dec, c, u32(fidx), n2);
+                if (dec.fl_type[usize(fidx)] == 0u8) {
+                    synthesize_and_apply_floor0(dec, c, u32(fidx), n2);
+                } else {
+                    synthesize_and_apply_floor1(dec, c, u32(fidx), n2);
+                }
             }
         }
     }
@@ -2929,16 +4766,17 @@ modifies dec, out_n, out_left_n, out_right_n, out_left_long, out_right_long
     return ERR_OK;
 }
 
-inline i32 peek_packet_expected_frames(out VorbisDecoder dec, const u8[] pkt, out u32 out_frames)
+i32 peek_packet_expected_frames(out VorbisDecoder dec, const u8[] pkt, out u32 out_frames)
 requires pkt.len <= MAX_VORBIS_PACKET
-requires dec.blocksize_0 >= MIN_BLOCKSIZE && dec.blocksize_0 <= MAX_BLOCKSIZE
-requires dec.blocksize_1 >= dec.blocksize_0 && dec.blocksize_1 <= MAX_BLOCKSIZE
-requires dec.num_modes >= 1u32 && dec.num_modes <= MAX_MODES
-requires dec.mode_bits <= 6u32
 ensures out_frames <= MAX_HALF_BLOCK
 modifies out_frames
 {
     out_frames = 0u32;
+    if (
+        dec.blocksize_0 < MIN_BLOCKSIZE || dec.blocksize_0 > MAX_BLOCKSIZE || dec.blocksize_1 < dec.blocksize_0 || dec.blocksize_1 > MAX_BLOCKSIZE || dec.num_modes < 1u32 || dec.num_modes > MAX_MODES || dec.mode_bits > 6u32
+    ) {
+        return ERR_INVALID_STATE;
+    }
     if (pkt.len == 0) {
         return ERR_TRUNCATED;
     }
@@ -3022,56 +4860,65 @@ modifies dec, out_pcm, out_frames
     if (do_overlap && (prev_n < MIN_BLOCKSIZE || prev_n > MAX_BLOCKSIZE || (prev_n + n) / 4u32 != exp_frames)) {
         return ERR_INVALID_STATE;
     }
-    // IMDCT + Vorbis slope window + overlap-add per channel.
-    for (u32 c = 0u32; c < ch; c++)
-    invariant c <= ch
-    decreases ch - c {
-        imdct_channel_fft(dec, c, n);
-        apply_vorbis_window(dec, n, left_n, right_n, left_long != 0u8, right_long != 0u8);
-        const usize pr_base = usize(c) * usize(MAX_HALF_BLOCK);
-        if (do_overlap) {
-            if (prev_n <= n) {
-                const u32 off_c = (n - prev_n) / 4u32;
-                const u32 prev_half = prev_n / 2u32;
-                for (u32 i = 0u32; i < exp_frames; i++)
-                invariant i <= exp_frames
-                decreases exp_frames - i {
-                    float32 s = 0.0float32;
-                    if (off_c + i < n) {
-                        s = dec.td_buf[usize(off_c + i)];
+    // IMDCT + Vorbis slope window + overlap-add (SIMD fast path for steady-state stereo).
+    if (ch == 2u32 && do_overlap && prev_n == n && usize(exp_frames) == usize(n2) && usize(exp_frames) * 2 <= out_pcm.len) {
+        imdct_channel_fft(dec, 0u32, n, false);
+        apply_vorbis_window(dec, n, left_n, right_n, left_long != 0u8, right_long != 0u8, false);
+        imdct_channel_fft(dec, 1u32, n, true);
+        apply_vorbis_window(dec, n, left_n, right_n, left_long != 0u8, right_long != 0u8, true);
+        if (cpu_has("avx2,fma")) {
+            stereo_overlap_interleave_f32_avx2(dec.td_buf, dec.td_buf2, dec.prev_right, out_pcm, usize(exp_frames));
+        } else {
+            stereo_overlap_interleave_f32_sse(dec.td_buf, dec.td_buf2, dec.prev_right, out_pcm, usize(exp_frames));
+        }
+        copy_f32_slice(dec.td_buf, usize(n2), dec.prev_right, 0, usize(n2));
+        copy_f32_slice(dec.td_buf2, usize(n2), dec.prev_right, usize(MAX_HALF_BLOCK), usize(n2));
+    } else {
+        for (u32 c = 0u32; c < ch; c++)
+        invariant c <= ch
+        decreases ch - c {
+            imdct_channel_fft(dec, c, n, false);
+            apply_vorbis_window(dec, n, left_n, right_n, left_long != 0u8, right_long != 0u8, false);
+            const usize pr_base = usize(c) * usize(MAX_HALF_BLOCK);
+            if (do_overlap) {
+                if (prev_n <= n) {
+                    const u32 off_c = (n - prev_n) / 4u32;
+                    const u32 prev_half = prev_n / 2u32;
+                    for (u32 i = 0u32; i < exp_frames; i++)
+                    invariant i <= exp_frames
+                    decreases exp_frames - i {
+                        float32 s = 0.0float32;
+                        if (off_c + i < n) {
+                            s = dec.td_buf[usize(off_c + i)];
+                        }
+                        if (i < prev_half) {
+                            s += dec.prev_right[pr_base + usize(i)];
+                        }
+                        const usize dst_i = usize(i) * usize(ch) + usize(c);
+                        if (dst_i < out_pcm.len) {
+                            out_pcm[dst_i] = s;
+                        }
                     }
-                    if (i < prev_half) {
-                        s += dec.prev_right[pr_base + usize(i)];
-                    }
-                    const usize dst_i = usize(i) * usize(ch) + usize(c);
-                    if (dst_i < out_pcm.len) {
-                        out_pcm[dst_i] = s;
-                    }
-                }
-            } else {
-                const u32 off_p = (prev_n - n) / 4u32;
-                for (u32 i = 0u32; i < exp_frames; i++)
-                invariant i <= exp_frames
-                decreases exp_frames - i {
-                    float32 s = 0.0float32;
-                    if (i < MAX_HALF_BLOCK) {
-                        s = dec.prev_right[pr_base + usize(i)];
-                    }
-                    if (i >= off_p && i - off_p < n) {
-                        s += dec.td_buf[usize(i - off_p)];
-                    }
-                    const usize dst_i = usize(i) * usize(ch) + usize(c);
-                    if (dst_i < out_pcm.len) {
-                        out_pcm[dst_i] = s;
+                } else {
+                    const u32 off_p = (prev_n - n) / 4u32;
+                    for (u32 i = 0u32; i < exp_frames; i++)
+                    invariant i <= exp_frames
+                    decreases exp_frames - i {
+                        float32 s = 0.0float32;
+                        if (i < MAX_HALF_BLOCK) {
+                            s = dec.prev_right[pr_base + usize(i)];
+                        }
+                        if (i >= off_p && i - off_p < n) {
+                            s += dec.td_buf[usize(i - off_p)];
+                        }
+                        const usize dst_i = usize(i) * usize(ch) + usize(c);
+                        if (dst_i < out_pcm.len) {
+                            out_pcm[dst_i] = s;
+                        }
                     }
                 }
             }
-        }
-        // Save right half [n/2 .. n) for next packet's overlap-add.
-        for (u32 i = 0u32; i < n2; i++)
-        invariant i <= n2
-        decreases n2 - i {
-            dec.prev_right[pr_base + usize(i)] = dec.td_buf[usize(n2 + i)];
+            copy_f32_slice(dec.td_buf, usize(n2), dec.prev_right, pr_base, usize(n2));
         }
     }
     dec.has_prev = 1u32;
@@ -3135,54 +4982,64 @@ modifies dec, out_pcm, out_frames
     if (do_overlap && (prev_n < MIN_BLOCKSIZE || prev_n > MAX_BLOCKSIZE || (prev_n + n) / 4u32 != exp_frames)) {
         return ERR_INVALID_STATE;
     }
-    for (u32 c = 0u32; c < ch; c++)
-    invariant c <= ch
-    decreases ch - c {
-        imdct_channel_fft(dec, c, n);
-        apply_vorbis_window(dec, n, left_n, right_n, left_long != 0u8, right_long != 0u8);
-        const usize pr_base = usize(c) * usize(MAX_HALF_BLOCK);
-        if (do_overlap) {
-            if (prev_n <= n) {
-                const u32 off_c = (n - prev_n) / 4u32;
-                const u32 prev_half = prev_n / 2u32;
-                for (u32 i = 0u32; i < exp_frames; i++)
-                invariant i <= exp_frames
-                decreases exp_frames - i {
-                    float32 s = 0.0float32;
-                    if (off_c + i < n) {
-                        s = dec.td_buf[usize(off_c + i)];
+    if (ch == 2u32 && do_overlap && prev_n == n && usize(exp_frames) == usize(n2) && usize(exp_frames) * 2 <= out_pcm.len) {
+        imdct_channel_fft(dec, 0u32, n, false);
+        apply_vorbis_window(dec, n, left_n, right_n, left_long != 0u8, right_long != 0u8, false);
+        imdct_channel_fft(dec, 1u32, n, true);
+        apply_vorbis_window(dec, n, left_n, right_n, left_long != 0u8, right_long != 0u8, true);
+        if (cpu_has("avx2,fma")) {
+            stereo_overlap_interleave_pcm16_avx2(dec.td_buf, dec.td_buf2, dec.prev_right, out_pcm, usize(exp_frames));
+        } else {
+            stereo_overlap_interleave_pcm16_sse(dec.td_buf, dec.td_buf2, dec.prev_right, out_pcm, usize(exp_frames));
+        }
+        copy_f32_slice(dec.td_buf, usize(n2), dec.prev_right, 0, usize(n2));
+        copy_f32_slice(dec.td_buf2, usize(n2), dec.prev_right, usize(MAX_HALF_BLOCK), usize(n2));
+    } else {
+        for (u32 c = 0u32; c < ch; c++)
+        invariant c <= ch
+        decreases ch - c {
+            imdct_channel_fft(dec, c, n, false);
+            apply_vorbis_window(dec, n, left_n, right_n, left_long != 0u8, right_long != 0u8, false);
+            const usize pr_base = usize(c) * usize(MAX_HALF_BLOCK);
+            if (do_overlap) {
+                if (prev_n <= n) {
+                    const u32 off_c = (n - prev_n) / 4u32;
+                    const u32 prev_half = prev_n / 2u32;
+                    for (u32 i = 0u32; i < exp_frames; i++)
+                    invariant i <= exp_frames
+                    decreases exp_frames - i {
+                        float32 s = 0.0float32;
+                        if (off_c + i < n) {
+                            s = dec.td_buf[usize(off_c + i)];
+                        }
+                        if (i < prev_half) {
+                            s += dec.prev_right[pr_base + usize(i)];
+                        }
+                        const usize dst_i = usize(i) * usize(ch) + usize(c);
+                        if (dst_i < out_pcm.len) {
+                            out_pcm[dst_i] = f32_to_pcm16(s);
+                        }
                     }
-                    if (i < prev_half) {
-                        s += dec.prev_right[pr_base + usize(i)];
-                    }
-                    const usize dst_i = usize(i) * usize(ch) + usize(c);
-                    if (dst_i < out_pcm.len) {
-                        out_pcm[dst_i] = f32_to_pcm16(s);
-                    }
-                }
-            } else {
-                const u32 off_p = (prev_n - n) / 4u32;
-                for (u32 i = 0u32; i < exp_frames; i++)
-                invariant i <= exp_frames
-                decreases exp_frames - i {
-                    float32 s = 0.0float32;
-                    if (i < MAX_HALF_BLOCK) {
-                        s = dec.prev_right[pr_base + usize(i)];
-                    }
-                    if (i >= off_p && i - off_p < n) {
-                        s += dec.td_buf[usize(i - off_p)];
-                    }
-                    const usize dst_i = usize(i) * usize(ch) + usize(c);
-                    if (dst_i < out_pcm.len) {
-                        out_pcm[dst_i] = f32_to_pcm16(s);
+                } else {
+                    const u32 off_p = (prev_n - n) / 4u32;
+                    for (u32 i = 0u32; i < exp_frames; i++)
+                    invariant i <= exp_frames
+                    decreases exp_frames - i {
+                        float32 s = 0.0float32;
+                        if (i < MAX_HALF_BLOCK) {
+                            s = dec.prev_right[pr_base + usize(i)];
+                        }
+                        if (i >= off_p && i - off_p < n) {
+                            s += dec.td_buf[usize(i - off_p)];
+                        }
+                        const usize dst_i = usize(i) * usize(ch) + usize(c);
+                        if (dst_i < out_pcm.len) {
+                            out_pcm[dst_i] = f32_to_pcm16(s);
+                        }
                     }
                 }
             }
-        }
-        for (u32 i = 0u32; i < n2; i++)
-        invariant i <= n2
-        decreases n2 - i {
-            dec.prev_right[pr_base + usize(i)] = dec.td_buf[usize(n2 + i)];
+            copy_f32_slice(dec.td_buf, usize(n2), dec.prev_right, pr_base, usize(n2));
         }
     }
     dec.has_prev = 1u32;
@@ -3306,6 +5163,37 @@ requires last_pkt_frames <= usize(MAX_HALF_BLOCK)
         trim = frames_written;
     }
     return u64(frames_written - trim);
+}
+
+usize skip_trailing_multiplexed_non_bos(const u8[] ogg_src, usize start_off)
+{
+    if (start_off >= ogg_src.len) {
+        return start_off;
+    }
+    usize off = start_off;
+    for (u32 k = 0u32; k < 65536u32; k++)
+    invariant k <= 65536u32
+    invariant off >= start_off
+    invariant off <= ogg_src.len
+    decreases 65536u32 - k {
+        if (off >= ogg_src.len) {
+            return off;
+        }
+        ogg.OggPageHeader hdr;
+        const i32 prc = ogg.ogg_read_page(ogg_src[off..ogg_src.len], hdr);
+        if (prc != ogg.ERR_OK) {
+            return off;
+        }
+        if ((hdr.flags & ogg.OGG_FLAG_BOS) != 0u8) {
+            return off;
+        }
+        const usize tlen = usize(hdr.total_len);
+        if (tlen < 27 || tlen > ogg_src.len - off) {
+            return off;
+        }
+        off += tlen;
+    }
+    return off;
 }
 
 /// Demuxes and decodes a complete Ogg Vorbis I logical stream from `ogg_src` into
@@ -3439,15 +5327,16 @@ modifies dec, pkt_scratch, out_pcm, out_info
         dm.seen_eos,
         dm.cur_page_granule
     );
+    const usize final_off = skip_trailing_multiplexed_non_bos(ogg_src, dm.page_offset);
     dec.total_frames = final_frames;
     out_info.total_frames = final_frames;
-    out_info.bytes_consumed = dm.page_offset;
+    out_info.bytes_consumed = final_off;
     out_info.sample_rate = dec.sample_rate;
     out_info.channels = ch;
     out_info.blocksize_0 = dec.blocksize_0;
     out_info.blocksize_1 = dec.blocksize_1;
     out_info.packets_decoded = dec.packets_decoded;
-    return (dm.page_offset < ogg_src.len) ? ERR_CHAINED_STREAM : ERR_OK;
+    return (final_off < ogg_src.len) ? ERR_CHAINED_STREAM : ERR_OK;
 }
 
 /// Demuxes and decodes a complete Ogg Vorbis I logical stream from `ogg_src` into
@@ -3580,15 +5469,1021 @@ modifies dec, pkt_scratch, out_pcm, out_info
         dm.seen_eos,
         dm.cur_page_granule
     );
+    const usize final_off = skip_trailing_multiplexed_non_bos(ogg_src, dm.page_offset);
     dec.total_frames = final_frames;
     out_info.total_frames = final_frames;
-    out_info.bytes_consumed = dm.page_offset;
+    out_info.bytes_consumed = final_off;
     out_info.sample_rate = dec.sample_rate;
     out_info.channels = ch;
     out_info.blocksize_0 = dec.blocksize_0;
     out_info.blocksize_1 = dec.blocksize_1;
     out_info.packets_decoded = dec.packets_decoded;
-    return (dm.page_offset < ogg_src.len) ? ERR_CHAINED_STREAM : ERR_OK;
+    return (final_off < ogg_src.len) ? ERR_CHAINED_STREAM : ERR_OK;
+}
+
+// ============================================================================
+// Zero-Allocation Incremental Chunk-Streaming Ogg Vorbis I Decoder
+// ============================================================================
+const i32 VSTEP_EMIT = 10;
+const i32 VSTEP_AGAIN = 11;
+
+i32 map_ogg_stream_err(i32 nrc) {
+    if (nrc == ogg.ERR_OUTPUT_TOO_SMALL) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    if (nrc == ogg.ERR_TRUNCATED) {
+        return ERR_TRUNCATED;
+    }
+    return ERR_OGG_ERROR;
+}
+
+usize compute_ogg_eos_trim(
+    i64 base_pos,
+    u64 total_decoded_frames,
+    usize last_pkt_frames,
+    u64 eos_granule,
+    u8 dm_seen_eos,
+    u64 dm_cur_page_granule
+)
+requires base_pos >= 0i64
+requires last_pkt_frames <= usize(MAX_HALF_BLOCK)
+ensures result <= last_pkt_frames
+{
+    u64 g_eff = eos_granule;
+    if (g_eff == ogg.OGG_GRANULE_UNSET && dm_seen_eos != 0u8 && dm_cur_page_granule != ogg.OGG_GRANULE_UNSET) {
+        g_eff = dm_cur_page_granule;
+    }
+    if (g_eff == ogg.OGG_GRANULE_UNSET || g_eff > 0x7fff_ffff_ffff_ffffu64) {
+        return 0;
+    }
+    if (total_decoded_frames > 0x3fff_ffff_ffff_ffffu64 || base_pos > 0x3fff_ffff_ffff_ffffi64) {
+        return 0;
+    }
+    const i64 end_pos = base_pos + i64(total_decoded_frames);
+    const i64 g_eos = i64(g_eff);
+    if (g_eos >= end_pos) {
+        return 0;
+    }
+    const i64 raw_trim = end_pos - g_eos;
+    if (raw_trim > i64(last_pkt_frames)) {
+        return last_pkt_frames;
+    }
+    return usize(raw_trim);
+}
+
+void vorbis_stream_reset_link(out VorbisStreamDecoder st)
+ensures st.stream_magic == old(st.stream_magic)
+ensures st.eof_flag == old(st.eof_flag)
+ensures st.base_pos == 0i64
+ensures st.pend_read_frame == 0
+ensures st.pend_write_frame == 0
+ensures st.last_pkt_frames == 0
+ensures st.phase == VSTREAM_PHASE_HEADERS
+ensures st.hdr_idx == 0u8
+ensures st.has_start == 0u8
+modifies st
+{
+    st.base_pos = 0i64;
+    st.link_frames_decoded = 0u64;
+    st.link_emitted_frames = 0u64;
+    st.eos_granule = ogg.OGG_GRANULE_UNSET;
+    st.pending_lead_drop = 0u64;
+    st.pend_read_frame = 0;
+    st.pend_write_frame = 0;
+    st.last_pkt_frames = 0;
+    st.phase = VSTREAM_PHASE_HEADERS;
+    st.hdr_idx = 0u8;
+    st.has_start = 0u8;
+}
+
+void vorbis_stream_compact_pending(out VorbisStreamDecoder st, u32 ch, usize pend_cap_frames)
+requires ch >= 1u32 && ch <= MAX_CHANNELS
+requires pend_cap_frames <= VORBIS_STREAM_PEND_SAMPLES
+requires st.pend_read_frame <= st.pend_write_frame
+requires st.pend_write_frame <= pend_cap_frames
+ensures st.stream_magic == old(st.stream_magic)
+ensures st.phase == old(st.phase)
+ensures st.hdr_idx == old(st.hdr_idx)
+ensures st.has_start == old(st.has_start)
+ensures st.eof_flag == old(st.eof_flag)
+ensures st.base_pos == old(st.base_pos)
+ensures st.last_pkt_frames == old(st.last_pkt_frames)
+ensures st.pend_read_frame == 0
+ensures st.pend_write_frame <= pend_cap_frames
+modifies st
+{
+    const usize r = st.pend_read_frame;
+    const usize w = st.pend_write_frame;
+    if (r == 0) {
+        return;
+    }
+    const usize ch_sz = usize(ch);
+    const usize r_samp = r * ch_sz;
+    const usize w_samp = w * ch_sz;
+    if (r_samp <= w_samp && w_samp <= VORBIS_STREAM_PEND_SAMPLES) {
+        shift_f32_left(st.pend_pcm, r_samp, w_samp);
+    }
+    st.pend_write_frame = w - r;
+    st.pend_read_frame = 0;
+}
+
+usize vorbis_stream_releasable(usize pend_avail, usize last_pkt_frames, u8 phase, u8 has_start)
+ensures result <= pend_avail
+{
+    if (phase == VSTREAM_PHASE_DRAIN_EOS) {
+        return pend_avail;
+    }
+    if (phase != VSTREAM_PHASE_AUDIO || has_start == 0u8) {
+        return 0;
+    }
+    const usize hold = (last_pkt_frames < pend_avail) ? last_pkt_frames : pend_avail;
+    return pend_avail - hold;
+}
+
+/// Initializes a caller-owned `VorbisStreamDecoder` workspace for arbitrary-chunk
+/// incremental Ogg Vorbis I decoding (zero heap allocation).
+pub i32 vorbis_stream_init(out VorbisStreamDecoder st)
+modifies st
+{
+    const i32 _ = vorbis_init(st.dec);
+    ogg.ogg_stream_init(st.ogg);
+    st.stream_magic = VORBIS_STREAM_MAGIC;
+    st.sticky_err = ERR_OK;
+    st.eof_flag = 0u8;
+    vorbis_stream_reset_link(st);
+    return ERR_OK;
+}
+
+/// Appends up to `chunk.len` bytes from `chunk` into `st`'s internal Ogg stream ring buffer,
+/// writing the number of bytes accepted into `out_consumed`. If the internal buffer is full,
+/// returns `ERR_OK` with `out_consumed == 0` (drain PCM via `vorbis_stream_next_pcm_*` first).
+pub i32 vorbis_stream_feed(
+    out VorbisStreamDecoder st,
+    noalias const u8[] chunk,
+    out usize out_consumed
+)
+ensures out_consumed <= chunk.len
+modifies st, out_consumed
+{
+    out_consumed = 0;
+    if (
+        st.stream_magic != VORBIS_STREAM_MAGIC || st.phase > VSTREAM_PHASE_EOS_WAIT || st.hdr_idx > 3u8 || st.has_start > 1u8 || st.eof_flag > 1u8 || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    if (st.eof_flag != 0u8) {
+        return ERR_INVALID_STATE;
+    }
+    const i32 rc = ogg.ogg_stream_feed(st.ogg, chunk, out_consumed);
+    if (rc != ogg.ERR_OK) {
+        const i32 mapped = (rc == ogg.ERR_INVALID_STATE) ? ERR_INVALID_STATE : ERR_OGG_ERROR;
+        return mapped;
+    }
+    return ERR_OK;
+}
+
+/// Signals end-of-input on `st` so trailing EOS packets and truncation errors resolve cleanly.
+pub i32 vorbis_stream_set_eof(out VorbisStreamDecoder st)
+modifies st
+{
+    if (
+        st.stream_magic != VORBIS_STREAM_MAGIC || st.phase > VSTREAM_PHASE_EOS_WAIT || st.hdr_idx > 3u8 || st.has_start > 1u8 || st.eof_flag > 1u8 || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    st.eof_flag = 1u8;
+    const i32 rc = ogg.ogg_stream_set_eof(st.ogg);
+    if (rc != ogg.ERR_OK) {
+        return ERR_INVALID_STATE;
+    }
+    return ERR_OK;
+}
+
+/// Copies the current logical stream's parsed metadata into `out_info`.
+/// Returns `ERR_NEED_MORE_DATA` (`2`) if the current link's 3 Vorbis headers have not
+/// yet been completely parsed, or `ERR_OK` (`0`) once ready.
+pub i32 vorbis_stream_get_info(out VorbisStreamDecoder st, out VorbisStreamInfo out_info)
+modifies out_info
+{
+    zero_stream_info(out_info);
+    if (
+        st.stream_magic != VORBIS_STREAM_MAGIC || st.phase > VSTREAM_PHASE_EOS_WAIT || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    if (st.phase == VSTREAM_PHASE_HEADERS) {
+        return ERR_NEED_MORE_DATA;
+    }
+    if (st.dec.magic != VORBIS_DEC_MAGIC || st.dec.state != STATE_READY) {
+        return ERR_INVALID_STATE;
+    }
+    out_info.total_frames = st.link_emitted_frames;
+    out_info.bytes_consumed = 0;
+    out_info.sample_rate = st.dec.sample_rate;
+    out_info.channels = st.dec.channels;
+    out_info.blocksize_0 = st.dec.blocksize_0;
+    out_info.blocksize_1 = st.dec.blocksize_1;
+    out_info.packets_decoded = st.dec.packets_decoded;
+    return ERR_OK;
+}
+
+target_feature("avx2,fma") void stream_overlap_add_stereo_avx2(
+    const float32[] td0,
+    const float32[] td1,
+    const float32[] prev_right,
+    float32[] pend_pcm,
+    usize dst_off,
+    usize n_frames
+)
+requires td0.len == 8192 && td1.len == 8192 && prev_right.len == 32768
+requires pend_pcm.len == VORBIS_STREAM_PEND_SAMPLES
+requires n_frames <= 4096
+requires dst_off <= VORBIS_STREAM_PEND_SAMPLES
+requires n_frames * 2 <= VORBIS_STREAM_PEND_SAMPLES - dst_off
+modifies pend_pcm
+{
+    const usize pr1 = usize(MAX_HALF_BLOCK);
+    usize i = 0;
+    while (n_frames - i >= 4)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        const f32x4 l = vload(f32x4, td0, i) + vload(f32x4, prev_right, i);
+        const f32x4 r = vload(f32x4, td1, i) + vload(f32x4, prev_right, pr1 + i);
+        vstore(pend_pcm, dst_off + i * 2, vshuffle(l, r, 0, 4, 1, 5));
+        vstore(pend_pcm, dst_off + i * 2 + 4, vshuffle(l, r, 2, 6, 3, 7));
+        i += 4;
+    }
+    while (i < n_frames)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        pend_pcm[dst_off + i * 2] = td0[i] + prev_right[i];
+        pend_pcm[dst_off + i * 2 + 1] = td1[i] + prev_right[pr1 + i];
+        i += 1;
+    }
+}
+
+void stream_overlap_add_stereo_sse(
+    const float32[] td0,
+    const float32[] td1,
+    const float32[] prev_right,
+    float32[] pend_pcm,
+    usize dst_off,
+    usize n_frames
+)
+requires td0.len == 8192 && td1.len == 8192 && prev_right.len == 32768
+requires pend_pcm.len == VORBIS_STREAM_PEND_SAMPLES
+requires n_frames <= 4096
+requires dst_off <= VORBIS_STREAM_PEND_SAMPLES
+requires n_frames * 2 <= VORBIS_STREAM_PEND_SAMPLES - dst_off
+modifies pend_pcm
+{
+    const usize pr1 = usize(MAX_HALF_BLOCK);
+    usize i = 0;
+    while (n_frames - i >= 4)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        const f32x4 l = vload(f32x4, td0, i) + vload(f32x4, prev_right, i);
+        const f32x4 r = vload(f32x4, td1, i) + vload(f32x4, prev_right, pr1 + i);
+        vstore(pend_pcm, dst_off + i * 2, vshuffle(l, r, 0, 4, 1, 5));
+        vstore(pend_pcm, dst_off + i * 2 + 4, vshuffle(l, r, 2, 6, 3, 7));
+        i += 4;
+    }
+    while (i < n_frames)
+    invariant i <= n_frames
+    decreases n_frames - i {
+        pend_pcm[dst_off + i * 2] = td0[i] + prev_right[i];
+        pend_pcm[dst_off + i * 2 + 1] = td1[i] + prev_right[pr1 + i];
+        i += 1;
+    }
+}
+
+i32 vorbis_stream_decode_pkt_into_pend(
+    out VorbisStreamDecoder st,
+    noalias const u8[] pkt,
+    usize dst_off,
+    usize dst_end,
+    out usize out_frames
+)
+requires dst_off <= dst_end
+requires dst_end <= VORBIS_STREAM_PEND_SAMPLES
+requires st.stream_magic == VORBIS_STREAM_MAGIC
+requires st.phase <= VSTREAM_PHASE_EOS_WAIT
+requires st.hdr_idx <= 3u8
+requires st.has_start <= 1u8
+requires st.eof_flag <= 1u8
+requires st.base_pos >= 0i64
+requires st.last_pkt_frames <= usize(MAX_HALF_BLOCK)
+requires st.pend_read_frame <= st.pend_write_frame
+requires st.pend_write_frame <= VORBIS_STREAM_PEND_SAMPLES
+ensures out_frames <= usize(MAX_HALF_BLOCK)
+ensures st.stream_magic == old(st.stream_magic)
+ensures st.phase == old(st.phase)
+ensures st.hdr_idx == old(st.hdr_idx)
+ensures st.has_start == old(st.has_start)
+ensures st.eof_flag == old(st.eof_flag)
+ensures st.base_pos == old(st.base_pos)
+ensures st.last_pkt_frames == old(st.last_pkt_frames)
+ensures st.pend_read_frame == old(st.pend_read_frame)
+ensures st.pend_write_frame == old(st.pend_write_frame)
+modifies st, out_frames
+{
+    out_frames = 0;
+    if (
+        st.dec.magic != VORBIS_DEC_MAGIC || st.dec.state != STATE_READY || st.dec.sticky_err > 0i32 || st.dec.channels < 1u32 || st.dec.channels > MAX_CHANNELS || st.dec.blocksize_0 < MIN_BLOCKSIZE || st.dec.blocksize_0 > MAX_BLOCKSIZE || st.dec.blocksize_1 < st.dec.blocksize_0 || st.dec.blocksize_1 > MAX_BLOCKSIZE || st.dec.num_modes < 1u32 || st.dec.num_modes > MAX_MODES || st.dec.mode_bits > 6u32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.dec.sticky_err != ERR_OK) {
+        return st.dec.sticky_err;
+    }
+    if (pkt.len > MAX_VORBIS_PACKET) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    u32 exp_frames = 0u32;
+    const i32 pkrc = peek_packet_expected_frames(st.dec, pkt, exp_frames);
+    if (pkrc != ERR_OK) {
+        return pkrc;
+    }
+    const u32 ch = st.dec.channels;
+    const usize need_samples = usize(exp_frames) * usize(ch);
+    if (dst_end - dst_off < need_samples) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    u32 n = 0u32;
+    u32 left_n = 0u32;
+    u32 right_n = 0u32;
+    u8 left_long = 0u8;
+    u8 right_long = 0u8;
+    const i32 src = decode_audio_spectrum(st.dec, pkt, n, left_n, right_n, left_long, right_long);
+    if (src != ERR_OK) {
+        return src;
+    }
+    const u32 n2 = n / 2u32;
+    if (n < MIN_BLOCKSIZE || n > MAX_BLOCKSIZE || left_n < 32u32 || left_n > n2 || right_n < 32u32 || right_n > n2) {
+        return ERR_INVALID_STATE;
+    }
+    const bool do_overlap = (st.dec.has_prev != 0u32);
+    const u32 prev_n = st.dec.prev_n;
+    if (do_overlap && (prev_n < MIN_BLOCKSIZE || prev_n > MAX_BLOCKSIZE || (prev_n + n) / 4u32 != exp_frames)) {
+        return ERR_INVALID_STATE;
+    }
+    if (ch == 2u32 && do_overlap && prev_n == n && usize(exp_frames) == usize(n2) && usize(exp_frames) * 2 <= VORBIS_STREAM_PEND_SAMPLES - dst_off) {
+        imdct_channel_fft(st.dec, 0u32, n, false);
+        apply_vorbis_window(st.dec, n, left_n, right_n, left_long != 0u8, right_long != 0u8, false);
+        imdct_channel_fft(st.dec, 1u32, n, true);
+        apply_vorbis_window(st.dec, n, left_n, right_n, left_long != 0u8, right_long != 0u8, true);
+        if (cpu_has("avx2,fma")) {
+            stream_overlap_add_stereo_avx2(st.dec.td_buf, st.dec.td_buf2, st.dec.prev_right, st.pend_pcm, dst_off, usize(exp_frames));
+        } else {
+            stream_overlap_add_stereo_sse(st.dec.td_buf, st.dec.td_buf2, st.dec.prev_right, st.pend_pcm, dst_off, usize(exp_frames));
+        }
+        copy_f32_slice(st.dec.td_buf, usize(n2), st.dec.prev_right, 0, usize(n2));
+        copy_f32_slice(st.dec.td_buf2, usize(n2), st.dec.prev_right, usize(MAX_HALF_BLOCK), usize(n2));
+    } else {
+        for (u32 c = 0u32; c < ch; c++)
+        invariant c <= ch
+        decreases ch - c {
+            imdct_channel_fft(st.dec, c, n, false);
+            apply_vorbis_window(st.dec, n, left_n, right_n, left_long != 0u8, right_long != 0u8, false);
+            const usize pr_base = usize(c) * usize(MAX_HALF_BLOCK);
+            if (do_overlap) {
+                if (prev_n <= n) {
+                    const u32 off_c = (n - prev_n) / 4u32;
+                    const u32 prev_half = prev_n / 2u32;
+                    for (u32 i = 0u32; i < exp_frames; i++)
+                    invariant i <= exp_frames
+                    decreases exp_frames - i {
+                        float32 s = 0.0float32;
+                        if (off_c + i < n) {
+                            s = st.dec.td_buf[usize(off_c + i)];
+                        }
+                        if (i < prev_half) {
+                            s += st.dec.prev_right[pr_base + usize(i)];
+                        }
+                        const usize dst_i = dst_off + usize(i) * usize(ch) + usize(c);
+                        if (dst_i < dst_end) {
+                            st.pend_pcm[dst_i] = s;
+                        }
+                    }
+                } else {
+                    const u32 off_p = (prev_n - n) / 4u32;
+                    for (u32 i = 0u32; i < exp_frames; i++)
+                    invariant i <= exp_frames
+                    decreases exp_frames - i {
+                        float32 s = 0.0float32;
+                        if (i < MAX_HALF_BLOCK) {
+                            s = st.dec.prev_right[pr_base + usize(i)];
+                        }
+                        if (i >= off_p && i - off_p < n) {
+                            s += st.dec.td_buf[usize(i - off_p)];
+                        }
+                        const usize dst_i = dst_off + usize(i) * usize(ch) + usize(c);
+                        if (dst_i < dst_end) {
+                            st.pend_pcm[dst_i] = s;
+                        }
+                    }
+                }
+            }
+            copy_f32_slice(st.dec.td_buf, usize(n2), st.dec.prev_right, pr_base, usize(n2));
+        }
+    }
+    st.dec.has_prev = 1u32;
+    st.dec.prev_n = n;
+    if (st.dec.packets_decoded < 0xffff_ffffu32) {
+        st.dec.packets_decoded += 1u32;
+    }
+    if (st.dec.total_frames <= 0xffff_ffff_ffff_ffffu64 - u64(exp_frames)) {
+        st.dec.total_frames += u64(exp_frames);
+    }
+    out_frames = usize(exp_frames);
+    return ERR_OK;
+}
+
+// Read-only prescan of remaining packets completing on the currently buffered Ogg page
+// in `ogg_buf` (used on the first audio page so exact Appendix A.2 start offset and
+// negative-start leading drops work even when page 1 holds > 131,072 frames).
+u64 prescan_active_page_extra_frames(
+    const u8[] ogg_buf,
+    usize seg_off,
+    u16 nsegs,
+    u16 start_seg,
+    usize page_end,
+    usize start_ppos,
+    const u8[] mode_blockflag,
+    u32 bs0,
+    u32 bs1,
+    u32 nmodes,
+    u32 mbits,
+    u32 has_prev,
+    u32 prev_n
+)
+requires ogg_buf.len == ogg.OGG_STREAM_BUF_CAP
+requires mode_blockflag.len == 64
+ensures result <= 1_048_576u64
+{
+    if (nsegs > 255u16) {
+        return 0u64;
+    }
+    if (start_seg >= nsegs) {
+        return 0u64;
+    }
+    if (page_end > ogg.OGG_STREAM_BUF_CAP) {
+        return 0u64;
+    }
+    if (seg_off > page_end) {
+        return 0u64;
+    }
+    if (usize(nsegs) > page_end - seg_off) {
+        return 0u64;
+    }
+    if (start_ppos > page_end) {
+        return 0u64;
+    }
+    if (bs0 < MIN_BLOCKSIZE || bs0 > MAX_BLOCKSIZE || bs1 < bs0 || bs1 > MAX_BLOCKSIZE) {
+        return 0u64;
+    }
+    if (nmodes < 1u32 || nmodes > MAX_MODES || mbits > 6u32) {
+        return 0u64;
+    }
+    const u32 mode_mask = (1u32 << mbits) - 1u32;
+    u32 sim_has_prev = has_prev;
+    u32 sim_prev_n = (sim_has_prev != 0u32) ? prev_n : bs0;
+    if (sim_prev_n < MIN_BLOCKSIZE || sim_prev_n > MAX_BLOCKSIZE) {
+        return 0u64;
+    }
+    usize ppos = start_ppos;
+    u64 extra = 0u64;
+    usize cur_pkt_len = 0;
+    u8 first_byte = 0u8;
+    const usize start_sz = usize(start_seg);
+    const usize end_sz = usize(nsegs);
+    for (usize si = start_sz; si < end_sz; si++)
+    invariant si >= start_sz
+    invariant si <= end_sz
+    invariant ppos <= page_end
+    invariant extra <= 1_048_576u64
+    invariant sim_prev_n >= MIN_BLOCKSIZE
+    invariant sim_prev_n <= MAX_BLOCKSIZE
+    decreases end_sz - si {
+        const u8 lv = ogg_buf[seg_off + si];
+        const usize lv_sz = usize(lv);
+        if (lv_sz > page_end - ppos) {
+            break;
+        }
+        if (cur_pkt_len == 0 && lv_sz > 0) {
+            first_byte = ogg_buf[ppos];
+        }
+        ppos += lv_sz;
+        if (cur_pkt_len <= 0x00ff_ffff - lv_sz) {
+            cur_pkt_len += lv_sz;
+        }
+        if (lv < 255u8) {
+            if (cur_pkt_len >= 1 && (first_byte & 1u8) == 0u8) {
+                const u32 midx = (u32(first_byte) >> 1u32) & mode_mask;
+                if (midx < nmodes) {
+                    const u8 bf = mode_blockflag[usize(midx)];
+                    if (bf == 0u8 || cur_pkt_len >= 2 || mbits <= 5u32) {
+                        const u32 n = (bf != 0u8) ? bs1 : bs0;
+                        if (sim_has_prev != 0u32) {
+                            const u64 f64 = u64((sim_prev_n + n) / 4u32);
+                            const u64 next_extra = extra + f64;
+                            if (next_extra <= 1_048_576u64) {
+                                extra = next_extra;
+                            }
+                        }
+                        sim_has_prev = 1u32;
+                        sim_prev_n = n;
+                    }
+                }
+            }
+            cur_pkt_len = 0;
+            first_byte = 0u8;
+        }
+    }
+    return extra;
+}
+
+void compute_lead_drop_step(
+    u64 pending_drop,
+    usize pkt_frames,
+    out usize out_drop,
+    out usize out_kept,
+    out u64 out_new_pending
+)
+requires pkt_frames <= 4096
+ensures out_drop <= pkt_frames
+ensures out_kept <= pkt_frames
+modifies out_drop, out_kept, out_new_pending
+{
+    if (pending_drop == 0u64 || pkt_frames == 0) {
+        out_drop = 0;
+        out_kept = pkt_frames;
+        out_new_pending = pending_drop;
+        return;
+    }
+    if (pending_drop < 4096u64) {
+        const usize d_sz = usize(pending_drop);
+        if (d_sz < pkt_frames) {
+            out_drop = d_sz;
+            out_kept = pkt_frames - d_sz;
+            out_new_pending = 0u64;
+            return;
+        }
+    }
+    out_drop = pkt_frames;
+    out_kept = 0;
+    const u64 pf64 = u64(pkt_frames);
+    if (pf64 <= pending_drop) {
+        out_new_pending = pending_drop - pf64;
+    } else {
+        out_new_pending = 0u64;
+    }
+}
+
+i32 vorbis_stream_step(out VorbisStreamDecoder st, noalias u8[] pkt_scratch)
+requires st.stream_magic == VORBIS_STREAM_MAGIC
+requires st.phase <= VSTREAM_PHASE_EOS_WAIT
+requires st.hdr_idx <= 3u8
+requires st.has_start <= 1u8
+requires st.eof_flag <= 1u8
+requires st.base_pos >= 0i64
+requires st.last_pkt_frames <= usize(MAX_HALF_BLOCK)
+requires st.pend_read_frame <= st.pend_write_frame
+requires st.pend_write_frame <= VORBIS_STREAM_PEND_SAMPLES
+ensures st.stream_magic == VORBIS_STREAM_MAGIC
+ensures st.phase <= VSTREAM_PHASE_EOS_WAIT
+ensures st.hdr_idx <= 3u8
+ensures st.has_start <= 1u8
+ensures st.eof_flag <= 1u8
+ensures st.base_pos >= 0i64
+ensures st.last_pkt_frames <= usize(MAX_HALF_BLOCK)
+ensures st.pend_read_frame <= st.pend_write_frame
+ensures st.pend_write_frame <= VORBIS_STREAM_PEND_SAMPLES
+modifies st, pkt_scratch
+{
+    if (st.phase == VSTREAM_PHASE_EOS_WAIT) {
+        const i32 arc = ogg.ogg_stream_advance_to_next_bos(st.ogg);
+        if (arc == ogg.ERR_END_OF_STREAM) {
+            const i32 rrc = ogg.ogg_stream_reset_for_chain(st.ogg);
+            if (rrc != ogg.ERR_OK) {
+                st.sticky_err = ERR_OGG_ERROR;
+                return ERR_OGG_ERROR;
+            }
+            const i32 _ = vorbis_init(st.dec);
+            vorbis_stream_reset_link(st);
+            return ERR_CHAINED_STREAM;
+        }
+        if (arc == ogg.ERR_OK) {
+            return ERR_EOF;
+        }
+        if (arc == ogg.ERR_NEED_MORE_DATA) {
+            return ERR_NEED_MORE_DATA;
+        }
+        const i32 me = map_ogg_stream_err(arc);
+        st.sticky_err = me;
+        return me;
+    }
+    if (st.phase == VSTREAM_PHASE_DRAIN_EOS) {
+        if (st.pend_read_frame < st.pend_write_frame) {
+            return VSTEP_EMIT;
+        }
+        st.phase = VSTREAM_PHASE_EOS_WAIT;
+        return VSTEP_AGAIN;
+    }
+    if (st.phase == VSTREAM_PHASE_HEADERS) {
+        ogg.OggPacketInfo pinfo;
+        const i32 nrc = ogg.ogg_stream_next_packet(st.ogg, pkt_scratch, pinfo);
+        if (nrc == ogg.ERR_NEED_MORE_DATA) {
+            return ERR_NEED_MORE_DATA;
+        }
+        if (nrc == ogg.ERR_END_OF_STREAM) {
+            st.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+        if (nrc != ogg.ERR_OK) {
+            const i32 me = map_ogg_stream_err(nrc);
+            st.sticky_err = me;
+            return me;
+        }
+        if ((st.hdr_idx == 0u8 && pinfo.is_bos == 0u8) || (st.hdr_idx > 0u8 && pinfo.is_bos != 0u8)) {
+            st.sticky_err = ERR_INVALID_HEADER;
+            return ERR_INVALID_HEADER;
+        }
+        if (st.hdr_idx < 2u8 && pinfo.is_eos != 0u8) {
+            st.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+        const i32 hrc = vorbis_decode_header(st.dec, pkt_scratch[0..pinfo.len]);
+        if (hrc != ERR_OK) {
+            st.sticky_err = hrc;
+            return hrc;
+        }
+        if (st.hdr_idx < 2u8) {
+            st.hdr_idx += 1u8;
+            return VSTEP_AGAIN;
+        }
+        if (st.dec.state != STATE_READY || st.dec.channels < 1u32 || st.dec.channels > MAX_CHANNELS) {
+            st.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        st.hdr_idx = 3u8;
+        st.phase = VSTREAM_PHASE_AUDIO;
+        return VSTEP_AGAIN;
+    }
+    // VSTREAM_PHASE_AUDIO
+    const u32 ch = st.dec.channels;
+    if (st.dec.state != STATE_READY || ch < 1u32 || ch > MAX_CHANNELS) {
+        st.sticky_err = ERR_INVALID_STATE;
+        return ERR_INVALID_STATE;
+    }
+    const usize ch_sz = usize(ch);
+    const usize pend_cap_frames = VORBIS_STREAM_PEND_SAMPLES / ch_sz;
+    if (st.pend_write_frame > pend_cap_frames) {
+        st.sticky_err = ERR_INVALID_STATE;
+        return ERR_INVALID_STATE;
+    }
+    const usize avail0 = st.pend_write_frame - st.pend_read_frame;
+    if (vorbis_stream_releasable(avail0, st.last_pkt_frames, st.phase, st.has_start) > 0) {
+        return VSTEP_EMIT;
+    }
+    if (st.pend_write_frame + usize(MAX_HALF_BLOCK) > pend_cap_frames) {
+        vorbis_stream_compact_pending(st, ch, pend_cap_frames);
+        const usize avail1 = st.pend_write_frame - st.pend_read_frame;
+        if (st.pend_write_frame + usize(MAX_HALF_BLOCK) > pend_cap_frames) {
+            st.has_start = 1u8;
+            st.base_pos = 0i64;
+            if (vorbis_stream_releasable(avail1, st.last_pkt_frames, st.phase, st.has_start) > 0) {
+                return VSTEP_EMIT;
+            }
+            st.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        return VSTEP_AGAIN;
+    }
+    ogg.OggPacketInfo pinfo;
+    const i32 nrc = ogg.ogg_stream_next_packet(st.ogg, pkt_scratch, pinfo);
+    if (nrc == ogg.ERR_NEED_MORE_DATA) {
+        return ERR_NEED_MORE_DATA;
+    }
+    if (nrc == ogg.ERR_END_OF_STREAM) {
+        const usize raw_trim = compute_ogg_eos_trim(
+            st.base_pos,
+            st.link_frames_decoded,
+            st.last_pkt_frames,
+            st.eos_granule,
+            st.ogg.seen_eos,
+            st.ogg.cur_page_granule
+        );
+        st.phase = VSTREAM_PHASE_DRAIN_EOS;
+        if (raw_trim >= st.pend_write_frame - st.pend_read_frame) {
+            st.pend_write_frame = st.pend_read_frame;
+            return VSTEP_AGAIN;
+        }
+        st.pend_write_frame -= raw_trim;
+        return VSTEP_AGAIN;
+    }
+    if (nrc != ogg.ERR_OK) {
+        const i32 me = map_ogg_stream_err(nrc);
+        st.sticky_err = me;
+        return me;
+    }
+    const usize dst_off = st.pend_write_frame * ch_sz;
+    const usize dst_end = pend_cap_frames * ch_sz;
+    if (dst_off > dst_end || dst_end > VORBIS_STREAM_PEND_SAMPLES) {
+        st.sticky_err = ERR_INVALID_STATE;
+        return ERR_INVALID_STATE;
+    }
+    usize pkt_frames = 0;
+    const i32 drc = vorbis_stream_decode_pkt_into_pend(
+        st,
+        pkt_scratch[0..pinfo.len],
+        dst_off,
+        dst_end,
+        pkt_frames
+    );
+    if (drc == ERR_TRUNCATED || drc == ERR_INVALID_PACKET) {
+        // Vorbis I §4.3.1: discard undecodable audio packets cleanly.
+        pkt_frames = 0;
+    } else if (drc != ERR_OK) {
+        st.sticky_err = drc;
+        return drc;
+    }
+    usize step_drop = 0;
+    usize step_kept = 0;
+    u64 new_pld = 0u64;
+    compute_lead_drop_step(st.pending_lead_drop, pkt_frames, step_drop, step_kept, new_pld);
+    const usize r_rec = st.pend_read_frame;
+    const usize w_rec = st.pend_write_frame;
+    st.pend_read_frame = r_rec + step_drop;
+    st.pend_write_frame = w_rec + pkt_frames;
+    st.pending_lead_drop = new_pld;
+    const u64 kept64 = u64(step_kept);
+    if (st.link_frames_decoded <= 0xffff_ffff_ffff_ffffu64 - kept64) {
+        st.link_frames_decoded += kept64;
+    }
+    if (pkt_frames > 0) {
+        st.last_pkt_frames = pkt_frames;
+    }
+    if (st.has_start == 0u8) {
+        u64 g_cand = ogg.OGG_GRANULE_UNSET;
+        u64 extra_f = 0u64;
+        bool page_is_eos = false;
+        if (pinfo.granule_pos != ogg.OGG_GRANULE_UNSET) {
+            g_cand = pinfo.granule_pos;
+            page_is_eos = (pinfo.is_eos != 0u8);
+        } else if (pinfo.page_granule_pos != ogg.OGG_GRANULE_UNSET && st.ogg.has_active_page == 1u8) {
+            g_cand = pinfo.page_granule_pos;
+            extra_f = prescan_active_page_extra_frames(
+                st.ogg.buf,
+                st.ogg.cur_seg_table_off,
+                st.ogg.cur_num_segs,
+                st.ogg.cur_seg_idx,
+                st.ogg.cur_page_end,
+                st.ogg.cur_payload_pos,
+                st.dec.mode_blockflag,
+                st.dec.blocksize_0,
+                st.dec.blocksize_1,
+                st.dec.num_modes,
+                st.dec.mode_bits,
+                st.dec.has_prev,
+                st.dec.prev_n
+            );
+            page_is_eos = ((st.ogg.cur_page_flags & ogg.OGG_FLAG_EOS) != 0u8);
+        }
+        const u64 page_total_u64 = (st.link_frames_decoded <= 0x3fff_ffff_ffff_ffffu64 - extra_f) ? (st.link_frames_decoded + extra_f) : 0x3fff_ffff_ffff_ffffu64;
+        if (
+            g_cand != ogg.OGG_GRANULE_UNSET && g_cand <= 0x7fff_ffff_ffff_ffffu64 && (
+                page_total_u64 > 0u64 || g_cand > 0u64
+            )
+        ) {
+            st.has_start = 1u8;
+            const i64 g_first = i64(g_cand);
+            const i64 cur_f = i64(page_total_u64);
+            if (!page_is_eos) {
+                if (g_first < cur_f) {
+                    const i64 diff = cur_f - g_first;
+                    const usize r_ld = st.pend_read_frame;
+                    const usize w_ld = st.pend_write_frame;
+                    const usize avail_now = w_ld - r_ld;
+                    st.base_pos = 0i64;
+                    if (diff < 262144i64 && usize(diff) < avail_now) {
+                        const usize d_sz = usize(diff);
+                        st.pend_read_frame = r_ld + d_sz;
+                        if (u64(d_sz) <= st.link_frames_decoded) {
+                            st.link_frames_decoded -= u64(d_sz);
+                        } else {
+                            st.link_frames_decoded = 0u64;
+                        }
+                        st.pending_lead_drop = 0u64;
+                        return VSTEP_AGAIN;
+                    }
+                    st.pend_read_frame = w_ld;
+                    if (u64(avail_now) <= st.link_frames_decoded) {
+                        st.link_frames_decoded -= u64(avail_now);
+                    } else {
+                        st.link_frames_decoded = 0u64;
+                    }
+                    if (u64(avail_now) <= u64(diff)) {
+                        st.pending_lead_drop = u64(diff) - u64(avail_now);
+                    } else {
+                        st.pending_lead_drop = 0u64;
+                    }
+                    return VSTEP_AGAIN;
+                }
+                st.base_pos = g_first - cur_f;
+                return VSTEP_AGAIN;
+            } else {
+                if (g_first > cur_f) {
+                    st.base_pos = g_first - cur_f;
+                } else {
+                    st.base_pos = 0i64;
+                }
+            }
+        }
+    }
+    if (pinfo.is_eos != 0u8 && pinfo.granule_pos != ogg.OGG_GRANULE_UNSET) {
+        st.eos_granule = pinfo.granule_pos;
+    }
+    return VSTEP_AGAIN;
+}
+
+/// Decodes and emits the next available chunk of interleaved `float32` PCM frames from `st`
+/// into `out_pcm`, writing the frame count into `out_frames`.
+/// Callers supply a persistent packet-reassembly scratch buffer `pkt_scratch` (e.g. 64 KiB)
+/// and must preserve its contents across `ERR_NEED_MORE_DATA` calls.
+///
+/// Returns:
+///   - `ERR_OK` (`0`): `out_frames > 0` frames (`out_frames * channels` floats) written to `out_pcm`
+///   - `ERR_CHAINED_STREAM` (`1`): current logical link ended cleanly and `st` reset for the next link
+///   - `ERR_NEED_MORE_DATA` (`2`): feed more bytes via `vorbis_stream_feed` or call `vorbis_stream_set_eof`
+///   - `ERR_EOF` (`3`): all links finished cleanly after `vorbis_stream_set_eof`
+///   - `ERR_OUTPUT_TOO_SMALL` (`-12`): `out_pcm` cannot hold even 1 frame (`channels` floats); no frames lost
+///   - `< 0`: sticky error code
+pub i32 vorbis_stream_next_pcm_f32(
+    out VorbisStreamDecoder st,
+    noalias u8[] pkt_scratch,
+    noalias float32[] out_pcm,
+    out usize out_frames
+)
+modifies st, pkt_scratch, out_pcm, out_frames
+{
+    out_frames = 0;
+    if (
+        st.stream_magic != VORBIS_STREAM_MAGIC || st.phase > VSTREAM_PHASE_EOS_WAIT || st.hdr_idx > 3u8 || st.has_start > 1u8 || st.eof_flag > 1u8 || st.base_pos < 0i64 || st.last_pkt_frames > usize(MAX_HALF_BLOCK) || st.pend_read_frame > st.pend_write_frame || st.pend_write_frame > VORBIS_STREAM_PEND_SAMPLES || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    for (u32 iter = 0u32; iter < 8192u32; iter++)
+    invariant iter <= 8192u32
+    invariant st.stream_magic == VORBIS_STREAM_MAGIC
+    invariant st.phase <= VSTREAM_PHASE_EOS_WAIT
+    invariant st.hdr_idx <= 3u8
+    invariant st.has_start <= 1u8
+    invariant st.eof_flag <= 1u8
+    invariant st.base_pos >= 0i64
+    invariant st.last_pkt_frames <= usize(MAX_HALF_BLOCK)
+    invariant st.pend_read_frame <= st.pend_write_frame
+    invariant st.pend_write_frame <= VORBIS_STREAM_PEND_SAMPLES
+    decreases 8192u32 - iter {
+        const i32 s = vorbis_stream_step(st, pkt_scratch);
+        if (s == VSTEP_AGAIN) {
+            continue;
+        }
+        if (s != VSTEP_EMIT) {
+            return s;
+        }
+        const u32 ch = st.dec.channels;
+        if (ch < 1u32 || ch > MAX_CHANNELS) {
+            st.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        const usize ch_sz = usize(ch);
+        const usize pend_cap_frames = VORBIS_STREAM_PEND_SAMPLES / ch_sz;
+        if (st.pend_write_frame > pend_cap_frames) {
+            st.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        const usize avail = st.pend_write_frame - st.pend_read_frame;
+        const usize rel = vorbis_stream_releasable(avail, st.last_pkt_frames, st.phase, st.has_start);
+        if (rel == 0) {
+            continue;
+        }
+        const usize out_cap_frames = out_pcm.len / ch_sz;
+        if (out_cap_frames == 0) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        const usize emit = (rel < out_cap_frames) ? rel : out_cap_frames;
+        const usize src_off = st.pend_read_frame * ch_sz;
+        const usize copy_samples = emit * ch_sz;
+        if (src_off > VORBIS_STREAM_PEND_SAMPLES || copy_samples > VORBIS_STREAM_PEND_SAMPLES - src_off || copy_samples > out_pcm.len) {
+            st.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        copy_f32_slice(st.pend_pcm, src_off, out_pcm, 0, copy_samples);
+        st.pend_read_frame += emit;
+        if (st.link_emitted_frames <= 0xffff_ffff_ffff_ffffu64 - u64(emit)) {
+            st.link_emitted_frames += u64(emit);
+        }
+        out_frames = emit;
+        return ERR_OK;
+    }
+    st.sticky_err = ERR_CORRUPT_DATA;
+    return ERR_CORRUPT_DATA;
+}
+
+/// Decodes and emits the next available chunk of interleaved signed 16-bit PCM frames from `st`
+/// into `out_pcm`, writing the frame count into `out_frames`.
+/// Callers supply a persistent packet-reassembly scratch buffer `pkt_scratch` (e.g. 64 KiB)
+/// and must preserve its contents across `ERR_NEED_MORE_DATA` calls.
+pub i32 vorbis_stream_next_pcm_pcm16(
+    out VorbisStreamDecoder st,
+    noalias u8[] pkt_scratch,
+    noalias i16[] out_pcm,
+    out usize out_frames
+)
+modifies st, pkt_scratch, out_pcm, out_frames
+{
+    out_frames = 0;
+    if (
+        st.stream_magic != VORBIS_STREAM_MAGIC || st.phase > VSTREAM_PHASE_EOS_WAIT || st.hdr_idx > 3u8 || st.has_start > 1u8 || st.eof_flag > 1u8 || st.base_pos < 0i64 || st.last_pkt_frames > usize(MAX_HALF_BLOCK) || st.pend_read_frame > st.pend_write_frame || st.pend_write_frame > VORBIS_STREAM_PEND_SAMPLES || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    for (u32 iter = 0u32; iter < 8192u32; iter++)
+    invariant iter <= 8192u32
+    invariant st.stream_magic == VORBIS_STREAM_MAGIC
+    invariant st.phase <= VSTREAM_PHASE_EOS_WAIT
+    invariant st.hdr_idx <= 3u8
+    invariant st.has_start <= 1u8
+    invariant st.eof_flag <= 1u8
+    invariant st.base_pos >= 0i64
+    invariant st.last_pkt_frames <= usize(MAX_HALF_BLOCK)
+    invariant st.pend_read_frame <= st.pend_write_frame
+    invariant st.pend_write_frame <= VORBIS_STREAM_PEND_SAMPLES
+    decreases 8192u32 - iter {
+        const i32 s = vorbis_stream_step(st, pkt_scratch);
+        if (s == VSTEP_AGAIN) {
+            continue;
+        }
+        if (s != VSTEP_EMIT) {
+            return s;
+        }
+        const u32 ch = st.dec.channels;
+        if (ch < 1u32 || ch > MAX_CHANNELS) {
+            st.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        const usize ch_sz = usize(ch);
+        const usize pend_cap_frames = VORBIS_STREAM_PEND_SAMPLES / ch_sz;
+        if (st.pend_write_frame > pend_cap_frames) {
+            st.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        const usize avail = st.pend_write_frame - st.pend_read_frame;
+        const usize rel = vorbis_stream_releasable(avail, st.last_pkt_frames, st.phase, st.has_start);
+        if (rel == 0) {
+            continue;
+        }
+        const usize out_cap_frames = out_pcm.len / ch_sz;
+        if (out_cap_frames == 0) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        const usize emit = (rel < out_cap_frames) ? rel : out_cap_frames;
+        const usize src_off = st.pend_read_frame * ch_sz;
+        const usize copy_samples = emit * ch_sz;
+        if (src_off > VORBIS_STREAM_PEND_SAMPLES || copy_samples > VORBIS_STREAM_PEND_SAMPLES - src_off || copy_samples > out_pcm.len) {
+            st.sticky_err = ERR_INVALID_STATE;
+            return ERR_INVALID_STATE;
+        }
+        if (cpu_has("avx2,fma")) {
+            f32_slice_to_pcm16_avx2(st.pend_pcm[src_off..src_off + copy_samples], out_pcm, copy_samples);
+        } else {
+            f32_slice_to_pcm16_sse(st.pend_pcm[src_off..src_off + copy_samples], out_pcm, copy_samples);
+        }
+        st.pend_read_frame += emit;
+        if (st.link_emitted_frames <= 0xffff_ffff_ffff_ffffu64 - u64(emit)) {
+            st.link_emitted_frames += u64(emit);
+        }
+        out_frames = emit;
+        return ERR_OK;
+    }
+    st.sticky_err = ERR_CORRUPT_DATA;
+    return ERR_CORRUPT_DATA;
 }
 
 // ============================================================================
@@ -3656,4 +6551,54 @@ export c i32 rhn_vorbis_decode_ogg_pcm16(
 modifies dec, pkt_scratch, out_pcm, out_info
 {
     return vorbis_decode_ogg_pcm16(dec, ogg_src, pkt_scratch, out_pcm, out_info);
+}
+
+export c i32 rhn_vorbis_stream_init(out VorbisStreamDecoder st)
+modifies st
+{
+    return vorbis_stream_init(st);
+}
+
+export c i32 rhn_vorbis_stream_feed(
+    out VorbisStreamDecoder st,
+    noalias const u8[] chunk,
+    out usize out_consumed
+)
+modifies st, out_consumed
+{
+    return vorbis_stream_feed(st, chunk, out_consumed);
+}
+
+export c i32 rhn_vorbis_stream_set_eof(out VorbisStreamDecoder st)
+modifies st
+{
+    return vorbis_stream_set_eof(st);
+}
+
+export c i32 rhn_vorbis_stream_get_info(out VorbisStreamDecoder st, out VorbisStreamInfo out_info)
+modifies out_info
+{
+    return vorbis_stream_get_info(st, out_info);
+}
+
+export c i32 rhn_vorbis_stream_next_pcm_f32(
+    out VorbisStreamDecoder st,
+    noalias u8[] pkt_scratch,
+    noalias float32[] out_pcm,
+    out usize out_frames
+)
+modifies st, pkt_scratch, out_pcm, out_frames
+{
+    return vorbis_stream_next_pcm_f32(st, pkt_scratch, out_pcm, out_frames);
+}
+
+export c i32 rhn_vorbis_stream_next_pcm_pcm16(
+    out VorbisStreamDecoder st,
+    noalias u8[] pkt_scratch,
+    noalias i16[] out_pcm,
+    out usize out_frames
+)
+modifies st, pkt_scratch, out_pcm, out_frames
+{
+    return vorbis_stream_next_pcm_pcm16(st, pkt_scratch, out_pcm, out_frames);
 }

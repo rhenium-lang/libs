@@ -33,3 +33,29 @@ modifies dec, pkt_scratch, pcm_out, out_sample_rate, out_channels, out_frames
     out_frames = info.total_frames;
     return 0;
 }
+
+pub i32 compose_stream_ogg_vorbis(
+    out vorbis.VorbisStreamDecoder st,
+    noalias const u8[] chunk,
+    noalias u8[] pkt_scratch,
+    noalias float32[] pcm_out,
+    out usize out_frames
+)
+modifies st, pkt_scratch, pcm_out, out_frames
+{
+    out_frames = 0;
+    const i32 irc = vorbis.vorbis_stream_init(st);
+    if (irc != vorbis.ERR_OK) {
+        return irc;
+    }
+    usize consumed = 0;
+    const i32 frc = vorbis.vorbis_stream_feed(st, chunk, consumed);
+    if (frc != vorbis.ERR_OK) {
+        return frc;
+    }
+    const i32 erc = vorbis.vorbis_stream_set_eof(st);
+    if (erc != vorbis.ERR_OK) {
+        return erc;
+    }
+    return vorbis.vorbis_stream_next_pcm_f32(st, pkt_scratch, pcm_out, out_frames);
+}

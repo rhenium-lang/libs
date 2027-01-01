@@ -2,7 +2,7 @@
 
 Zero-`unsafe`, zero-allocation RFC 3533 Ogg container demuxer, atomic page writer, RFC 3533 CRC-32 checksum engine, and stream header inspector for Opus (RFC 7845), Vorbis I, and Ogg FLAC (`ogg.stream`).
 
-Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **621/621** elementary kernel-checked obligations, `domain_step=0`, empty `nm -u`, zero trap instructions, `<= 4,096 B` call-graph stack budget).
+Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified with kernel-only proof certificates (`--no-abort-alloc --verify-translation --checked-exports`, **1,014/1,014** elementary kernel-checked obligations, `domain_step=0`, empty `nm -u`, zero trap instructions, `<= 4,096 B` call-graph stack budget).
 
 ## Module: `ogg.stream` (`ogg_stream.rhn`)
 
@@ -11,10 +11,9 @@ Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically
 - `ogg_read_page`: validates the `OggS` capture pattern, structure version `0`, reserved header flag bits (`0xF8 == 0`), lacing segment table bounds, payload length (`<= 65,025` B, total page `<= 65,307` B), and page CRC-32 (with bytes `22..25` zeroed).
 - `ogg_calc_page_size`, `ogg_write_page`, `ogg_write_page_segments`: validate flags (including rejecting `BOS | CONTINUED`), lacing constraints, and destination capacity atomically before writing, and embed the computed RFC 3533 CRC-32. When `terminate_packet == 0`, `ogg_write_page` requires `payload.len % 255 == 0` (leaving packets open with `255`-byte segments, or emitting a 0-segment nil page when `payload.len == 0`).
 
-### Streaming Packet Demuxer (`OggDemuxer`)
-- `ogg_demux_init`: locks onto the serial number of the first BOS page.
-- `ogg_demux_init_serial`: filters logical bitstream pages by explicit `target_serial`, validating page structure and CRC-32 on skipped streams and returning `ERR_STREAM_NOT_FOUND` (`-16`) if no matching pages exist.
-- `ogg_demux_next_packet`: reassembles complete packets into a caller-supplied `pkt_buf`, handling multi-packet pages, nil EOS pages, and arbitrary multi-page spanning packets (`255`-byte continuation segments), preserving `is_bos` from the packet's starting page, enforcing strict `BOS`/`EOS`/`CONTINUED` flag transitions and wrapping 32-bit page sequence numbers, assigning RFC 3533 granule positions to the final packet completing on a page (`OGG_GRANULE_UNSET` otherwise), rejecting streams truncated at a page boundary without EOS (`ERR_TRUNCATED`), and retaining sticky error states (including `ERR_OUTPUT_TOO_SMALL`).
+### Packet Demuxers (`OggDemuxer` & `OggStreamDemuxer`)
+- `ogg_demux_init` / `ogg_demux_init_serial` / `ogg_demux_next_packet`: one-shot demuxer over a complete in-memory buffer locking onto the first BOS page (or explicit `target_serial`), handling multi-packet pages, nil EOS pages, and arbitrary multi-page spanning packets (`255`-byte continuation segments).
+- `ogg_stream_init` / `ogg_stream_init_serial` / `ogg_stream_feed` / `ogg_stream_set_eof` / `ogg_stream_next_packet` / `ogg_stream_reset_for_chain` / `ogg_stream_has_buffered_data` / `ogg_stream_advance_to_next_bos`: zero-allocation arbitrary-chunk incremental demuxer (`OggStreamDemuxer`, fixed 64 KiB page staging buffer) decoding unlimited live, multiplexed, or concatenated/chained streams fed in tiny chunks (down to 1 byte at a time) with `ERR_NEED_MORE_DATA` (`2`) flow control and bit-exact parity with one-shot demuxing.
 
 ### Stream Header Inspectors
 - `ogg_identify_packet`: detects `OpusHead`, `\x01vorbis`, and `\x7fFLAC` BOS packets.
@@ -24,8 +23,8 @@ Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically
 
 ## C ABI Limits & `--checked-exports` Contract
 
-- Input Ogg buffers are capped at **256 MiB** (`268,435,456` B, covering up to `9,942,054` pages); `ogg_crc32` and `ogg_crc32_update` are total over any length.
-- All `export c` entry points (`rhn_ogg_*`) include `--checked-exports` `*_checked` wrappers checking non-null pointers, alignment, and `noalias` non-overlap. Callers must inspect both `status == RHENIUM_CHECKED_OK` and `*out_result == 0` (or `1` for `ERR_END_OF_STREAM`).
+- One-shot `OggDemuxer` input buffers are capped at **256 MiB** (`268,435,456` B, covering up to `9,942,054` pages), while incremental `OggStreamDemuxer` supports unbounded chunk-fed streams; `ogg_crc32` and `ogg_crc32_update` are total over any length.
+- All `export c` entry points (`rhn_ogg_*`) include `--checked-exports` `*_checked` wrappers checking non-null pointers, alignment, and `noalias` non-overlap. Callers must inspect both `status == RHENIUM_CHECKED_OK` and `*out_result == 0` (or `1` for `ERR_END_OF_STREAM`, `2` for `ERR_NEED_MORE_DATA`).
 
 ## Build, Certify & Test
 
@@ -37,7 +36,7 @@ make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verif
 
 ## Licensing & Xiph.Org Foundation BSD-3-Clause Notice
 
-This Rhenium implementation is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`).
+This Rhenium implementation is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`), with SPDX expression `(Apache-2.0 OR MIT) AND BSD-3-Clause`.
 
 The framing rules and checksum algorithm implement IETF RFC 3533 (Ogg Encapsulation Format Version 0) and IETF RFC 7845 (Ogg Encapsulation for the Opus Audio Codec), following the Xiph.Org Foundation BSD-3-Clause `libogg` reference:
 

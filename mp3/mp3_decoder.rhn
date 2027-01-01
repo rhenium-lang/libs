@@ -6,21 +6,27 @@
 //!     IMDCT overlap buffers, 32-band QMF polyphase synthesis state, and per-frame
 //!     DSP scratch workspace — **zero heap allocation** (`--no-abort-alloc`) and
 //!     `<= 4 KiB` call-graph stack budget.
+//!   - Caller-owned `Mp3StreamDecoder` incremental chunk-streaming API (fixed 8 KiB
+//!     sliding staging buffer, multi-chunk ID3v2 skipping, 2-frame sync confirmation
+//!     on garbage resync, bit-reservoir recovery, ID3v1/zero-padding handling, and
+//!     clean EOF flush).
 //!   - Strict ID3v2.2 / ID3v2.3 / ID3v2.4 tag skipper (enforcing synchsafe sizes,
 //!     ID3v2.4 footers, bounded chained tags), ID3v1 trailer detection, and
 //!     Xing / Info / VBRI header + LAME encoder delay/padding detection.
 //!   - Complete MPEG-1, MPEG-2, and MPEG-2.5 Layer III frame sync & header validation
 //!     (all standard bitrates `8..320` kbps, sample rates `8000..48000` Hz, Mono /
 //!     Stereo / Joint Stereo / Dual Channel, and optional ISO CRC-16 verification).
-//!   - Full Layer III pipeline: strictly bounds-proved bit reservoir (`main_data_begin`
-//!     underflow protection), MPEG-1 & MPEG-2/2.5 side info and scalefactors,
-//!     all 32 ISO Huffman tables + `count1` quad tables (rejecting forbidden tables
-//!     `4`/`14` and bitstream overruns), zero-`libm` `x^(4/3)` requantization,
-//!     MS stereo & Intensity stereo (MPEG-1 and MPEG-2/2.5), short-block reordering,
-//!     alias-reduction butterflies, fast 36-pt / 12-pt IMDCT + windowing + overlap-add,
-//!     and 32-band polyphase QMF synthesis filterbank outputting `float32` and `i16` PCM.
-//!   - Memory-, bounds-, arithmetic-, and termination-safety statically certified under
-//!     zero `unsafe`, `--no-abort-alloc`, kernel-only proofs (`domain_step=0`),
+//!   - Full Layer III pipeline with runtime-dispatched AVX2+FMA (`f32x8`) and portable
+//!     128-bit (`f32x4`) SIMD kernels: strictly bounds-proved bit reservoir
+//!     (`main_data_begin` underflow protection), MPEG-1 & MPEG-2/2.5 side info and
+//!     scalefactors, fast 64-bit MSB (`load_be64`) Huffman decode across all 32 ISO
+//!     tables + `count1` quad tables (rejecting forbidden tables `4`/`14` and bitstream
+//!     overruns), zero-`libm` `x^(4/3)` requantization, MS & Intensity stereo (MPEG-1
+//!     and MPEG-2/2.5), short-block reordering, SIMD alias-reduction butterflies, SIMD
+//!     36-pt / 12-pt factored Lee IMDCT + windowing + overlap-add, and SIMD 32-band
+//!     DCT-II + polyphase QMF synthesis filterbank outputting `float32` and SIMD `i16` PCM.
+//!   - Memory-, bounds-, arithmetic-, and termination-safety statically certified with
+//!     zero `unsafe`, `--no-abort-alloc`, kernel-only proof certificates (`domain_step=0`),
 //!     `--verify-translation`, `--checked-exports`, empty `nm -u`, and zero traps.
 //!
 //! Attribution:
@@ -31,6 +37,7 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND CC0-1.0
 module mp3.decoder;
+pub const i32 ERR_NEED_MORE_DATA = 2; // Positive status: feed more bytes via mp3_stream_feed
 pub const i32 ERR_EOF = 1; // Positive status: clean end-of-stream
 pub const i32 ERR_OK = 0;
 pub const i32 ERR_INVALID_ARG = -1;
@@ -49,6 +56,11 @@ pub const usize MAX_MP3_STREAM_SIZE = 268_435_456; // 256 MiB
 pub const u32 MAX_MP3_SAMPLES_PER_FRAME = 2304u32; // 1152 samples * 2 channels
 pub const u32 MAX_MP3_FRAMES = 16_777_216u32;
 const u32 MP3_DEC_MAGIC = 0x4d503344u32; // "MP3D"
+const u32 MP3_STREAM_MAGIC = 0x4d503353u32; // "MP3S"
+const usize MP3_STREAM_BUF_CAP = 8192;
+const u8 MP3_ID3_CHECK = 0u8;
+const u8 MP3_ID3_SKIP_BODY = 1u8;
+const u8 MP3_ID3_DONE = 2u8;
 const usize MAX_RESERVOIR_BYTES = 511;
 const usize MAX_MAINDATA_BYTES = 2560;
 const u8 SHORT_BLOCK_TYPE = 2u8;
@@ -129,6 +141,7 @@ pub struct Mp3Decoder {
     u8[2560] maindata;
     float32[1152] grbuf; // 2 * 576
     float32[2112] syn; // (18 + 15) * 64
+    float32[128] pcm_tmp; // per-slot-pair PCM16 staging (keeps stack <= 4 KiB)
     float32[40] scf;
     u8[80] ist_pos; // 2 * 40
     // Per-granule side info (up to 4 entries: 2 granules * 2 channels):
@@ -149,6 +162,32 @@ pub struct Mp3Decoder {
     u8[12] gi_table_sel; // 4 * 3
     u8[12] gi_region_cnt; // 4 * 3
     u8[12] gi_subblock_gain; // 4 * 3
+}
+
+/// Caller-owned zero-allocation incremental chunk-streaming MP3 decoder.
+/// Decodes arbitrarily long streams fed in tiny chunks (down to 1 byte), handling
+/// frames split across chunks, multi-chunk ID3v2 tags, garbage resync, trailing
+/// ID3v1 / zero padding, and clean EOF flush with zero heap allocation.
+pub struct Mp3StreamDecoder {
+    Mp3Decoder dec;
+    u8[8192] in_buf;
+    usize read_pos;
+    usize write_pos;
+    usize id3_skip_rem;
+    u64 total_samples_per_channel;
+    u32 stream_magic;
+    u32 stream_sr;
+    u32 total_frames;
+    i32 sticky_err;
+    u8 stream_ch;
+    u8 has_format;
+    u8 id3_state;
+    u8 id3_tag_count;
+    u8 has_id3v2;
+    u8 has_id3v1;
+    u8 eof_flag;
+    u8 resync_active;
+    u8 has_resynced;
 }
 
 struct Mp3BitCursor {
@@ -493,6 +532,121 @@ const float32[240] kQmfWin = {
     1634.0float32, 185.0float32, 288.0float32, -9585.0float32, 9838.0float32, -8540.0float32, 11455.0float32, -62684.0float32,
     65290.0float32,
 };
+// Pre-packed AVX2 pair-broadcast QMF synthesis window (7 adjacent i-pairs * 16 taps * 8 lanes).
+const float32[896] kQmfWinPair = {
+    -5.0float32, -5.0float32, -5.0float32, -5.0float32, -4.0float32, -4.0float32, -4.0float32, -4.0float32,
+    6.0float32, 6.0float32, 6.0float32, 6.0float32, 7.0float32, 7.0float32, 7.0float32, 7.0float32,
+    -97.0float32, -97.0float32, -97.0float32, -97.0float32, -91.0float32, -91.0float32, -91.0float32, -91.0float32,
+    111.0float32, 111.0float32, 111.0float32, 111.0float32, 117.0float32, 117.0float32, 117.0float32, 117.0float32,
+    163.0float32, 163.0float32, 163.0float32, 163.0float32, 177.0float32, 177.0float32, 177.0float32, 177.0float32,
+    -127.0float32, -127.0float32, -127.0float32, -127.0float32, -106.0float32, -106.0float32, -106.0float32, -106.0float32,
+    -1498.0float32, -1498.0float32, -1498.0float32, -1498.0float32, -1428.0float32, -1428.0float32, -1428.0float32, -1428.0float32,
+    1634.0float32, 1634.0float32, 1634.0float32, 1634.0float32, 1698.0float32, 1698.0float32, 1698.0float32, 1698.0float32,
+    185.0float32, 185.0float32, 185.0float32, 185.0float32, 402.0float32, 402.0float32, 402.0float32, 402.0float32,
+    288.0float32, 288.0float32, 288.0float32, 288.0float32, 545.0float32, 545.0float32, 545.0float32, 545.0float32,
+    -9585.0float32, -9585.0float32, -9585.0float32, -9585.0float32, -9416.0float32, -9416.0float32, -9416.0float32, -9416.0float32,
+    9838.0float32, 9838.0float32, 9838.0float32, 9838.0float32, 9916.0float32, 9916.0float32, 9916.0float32, 9916.0float32,
+    -8540.0float32, -8540.0float32, -8540.0float32, -8540.0float32, -7154.0float32, -7154.0float32, -7154.0float32, -7154.0float32,
+    11455.0float32, 11455.0float32, 11455.0float32, 11455.0float32, 12980.0float32, 12980.0float32, 12980.0float32, 12980.0float32,
+    -62684.0float32, -62684.0float32, -62684.0float32, -62684.0float32, -61289.0float32, -61289.0float32, -61289.0float32, -61289.0float32,
+    65290.0float32, 65290.0float32, 65290.0float32, 65290.0float32, 66494.0float32, 66494.0float32, 66494.0float32, 66494.0float32,
+    -4.0float32, -4.0float32, -4.0float32, -4.0float32, -3.0float32, -3.0float32, -3.0float32, -3.0float32,
+    7.0float32, 7.0float32, 7.0float32, 7.0float32, 8.0float32, 8.0float32, 8.0float32, 8.0float32,
+    -85.0float32, -85.0float32, -85.0float32, -85.0float32, -79.0float32, -79.0float32, -79.0float32, -79.0float32,
+    125.0float32, 125.0float32, 125.0float32, 125.0float32, 132.0float32, 132.0float32, 132.0float32, 132.0float32,
+    189.0float32, 189.0float32, 189.0float32, 189.0float32, 200.0float32, 200.0float32, 200.0float32, 200.0float32,
+    -83.0float32, -83.0float32, -83.0float32, -83.0float32, -57.0float32, -57.0float32, -57.0float32, -57.0float32,
+    -1356.0float32, -1356.0float32, -1356.0float32, -1356.0float32, -1283.0float32, -1283.0float32, -1283.0float32, -1283.0float32,
+    1759.0float32, 1759.0float32, 1759.0float32, 1759.0float32, 1817.0float32, 1817.0float32, 1817.0float32, 1817.0float32,
+    605.0float32, 605.0float32, 605.0float32, 605.0float32, 794.0float32, 794.0float32, 794.0float32, 794.0float32,
+    814.0float32, 814.0float32, 814.0float32, 814.0float32, 1095.0float32, 1095.0float32, 1095.0float32, 1095.0float32,
+    -9219.0float32, -9219.0float32, -9219.0float32, -9219.0float32, -8998.0float32, -8998.0float32, -8998.0float32, -8998.0float32,
+    9959.0float32, 9959.0float32, 9959.0float32, 9959.0float32, 9966.0float32, 9966.0float32, 9966.0float32, 9966.0float32,
+    -5818.0float32, -5818.0float32, -5818.0float32, -5818.0float32, -4533.0float32, -4533.0float32, -4533.0float32, -4533.0float32,
+    14548.0float32, 14548.0float32, 14548.0float32, 14548.0float32, 16155.0float32, 16155.0float32, 16155.0float32, 16155.0float32,
+    -59838.0float32, -59838.0float32, -59838.0float32, -59838.0float32, -58333.0float32, -58333.0float32, -58333.0float32, -58333.0float32,
+    67629.0float32, 67629.0float32, 67629.0float32, 67629.0float32, 68692.0float32, 68692.0float32, 68692.0float32, 68692.0float32,
+    -3.0float32, -3.0float32, -3.0float32, -3.0float32, -2.0float32, -2.0float32, -2.0float32, -2.0float32,
+    9.0float32, 9.0float32, 9.0float32, 9.0float32, 10.0float32, 10.0float32, 10.0float32, 10.0float32,
+    -73.0float32, -73.0float32, -73.0float32, -73.0float32, -68.0float32, -68.0float32, -68.0float32, -68.0float32,
+    139.0float32, 139.0float32, 139.0float32, 139.0float32, 147.0float32, 147.0float32, 147.0float32, 147.0float32,
+    208.0float32, 208.0float32, 208.0float32, 208.0float32, 215.0float32, 215.0float32, 215.0float32, 215.0float32,
+    -29.0float32, -29.0float32, -29.0float32, -29.0float32, 2.0float32, 2.0float32, 2.0float32, 2.0float32,
+    -1210.0float32, -1210.0float32, -1210.0float32, -1210.0float32, -1137.0float32, -1137.0float32, -1137.0float32, -1137.0float32,
+    1870.0float32, 1870.0float32, 1870.0float32, 1870.0float32, 1919.0float32, 1919.0float32, 1919.0float32, 1919.0float32,
+    970.0float32, 970.0float32, 970.0float32, 970.0float32, 1131.0float32, 1131.0float32, 1131.0float32, 1131.0float32,
+    1388.0float32, 1388.0float32, 1388.0float32, 1388.0float32, 1692.0float32, 1692.0float32, 1692.0float32, 1692.0float32,
+    -8755.0float32, -8755.0float32, -8755.0float32, -8755.0float32, -8491.0float32, -8491.0float32, -8491.0float32, -8491.0float32,
+    9935.0float32, 9935.0float32, 9935.0float32, 9935.0float32, 9863.0float32, 9863.0float32, 9863.0float32, 9863.0float32,
+    -3300.0float32, -3300.0float32, -3300.0float32, -3300.0float32, -2122.0float32, -2122.0float32, -2122.0float32, -2122.0float32,
+    17799.0float32, 17799.0float32, 17799.0float32, 17799.0float32, 19478.0float32, 19478.0float32, 19478.0float32, 19478.0float32,
+    -56778.0float32, -56778.0float32, -56778.0float32, -56778.0float32, -55178.0float32, -55178.0float32, -55178.0float32, -55178.0float32,
+    69679.0float32, 69679.0float32, 69679.0float32, 69679.0float32, 70590.0float32, 70590.0float32, 70590.0float32, 70590.0float32,
+    -2.0float32, -2.0float32, -2.0float32, -2.0float32, -2.0float32, -2.0float32, -2.0float32, -2.0float32,
+    11.0float32, 11.0float32, 11.0float32, 11.0float32, 13.0float32, 13.0float32, 13.0float32, 13.0float32,
+    -63.0float32, -63.0float32, -63.0float32, -63.0float32, -58.0float32, -58.0float32, -58.0float32, -58.0float32,
+    154.0float32, 154.0float32, 154.0float32, 154.0float32, 161.0float32, 161.0float32, 161.0float32, 161.0float32,
+    221.0float32, 221.0float32, 221.0float32, 221.0float32, 224.0float32, 224.0float32, 224.0float32, 224.0float32,
+    36.0float32, 36.0float32, 36.0float32, 36.0float32, 72.0float32, 72.0float32, 72.0float32, 72.0float32,
+    -1064.0float32, -1064.0float32, -1064.0float32, -1064.0float32, -991.0float32, -991.0float32, -991.0float32, -991.0float32,
+    1962.0float32, 1962.0float32, 1962.0float32, 1962.0float32, 2001.0float32, 2001.0float32, 2001.0float32, 2001.0float32,
+    1280.0float32, 1280.0float32, 1280.0float32, 1280.0float32, 1414.0float32, 1414.0float32, 1414.0float32, 1414.0float32,
+    2006.0float32, 2006.0float32, 2006.0float32, 2006.0float32, 2330.0float32, 2330.0float32, 2330.0float32, 2330.0float32,
+    -8209.0float32, -8209.0float32, -8209.0float32, -8209.0float32, -7910.0float32, -7910.0float32, -7910.0float32, -7910.0float32,
+    9750.0float32, 9750.0float32, 9750.0float32, 9750.0float32, 9592.0float32, 9592.0float32, 9592.0float32, 9592.0float32,
+    -998.0float32, -998.0float32, -998.0float32, -998.0float32, 70.0float32, 70.0float32, 70.0float32, 70.0float32,
+    21189.0float32, 21189.0float32, 21189.0float32, 21189.0float32, 22929.0float32, 22929.0float32, 22929.0float32, 22929.0float32,
+    -53534.0float32, -53534.0float32, -53534.0float32, -53534.0float32, -51853.0float32, -51853.0float32, -51853.0float32, -51853.0float32,
+    71420.0float32, 71420.0float32, 71420.0float32, 71420.0float32, 72169.0float32, 72169.0float32, 72169.0float32, 72169.0float32,
+    -2.0float32, -2.0float32, -2.0float32, -2.0float32, -1.0float32, -1.0float32, -1.0float32, -1.0float32,
+    14.0float32, 14.0float32, 14.0float32, 14.0float32, 16.0float32, 16.0float32, 16.0float32, 16.0float32,
+    -53.0float32, -53.0float32, -53.0float32, -53.0float32, -49.0float32, -49.0float32, -49.0float32, -49.0float32,
+    169.0float32, 169.0float32, 169.0float32, 169.0float32, 176.0float32, 176.0float32, 176.0float32, 176.0float32,
+    227.0float32, 227.0float32, 227.0float32, 227.0float32, 228.0float32, 228.0float32, 228.0float32, 228.0float32,
+    111.0float32, 111.0float32, 111.0float32, 111.0float32, 153.0float32, 153.0float32, 153.0float32, 153.0float32,
+    -919.0float32, -919.0float32, -919.0float32, -919.0float32, -848.0float32, -848.0float32, -848.0float32, -848.0float32,
+    2032.0float32, 2032.0float32, 2032.0float32, 2032.0float32, 2057.0float32, 2057.0float32, 2057.0float32, 2057.0float32,
+    1535.0float32, 1535.0float32, 1535.0float32, 1535.0float32, 1644.0float32, 1644.0float32, 1644.0float32, 1644.0float32,
+    2663.0float32, 2663.0float32, 2663.0float32, 2663.0float32, 3004.0float32, 3004.0float32, 3004.0float32, 3004.0float32,
+    -7597.0float32, -7597.0float32, -7597.0float32, -7597.0float32, -7271.0float32, -7271.0float32, -7271.0float32, -7271.0float32,
+    9389.0float32, 9389.0float32, 9389.0float32, 9389.0float32, 9139.0float32, 9139.0float32, 9139.0float32, 9139.0float32,
+    1082.0float32, 1082.0float32, 1082.0float32, 1082.0float32, 2037.0float32, 2037.0float32, 2037.0float32, 2037.0float32,
+    24694.0float32, 24694.0float32, 24694.0float32, 24694.0float32, 26482.0float32, 26482.0float32, 26482.0float32, 26482.0float32,
+    -50137.0float32, -50137.0float32, -50137.0float32, -50137.0float32, -48390.0float32, -48390.0float32, -48390.0float32, -48390.0float32,
+    72835.0float32, 72835.0float32, 72835.0float32, 72835.0float32, 73415.0float32, 73415.0float32, 73415.0float32, 73415.0float32,
+    -1.0float32, -1.0float32, -1.0float32, -1.0float32, -1.0float32, -1.0float32, -1.0float32, -1.0float32,
+    17.0float32, 17.0float32, 17.0float32, 17.0float32, 19.0float32, 19.0float32, 19.0float32, 19.0float32,
+    -45.0float32, -45.0float32, -45.0float32, -45.0float32, -41.0float32, -41.0float32, -41.0float32, -41.0float32,
+    183.0float32, 183.0float32, 183.0float32, 183.0float32, 190.0float32, 190.0float32, 190.0float32, 190.0float32,
+    228.0float32, 228.0float32, 228.0float32, 228.0float32, 227.0float32, 227.0float32, 227.0float32, 227.0float32,
+    197.0float32, 197.0float32, 197.0float32, 197.0float32, 244.0float32, 244.0float32, 244.0float32, 244.0float32,
+    -779.0float32, -779.0float32, -779.0float32, -779.0float32, -711.0float32, -711.0float32, -711.0float32, -711.0float32,
+    2075.0float32, 2075.0float32, 2075.0float32, 2075.0float32, 2085.0float32, 2085.0float32, 2085.0float32, 2085.0float32,
+    1739.0float32, 1739.0float32, 1739.0float32, 1739.0float32, 1822.0float32, 1822.0float32, 1822.0float32, 1822.0float32,
+    3351.0float32, 3351.0float32, 3351.0float32, 3351.0float32, 3705.0float32, 3705.0float32, 3705.0float32, 3705.0float32,
+    -6935.0float32, -6935.0float32, -6935.0float32, -6935.0float32, -6589.0float32, -6589.0float32, -6589.0float32, -6589.0float32,
+    8840.0float32, 8840.0float32, 8840.0float32, 8840.0float32, 8492.0float32, 8492.0float32, 8492.0float32, 8492.0float32,
+    2935.0float32, 2935.0float32, 2935.0float32, 2935.0float32, 3776.0float32, 3776.0float32, 3776.0float32, 3776.0float32,
+    28289.0float32, 28289.0float32, 28289.0float32, 28289.0float32, 30112.0float32, 30112.0float32, 30112.0float32, 30112.0float32,
+    -46617.0float32, -46617.0float32, -46617.0float32, -46617.0float32, -44821.0float32, -44821.0float32, -44821.0float32, -44821.0float32,
+    73908.0float32, 73908.0float32, 73908.0float32, 73908.0float32, 74313.0float32, 74313.0float32, 74313.0float32, 74313.0float32,
+    -1.0float32, -1.0float32, -1.0float32, -1.0float32, -1.0float32, -1.0float32, -1.0float32, -1.0float32,
+    21.0float32, 21.0float32, 21.0float32, 21.0float32, 24.0float32, 24.0float32, 24.0float32, 24.0float32,
+    -38.0float32, -38.0float32, -38.0float32, -38.0float32, -35.0float32, -35.0float32, -35.0float32, -35.0float32,
+    196.0float32, 196.0float32, 196.0float32, 196.0float32, 202.0float32, 202.0float32, 202.0float32, 202.0float32,
+    225.0float32, 225.0float32, 225.0float32, 225.0float32, 222.0float32, 222.0float32, 222.0float32, 222.0float32,
+    294.0float32, 294.0float32, 294.0float32, 294.0float32, 347.0float32, 347.0float32, 347.0float32, 347.0float32,
+    -645.0float32, -645.0float32, -645.0float32, -645.0float32, -581.0float32, -581.0float32, -581.0float32, -581.0float32,
+    2087.0float32, 2087.0float32, 2087.0float32, 2087.0float32, 2080.0float32, 2080.0float32, 2080.0float32, 2080.0float32,
+    1893.0float32, 1893.0float32, 1893.0float32, 1893.0float32, 1952.0float32, 1952.0float32, 1952.0float32, 1952.0float32,
+    4063.0float32, 4063.0float32, 4063.0float32, 4063.0float32, 4425.0float32, 4425.0float32, 4425.0float32, 4425.0float32,
+    -6237.0float32, -6237.0float32, -6237.0float32, -6237.0float32, -5879.0float32, -5879.0float32, -5879.0float32, -5879.0float32,
+    8092.0float32, 8092.0float32, 8092.0float32, 8092.0float32, 7640.0float32, 7640.0float32, 7640.0float32, 7640.0float32,
+    4561.0float32, 4561.0float32, 4561.0float32, 4561.0float32, 5288.0float32, 5288.0float32, 5288.0float32, 5288.0float32,
+    31947.0float32, 31947.0float32, 31947.0float32, 31947.0float32, 33791.0float32, 33791.0float32, 33791.0float32, 33791.0float32,
+    -43006.0float32, -43006.0float32, -43006.0float32, -43006.0float32, -41176.0float32, -41176.0float32, -41176.0float32, -41176.0float32,
+    74630.0float32, 74630.0float32, 74630.0float32, 74630.0float32, 74856.0float32, 74856.0float32, 74856.0float32, 74856.0float32,
+};
 // ============================================================================
 // Freestanding Zero/Copy & IEEE-754 PCM16 Conversion (Zero libc / libm)
 // ============================================================================
@@ -525,10 +679,20 @@ requires start <= dst.len && count <= dst.len - start
 modifies dst
 {
     const u8 z = opaque_zero_u8();
-    for (usize i = 0; i < count; i++)
+    const u64 z64 = u64(z);
+    usize i = 0;
+    while (count - i >= 16)
+    invariant i <= count
+    decreases count - i {
+        store_le64(dst, start + i, z64);
+        store_le64(dst, start + i + 8, z64);
+        i += 16;
+    }
+    while (i < count)
     invariant i <= count
     decreases count - i {
         dst[start + i] = z & u8(i & 255);
+        i += 1;
     }
 }
 
@@ -536,11 +700,30 @@ void zero_f32_buf(float32[] dst, usize start, usize count)
 requires start <= dst.len && count <= dst.len - start
 modifies dst
 {
-    const float32 z = opaque_zero_f32();
-    for (usize i = 0; i < count; i++)
+    const u32 zu = opaque_zero_u32();
+    const f32x4 z4 = vbitcast(f32x4, u32x4(zu));
+    usize i = 0;
+    while (count - i >= 16)
+    invariant i <= count
+    decreases count - i {
+        vstore(dst, start + i, z4);
+        vstore(dst, start + i + 4, z4);
+        vstore(dst, start + i + 8, z4);
+        vstore(dst, start + i + 12, z4);
+        i += 16;
+    }
+    while (count - i >= 4)
+    invariant i <= count
+    decreases count - i {
+        vstore(dst, start + i, z4);
+        i += 4;
+    }
+    const float32 z = bits_to_f32(zu);
+    while (i < count)
     invariant i <= count
     decreases count - i {
         dst[start + i] = z;
+        i += 1;
     }
 }
 
@@ -550,10 +733,19 @@ modifies dst
 {
     const secret bool f = false;
     const i16 z = declassify(ct_select(f, 1i16, 0i16));
-    for (usize i = 0; i < count; i++)
+    const i16x8 z8 = i16x8(z);
+    usize i = 0;
+    while (count - i >= 8)
+    invariant i <= count
+    decreases count - i {
+        vstore(dst, i, z8);
+        i += 8;
+    }
+    while (i < count)
     invariant i <= count
     decreases count - i {
         dst[i] = z;
+        i += 1;
     }
 }
 
@@ -563,10 +755,54 @@ requires dst_off <= dst.len && count <= dst.len - dst_off
 modifies dst
 {
     const u8 z = opaque_zero_u8();
-    for (usize i = 0; i < count; i++)
+    const u64 z64 = u64(z);
+    usize i = 0;
+    while (count - i >= 16)
+    invariant i <= count
+    decreases count - i {
+        const u64 w0 = load_le64(src, src_off + i) ^ z64;
+        const u64 w1 = load_le64(src, src_off + i + 8) ^ z64;
+        store_le64(dst, dst_off + i, w0);
+        store_le64(dst, dst_off + i + 8, w1);
+        i += 16;
+    }
+    while (count - i >= 8)
+    invariant i <= count
+    decreases count - i {
+        const u64 w = load_le64(src, src_off + i) ^ z64;
+        store_le64(dst, dst_off + i, w);
+        i += 8;
+    }
+    while (i < count)
     invariant i <= count
     decreases count - i {
         dst[dst_off + i] = src[src_off + i] ^ z;
+        i += 1;
+    }
+}
+
+void shift_u8_left(u8[] buf, usize src_off, usize count)
+requires src_off <= buf.len && count <= buf.len - src_off
+modifies buf
+{
+    if (src_off == 0 || count == 0) {
+        return;
+    }
+    const u8 z = opaque_zero_u8();
+    const u64 z64 = u64(z);
+    usize i = 0;
+    while (count - i >= 8)
+    invariant i <= count
+    decreases count - i {
+        const u64 w = load_le64(buf, src_off + i) ^ z64;
+        store_le64(buf, i, w);
+        i += 8;
+    }
+    while (i < count)
+    invariant i <= count
+    decreases count - i {
+        buf[i] = buf[src_off + i] ^ z;
+        i += 1;
     }
 }
 
@@ -575,50 +811,137 @@ requires src_off <= src.len && count <= src.len - src_off
 requires dst_off <= dst.len && count <= dst.len - dst_off
 modifies dst
 {
-    const u32 z = opaque_zero_u32();
-    for (usize i = 0; i < count; i++)
+    const u32 zu = opaque_zero_u32();
+    const u32x4 z4 = u32x4(zu);
+    usize i = 0;
+    while (count - i >= 16)
     invariant i <= count
     decreases count - i {
-        dst[dst_off + i] = bits_to_f32(f32_to_bits(src[src_off + i]) ^ z);
+        const f32x4 v0 = vbitcast(f32x4, vbitcast(u32x4, vload(f32x4, src, src_off + i)) ^ z4);
+        const f32x4 v1 = vbitcast(f32x4, vbitcast(u32x4, vload(f32x4, src, src_off + i + 4)) ^ z4);
+        const f32x4 v2 = vbitcast(f32x4, vbitcast(u32x4, vload(f32x4, src, src_off + i + 8)) ^ z4);
+        const f32x4 v3 = vbitcast(f32x4, vbitcast(u32x4, vload(f32x4, src, src_off + i + 12)) ^ z4);
+        vstore(dst, dst_off + i, v0);
+        vstore(dst, dst_off + i + 4, v1);
+        vstore(dst, dst_off + i + 8, v2);
+        vstore(dst, dst_off + i + 12, v3);
+        i += 16;
+    }
+    while (count - i >= 4)
+    invariant i <= count
+    decreases count - i {
+        const f32x4 v = vbitcast(f32x4, vbitcast(u32x4, vload(f32x4, src, src_off + i)) ^ z4);
+        vstore(dst, dst_off + i, v);
+        i += 4;
+    }
+    while (i < count)
+    invariant i <= count
+    decreases count - i {
+        dst[dst_off + i] = bits_to_f32(f32_to_bits(src[src_off + i]) ^ zu);
+        i += 1;
     }
 }
 
-// Pure-integer IEEE-754 float32 -> signed 16-bit PCM [-32768, 32767]
-// (round-half-away-from-zero, clamps [-1.0, +1.0], NaN -> 0, zero libm).
+// Pure-Rhenium IEEE-754 float32 -> signed 16-bit PCM [-32768, 32767]
+// (round-to-nearest-even, clamps [-1.0, +1.0], NaN -> 0, bit-identical to SIMD).
 i16 f32_to_pcm16(float32 x) {
-    const u32 bits = f32_to_bits(x);
-    const u32 sign = (bits >> 31u32) & 1u32;
-    const u32 exp = (bits >> 23u32) & 0xffu32;
-    const u32 mant = bits & 0x007f_ffffu32;
-    if (exp == 0xffu32) {
-        if (mant != 0u32) {
-            return 0i16;
-        }
-        return (sign == 1u32) ? -32768i16 : 32767i16;
-    }
-    if (exp < 111u32) {
+    if (!(x == x)) {
         return 0i16;
     }
-    if (exp >= 127u32) {
-        return (sign == 1u32) ? -32768i16 : 32767i16;
+    const float32 s = x * 32768.0float32;
+    if (s <= -32768.0float32) {
+        return -32768i16;
     }
-    const u32 rshift = 135u32 - exp;
-    u32 mag = 0u32;
-    wrapping {
-        const u32 sig = 0x0080_0000u32 | mant;
-        const u32 half = 1u32 << (rshift - 1u32);
-        mag = (sig + half) >> rshift;
-    }
-    if (sign == 1u32) {
-        if (mag >= 32768u32) {
-            return -32768i16;
-        }
-        return i16(-i32(mag));
-    }
-    if (mag >= 32767u32) {
+    if (s >= 32767.0float32) {
         return 32767i16;
     }
-    return i16(mag);
+    const u32 rb = f32_to_bits(s + 12582912.0float32);
+    i32 v = 0i32;
+    wrapping {
+        v = i32(rb) - 0x4b40_0000i32;
+    }
+    if (v <= -32768i32) {
+        return -32768i16;
+    }
+    if (v >= 32767i32) {
+        return 32767i16;
+    }
+    return i16(v);
+}
+
+// SIMD IEEE-754 magic-bias float32 -> i16 conversion (zero libm, NaN -> 0, clamped [-32768, 32767]).
+target_feature("avx2,fma") void f32_slice_to_pcm16_avx2(const float32[] src, i16[] dst, usize n)
+requires n <= src.len && n <= dst.len
+modifies dst
+{
+    const f32x8 scale = f32x8(32768.0float32);
+    const f32x8 lo_v = f32x8(-32768.0float32);
+    const f32x8 hi_v = f32x8(32767.0float32);
+    const f32x8 bias = f32x8(12582912.0float32); // 1.5 * 2^23 (0x4b400000)
+    const f32x8 zero_f = f32x8(0.0float32);
+    const i32x8 bias_i = i32x8(0x4b40_0000i32);
+    usize i = 0;
+    while (n - i >= 16)
+    invariant i <= n
+    decreases n - i {
+        const f32x8 x0 = vload(f32x8, src, i);
+        const f32x8 x1 = vload(f32x8, src, i + 8);
+        const f32x8 o0 = vselect(x0 == x0, x0, zero_f);
+        const f32x8 o1 = vselect(x1 == x1, x1, zero_f);
+        const f32x8 s0 = vmin(vmax(o0 * scale, lo_v), hi_v);
+        const f32x8 s1 = vmin(vmax(o1 * scale, lo_v), hi_v);
+        i32x8 q0 = i32x8(0i32);
+        i32x8 q1 = i32x8(0i32);
+        wrapping {
+            q0 = vbitcast(i32x8, s0 + bias) - bias_i;
+            q1 = vbitcast(i32x8, s1 + bias) - bias_i;
+        }
+        vstore(dst, i, vnarrow_sat(q0, q1));
+        i += 16;
+    }
+    while (i < n)
+    invariant i <= n
+    decreases n - i {
+        dst[i] = f32_to_pcm16(src[i]);
+        i += 1;
+    }
+}
+
+void f32_slice_to_pcm16_sse(const float32[] src, i16[] dst, usize n)
+requires n <= src.len && n <= dst.len
+modifies dst
+{
+    const f32x4 scale = f32x4(32768.0float32);
+    const f32x4 lo_v = f32x4(-32768.0float32);
+    const f32x4 hi_v = f32x4(32767.0float32);
+    const f32x4 bias = f32x4(12582912.0float32);
+    const f32x4 zero_f = f32x4(0.0float32);
+    const i32x4 bias_i = i32x4(0x4b40_0000i32);
+    usize i = 0;
+    while (n - i >= 8)
+    invariant i <= n
+    decreases n - i {
+        const f32x4 x0 = vload(f32x4, src, i);
+        const f32x4 x1 = vload(f32x4, src, i + 4);
+        const f32x4 o0 = vselect(x0 == x0, x0, zero_f);
+        const f32x4 o1 = vselect(x1 == x1, x1, zero_f);
+        const f32x4 s0 = vmin(vmax(o0 * scale, lo_v), hi_v);
+        const f32x4 s1 = vmin(vmax(o1 * scale, lo_v), hi_v);
+        i32x4 q0 = i32x4(0i32);
+        i32x4 q1 = i32x4(0i32);
+        wrapping {
+            q0 = vbitcast(i32x4, s0 + bias) - bias_i;
+            q1 = vbitcast(i32x4, s1 + bias) - bias_i;
+        }
+        vstore(dst, i, vnarrow_sat(q0, q1));
+        i += 8;
+    }
+    while (i < n)
+    invariant i <= n
+    decreases n - i {
+        dst[i] = f32_to_pcm16(src[i]);
+        i += 1;
+    }
 }
 
 void zero_frame_header(out Mp3FrameHeader h)
@@ -922,22 +1245,21 @@ modifies bc
     if (n == 0u32 || bc.bit_pos + usize(n) > lim) {
         return 0u32;
     }
+    const usize byte_i = bc.bit_pos / 8;
+    const u32 bit_off = u32(bc.bit_pos & 7);
+    u32 w = 0u32;
+    if (likely(byte_i + 4 <= buf.len)) {
+        w = load_be32(buf, byte_i);
+    } else {
+        const u8 b0 = (byte_i < buf.len) ? buf[byte_i] : 0u8;
+        const u8 b1 = (byte_i + 1 < buf.len) ? buf[byte_i + 1] : 0u8;
+        const u8 b2 = (byte_i + 2 < buf.len) ? buf[byte_i + 2] : 0u8;
+        w = (u32(b0) << 24u32) | (u32(b1) << 16u32) | (u32(b2) << 8u32);
+    }
+    bc.bit_pos += usize(n);
     u32 val = 0u32;
-    for (u32 k = 0u32; k < n; k++)
-    invariant k <= n
-    invariant bc.bit_pos <= lim
-    invariant bc.bit_pos + usize(n - k) <= lim
-    decreases n - k {
-        const usize byte_i = bc.bit_pos / 8;
-        if (byte_i >= buf.len) {
-            return val;
-        }
-        const u32 bit_i = 7u32 - u32(bc.bit_pos & 7);
-        const u32 bit = u32((buf[byte_i] >> u8(bit_i)) & 1u8);
-        wrapping {
-            val = (val << 1u32) | bit;
-        }
-        bc.bit_pos += 1;
+    wrapping {
+        val = (w << bit_off) >> (32u32 - n);
     }
     return val;
 }
@@ -1006,10 +1328,10 @@ float32 l3_ldexp_q2(float32 y_in, i32 exp_q2_in) {
     return 0.0float32;
 }
 
-float32 l3_pow_43(u32 x_in)
+inline float32 l3_pow_43(u32 x_in)
 requires x_in <= 8207u32
 {
-    if (x_in < 129u32) {
+    if (likely(x_in < 129u32)) {
         return kPow43[16 + usize(x_in)];
     }
     u32 x = x_in;
@@ -1024,7 +1346,7 @@ requires x_in <= 8207u32
     const i32 diff = i32(rem64) - i32(sign_u);
     const float32 frac = float32(diff) / float32(base_u);
     const usize tidx = 16 + usize((x + sign_u) >> 6u32);
-    if (tidx >= 145) {
+    if (unlikely(tidx >= 145)) {
         return 0.0float32;
     }
     return kPow43[tidx] * (1.0float32 + frac * (1.33333337float32 + frac * 0.222222224float32)) * mult;
@@ -1048,34 +1370,28 @@ ensures result < 8u8
     return u8(adj);
 }
 
-i32 read_side_info(
+i32 read_side_info_loaded(
     out Mp3Decoder dec,
-    const u8[] frame,
     const Mp3FrameHeader hdr,
+    u8 sr_idx,
     out u32 out_main_data_begin,
     out u32 out_part23_sum
 )
-requires frame.len >= usize(hdr.frame_bytes)
 requires hdr.frame_bytes <= 2048u32
 requires hdr.channels >= 1u8 && hdr.channels <= 2u8
 requires hdr.side_info_bytes >= 9u8 && hdr.side_info_bytes <= 32u8
+requires sr_idx < 8u8
 ensures out_main_data_begin <= 511u32
 modifies dec, out_main_data_begin, out_part23_sum
 {
     out_main_data_begin = 0u32;
     out_part23_sum = 0u32;
-    const usize side_start = 4 + ((hdr.has_crc == 1u8) ? 2 : 0);
     const usize side_len = usize(hdr.side_info_bytes);
-    if (side_start + side_len > frame.len) {
-        return ERR_TRUNCATED;
-    }
-    copy_u8_buf(frame, side_start, dec.maindata, 0, side_len);
     const usize side_bits = side_len * 8;
     Mp3BitCursor bc = { .bit_pos = 0, .bit_limit = side_bits };
     const bool is_mpeg1 = (hdr.mpeg_version == 1u8);
     const usize nch = usize(hdr.channels);
     const usize ngr = is_mpeg1 ? 2 : 1;
-    const u8 sr_idx = header_sr_idx(frame);
     u32 mdb = 0u32;
     u8 scfsi_ch0 = 0u8;
     u8 scfsi_ch1 = 0u8;
@@ -1210,6 +1526,32 @@ modifies dec, out_main_data_begin, out_part23_sum
     out_main_data_begin = mdb;
     out_part23_sum = p23_sum;
     return ERR_OK;
+}
+
+i32 read_side_info(
+    out Mp3Decoder dec,
+    const u8[] frame,
+    const Mp3FrameHeader hdr,
+    out u32 out_main_data_begin,
+    out u32 out_part23_sum
+)
+requires frame.len >= usize(hdr.frame_bytes)
+requires hdr.frame_bytes <= 2048u32
+requires hdr.channels >= 1u8 && hdr.channels <= 2u8
+requires hdr.side_info_bytes >= 9u8 && hdr.side_info_bytes <= 32u8
+ensures out_main_data_begin <= 511u32
+modifies dec, out_main_data_begin, out_part23_sum
+{
+    out_main_data_begin = 0u32;
+    out_part23_sum = 0u32;
+    const usize side_start = 4 + ((hdr.has_crc == 1u8) ? 2 : 0);
+    const usize side_len = usize(hdr.side_info_bytes);
+    if (side_start + side_len > frame.len) {
+        return ERR_TRUNCATED;
+    }
+    copy_u8_buf(frame, side_start, dec.maindata, 0, side_len);
+    const u8 sr_idx = header_sr_idx(frame);
+    return read_side_info_loaded(dec, hdr, sr_idx, out_main_data_begin, out_part23_sum);
 }
 
 // ============================================================================
@@ -1421,8 +1763,48 @@ modifies ist_pos, scf_out, bc
 }
 
 // ============================================================================
-// Layer III Huffman Decoding + Requantization (Direct-Slice)
+// Layer III Fast 64-Bit Bit-Buffer Huffman Decoding + Requantization
 // ============================================================================
+inline void mp3_br_refill(
+    const u8[] maindata,
+    usize main_bytes,
+    out usize byte_pos,
+    out u64 cache,
+    out u32 bits_in
+)
+requires maindata.len == MAX_MAINDATA_BYTES
+requires main_bytes <= MAX_MAINDATA_BYTES
+requires byte_pos <= main_bytes
+requires bits_in <= 64u32
+ensures byte_pos <= main_bytes
+ensures bits_in <= 64u32
+modifies byte_pos, cache, bits_in
+{
+    if (bits_in <= 32u32) {
+        if (likely(byte_pos + 4 <= main_bytes)) {
+            const u32 w = load_be32(maindata, byte_pos);
+            const u32 sh = 32u32 - bits_in;
+            wrapping {
+                cache |= u64(w) << u64(sh);
+            }
+            byte_pos += 4;
+            bits_in += 32u32;
+        } else {
+            while (bits_in <= 56u32 && byte_pos < main_bytes)
+            invariant byte_pos <= main_bytes
+            invariant bits_in <= 64u32
+            decreases main_bytes - byte_pos {
+                const u32 sh = 56u32 - bits_in;
+                wrapping {
+                    cache |= u64(maindata[byte_pos]) << u64(sh);
+                }
+                byte_pos += 1;
+                bits_in += 8u32;
+            }
+        }
+    }
+}
+
 i32 decode_huffman_slice(
     const u8[] maindata,
     const float32[] scf,
@@ -1455,11 +1837,29 @@ ensures bc.bit_pos <= bc.bit_limit
 ensures bc.bit_limit == old(bc.bit_limit)
 modifies grbuf, bc
 {
-    const usize saved_limit = bc.bit_limit;
     const usize ch_base = ch * 576;
     i32 big_val_cnt = i32(big_values_u16);
-    if (big_val_cnt > 288i32) {
+    if (unlikely(big_val_cnt > 288i32)) {
         return ERR_INVALID_SIDE_INFO;
+    }
+    if (unlikely(bc.bit_pos > gr_limit_bits)) {
+        return ERR_INVALID_HUFFMAN;
+    }
+    usize rem_bits = gr_limit_bits - bc.bit_pos;
+    usize byte_pos = bc.bit_pos / 8;
+    const u32 skip_bits = u32(bc.bit_pos & 7);
+    u64 cache = 0u64;
+    u32 bits_in = 0u32;
+    if (byte_pos >= main_bytes) {
+        byte_pos = main_bytes;
+    } else {
+        const u32 init_bits = 8u32 - skip_bits;
+        wrapping {
+            cache = u64(maindata[byte_pos]) << u64(56u32 + skip_bits);
+        }
+        bits_in = init_bits;
+        byte_pos += 1;
+        mp3_br_refill(maindata, main_bytes, byte_pos, cache, bits_in);
     }
     usize dst_idx = 0;
     usize sfb_idx = 0;
@@ -1469,14 +1869,14 @@ modifies grbuf, bc
     invariant dst_idx <= 576
     invariant sfb_idx <= 40
     invariant big_val_cnt >= -576i32 && big_val_cnt <= 288i32
-    invariant bc.bit_pos <= bc.bit_limit
-    invariant bc.bit_limit == saved_limit
+    invariant byte_pos <= main_bytes
+    invariant bits_in <= 64u32
     decreases 3 - ireg {
         if (big_val_cnt <= 0i32) {
             break;
         }
         const u8 tab_num = (ireg == 0) ? tab0 : ((ireg == 1) ? tab1 : tab2);
-        if (tab_num >= 32u8 || tab_num == 4u8 || tab_num == 14u8) {
+        if (unlikely(tab_num >= 32u8 || tab_num == 4u8 || tab_num == 14u8)) {
             return ERR_INVALID_HUFFMAN;
         }
         const usize base_off = usize(kHuffTabIndex[usize(tab_num)]);
@@ -1488,8 +1888,8 @@ modifies grbuf, bc
         invariant dst_idx <= 576
         invariant sfb_idx <= 40
         invariant big_val_cnt >= -576i32 && big_val_cnt <= 288i32
-        invariant bc.bit_pos <= bc.bit_limit
-        invariant bc.bit_limit == saved_limit
+        invariant byte_pos <= main_bytes
+        invariant bits_in <= 64u32
         decreases sfb_limit - sstep {
             if (big_val_cnt <= 0i32 || sfb_idx >= 40) {
                 break;
@@ -1502,98 +1902,138 @@ modifies grbuf, bc
             const i32 pairs = (big_val_cnt < np) ? big_val_cnt : np;
             one = scf[sfb_idx];
             sfb_idx += 1;
+            if (tab_num == 0u8) {
+                const usize adv = usize(pairs) * 2;
+                if (unlikely(dst_idx + adv > 576)) {
+                    return ERR_INVALID_HUFFMAN;
+                }
+                dst_idx += adv;
+                big_val_cnt -= np;
+                continue;
+            }
             for (i32 p = 0i32; p < pairs; p += 1i32)
             invariant p >= 0i32 && p <= pairs
             invariant dst_idx <= 576
-            invariant bc.bit_pos <= bc.bit_limit
-            invariant bc.bit_limit == saved_limit
+            invariant byte_pos <= main_bytes
+            invariant bits_in <= 64u32
             decreases pairs - p {
-                if (dst_idx + 2 > 576) {
+                if (unlikely(dst_idx + 2 > 576 || rem_bits == 0)) {
                     return ERR_INVALID_HUFFMAN;
                 }
-                if (tab_num == 0u8) {
-                    dst_idx += 2;
-                    continue;
-                }
-                if (bc.bit_pos >= gr_limit_bits) {
-                    return ERR_INVALID_HUFFMAN;
+                if (unlikely(bits_in < 24u32)) {
+                    mp3_br_refill(maindata, main_bytes, byte_pos, cache, bits_in);
                 }
                 u32 w = 5u32;
-                const u32 peek0 = peek_bits_maindata(maindata, main_bytes, bc.bit_pos, 5u32);
+                const u32 peek0 = u32(cache >> 59u64) & 31u32;
                 const usize idx0 = base_off + usize(peek0);
-                if (idx0 >= 2164) {
-                    return ERR_INVALID_HUFFMAN;
-                }
                 i16 leaf = kHuffTabs[idx0];
-                for (u32 hop = 0u32; hop < 8u32; hop++)
-                invariant hop <= 8u32
-                invariant w >= 1u32 && w <= 7u32
-                invariant bc.bit_pos <= bc.bit_limit
-                invariant bc.bit_limit == saved_limit
-                decreases 8u32 - hop {
-                    if (leaf >= 0i16) {
-                        break;
+                if (unlikely(leaf < 0i16)) {
+                    for (u32 hop = 0u32; hop < 8u32; hop++)
+                    invariant hop <= 8u32
+                    invariant w >= 1u32 && w <= 7u32
+                    invariant byte_pos <= main_bytes
+                    invariant bits_in <= 64u32
+                    decreases 8u32 - hop {
+                        if (leaf >= 0i16) {
+                            break;
+                        }
+                        if (unlikely(usize(w) > rem_bits || w > bits_in)) {
+                            return ERR_INVALID_HUFFMAN;
+                        }
+                        wrapping {
+                            cache = cache << u64(w);
+                        }
+                        bits_in -= w;
+                        rem_bits -= usize(w);
+                        if (unlikely(bits_in < 16u32)) {
+                            mp3_br_refill(maindata, main_bytes, byte_pos, cache, bits_in);
+                        }
+                        u32 raw_leaf = 0u32;
+                        wrapping {
+                            raw_leaf = u32(i32(leaf));
+                        }
+                        const u32 nw = raw_leaf & 7u32;
+                        if (unlikely(nw < 1u32 || nw > 7u32)) {
+                            return ERR_INVALID_HUFFMAN;
+                        }
+                        const usize add_off = usize((-i32(leaf) + 7i32) / 8i32);
+                        const u32 sub_peek = u32(cache >> u64(64u32 - nw));
+                        const usize sub_idx = base_off + add_off + usize(sub_peek);
+                        if (unlikely(sub_idx >= 2164)) {
+                            return ERR_INVALID_HUFFMAN;
+                        }
+                        w = nw;
+                        leaf = kHuffTabs[sub_idx];
                     }
-                    if (usize(w) > gr_limit_bits - bc.bit_pos) {
+                    if (unlikely(leaf < 0i16)) {
                         return ERR_INVALID_HUFFMAN;
                     }
-                    bc.bit_pos += usize(w);
-                    u32 raw_leaf = 0u32;
-                    wrapping {
-                        raw_leaf = u32(i32(leaf));
-                    }
-                    const u32 nw = raw_leaf & 7u32;
-                    if (nw < 1u32 || nw > 7u32) {
-                        return ERR_INVALID_HUFFMAN;
-                    }
-                    const usize add_off = usize((-i32(leaf) + 7i32) / 8i32);
-                    const u32 sub_peek = peek_bits_maindata(maindata, main_bytes, bc.bit_pos, nw);
-                    const usize sub_idx = base_off + add_off + usize(sub_peek);
-                    if (sub_idx >= 2164) {
-                        return ERR_INVALID_HUFFMAN;
-                    }
-                    w = nw;
-                    leaf = kHuffTabs[sub_idx];
-                }
-                if (leaf < 0i16) {
-                    return ERR_INVALID_HUFFMAN;
                 }
                 const u32 bitlen = u32(i32(leaf) >> 8u32);
-                if (usize(bitlen) > gr_limit_bits - bc.bit_pos) {
+                if (unlikely(usize(bitlen) > rem_bits || bitlen > bits_in || bitlen >= 64u32)) {
                     return ERR_INVALID_HUFFMAN;
                 }
-                bc.bit_pos += usize(bitlen);
+                wrapping {
+                    cache = cache << u64(bitlen);
+                }
+                bits_in -= bitlen;
+                rem_bits -= usize(bitlen);
                 const u32 x_raw = u32(i32(leaf) & 15i32);
                 const u32 y_raw = u32((i32(leaf) >> 4u32) & 15i32);
-                for (usize j = 0; j < 2; j++)
-                invariant j <= 2
-                invariant bc.bit_pos <= bc.bit_limit
-                invariant bc.bit_limit == saved_limit
-                decreases 2 - j {
-                    u32 mag = (j == 0) ? x_raw : y_raw;
-                    if (mag == 15u32 && linbits > 0u32) {
-                        if (usize(linbits) > gr_limit_bits - bc.bit_pos) {
+                if (unlikely(bits_in < 30u32)) {
+                    mp3_br_refill(maindata, main_bytes, byte_pos, cache, bits_in);
+                }
+                if (x_raw != 0u32) {
+                    u32 mag = x_raw;
+                    if (unlikely(mag == 15u32 && linbits > 0u32)) {
+                        if (unlikely(usize(linbits) > rem_bits || linbits > bits_in)) {
                             return ERR_INVALID_HUFFMAN;
                         }
-                        const u32 extra = peek_bits_maindata(maindata, main_bytes, bc.bit_pos, linbits);
-                        bc.bit_pos += usize(linbits);
+                        const u32 extra = u32(cache >> u64(64u32 - linbits));
+                        wrapping {
+                            cache = cache << u64(linbits);
+                        }
+                        bits_in -= linbits;
+                        rem_bits -= usize(linbits);
                         mag += extra;
                     }
-                    if (mag > 0u32) {
-                        if (bc.bit_pos >= gr_limit_bits) {
-                            return ERR_INVALID_HUFFMAN;
-                        }
-                        const u32 sign = peek_bits_maindata(maindata, main_bytes, bc.bit_pos, 1u32);
-                        bc.bit_pos += 1;
-                        if (mag > 8207u32) {
-                            return ERR_INVALID_HUFFMAN;
-                        }
-                        float32 val = l3_pow_43(mag) * one;
-                        if (sign != 0u32) {
-                            val = -val;
-                        }
-                        grbuf[ch_base + dst_idx + j] = val;
+                    if (unlikely(rem_bits == 0 || bits_in == 0u32)) {
+                        return ERR_INVALID_HUFFMAN;
                     }
+                    const u32 sign = u32(cache >> 63u64);
+                    wrapping {
+                        cache = cache << 1u64;
+                    }
+                    bits_in -= 1u32;
+                    rem_bits -= 1;
+                    const float32 val = l3_pow_43(mag) * one;
+                    grbuf[ch_base + dst_idx] = (sign != 0u32) ? -val : val;
+                }
+                if (y_raw != 0u32) {
+                    u32 mag = y_raw;
+                    if (unlikely(mag == 15u32 && linbits > 0u32)) {
+                        if (unlikely(usize(linbits) > rem_bits || linbits > bits_in)) {
+                            return ERR_INVALID_HUFFMAN;
+                        }
+                        const u32 extra = u32(cache >> u64(64u32 - linbits));
+                        wrapping {
+                            cache = cache << u64(linbits);
+                        }
+                        bits_in -= linbits;
+                        rem_bits -= usize(linbits);
+                        mag += extra;
+                    }
+                    if (unlikely(rem_bits == 0 || bits_in == 0u32)) {
+                        return ERR_INVALID_HUFFMAN;
+                    }
+                    const u32 sign = u32(cache >> 63u64);
+                    wrapping {
+                        cache = cache << 1u64;
+                    }
+                    bits_in -= 1u32;
+                    rem_bits -= 1;
+                    const float32 val = l3_pow_43(mag) * one;
+                    grbuf[ch_base + dst_idx + 1] = (sign != 0u32) ? -val : val;
                 }
                 dst_idx += 2;
             }
@@ -1609,31 +2049,40 @@ modifies grbuf, bc
     invariant dst_idx <= 576
     invariant sfb_idx <= 40
     invariant rem_np >= 1i32 && rem_np <= 600i32
-    invariant bc.bit_pos <= bc.bit_limit
-    invariant bc.bit_limit == saved_limit
+    invariant byte_pos <= main_bytes
+    invariant bits_in <= 64u32
     decreases 144u32 - qstep {
-        if (bc.bit_pos >= gr_limit_bits || dst_idx + 2 > 576) {
+        if (rem_bits == 0 || dst_idx + 2 > 576) {
             break;
         }
-        const u32 p4 = peek_bits_maindata(maindata, main_bytes, bc.bit_pos, 4u32) & 15u32;
+        if (unlikely(bits_in < 16u32)) {
+            mp3_br_refill(maindata, main_bytes, byte_pos, cache, bits_in);
+        }
+        const u32 p4 = u32(cache >> 60u64) & 15u32;
         u32 leaf = (c1_tab != 0u8) ? u32(kHuffTab33[usize(p4)]) : u32(kHuffTab32[usize(p4)]);
         if ((leaf & 8u32) == 0u32) {
             const u32 sub_w = leaf & 3u32;
             u32 sub_bits = 0u32;
-            if (sub_w > 0u32 && bc.bit_pos + 4 <= MAX_MAINDATA_BYTES * 8) {
-                sub_bits = peek_bits_maindata(maindata, main_bytes, bc.bit_pos + 4, sub_w);
+            if (sub_w > 0u32) {
+                wrapping {
+                    sub_bits = u32((cache << 4u64) >> u64(64u32 - sub_w));
+                }
             }
             const usize sub_idx = usize(leaf >> 3u32) + usize(sub_bits);
-            if (sub_idx >= 28) {
+            if (unlikely(sub_idx >= 28)) {
                 break;
             }
             leaf = u32(kHuffTab32[sub_idx]);
         }
         const u32 clen = leaf & 7u32;
-        if (usize(clen) > gr_limit_bits - bc.bit_pos) {
+        if (unlikely(usize(clen) > rem_bits || clen > bits_in)) {
             break;
         }
-        bc.bit_pos += usize(clen);
+        wrapping {
+            cache = cache << u64(clen);
+        }
+        bits_in -= clen;
+        rem_bits -= usize(clen);
         rem_np -= 1i32;
         if (rem_np == 0i32) {
             if (sfb_idx >= 40) {
@@ -1650,22 +2099,30 @@ modifies grbuf, bc
         float32 q0 = 0.0float32;
         float32 q1 = 0.0float32;
         if ((leaf & 128u32) != 0u32) {
-            if (bc.bit_pos >= gr_limit_bits) {
+            if (unlikely(rem_bits == 0 || bits_in == 0u32)) {
                 break;
             }
-            const u32 sgn = peek_bits_maindata(maindata, main_bytes, bc.bit_pos, 1u32);
-            bc.bit_pos += 1;
+            const u32 sgn = u32(cache >> 63u64);
+            wrapping {
+                cache = cache << 1u64;
+            }
+            bits_in -= 1u32;
+            rem_bits -= 1;
             q0 = (sgn != 0u32) ? -one : one;
         }
         if ((leaf & 64u32) != 0u32) {
-            if (bc.bit_pos >= gr_limit_bits) {
+            if (unlikely(rem_bits == 0 || bits_in == 0u32)) {
                 break;
             }
-            const u32 sgn = peek_bits_maindata(maindata, main_bytes, bc.bit_pos, 1u32);
-            bc.bit_pos += 1;
+            const u32 sgn = u32(cache >> 63u64);
+            wrapping {
+                cache = cache << 1u64;
+            }
+            bits_in -= 1u32;
+            rem_bits -= 1;
             q1 = (sgn != 0u32) ? -one : one;
         }
-        if (dst_idx + 4 > 576) {
+        if (unlikely(dst_idx + 4 > 576)) {
             if ((leaf & 128u32) != 0u32) {
                 grbuf[ch_base + dst_idx] = q0;
             }
@@ -1690,19 +2147,27 @@ modifies grbuf, bc
         float32 q2 = 0.0float32;
         float32 q3 = 0.0float32;
         if ((leaf & 32u32) != 0u32) {
-            if (bc.bit_pos >= gr_limit_bits) {
+            if (unlikely(rem_bits == 0 || bits_in == 0u32)) {
                 break;
             }
-            const u32 sgn = peek_bits_maindata(maindata, main_bytes, bc.bit_pos, 1u32);
-            bc.bit_pos += 1;
+            const u32 sgn = u32(cache >> 63u64);
+            wrapping {
+                cache = cache << 1u64;
+            }
+            bits_in -= 1u32;
+            rem_bits -= 1;
             q2 = (sgn != 0u32) ? -one : one;
         }
         if ((leaf & 16u32) != 0u32) {
-            if (bc.bit_pos >= gr_limit_bits) {
+            if (unlikely(rem_bits == 0 || bits_in == 0u32)) {
                 break;
             }
-            const u32 sgn = peek_bits_maindata(maindata, main_bytes, bc.bit_pos, 1u32);
-            bc.bit_pos += 1;
+            const u32 sgn = u32(cache >> 63u64);
+            wrapping {
+                cache = cache << 1u64;
+            }
+            bits_in -= 1u32;
+            rem_bits -= 1;
             q3 = (sgn != 0u32) ? -one : one;
         }
         if ((leaf & 128u32) != 0u32) {
@@ -1724,20 +2189,57 @@ modifies grbuf, bc
 }
 
 // ============================================================================
-// Stereo Processing (Direct-Slice)
+// Stereo Processing (SIMD AVX2+FMA & Baseline SSE2/NEON)
 // ============================================================================
-void l3_midside_range(float32[] grbuf, usize off, usize count)
+target_feature("avx2,fma") void l3_midside_range_avx2(float32[] grbuf, usize off, usize count)
 requires grbuf.len == 1152
 requires off <= 576 && count <= 576 - off
 modifies grbuf
 {
-    for (usize i = 0; i < count; i++)
+    usize i = 0;
+    while (i + 8 <= count)
+    invariant i <= count
+    decreases count - i {
+        const f32x8 a = vload(f32x8, grbuf, off + i);
+        const f32x8 b = vload(f32x8, grbuf, 576 + off + i);
+        vstore(grbuf, off + i, a + b);
+        vstore(grbuf, 576 + off + i, a - b);
+        i += 8;
+    }
+    while (i < count)
     invariant i <= count
     decreases count - i {
         const float32 a = grbuf[off + i];
         const float32 b = grbuf[576 + off + i];
         grbuf[off + i] = a + b;
         grbuf[576 + off + i] = a - b;
+        i += 1;
+    }
+}
+
+void l3_midside_range(float32[] grbuf, usize off, usize count)
+requires grbuf.len == 1152
+requires off <= 576 && count <= 576 - off
+modifies grbuf
+{
+    usize i = 0;
+    while (i + 4 <= count)
+    invariant i <= count
+    decreases count - i {
+        const f32x4 a = vload(f32x4, grbuf, off + i);
+        const f32x4 b = vload(f32x4, grbuf, 576 + off + i);
+        vstore(grbuf, off + i, a + b);
+        vstore(grbuf, 576 + off + i, a - b);
+        i += 4;
+    }
+    while (i < count)
+    invariant i <= count
+    decreases count - i {
+        const float32 a = grbuf[off + i];
+        const float32 b = grbuf[576 + off + i];
+        grbuf[off + i] = a + b;
+        grbuf[576 + off + i] = a - b;
+        i += 1;
     }
 }
 
@@ -1940,6 +2442,30 @@ modifies gr_ch, scratch
     }
 }
 
+target_feature("avx2,fma") void l3_antialias_avx2(float32[] grbuf, usize ch, usize nbands)
+requires grbuf.len == 1152
+requires ch < 2
+requires nbands <= 31
+modifies grbuf
+{
+    const usize ch_base = ch * 576;
+    const f32x8 cs = vload(f32x8, kAaCs, 0);
+    const f32x8 ca = vload(f32x8, kAaCa, 0);
+    const f32x8 neg_ca = -ca;
+    for (usize b = 0; b < nbands; b++)
+    invariant b <= nbands
+    decreases nbands - b {
+        const usize base = ch_base + b * 18;
+        const f32x8 u = vload(f32x8, grbuf, base + 18);
+        const f32x8 d_raw = vload(f32x8, grbuf, base + 10);
+        const f32x8 d = vshuffle(d_raw, d_raw, 7, 6, 5, 4, 3, 2, 1, 0);
+        const f32x8 u_new = vfma(d, neg_ca, u * cs);
+        const f32x8 d_new = vfma(u, ca, d * cs);
+        vstore(grbuf, base + 18, u_new);
+        vstore(grbuf, base + 10, vshuffle(d_new, d_new, 7, 6, 5, 4, 3, 2, 1, 0));
+    }
+}
+
 void l3_antialias_slice(float32[] grbuf, usize ch, usize nbands)
 requires grbuf.len == 1152
 requires ch < 2
@@ -1947,18 +2473,316 @@ requires nbands <= 31
 modifies grbuf
 {
     const usize ch_base = ch * 576;
+    const f32x4 cs0 = vload(f32x4, kAaCs, 0);
+    const f32x4 cs1 = vload(f32x4, kAaCs, 4);
+    const f32x4 ca0 = vload(f32x4, kAaCa, 0);
+    const f32x4 ca1 = vload(f32x4, kAaCa, 4);
     for (usize b = 0; b < nbands; b++)
     invariant b <= nbands
     decreases nbands - b {
         const usize base = ch_base + b * 18;
-        for (usize i = 0; i < 8; i++)
-        invariant i <= 8
-        decreases 8 - i {
-            const float32 u = grbuf[base + 18 + i];
-            const float32 d = grbuf[base + 17 - i];
-            grbuf[base + 18 + i] = u * kAaCs[i] - d * kAaCa[i];
-            grbuf[base + 17 - i] = u * kAaCa[i] + d * kAaCs[i];
-        }
+        const f32x4 u0 = vload(f32x4, grbuf, base + 18);
+        const f32x4 u1 = vload(f32x4, grbuf, base + 22);
+        const f32x4 dr0 = vload(f32x4, grbuf, base + 14);
+        const f32x4 dr1 = vload(f32x4, grbuf, base + 10);
+        const f32x4 d0 = vshuffle(dr0, dr0, 3, 2, 1, 0);
+        const f32x4 d1 = vshuffle(dr1, dr1, 3, 2, 1, 0);
+        const f32x4 un0 = u0 * cs0 - d0 * ca0;
+        const f32x4 dn0 = u0 * ca0 + d0 * cs0;
+        const f32x4 un1 = u1 * cs1 - d1 * ca1;
+        const f32x4 dn1 = u1 * ca1 + d1 * cs1;
+        vstore(grbuf, base + 18, un0);
+        vstore(grbuf, base + 22, un1);
+        vstore(grbuf, base + 14, vshuffle(dn0, dn0, 3, 2, 1, 0));
+        vstore(grbuf, base + 10, vshuffle(dn1, dn1, 3, 2, 1, 0));
+    }
+}
+
+// 8-band parallel AVX2+FMA DCT-III-9 & IMDCT36
+target_feature("avx2,fma") f32x8 gather8_s18(const float32[] grbuf, usize base, usize off)
+requires grbuf.len == 1152
+requires base <= 1008
+requires off < 18
+{
+    return f32x8{
+        grbuf[base + 0 * 18 + off],
+        grbuf[base + 1 * 18 + off],
+        grbuf[base + 2 * 18 + off],
+        grbuf[base + 3 * 18 + off],
+        grbuf[base + 4 * 18 + off],
+        grbuf[base + 5 * 18 + off],
+        grbuf[base + 6 * 18 + off],
+        grbuf[base + 7 * 18 + off],
+    };
+}
+
+target_feature("avx2,fma") f32x8 gather8_s9(const float32[] ovl, usize base, usize off)
+requires ovl.len == 576
+requires base <= 504
+requires off < 9
+{
+    return f32x8{
+        ovl[base + 0 * 9 + off],
+        ovl[base + 1 * 9 + off],
+        ovl[base + 2 * 9 + off],
+        ovl[base + 3 * 9 + off],
+        ovl[base + 4 * 9 + off],
+        ovl[base + 5 * 9 + off],
+        ovl[base + 6 * 9 + off],
+        ovl[base + 7 * 9 + off],
+    };
+}
+
+target_feature("avx2,fma") void scatter8_s18(float32[] grbuf, usize base, usize off, f32x8 v)
+requires grbuf.len == 1152
+requires base <= 1008
+requires off < 18
+modifies grbuf
+{
+    grbuf[base + 0 * 18 + off] = v[0];
+    grbuf[base + 1 * 18 + off] = v[1];
+    grbuf[base + 2 * 18 + off] = v[2];
+    grbuf[base + 3 * 18 + off] = v[3];
+    grbuf[base + 4 * 18 + off] = v[4];
+    grbuf[base + 5 * 18 + off] = v[5];
+    grbuf[base + 6 * 18 + off] = v[6];
+    grbuf[base + 7 * 18 + off] = v[7];
+}
+
+target_feature("avx2,fma") void scatter8_s9(float32[] ovl, usize base, usize off, f32x8 v)
+requires ovl.len == 576
+requires base <= 504
+requires off < 9
+modifies ovl
+{
+    ovl[base + 0 * 9 + off] = v[0];
+    ovl[base + 1 * 9 + off] = v[1];
+    ovl[base + 2 * 9 + off] = v[2];
+    ovl[base + 3 * 9 + off] = v[3];
+    ovl[base + 4 * 9 + off] = v[4];
+    ovl[base + 5 * 9 + off] = v[5];
+    ovl[base + 6 * 9 + off] = v[6];
+    ovl[base + 7 * 9 + off] = v[7];
+}
+
+target_feature("avx2,fma") void l3_dct3_9_avx2(float32[] y, usize yoff)
+requires y.len == 2112
+requires yoff <= 144
+modifies y
+{
+    const f32x8 s0_in = vload(f32x8, y, yoff + 0);
+    const f32x8 s2_in = vload(f32x8, y, yoff + 16);
+    const f32x8 s4_in = vload(f32x8, y, yoff + 32);
+    const f32x8 s6_in = vload(f32x8, y, yoff + 48);
+    const f32x8 s8_in = vload(f32x8, y, yoff + 64);
+    const f32x8 half = f32x8(0.5float32);
+    const f32x8 t0 = vfma(s6_in, half, s0_in);
+    const f32x8 s0 = s0_in - s6_in;
+    const f32x8 t4 = (s4_in + s2_in) * f32x8(0.93969262float32);
+    const f32x8 t2 = (s8_in + s2_in) * f32x8(0.76604444float32);
+    const f32x8 s6 = (s4_in - s8_in) * f32x8(0.17364818float32);
+    const f32x8 s4 = s4_in + s8_in - s2_in;
+    const f32x8 e0 = t0 - t4 + t2;
+    const f32x8 e1 = vfma(-s4, half, s0);
+    const f32x8 e2 = t0 + t4 - s6;
+    const f32x8 e3 = t0 - t2 + s6;
+    const f32x8 e4 = s4 + s0;
+    const f32x8 s1_in = vload(f32x8, y, yoff + 8);
+    const f32x8 s3_in = vload(f32x8, y, yoff + 24) * f32x8(0.86602540float32);
+    const f32x8 s5_in = vload(f32x8, y, yoff + 40);
+    const f32x8 s7_in = vload(f32x8, y, yoff + 56);
+    const f32x8 u0 = (s5_in + s1_in) * f32x8(0.98480775float32);
+    const f32x8 u4 = (s5_in - s7_in) * f32x8(0.34202014float32);
+    const f32x8 u2 = (s1_in + s7_in) * f32x8(0.64278761float32);
+    const f32x8 s1 = (s1_in - s5_in - s7_in) * f32x8(0.86602540float32);
+    const f32x8 s5 = u0 - s3_in - u2;
+    const f32x8 s7 = u4 - s3_in - u0;
+    const f32x8 s3 = u4 + s3_in - u2;
+    vstore(y, yoff + 0, e2 - s7);
+    vstore(y, yoff + 8, e1 + s1);
+    vstore(y, yoff + 16, e0 - s3);
+    vstore(y, yoff + 24, e3 + s5);
+    vstore(y, yoff + 32, e4);
+    vstore(y, yoff + 40, e3 - s5);
+    vstore(y, yoff + 48, e0 + s3);
+    vstore(y, yoff + 56, e1 - s1);
+    vstore(y, yoff + 64, e2 + s7);
+}
+
+target_feature("avx2,fma") void l3_imdct36_8bands_avx2(
+    float32[] grbuf,
+    float32[] mdct_overlap,
+    float32[] scratch,
+    usize gbase,
+    usize obase,
+    usize win_off
+)
+requires grbuf.len == 1152
+requires mdct_overlap.len == 576
+requires scratch.len == 2112
+requires gbase <= 1008
+requires obase <= 504
+requires win_off <= 18
+modifies grbuf, mdct_overlap, scratch
+{
+    // co[0..9] in scratch[0..72], si[0..9] in scratch[72..144]
+    vstore(scratch, 0, -gather8_s18(grbuf, gbase, 0));
+    vstore(scratch, 72, gather8_s18(grbuf, gbase, 17));
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        const f32x8 g1 = gather8_s18(grbuf, gbase, 4 * i + 1);
+        const f32x8 g2 = gather8_s18(grbuf, gbase, 4 * i + 2);
+        const f32x8 g3 = gather8_s18(grbuf, gbase, 4 * i + 3);
+        const f32x8 g4 = gather8_s18(grbuf, gbase, 4 * i + 4);
+        vstore(scratch, 72 + (8 - 2 * i) * 8, g1 - g2);
+        vstore(scratch, (1 + 2 * i) * 8, g1 + g2);
+        vstore(scratch, 72 + (7 - 2 * i) * 8, g4 - g3);
+        vstore(scratch, (2 + 2 * i) * 8, -(g3 + g4));
+    }
+    l3_dct3_9_avx2(scratch, 0);
+    l3_dct3_9_avx2(scratch, 72);
+    vstore(scratch, 72 + 8, -vload(f32x8, scratch, 72 + 8));
+    vstore(scratch, 72 + 24, -vload(f32x8, scratch, 72 + 24));
+    vstore(scratch, 72 + 40, -vload(f32x8, scratch, 72 + 40));
+    vstore(scratch, 72 + 56, -vload(f32x8, scratch, 72 + 56));
+    for (usize i = 0; i < 9; i++)
+    invariant i <= 9
+    decreases 9 - i {
+        const f32x8 co_i = vload(f32x8, scratch, i * 8);
+        const f32x8 si_i = vload(f32x8, scratch, 72 + i * 8);
+        const f32x8 ovl = gather8_s9(mdct_overlap, obase, i);
+        const f32x8 tw0 = f32x8(kTwid9[i]);
+        const f32x8 tw9 = f32x8(kTwid9[9 + i]);
+        const f32x8 sum = vfma(co_i, tw9, si_i * tw0);
+        const f32x8 novl = vfma(-si_i, tw9, co_i * tw0);
+        scatter8_s9(mdct_overlap, obase, i, novl);
+        const f32x8 w0 = f32x8(kMdctWin[win_off + i]);
+        const f32x8 w9 = f32x8(kMdctWin[win_off + 9 + i]);
+        scatter8_s18(grbuf, gbase, i, vfma(-sum, w9, ovl * w0));
+        scatter8_s18(grbuf, gbase, 17 - i, vfma(sum, w0, ovl * w9));
+    }
+}
+
+void l3_dct3_9_f32x4(f32x4[] y)
+requires y.len == 9
+modifies y
+{
+    const f32x4 s0_in = y[0];
+    const f32x4 s2_in = y[2];
+    const f32x4 s4_in = y[4];
+    const f32x4 s6_in = y[6];
+    const f32x4 s8_in = y[8];
+    const f32x4 half = f32x4(0.5float32);
+    const f32x4 t0 = s0_in + s6_in * half;
+    const f32x4 s0 = s0_in - s6_in;
+    const f32x4 t4 = (s4_in + s2_in) * f32x4(0.93969262float32);
+    const f32x4 t2 = (s8_in + s2_in) * f32x4(0.76604444float32);
+    const f32x4 s6 = (s4_in - s8_in) * f32x4(0.17364818float32);
+    const f32x4 s4 = s4_in + s8_in - s2_in;
+    const f32x4 e0 = t0 - t4 + t2;
+    const f32x4 e1 = s0 - s4 * half;
+    const f32x4 e2 = t0 + t4 - s6;
+    const f32x4 e3 = t0 - t2 + s6;
+    const f32x4 e4 = s4 + s0;
+    const f32x4 s1_in = y[1];
+    const f32x4 s3_in = y[3] * f32x4(0.86602540float32);
+    const f32x4 s5_in = y[5];
+    const f32x4 s7_in = y[7];
+    const f32x4 u0 = (s5_in + s1_in) * f32x4(0.98480775float32);
+    const f32x4 u4 = (s5_in - s7_in) * f32x4(0.34202014float32);
+    const f32x4 u2 = (s1_in + s7_in) * f32x4(0.64278761float32);
+    const f32x4 s1 = (s1_in - s5_in - s7_in) * f32x4(0.86602540float32);
+    const f32x4 s5 = u0 - s3_in - u2;
+    const f32x4 s7 = u4 - s3_in - u0;
+    const f32x4 s3 = u4 + s3_in - u2;
+    y[0] = e2 - s7;
+    y[1] = e1 + s1;
+    y[2] = e0 - s3;
+    y[3] = e3 + s5;
+    y[4] = e4;
+    y[5] = e3 - s5;
+    y[6] = e0 + s3;
+    y[7] = e1 - s1;
+    y[8] = e2 + s7;
+}
+
+void l3_imdct36_4bands_sse(
+    float32[] grbuf,
+    float32[] mdct_overlap,
+    usize gbase,
+    usize obase,
+    usize win_off
+)
+requires grbuf.len == 1152
+requires mdct_overlap.len == 576
+requires gbase <= 1080
+requires obase <= 540
+requires win_off <= 18
+modifies grbuf, mdct_overlap
+{
+    f32x4[9] co;
+    f32x4[9] si;
+    const f32x4 zv = vbitcast(f32x4, u32x4(opaque_zero_u32()));
+    for (usize k = 0; k < 9; k++)
+    invariant k <= 9
+    decreases 9 - k {
+        co[k] = zv;
+        si[k] = zv;
+    }
+    co[0] = -f32x4{ grbuf[gbase], grbuf[gbase + 18], grbuf[gbase + 36], grbuf[gbase + 54] };
+    si[0] = f32x4{ grbuf[gbase + 17], grbuf[gbase + 35], grbuf[gbase + 53], grbuf[gbase + 71] };
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        const usize o1 = 4 * i + 1;
+        const usize o2 = o1 + 1;
+        const usize o3 = o1 + 2;
+        const usize o4 = o1 + 3;
+        const f32x4 g1 = f32x4{ grbuf[gbase + o1], grbuf[gbase + 18 + o1], grbuf[gbase + 36 + o1], grbuf[gbase + 54 + o1] };
+        const f32x4 g2 = f32x4{ grbuf[gbase + o2], grbuf[gbase + 18 + o2], grbuf[gbase + 36 + o2], grbuf[gbase + 54 + o2] };
+        const f32x4 g3 = f32x4{ grbuf[gbase + o3], grbuf[gbase + 18 + o3], grbuf[gbase + 36 + o3], grbuf[gbase + 54 + o3] };
+        const f32x4 g4 = f32x4{ grbuf[gbase + o4], grbuf[gbase + 18 + o4], grbuf[gbase + 36 + o4], grbuf[gbase + 54 + o4] };
+        si[8 - 2 * i] = g1 - g2;
+        co[1 + 2 * i] = g1 + g2;
+        si[7 - 2 * i] = g4 - g3;
+        co[2 + 2 * i] = -(g3 + g4);
+    }
+    l3_dct3_9_f32x4(co);
+    l3_dct3_9_f32x4(si);
+    si[1] = -si[1];
+    si[3] = -si[3];
+    si[5] = -si[5];
+    si[7] = -si[7];
+    for (usize i = 0; i < 9; i++)
+    invariant i <= 9
+    decreases 9 - i {
+        const f32x4 ovl = f32x4{
+            mdct_overlap[obase + i],
+            mdct_overlap[obase + 9 + i],
+            mdct_overlap[obase + 18 + i],
+            mdct_overlap[obase + 27 + i],
+        };
+        const f32x4 tw0 = f32x4(kTwid9[i]);
+        const f32x4 tw9 = f32x4(kTwid9[9 + i]);
+        const f32x4 sum = co[i] * tw9 + si[i] * tw0;
+        const f32x4 novl = co[i] * tw0 - si[i] * tw9;
+        mdct_overlap[obase + i] = novl[0];
+        mdct_overlap[obase + 9 + i] = novl[1];
+        mdct_overlap[obase + 18 + i] = novl[2];
+        mdct_overlap[obase + 27 + i] = novl[3];
+        const f32x4 w0 = f32x4(kMdctWin[win_off + i]);
+        const f32x4 w9 = f32x4(kMdctWin[win_off + 9 + i]);
+        const f32x4 lo = ovl * w0 - sum * w9;
+        const f32x4 hi = ovl * w9 + sum * w0;
+        grbuf[gbase + i] = lo[0];
+        grbuf[gbase + 18 + i] = lo[1];
+        grbuf[gbase + 36 + i] = lo[2];
+        grbuf[gbase + 54 + i] = lo[3];
+        grbuf[gbase + 17 - i] = hi[0];
+        grbuf[gbase + 35 - i] = hi[1];
+        grbuf[gbase + 53 - i] = hi[2];
+        grbuf[gbase + 71 - i] = hi[3];
     }
 }
 
@@ -2018,7 +2842,7 @@ modifies y
     y[8] = e[2] + s7;
 }
 
-void l3_imdct36_slice(
+void l3_imdct36_scalar_tail(
     float32[] grbuf,
     float32[] mdct_overlap,
     usize ch,
@@ -2078,6 +2902,78 @@ modifies grbuf, mdct_overlap
             grbuf[gbase + i] = ovl * kMdctWin[win_off + i] - sum * kMdctWin[win_off + 9 + i];
             grbuf[gbase + 17 - i] = ovl * kMdctWin[win_off + 9 + i] + sum * kMdctWin[win_off + i];
         }
+    }
+}
+
+target_feature("avx2,fma") void l3_imdct36_avx2(
+    float32[] grbuf,
+    float32[] mdct_overlap,
+    float32[] scratch,
+    usize ch,
+    usize start_band,
+    usize nbands,
+    usize win_off
+)
+requires grbuf.len == 1152
+requires mdct_overlap.len == 576
+requires scratch.len == 2112
+requires ch < 2
+requires start_band <= 32 && nbands <= 32 - start_band
+requires win_off <= 18
+modifies grbuf, mdct_overlap, scratch
+{
+    const usize ch_gr = ch * 576;
+    const usize ch_ovl = ch * 288;
+    usize j = 0;
+    while (j + 8 <= nbands)
+    invariant j <= nbands
+    decreases nbands - j {
+        const usize gbase = ch_gr + (start_band + j) * 18;
+        const usize obase = ch_ovl + (start_band + j) * 9;
+        l3_imdct36_8bands_avx2(grbuf, mdct_overlap, scratch, gbase, obase, win_off);
+        j += 8;
+    }
+    while (j + 4 <= nbands)
+    invariant j <= nbands
+    decreases nbands - j {
+        const usize gbase = ch_gr + (start_band + j) * 18;
+        const usize obase = ch_ovl + (start_band + j) * 9;
+        l3_imdct36_4bands_sse(grbuf, mdct_overlap, gbase, obase, win_off);
+        j += 4;
+    }
+    if (j < nbands) {
+        l3_imdct36_scalar_tail(grbuf, mdct_overlap, ch, start_band + j, nbands - j, win_off);
+    }
+}
+
+void l3_imdct36_slice(
+    float32[] grbuf,
+    float32[] mdct_overlap,
+    usize ch,
+    usize start_band,
+    usize nbands,
+    usize win_off
+)
+requires grbuf.len == 1152
+requires mdct_overlap.len == 576
+requires ch < 2
+requires start_band <= 32 && nbands <= 32 - start_band
+requires win_off <= 18
+modifies grbuf, mdct_overlap
+{
+    const usize ch_gr = ch * 576;
+    const usize ch_ovl = ch * 288;
+    usize j = 0;
+    while (j + 4 <= nbands)
+    invariant j <= nbands
+    decreases nbands - j {
+        const usize gbase = ch_gr + (start_band + j) * 18;
+        const usize obase = ch_ovl + (start_band + j) * 9;
+        l3_imdct36_4bands_sse(grbuf, mdct_overlap, gbase, obase, win_off);
+        j += 4;
+    }
+    if (j < nbands) {
+        l3_imdct36_scalar_tail(grbuf, mdct_overlap, ch, start_band + j, nbands - j, win_off);
     }
 }
 
@@ -2178,16 +3074,211 @@ requires ch < 2
 modifies grbuf
 {
     const usize ch_base = ch * 576;
+    const u32x4 mask = u32x4{ 0u32, 0x8000_0000u32, 0u32, 0x8000_0000u32 };
     for (usize b = 1; b < 32; b += 2)
     invariant b <= 33
     decreases 33 - b {
         const usize base = ch_base + b * 18;
-        for (usize i = 1; i < 18; i += 2)
-        invariant i <= 19
-        decreases 19 - i {
-            grbuf[base + i] = -grbuf[base + i];
-        }
+        vstore(grbuf, base + 0, vbitcast(f32x4, vbitcast(u32x4, vload(f32x4, grbuf, base + 0)) ^ mask));
+        vstore(grbuf, base + 4, vbitcast(f32x4, vbitcast(u32x4, vload(f32x4, grbuf, base + 4)) ^ mask));
+        vstore(grbuf, base + 8, vbitcast(f32x4, vbitcast(u32x4, vload(f32x4, grbuf, base + 8)) ^ mask));
+        vstore(grbuf, base + 12, vbitcast(f32x4, vbitcast(u32x4, vload(f32x4, grbuf, base + 12)) ^ mask));
+        grbuf[base + 17] = -grbuf[base + 17];
     }
+}
+
+// ============================================================================
+// SIMD 32-Band DCT-II & Polyphase QMF Synthesis Filterbank (AVX2+FMA & SSE2/NEON)
+// ============================================================================
+target_feature("avx2,fma") void dct_stage1_in_f32x8(const float32[] grbuf, usize ybase, float32[] t)
+requires grbuf.len == 1152
+requires ybase <= 584
+requires t.len == 2112
+modifies t
+{
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        const f32x8 x0 = vload(f32x8, grbuf, ybase + i * 18);
+        const f32x8 x1 = vload(f32x8, grbuf, ybase + (15 - i) * 18);
+        const f32x8 x2 = vload(f32x8, grbuf, ybase + (16 + i) * 18);
+        const f32x8 x3 = vload(f32x8, grbuf, ybase + (31 - i) * 18);
+        const f32x8 t0 = x0 + x3;
+        const f32x8 t1 = x1 + x2;
+        const f32x8 t2 = (x1 - x2) * f32x8(kDctSec[3 * i + 0]);
+        const f32x8 t3 = (x0 - x3) * f32x8(kDctSec[3 * i + 1]);
+        const f32x8 s2 = f32x8(kDctSec[3 * i + 2]);
+        vstore(t, (0 + i) * 8, t0 + t1);
+        vstore(t, (8 + i) * 8, (t0 - t1) * s2);
+        vstore(t, (16 + i) * 8, t3 + t2);
+        vstore(t, (24 + i) * 8, (t3 - t2) * s2);
+    }
+}
+
+target_feature("avx2,fma") void dct_stage2_bf8_f32x8(float32[] t, usize off)
+requires t.len == 2112
+requires off <= 24
+modifies t
+{
+    const usize bo = off * 8;
+    const f32x8 x0 = vload(f32x8, t, bo + 0);
+    const f32x8 x1 = vload(f32x8, t, bo + 8);
+    const f32x8 x2 = vload(f32x8, t, bo + 16);
+    const f32x8 x3 = vload(f32x8, t, bo + 24);
+    const f32x8 x4 = vload(f32x8, t, bo + 32);
+    const f32x8 x5 = vload(f32x8, t, bo + 40);
+    const f32x8 x6 = vload(f32x8, t, bo + 48);
+    const f32x8 x7 = vload(f32x8, t, bo + 56);
+    const f32x8 a0 = x0 + x7;
+    const f32x8 a1 = x1 + x6;
+    const f32x8 a2 = x2 + x5;
+    const f32x8 a3 = x3 + x4;
+    const f32x8 b0 = x0 - x7;
+    const f32x8 b1 = x1 - x6;
+    const f32x8 b2 = x2 - x5;
+    const f32x8 b3 = x3 - x4;
+    const f32x8 s0 = a0 + a3;
+    const f32x8 s1 = a1 + a2;
+    const f32x8 s2 = a1 - a2;
+    const f32x8 s3 = a0 - a3;
+    const f32x8 r5_0 = b3 + b2;
+    const f32x8 c707 = f32x8(0.70710677float32);
+    const f32x8 r6 = (b2 + b1) * c707;
+    const f32x8 r7_0 = b1 + b0;
+    const f32x8 c3 = (s2 + s3) * c707;
+    const f32x8 neg_198 = f32x8(-0.198912367float32);
+    const f32x8 r5_1 = vfma(r7_0, neg_198, r5_0);
+    const f32x8 r7_1 = vfma(r5_1, f32x8(0.382683432float32), r7_0);
+    const f32x8 r5_2 = vfma(r7_1, neg_198, r5_1);
+    const f32x8 d0 = b0 - r6;
+    const f32x8 dt = b0 + r6;
+    vstore(t, bo + 0, s0 + s1);
+    vstore(t, bo + 32, (s0 - s1) * c707);
+    vstore(t, bo + 8, (dt + r7_1) * f32x8(0.50979561float32));
+    vstore(t, bo + 16, (s3 + c3) * f32x8(0.54119611float32));
+    vstore(t, bo + 24, (d0 - r5_2) * f32x8(0.60134488float32));
+    vstore(t, bo + 40, (d0 + r5_2) * f32x8(0.89997619float32));
+    vstore(t, bo + 48, (s3 - c3) * f32x8(1.30656302float32));
+    vstore(t, bo + 56, (dt - r7_1) * f32x8(2.56291556float32));
+}
+
+target_feature("avx2,fma") void dct_stage3_out_f32x8(float32[] grbuf, usize ybase, const float32[] t)
+requires grbuf.len == 1152
+requires ybase <= 584
+requires t.len == 2112
+modifies grbuf
+{
+    for (usize i = 0; i < 7; i++)
+    invariant i <= 7
+    decreases 7 - i {
+        const usize ob = ybase + i * 72;
+        const f32x8 s24 = vload(f32x8, t, (24 + i) * 8) + vload(f32x8, t, (25 + i) * 8);
+        vstore(grbuf, ob + 0, vload(f32x8, t, i * 8));
+        vstore(grbuf, ob + 18, vload(f32x8, t, (16 + i) * 8) + s24);
+        vstore(grbuf, ob + 36, vload(f32x8, t, (8 + i) * 8) + vload(f32x8, t, (9 + i) * 8));
+        vstore(grbuf, ob + 54, vload(f32x8, t, (17 + i) * 8) + s24);
+    }
+    const usize ob7 = ybase + 7 * 72;
+    const f32x8 t31 = vload(f32x8, t, 31 * 8);
+    vstore(grbuf, ob7 + 0, vload(f32x8, t, 7 * 8));
+    vstore(grbuf, ob7 + 18, vload(f32x8, t, 23 * 8) + t31);
+    vstore(grbuf, ob7 + 36, vload(f32x8, t, 15 * 8));
+    vstore(grbuf, ob7 + 54, t31);
+}
+
+void dct_stage1_in_f32x4(const float32[] grbuf, usize ybase, float32[] t)
+requires grbuf.len == 1152
+requires ybase <= 588
+requires t.len == 2112
+modifies t
+{
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        const f32x4 x0 = vload(f32x4, grbuf, ybase + i * 18);
+        const f32x4 x1 = vload(f32x4, grbuf, ybase + (15 - i) * 18);
+        const f32x4 x2 = vload(f32x4, grbuf, ybase + (16 + i) * 18);
+        const f32x4 x3 = vload(f32x4, grbuf, ybase + (31 - i) * 18);
+        const f32x4 t0 = x0 + x3;
+        const f32x4 t1 = x1 + x2;
+        const f32x4 t2 = (x1 - x2) * f32x4(kDctSec[3 * i + 0]);
+        const f32x4 t3 = (x0 - x3) * f32x4(kDctSec[3 * i + 1]);
+        const f32x4 s2 = f32x4(kDctSec[3 * i + 2]);
+        vstore(t, (0 + i) * 4, t0 + t1);
+        vstore(t, (8 + i) * 4, (t0 - t1) * s2);
+        vstore(t, (16 + i) * 4, t3 + t2);
+        vstore(t, (24 + i) * 4, (t3 - t2) * s2);
+    }
+}
+
+void dct_stage2_bf8_f32x4(float32[] t, usize off)
+requires t.len == 2112
+requires off <= 24
+modifies t
+{
+    const usize bo = off * 4;
+    const f32x4 x0 = vload(f32x4, t, bo + 0);
+    const f32x4 x1 = vload(f32x4, t, bo + 4);
+    const f32x4 x2 = vload(f32x4, t, bo + 8);
+    const f32x4 x3 = vload(f32x4, t, bo + 12);
+    const f32x4 x4 = vload(f32x4, t, bo + 16);
+    const f32x4 x5 = vload(f32x4, t, bo + 20);
+    const f32x4 x6 = vload(f32x4, t, bo + 24);
+    const f32x4 x7 = vload(f32x4, t, bo + 28);
+    const f32x4 a0 = x0 + x7;
+    const f32x4 a1 = x1 + x6;
+    const f32x4 a2 = x2 + x5;
+    const f32x4 a3 = x3 + x4;
+    const f32x4 b0 = x0 - x7;
+    const f32x4 b1 = x1 - x6;
+    const f32x4 b2 = x2 - x5;
+    const f32x4 b3 = x3 - x4;
+    const f32x4 s0 = a0 + a3;
+    const f32x4 s1 = a1 + a2;
+    const f32x4 s2 = a1 - a2;
+    const f32x4 s3 = a0 - a3;
+    const f32x4 r5_0 = b3 + b2;
+    const f32x4 c707 = f32x4(0.70710677float32);
+    const f32x4 r6 = (b2 + b1) * c707;
+    const f32x4 r7_0 = b1 + b0;
+    const f32x4 c3 = (s2 + s3) * c707;
+    const f32x4 r5_1 = r5_0 - r7_0 * f32x4(0.198912367float32);
+    const f32x4 r7_1 = r7_0 + r5_1 * f32x4(0.382683432float32);
+    const f32x4 r5_2 = r5_1 - r7_1 * f32x4(0.198912367float32);
+    const f32x4 d0 = b0 - r6;
+    const f32x4 dt = b0 + r6;
+    vstore(t, bo + 0, s0 + s1);
+    vstore(t, bo + 16, (s0 - s1) * c707);
+    vstore(t, bo + 4, (dt + r7_1) * f32x4(0.50979561float32));
+    vstore(t, bo + 8, (s3 + c3) * f32x4(0.54119611float32));
+    vstore(t, bo + 12, (d0 - r5_2) * f32x4(0.60134488float32));
+    vstore(t, bo + 20, (d0 + r5_2) * f32x4(0.89997619float32));
+    vstore(t, bo + 24, (s3 - c3) * f32x4(1.30656302float32));
+    vstore(t, bo + 28, (dt - r7_1) * f32x4(2.56291556float32));
+}
+
+void dct_stage3_out_f32x4(float32[] grbuf, usize ybase, const float32[] t)
+requires grbuf.len == 1152
+requires ybase <= 588
+requires t.len == 2112
+modifies grbuf
+{
+    for (usize i = 0; i < 7; i++)
+    invariant i <= 7
+    decreases 7 - i {
+        const usize ob = ybase + i * 72;
+        const f32x4 s24 = vload(f32x4, t, (24 + i) * 4) + vload(f32x4, t, (25 + i) * 4);
+        vstore(grbuf, ob + 0, vload(f32x4, t, i * 4));
+        vstore(grbuf, ob + 18, vload(f32x4, t, (16 + i) * 4) + s24);
+        vstore(grbuf, ob + 36, vload(f32x4, t, (8 + i) * 4) + vload(f32x4, t, (9 + i) * 4));
+        vstore(grbuf, ob + 54, vload(f32x4, t, (17 + i) * 4) + s24);
+    }
+    const usize ob7 = ybase + 7 * 72;
+    const f32x4 t31 = vload(f32x4, t, 31 * 4);
+    vstore(grbuf, ob7 + 0, vload(f32x4, t, 7 * 4));
+    vstore(grbuf, ob7 + 18, vload(f32x4, t, 23 * 4) + t31);
+    vstore(grbuf, ob7 + 36, vload(f32x4, t, 15 * 4));
+    vstore(grbuf, ob7 + 54, t31);
 }
 
 void dct_stage1_in(const float32[] grbuf, usize ybase, float32[] t)
@@ -2296,12 +3387,11 @@ modifies grbuf
     grbuf[ob7 + 54] = t[31];
 }
 
-void mp3_dct_ii_32_slice(float32[] grbuf, usize ch)
+void mp3_dct_ii_32_tail2(float32[] grbuf, usize ch_base)
 requires grbuf.len == 1152
-requires ch < 2
+requires ch_base <= 576
 modifies grbuf
 {
-    const usize ch_base = ch * 576;
     float32[32] t;
     const float32 z = opaque_zero_f32();
     for (usize m = 0; m < 32; m++)
@@ -2309,8 +3399,8 @@ modifies grbuf
     decreases 32 - m {
         t[m] = z;
     }
-    for (usize k = 0; k < 18; k++)
-    invariant k <= 18
+    for (usize k = 16; k < 18; k++)
+    invariant k >= 16 && k <= 18
     decreases 18 - k {
         const usize ybase = ch_base + k;
         dct_stage1_in(grbuf, ybase, t);
@@ -2324,91 +3414,122 @@ modifies grbuf
     }
 }
 
-void mp3_synth_pair_vals(const float32[] syn, usize z_off, out float32 out_a, out float32 out_b)
-requires syn.len == 2112
-requires z_off <= 1212
-modifies out_a, out_b
+target_feature("avx2,fma") void mp3_dct_ii_32_avx2(float32[] grbuf, float32[] scratch, usize ch)
+requires grbuf.len == 1152
+requires scratch.len == 2112
+requires ch < 2
+modifies grbuf, scratch
 {
-    const float32 inv_scale = 1.0float32 / 32768.0float32;
-    float32 a = syn[z_off + 7 * 64] * kSynthPairA[7];
-    for (usize i = 0; i < 7; i++)
-    invariant i <= 7
-    decreases 7 - i {
-        const float32 hi = syn[z_off + (14 - i) * 64];
-        const float32 lo = syn[z_off + i * 64];
-        const float32 term = ((i & 1) == 0) ? (hi - lo) : (hi + lo);
-        a = a + term * kSynthPairA[i];
+    const usize ch_base = ch * 576;
+    for (usize blk = 0; blk < 2; blk++)
+    invariant blk <= 2
+    decreases 2 - blk {
+        const usize ybase = ch_base + blk * 8;
+        dct_stage1_in_f32x8(grbuf, ybase, scratch);
+        for (usize g = 0; g < 4; g++)
+        invariant g <= 4
+        decreases 4 - g {
+            dct_stage2_bf8_f32x8(scratch, g * 8);
+        }
+        dct_stage3_out_f32x8(grbuf, ybase, scratch);
     }
-    out_a = a * inv_scale;
-    const usize z2 = z_off + 2;
-    float32 b = 0.0float32;
-    for (usize i = 0; i < 8; i++)
-    invariant i <= 8
-    decreases 8 - i {
-        b = b + syn[z2 + (i * 2) * 64] * kSynthPairB[i];
-    }
-    out_b = b * inv_scale;
 }
 
-void mp3_synth_inner_step(
+void mp3_dct_ii_32_slice(float32[] grbuf, float32[] scratch, usize ch)
+requires grbuf.len == 1152
+requires scratch.len == 2112
+requires ch < 2
+modifies grbuf, scratch
+{
+    const usize ch_base = ch * 576;
+    for (usize blk = 0; blk < 4; blk++)
+    invariant blk <= 4
+    decreases 4 - blk {
+        const usize ybase = ch_base + blk * 4;
+        dct_stage1_in_f32x4(grbuf, ybase, scratch);
+        for (usize g = 0; g < 4; g++)
+        invariant g <= 4
+        decreases 4 - g {
+            dct_stage2_bf8_f32x4(scratch, g * 8);
+        }
+        dct_stage3_out_f32x4(grbuf, ybase, scratch);
+    }
+}
+
+inline void mp3_synth_fill_syn(
     const float32[] grbuf,
     float32[] syn,
     usize xl_off,
     usize xr_off,
-    usize zlin,
-    usize step,
-    float32[] a,
-    float32[] b
+    usize zlin
 )
 requires grbuf.len == 1152
 requires syn.len == 2112
 requires xl_off <= 16
 requires xr_off <= 592
 requires zlin >= 960 && zlin <= 1984
-requires step < 15
-requires a.len == 4 && b.len == 4
-modifies syn, a, b
+modifies syn
 {
-    const usize i = 14 - step;
-    const usize w_base = step * 16;
-    syn[zlin + 4 * i + 0] = grbuf[xl_off + 18 * (31 - i)];
-    syn[zlin + 4 * i + 1] = grbuf[xr_off + 18 * (31 - i)];
-    syn[zlin + 4 * i + 2] = grbuf[xl_off + 1 + 18 * (31 - i)];
-    syn[zlin + 4 * i + 3] = grbuf[xr_off + 1 + 18 * (31 - i)];
-    syn[zlin + 4 * i + 64] = grbuf[xl_off + 1 + 18 * (1 + i)];
-    syn[zlin + 4 * i + 65] = grbuf[xr_off + 1 + 18 * (1 + i)];
-    syn[zlin + 4 * i - 62] = grbuf[xl_off + 18 * (1 + i)];
-    syn[zlin + 4 * i - 61] = grbuf[xr_off + 18 * (1 + i)];
-    for (usize j = 0; j < 4; j++)
-    invariant j <= 4
-    decreases 4 - j {
-        a[j] = 0.0float32;
-        b[j] = 0.0float32;
-    }
-    for (usize k = 0; k < 8; k++)
-    invariant k <= 8
-    decreases 8 - k {
-        const float32 w0 = kQmfWin[w_base + 2 * k];
-        const float32 w1 = kQmfWin[w_base + 2 * k + 1];
-        const usize vz = zlin + 4 * i - k * 64;
-        const usize vy = zlin + 4 * i - (15 - k) * 64;
-        const bool odd_k = (k & 1) == 1;
-        for (usize j = 0; j < 4; j++)
-        invariant j <= 4
-        decreases 4 - j {
-            const float32 zv = syn[vz + j];
-            const float32 yv = syn[vy + j];
-            b[j] = b[j] + zv * w1 + yv * w0;
-            if (odd_k) {
-                a[j] = a[j] + yv * w1 - zv * w0;
-            } else {
-                a[j] = a[j] + zv * w0 - yv * w1;
-            }
-        }
+    syn[zlin + 60] = grbuf[xl_off + 18 * 16];
+    syn[zlin + 61] = grbuf[xr_off + 18 * 16];
+    syn[zlin + 62] = grbuf[xl_off];
+    syn[zlin + 63] = grbuf[xr_off];
+    syn[zlin + 124] = grbuf[xl_off + 1 + 18 * 16];
+    syn[zlin + 125] = grbuf[xr_off + 1 + 18 * 16];
+    syn[zlin + 126] = grbuf[xl_off + 1];
+    syn[zlin + 127] = grbuf[xr_off + 1];
+    for (usize i = 0; i < 15; i++)
+    invariant i <= 15
+    decreases 15 - i {
+        const usize o_hi = 18 * (31 - i);
+        const usize o_lo = 18 * (1 + i);
+        const usize z4 = zlin + 4 * i;
+        syn[z4 + 0] = grbuf[xl_off + o_hi];
+        syn[z4 + 1] = grbuf[xr_off + o_hi];
+        syn[z4 + 2] = grbuf[xl_off + 1 + o_hi];
+        syn[z4 + 3] = grbuf[xr_off + 1 + o_hi];
+        syn[z4 + 64] = grbuf[xl_off + 1 + o_lo];
+        syn[z4 + 65] = grbuf[xr_off + 1 + o_lo];
+        syn[z4 - 62] = grbuf[xl_off + o_lo];
+        syn[z4 - 61] = grbuf[xr_off + o_lo];
     }
 }
 
-void mp3_synth_2slots_f32(
+inline void mp3_synth_pair_vals_vec(const float32[] syn, usize lins, out f32x4 out_a, out f32x4 out_b)
+requires syn.len == 2112
+requires lins <= 1024
+modifies out_a, out_b
+{
+    const f32x4 inv_scale = f32x4(1.0float32 / 32768.0float32);
+    // Pack [slot0_L, slot0_R, slot1_L, slot1_R] at col 60..61 & col 62..63
+    const usize b0 = lins + 60;
+    const usize b1 = lins + 124;
+    f32x4 a = f32x4{ syn[b0 + 7 * 64], syn[b0 + 7 * 64 + 1], syn[b1 + 7 * 64], syn[b1 + 7 * 64 + 1] } * f32x4(
+        kSynthPairA[7]
+    );
+    for (usize i = 0; i < 7; i++)
+    invariant i <= 7
+    decreases 7 - i {
+        const usize rhi = (14 - i) * 64;
+        const usize rlo = i * 64;
+        const f32x4 hi = f32x4{ syn[b0 + rhi], syn[b0 + rhi + 1], syn[b1 + rhi], syn[b1 + rhi + 1] };
+        const f32x4 lo = f32x4{ syn[b0 + rlo], syn[b0 + rlo + 1], syn[b1 + rlo], syn[b1 + rlo + 1] };
+        const f32x4 term = ((i & 1) == 0) ? (hi - lo) : (hi + lo);
+        a = a + term * f32x4(kSynthPairA[i]);
+    }
+    out_a = a * inv_scale;
+    f32x4 b = f32x4(0.0float32);
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        const usize r = (i * 2) * 64;
+        const f32x4 v = f32x4{ syn[b0 + 2 + r], syn[b0 + 3 + r], syn[b1 + 2 + r], syn[b1 + 3 + r] };
+        b = b + v * f32x4(kSynthPairB[i]);
+    }
+    out_b = b * inv_scale;
+}
+
+target_feature("avx2,fma") void mp3_synth_2slots_f32_avx2(
     const float32[] grbuf,
     float32[] syn,
     usize slot_pair,
@@ -2426,59 +3547,255 @@ modifies syn, pcm_chunk
     const usize xr_off = (nch == 2) ? (slot_pair + 576) : slot_pair;
     const usize lins = slot_pair * 64;
     const usize zlin = lins + 15 * 64;
-    const usize dstr_off = nch - 1;
-    syn[zlin + 60] = grbuf[xl_off + 18 * 16];
-    syn[zlin + 61] = grbuf[xr_off + 18 * 16];
-    syn[zlin + 62] = grbuf[xl_off];
-    syn[zlin + 63] = grbuf[xr_off];
-    syn[zlin + 124] = grbuf[xl_off + 1 + 18 * 16];
-    syn[zlin + 125] = grbuf[xr_off + 1 + 18 * 16];
-    syn[zlin + 126] = grbuf[xl_off + 1];
-    syn[zlin + 127] = grbuf[xr_off + 1];
-    float32 pa = 0.0float32;
-    float32 pb = 0.0float32;
-    mp3_synth_pair_vals(syn, lins + 61, pa, pb);
-    pcm_chunk[dstr_off] = pa;
-    pcm_chunk[dstr_off + 16 * nch] = pb;
-    mp3_synth_pair_vals(syn, lins + 125, pa, pb);
-    pcm_chunk[dstr_off + 32 * nch] = pa;
-    pcm_chunk[dstr_off + 48 * nch] = pb;
-    mp3_synth_pair_vals(syn, lins + 60, pa, pb);
-    pcm_chunk[0] = pa;
-    pcm_chunk[16 * nch] = pb;
-    mp3_synth_pair_vals(syn, lins + 124, pa, pb);
-    pcm_chunk[32 * nch] = pa;
-    pcm_chunk[48 * nch] = pb;
-    const float32 inv_scale = 1.0float32 / 32768.0float32;
-    float32[4] a;
-    float32[4] b;
-    const float32 z = opaque_zero_f32();
-    for (usize j = 0; j < 4; j++)
-    invariant j <= 4
-    decreases 4 - j {
-        a[j] = z;
-        b[j] = z;
+    mp3_synth_fill_syn(grbuf, syn, xl_off, xr_off, zlin);
+    f32x4 pa = f32x4(0.0float32);
+    f32x4 pb = f32x4(0.0float32);
+    mp3_synth_pair_vals_vec(syn, lins, pa, pb);
+    if (nch == 1) {
+        pcm_chunk[0] = pa[0];
+        pcm_chunk[16] = pb[0];
+        pcm_chunk[32] = pa[2];
+        pcm_chunk[48] = pb[2];
+    } else {
+        pcm_chunk[0] = pa[0];
+        pcm_chunk[1] = pa[1];
+        pcm_chunk[32] = pb[0];
+        pcm_chunk[33] = pb[1];
+        pcm_chunk[64] = pa[2];
+        pcm_chunk[65] = pa[3];
+        pcm_chunk[96] = pb[2];
+        pcm_chunk[97] = pb[3];
     }
+    const f32x8 inv_scale8 = f32x8(1.0float32 / 32768.0float32);
+    // Process 7 pairs of adjacent i: (0,1), (2,3), ..., (12,13) in 256-bit AVX2+FMA!
+    for (usize pair = 0; pair < 7; pair++)
+    invariant pair <= 7
+    decreases 7 - pair {
+        const usize i = pair * 2;
+        const usize wp_base = pair * 128;
+        const usize base = zlin + 4 * i;
+        f32x8 a = f32x8(0.0float32);
+        f32x8 b = f32x8(0.0float32);
+        for (usize kk = 0; kk < 4; kk++)
+        invariant kk <= 4
+        decreases 4 - kk {
+            const usize ke = kk * 2;
+            const usize ko = ke + 1;
+            const usize woff_e = wp_base + ke * 16;
+            const f32x8 zve = vload(f32x8, syn, base - ke * 64);
+            const f32x8 yve = vload(f32x8, syn, base - (15 - ke) * 64);
+            const f32x8 w0e = vload(f32x8, kQmfWinPair, woff_e);
+            const f32x8 w1e = vload(f32x8, kQmfWinPair, woff_e + 8);
+            b = vfma(zve, w1e, vfma(yve, w0e, b));
+            a = vfma(zve, w0e, vfma(-yve, w1e, a));
+            const usize woff_o = wp_base + ko * 16;
+            const f32x8 zvo = vload(f32x8, syn, base - ko * 64);
+            const f32x8 yvo = vload(f32x8, syn, base - (15 - ko) * 64);
+            const f32x8 w0o = vload(f32x8, kQmfWinPair, woff_o);
+            const f32x8 w1o = vload(f32x8, kQmfWinPair, woff_o + 8);
+            b = vfma(zvo, w1o, vfma(yvo, w0o, b));
+            a = vfma(yvo, w1o, vfma(-zvo, w0o, a));
+        }
+        a = a * inv_scale8;
+        b = b * inv_scale8;
+        const usize i1 = i + 1;
+        if (nch == 1) {
+            pcm_chunk[15 - i] = a[0];
+            pcm_chunk[17 + i] = b[0];
+            pcm_chunk[47 - i] = a[2];
+            pcm_chunk[49 + i] = b[2];
+            pcm_chunk[15 - i1] = a[4];
+            pcm_chunk[17 + i1] = b[4];
+            pcm_chunk[47 - i1] = a[6];
+            pcm_chunk[49 + i1] = b[6];
+        } else {
+            pcm_chunk[(15 - i) * 2] = a[0];
+            pcm_chunk[1 + (15 - i) * 2] = a[1];
+            pcm_chunk[(17 + i) * 2] = b[0];
+            pcm_chunk[1 + (17 + i) * 2] = b[1];
+            pcm_chunk[(47 - i) * 2] = a[2];
+            pcm_chunk[1 + (47 - i) * 2] = a[3];
+            pcm_chunk[(49 + i) * 2] = b[2];
+            pcm_chunk[1 + (49 + i) * 2] = b[3];
+            pcm_chunk[(15 - i1) * 2] = a[4];
+            pcm_chunk[1 + (15 - i1) * 2] = a[5];
+            pcm_chunk[(17 + i1) * 2] = b[4];
+            pcm_chunk[1 + (17 + i1) * 2] = b[5];
+            pcm_chunk[(47 - i1) * 2] = a[6];
+            pcm_chunk[1 + (47 - i1) * 2] = a[7];
+            pcm_chunk[(49 + i1) * 2] = b[6];
+            pcm_chunk[1 + (49 + i1) * 2] = b[7];
+        }
+    }
+    // Final step: i = 14 (step = 0, w_base = 0) in 128-bit FMA!
+    const usize base14 = zlin + 56;
+    f32x4 a14 = f32x4(0.0float32);
+    f32x4 b14 = f32x4(0.0float32);
+    for (usize kk = 0; kk < 4; kk++)
+    invariant kk <= 4
+    decreases 4 - kk {
+        const usize ke = kk * 2;
+        const usize ko = ke + 1;
+        const f32x4 zve = vload(f32x4, syn, base14 - ke * 64);
+        const f32x4 yve = vload(f32x4, syn, base14 - (15 - ke) * 64);
+        const f32x4 w0e = f32x4(kQmfWin[2 * ke]);
+        const f32x4 w1e = f32x4(kQmfWin[2 * ke + 1]);
+        b14 = vfma(zve, w1e, vfma(yve, w0e, b14));
+        a14 = vfma(zve, w0e, vfma(-yve, w1e, a14));
+        const f32x4 zvo = vload(f32x4, syn, base14 - ko * 64);
+        const f32x4 yvo = vload(f32x4, syn, base14 - (15 - ko) * 64);
+        const f32x4 w0o = f32x4(kQmfWin[2 * ko]);
+        const f32x4 w1o = f32x4(kQmfWin[2 * ko + 1]);
+        b14 = vfma(zvo, w1o, vfma(yvo, w0o, b14));
+        a14 = vfma(yvo, w1o, vfma(-zvo, w0o, a14));
+    }
+    const f32x4 inv_scale4 = f32x4(1.0float32 / 32768.0float32);
+    a14 = a14 * inv_scale4;
+    b14 = b14 * inv_scale4;
+    if (nch == 1) {
+        pcm_chunk[1] = a14[0];
+        pcm_chunk[31] = b14[0];
+        pcm_chunk[33] = a14[2];
+        pcm_chunk[63] = b14[2];
+    } else {
+        pcm_chunk[2] = a14[0];
+        pcm_chunk[3] = a14[1];
+        pcm_chunk[62] = b14[0];
+        pcm_chunk[63] = b14[1];
+        pcm_chunk[66] = a14[2];
+        pcm_chunk[67] = a14[3];
+        pcm_chunk[126] = b14[2];
+        pcm_chunk[127] = b14[3];
+    }
+}
+
+void mp3_synth_2slots_f32_sse(
+    const float32[] grbuf,
+    float32[] syn,
+    usize slot_pair,
+    usize nch,
+    float32[] pcm_chunk
+)
+requires grbuf.len == 1152
+requires syn.len == 2112
+requires slot_pair <= 16
+requires nch >= 1 && nch <= 2
+requires pcm_chunk.len == 64 * nch
+modifies syn, pcm_chunk
+{
+    const usize xl_off = slot_pair;
+    const usize xr_off = (nch == 2) ? (slot_pair + 576) : slot_pair;
+    const usize lins = slot_pair * 64;
+    const usize zlin = lins + 15 * 64;
+    mp3_synth_fill_syn(grbuf, syn, xl_off, xr_off, zlin);
+    f32x4 pa = f32x4(0.0float32);
+    f32x4 pb = f32x4(0.0float32);
+    mp3_synth_pair_vals_vec(syn, lins, pa, pb);
+    if (nch == 1) {
+        pcm_chunk[0] = pa[0];
+        pcm_chunk[16] = pb[0];
+        pcm_chunk[32] = pa[2];
+        pcm_chunk[48] = pb[2];
+    } else {
+        pcm_chunk[0] = pa[0];
+        pcm_chunk[1] = pa[1];
+        pcm_chunk[32] = pb[0];
+        pcm_chunk[33] = pb[1];
+        pcm_chunk[64] = pa[2];
+        pcm_chunk[65] = pa[3];
+        pcm_chunk[96] = pb[2];
+        pcm_chunk[97] = pb[3];
+    }
+    const f32x4 inv_scale4 = f32x4(1.0float32 / 32768.0float32);
     for (usize step = 0; step < 15; step++)
     invariant step <= 15
     decreases 15 - step {
         const usize i = 14 - step;
-        mp3_synth_inner_step(grbuf, syn, xl_off, xr_off, zlin, step, a, b);
-        if (nch == 1) {
-            pcm_chunk[15 - i] = a[0] * inv_scale;
-            pcm_chunk[17 + i] = b[0] * inv_scale;
-            pcm_chunk[47 - i] = a[2] * inv_scale;
-            pcm_chunk[49 + i] = b[2] * inv_scale;
-        } else {
-            pcm_chunk[1 + (15 - i) * 2] = a[1] * inv_scale;
-            pcm_chunk[1 + (17 + i) * 2] = b[1] * inv_scale;
-            pcm_chunk[(15 - i) * 2] = a[0] * inv_scale;
-            pcm_chunk[(17 + i) * 2] = b[0] * inv_scale;
-            pcm_chunk[1 + (47 - i) * 2] = a[3] * inv_scale;
-            pcm_chunk[1 + (49 + i) * 2] = b[3] * inv_scale;
-            pcm_chunk[(47 - i) * 2] = a[2] * inv_scale;
-            pcm_chunk[(49 + i) * 2] = b[2] * inv_scale;
+        const usize w_base = step * 16;
+        const usize base = zlin + 4 * i;
+        f32x4 a = f32x4(0.0float32);
+        f32x4 b = f32x4(0.0float32);
+        for (usize kk = 0; kk < 4; kk++)
+        invariant kk <= 4
+        decreases 4 - kk {
+            const usize ke = kk * 2;
+            const usize ko = ke + 1;
+            const f32x4 zve = vload(f32x4, syn, base - ke * 64);
+            const f32x4 yve = vload(f32x4, syn, base - (15 - ke) * 64);
+            const f32x4 w0e = f32x4(kQmfWin[w_base + 2 * ke]);
+            const f32x4 w1e = f32x4(kQmfWin[w_base + 2 * ke + 1]);
+            b = b + zve * w1e + yve * w0e;
+            a = a + zve * w0e - yve * w1e;
+            const f32x4 zvo = vload(f32x4, syn, base - ko * 64);
+            const f32x4 yvo = vload(f32x4, syn, base - (15 - ko) * 64);
+            const f32x4 w0o = f32x4(kQmfWin[w_base + 2 * ko]);
+            const f32x4 w1o = f32x4(kQmfWin[w_base + 2 * ko + 1]);
+            b = b + zvo * w1o + yvo * w0o;
+            a = a + yvo * w1o - zvo * w0o;
         }
+        a = a * inv_scale4;
+        b = b * inv_scale4;
+        if (nch == 1) {
+            pcm_chunk[15 - i] = a[0];
+            pcm_chunk[17 + i] = b[0];
+            pcm_chunk[47 - i] = a[2];
+            pcm_chunk[49 + i] = b[2];
+        } else {
+            pcm_chunk[(15 - i) * 2] = a[0];
+            pcm_chunk[1 + (15 - i) * 2] = a[1];
+            pcm_chunk[(17 + i) * 2] = b[0];
+            pcm_chunk[1 + (17 + i) * 2] = b[1];
+            pcm_chunk[(47 - i) * 2] = a[2];
+            pcm_chunk[1 + (47 - i) * 2] = a[3];
+            pcm_chunk[(49 + i) * 2] = b[2];
+            pcm_chunk[1 + (49 + i) * 2] = b[3];
+        }
+    }
+}
+
+target_feature("avx2,fma") void mp3_synth_granule_f32_avx2(
+    float32[] qmf_state,
+    float32[] grbuf,
+    float32[] syn,
+    usize nch,
+    float32[] pcm_gr
+)
+requires qmf_state.len == 960
+requires grbuf.len == 1152
+requires syn.len == 2112
+requires nch >= 1 && nch <= 2
+requires pcm_gr.len == 576 * nch
+modifies qmf_state, grbuf, syn, pcm_gr
+{
+    for (usize c = 0; c < nch; c++)
+    invariant c <= nch
+    decreases nch - c {
+        mp3_dct_ii_32_avx2(grbuf, syn, c);
+        mp3_dct_ii_32_tail2(grbuf, c * 576);
+    }
+    copy_f32_buf(qmf_state, 0, syn, 0, 960);
+    zero_f32_buf(syn, 2048, 64);
+    for (usize k = 0; k < 9; k++)
+    invariant k <= 9
+    decreases 9 - k {
+        const usize sp = k * 2;
+        if (nch == 1) {
+            const usize cstart = k * 64;
+            mp3_synth_2slots_f32_avx2(grbuf, syn, sp, 1, pcm_gr[cstart..cstart + 64]);
+        } else {
+            const usize cstart = k * 128;
+            mp3_synth_2slots_f32_avx2(grbuf, syn, sp, 2, pcm_gr[cstart..cstart + 128]);
+        }
+    }
+    if (nch == 1) {
+        for (usize j = 0; j < 480; j++)
+        invariant j <= 480
+        decreases 480 - j {
+            const usize i = j * 2;
+            qmf_state[i] = syn[1152 + i];
+        }
+    } else {
+        copy_f32_buf(syn, 1152, qmf_state, 0, 960);
     }
 }
 
@@ -2496,23 +3813,28 @@ requires nch >= 1 && nch <= 2
 requires pcm_gr.len == 576 * nch
 modifies qmf_state, grbuf, syn, pcm_gr
 {
+    if (cpu_has("avx2,fma")) {
+        mp3_synth_granule_f32_avx2(qmf_state, grbuf, syn, nch, pcm_gr);
+        return;
+    }
     for (usize c = 0; c < nch; c++)
     invariant c <= nch
     decreases nch - c {
-        mp3_dct_ii_32_slice(grbuf, c);
+        mp3_dct_ii_32_slice(grbuf, syn, c);
+        mp3_dct_ii_32_tail2(grbuf, c * 576);
     }
     copy_f32_buf(qmf_state, 0, syn, 0, 960);
-    zero_f32_buf(syn, 960, 1152);
+    zero_f32_buf(syn, 2048, 64);
     for (usize k = 0; k < 9; k++)
     invariant k <= 9
     decreases 9 - k {
         const usize sp = k * 2;
         if (nch == 1) {
             const usize cstart = k * 64;
-            mp3_synth_2slots_f32(grbuf, syn, sp, 1, pcm_gr[cstart..cstart + 64]);
+            mp3_synth_2slots_f32_sse(grbuf, syn, sp, 1, pcm_gr[cstart..cstart + 64]);
         } else {
             const usize cstart = k * 128;
-            mp3_synth_2slots_f32(grbuf, syn, sp, 2, pcm_gr[cstart..cstart + 128]);
+            mp3_synth_2slots_f32_sse(grbuf, syn, sp, 2, pcm_gr[cstart..cstart + 128]);
         }
     }
     if (nch == 1) {
@@ -2527,71 +3849,53 @@ modifies qmf_state, grbuf, syn, pcm_gr
     }
 }
 
-void mp3_synth_2slots_pcm16(const float32[] grbuf, float32[] syn, usize slot_pair, usize nch, i16[] pcm_chunk)
+target_feature("avx2,fma") void mp3_synth_granule_pcm16_avx2(
+    float32[] qmf_state,
+    float32[] grbuf,
+    float32[] syn,
+    float32[] pcm_tmp,
+    usize nch,
+    i16[] pcm_gr
+)
+requires qmf_state.len == 960
 requires grbuf.len == 1152
 requires syn.len == 2112
-requires slot_pair <= 16
+requires pcm_tmp.len == 128
 requires nch >= 1 && nch <= 2
-requires pcm_chunk.len == 64 * nch
-modifies syn, pcm_chunk
+requires pcm_gr.len == 576 * nch
+modifies qmf_state, grbuf, syn, pcm_tmp, pcm_gr
 {
-    const usize xl_off = slot_pair;
-    const usize xr_off = (nch == 2) ? (slot_pair + 576) : slot_pair;
-    const usize lins = slot_pair * 64;
-    const usize zlin = lins + 15 * 64;
-    const usize dstr_off = nch - 1;
-    syn[zlin + 60] = grbuf[xl_off + 18 * 16];
-    syn[zlin + 61] = grbuf[xr_off + 18 * 16];
-    syn[zlin + 62] = grbuf[xl_off];
-    syn[zlin + 63] = grbuf[xr_off];
-    syn[zlin + 124] = grbuf[xl_off + 1 + 18 * 16];
-    syn[zlin + 125] = grbuf[xr_off + 1 + 18 * 16];
-    syn[zlin + 126] = grbuf[xl_off + 1];
-    syn[zlin + 127] = grbuf[xr_off + 1];
-    float32 pa = 0.0float32;
-    float32 pb = 0.0float32;
-    mp3_synth_pair_vals(syn, lins + 61, pa, pb);
-    pcm_chunk[dstr_off] = f32_to_pcm16(pa);
-    pcm_chunk[dstr_off + 16 * nch] = f32_to_pcm16(pb);
-    mp3_synth_pair_vals(syn, lins + 125, pa, pb);
-    pcm_chunk[dstr_off + 32 * nch] = f32_to_pcm16(pa);
-    pcm_chunk[dstr_off + 48 * nch] = f32_to_pcm16(pb);
-    mp3_synth_pair_vals(syn, lins + 60, pa, pb);
-    pcm_chunk[0] = f32_to_pcm16(pa);
-    pcm_chunk[16 * nch] = f32_to_pcm16(pb);
-    mp3_synth_pair_vals(syn, lins + 124, pa, pb);
-    pcm_chunk[32 * nch] = f32_to_pcm16(pa);
-    pcm_chunk[48 * nch] = f32_to_pcm16(pb);
-    const float32 inv_scale = 1.0float32 / 32768.0float32;
-    float32[4] a;
-    float32[4] b;
-    const float32 z = opaque_zero_f32();
-    for (usize j = 0; j < 4; j++)
-    invariant j <= 4
-    decreases 4 - j {
-        a[j] = z;
-        b[j] = z;
+    for (usize c = 0; c < nch; c++)
+    invariant c <= nch
+    decreases nch - c {
+        mp3_dct_ii_32_avx2(grbuf, syn, c);
+        mp3_dct_ii_32_tail2(grbuf, c * 576);
     }
-    for (usize step = 0; step < 15; step++)
-    invariant step <= 15
-    decreases 15 - step {
-        const usize i = 14 - step;
-        mp3_synth_inner_step(grbuf, syn, xl_off, xr_off, zlin, step, a, b);
+    copy_f32_buf(qmf_state, 0, syn, 0, 960);
+    zero_f32_buf(syn, 2048, 64);
+    for (usize k = 0; k < 9; k++)
+    invariant k <= 9
+    decreases 9 - k {
+        const usize sp = k * 2;
         if (nch == 1) {
-            pcm_chunk[15 - i] = f32_to_pcm16(a[0] * inv_scale);
-            pcm_chunk[17 + i] = f32_to_pcm16(b[0] * inv_scale);
-            pcm_chunk[47 - i] = f32_to_pcm16(a[2] * inv_scale);
-            pcm_chunk[49 + i] = f32_to_pcm16(b[2] * inv_scale);
+            const usize cstart = k * 64;
+            mp3_synth_2slots_f32_avx2(grbuf, syn, sp, 1, pcm_tmp[0..64]);
+            f32_slice_to_pcm16_avx2(pcm_tmp[0..64], pcm_gr[cstart..cstart + 64], 64);
         } else {
-            pcm_chunk[1 + (15 - i) * 2] = f32_to_pcm16(a[1] * inv_scale);
-            pcm_chunk[1 + (17 + i) * 2] = f32_to_pcm16(b[1] * inv_scale);
-            pcm_chunk[(15 - i) * 2] = f32_to_pcm16(a[0] * inv_scale);
-            pcm_chunk[(17 + i) * 2] = f32_to_pcm16(b[0] * inv_scale);
-            pcm_chunk[1 + (47 - i) * 2] = f32_to_pcm16(a[3] * inv_scale);
-            pcm_chunk[1 + (49 + i) * 2] = f32_to_pcm16(b[3] * inv_scale);
-            pcm_chunk[(47 - i) * 2] = f32_to_pcm16(a[2] * inv_scale);
-            pcm_chunk[(49 + i) * 2] = f32_to_pcm16(b[2] * inv_scale);
+            const usize cstart = k * 128;
+            mp3_synth_2slots_f32_avx2(grbuf, syn, sp, 2, pcm_tmp[0..128]);
+            f32_slice_to_pcm16_avx2(pcm_tmp[0..128], pcm_gr[cstart..cstart + 128], 128);
         }
+    }
+    if (nch == 1) {
+        for (usize j = 0; j < 480; j++)
+        invariant j <= 480
+        decreases 480 - j {
+            const usize i = j * 2;
+            qmf_state[i] = syn[1152 + i];
+        }
+    } else {
+        copy_f32_buf(syn, 1152, qmf_state, 0, 960);
     }
 }
 
@@ -2599,33 +3903,42 @@ void mp3_synth_granule_pcm16_slice(
     float32[] qmf_state,
     float32[] grbuf,
     float32[] syn,
+    float32[] pcm_tmp,
     usize nch,
     i16[] pcm_gr
 )
 requires qmf_state.len == 960
 requires grbuf.len == 1152
 requires syn.len == 2112
+requires pcm_tmp.len == 128
 requires nch >= 1 && nch <= 2
 requires pcm_gr.len == 576 * nch
-modifies qmf_state, grbuf, syn, pcm_gr
+modifies qmf_state, grbuf, syn, pcm_tmp, pcm_gr
 {
+    if (cpu_has("avx2,fma")) {
+        mp3_synth_granule_pcm16_avx2(qmf_state, grbuf, syn, pcm_tmp, nch, pcm_gr);
+        return;
+    }
     for (usize c = 0; c < nch; c++)
     invariant c <= nch
     decreases nch - c {
-        mp3_dct_ii_32_slice(grbuf, c);
+        mp3_dct_ii_32_slice(grbuf, syn, c);
+        mp3_dct_ii_32_tail2(grbuf, c * 576);
     }
     copy_f32_buf(qmf_state, 0, syn, 0, 960);
-    zero_f32_buf(syn, 960, 1152);
+    zero_f32_buf(syn, 2048, 64);
     for (usize k = 0; k < 9; k++)
     invariant k <= 9
     decreases 9 - k {
         const usize sp = k * 2;
         if (nch == 1) {
             const usize cstart = k * 64;
-            mp3_synth_2slots_pcm16(grbuf, syn, sp, 1, pcm_gr[cstart..cstart + 64]);
+            mp3_synth_2slots_f32_sse(grbuf, syn, sp, 1, pcm_tmp[0..64]);
+            f32_slice_to_pcm16_sse(pcm_tmp[0..64], pcm_gr[cstart..cstart + 64], 64);
         } else {
             const usize cstart = k * 128;
-            mp3_synth_2slots_pcm16(grbuf, syn, sp, 2, pcm_gr[cstart..cstart + 128]);
+            mp3_synth_2slots_f32_sse(grbuf, syn, sp, 2, pcm_tmp[0..128]);
+            f32_slice_to_pcm16_sse(pcm_tmp[0..128], pcm_gr[cstart..cstart + 128], 128);
         }
     }
     if (nch == 1) {
@@ -2637,6 +3950,88 @@ modifies qmf_state, grbuf, syn, pcm_gr
         }
     } else {
         copy_f32_buf(syn, 1152, qmf_state, 0, 960);
+    }
+}
+
+target_feature("avx2,fma") void decode_granule_dsp_avx2(
+    out Mp3Decoder dec,
+    const Mp3FrameHeader hdr,
+    usize nch,
+    usize gr
+)
+requires nch >= 1 && nch <= 2
+requires gr < 2
+modifies dec
+{
+    const bool is_i_stereo = (hdr.channel_mode == 1u8) && ((hdr.mode_ext & 1u8) != 0u8);
+    const bool is_ms_stereo = (hdr.channel_mode == 1u8) && ((hdr.mode_ext & 2u8) != 0u8);
+    if (nch == 2) {
+        const usize gr_base = (gr == 0) ? 0 : 2;
+        if (is_i_stereo) {
+            const u8 sr_i0 = dec.gi_sr_idx[gr_base];
+            if (sr_i0 < 8u8) {
+                l3_intensity_stereo_slice(
+                    dec.grbuf,
+                    dec.ist_pos,
+                    hdr,
+                    dec.gi_sfb_kind[gr_base],
+                    sr_i0,
+                    usize(dec.gi_n_long_sfb[gr_base]),
+                    usize(dec.gi_n_short_sfb[gr_base]),
+                    dec.gi_scf_compress[gr_base + 1]
+                );
+            }
+        } else if (is_ms_stereo) {
+            l3_midside_range_avx2(dec.grbuf, 0, 576);
+        }
+    }
+    for (usize ch = 0; ch < nch; ch++)
+    invariant ch <= nch
+    decreases nch - ch {
+        const usize gidx = (gr == 0) ? ch : (nch + ch);
+        const u8 btype = dec.gi_block_type[gidx];
+        const u8 mixed = dec.gi_mixed_flag[gidx];
+        const u8 sr_idx = dec.gi_sr_idx[gidx];
+        const u8 sfb_kind = dec.gi_sfb_kind[gidx];
+        const usize n_long_sfb = usize(dec.gi_n_long_sfb[gidx]);
+        const usize n_short_sfb = usize(dec.gi_n_short_sfb[gidx]);
+        const usize n_long_bands = (mixed != 0u8) ? ((sr_idx == 1u8) ? 4 : 2) : 0;
+        usize aa_bands = 31;
+        if (n_short_sfb > 0 && sr_idx < 8u8 && n_long_sfb <= 40) {
+            aa_bands = (n_long_bands > 0) ? (n_long_bands - 1) : 0;
+            if (ch == 0) {
+                l3_reorder_slice(
+                    dec.grbuf[0..576],
+                    dec.syn,
+                    n_long_bands * 18,
+                    sfb_kind,
+                    sr_idx,
+                    n_long_sfb
+                );
+            } else {
+                l3_reorder_slice(
+                    dec.grbuf[576..1152],
+                    dec.syn,
+                    n_long_bands * 18,
+                    sfb_kind,
+                    sr_idx,
+                    n_long_sfb
+                );
+            }
+        }
+        if (aa_bands > 0) {
+            l3_antialias_avx2(dec.grbuf, ch, aa_bands);
+        }
+        if (n_long_bands > 0) {
+            l3_imdct36_avx2(dec.grbuf, dec.mdct_overlap, dec.syn, ch, 0, n_long_bands, 0);
+        }
+        if (btype == SHORT_BLOCK_TYPE) {
+            l3_imdct_short_slice(dec.grbuf, dec.mdct_overlap, ch, n_long_bands, 32 - n_long_bands);
+        } else {
+            const usize woff = (btype == STOP_BLOCK_TYPE) ? 18 : 0;
+            l3_imdct36_avx2(dec.grbuf, dec.mdct_overlap, dec.syn, ch, n_long_bands, 32 - n_long_bands, woff);
+        }
+        l3_change_sign_slice(dec.grbuf, ch);
     }
 }
 
@@ -2722,6 +4117,10 @@ modifies dec, bc
         if (hrc != ERR_OK) {
             return hrc;
         }
+    }
+    if (cpu_has("avx2,fma")) {
+        decode_granule_dsp_avx2(dec, hdr, nch, gr);
+        return ERR_OK;
     }
     const bool is_i_stereo = (hdr.channel_mode == 1u8) && ((hdr.mode_ext & 1u8) != 0u8);
     const bool is_ms_stereo = (hdr.channel_mode == 1u8) && ((hdr.mode_ext & 2u8) != 0u8);
@@ -2842,6 +4241,7 @@ modifies dec
     zero_u8_buf(dec.maindata, 0, 2560);
     zero_f32_buf(dec.grbuf, 0, 1152);
     zero_f32_buf(dec.syn, 0, 2112);
+    zero_f32_buf(dec.pcm_tmp, 0, 128);
     zero_f32_buf(dec.scf, 0, 40);
     zero_u8_buf(dec.ist_pos, 0, 80);
     for (usize i = 0; i < 4; i++)
@@ -2871,11 +4271,9 @@ modifies dec
     }
 }
 
-/// Decodes one MPEG-1 / MPEG-2 / MPEG-2.5 Layer III frame starting at `src[0]`
-/// into interleaved `float32` samples (nominal `[-1.0, +1.0]`, unclamped).
-pub i32 mp3_decode_frame_f32(
+i32 mp3_decode_frame_f32_core(
     out Mp3Decoder dec,
-    noalias const u8[] src,
+    const u8[] src,
     noalias float32[] out_pcm,
     out Mp3FrameInfo out_info
 )
@@ -3053,10 +4451,21 @@ modifies dec, out_pcm, out_info
 }
 
 /// Decodes one MPEG-1 / MPEG-2 / MPEG-2.5 Layer III frame starting at `src[0]`
-/// into interleaved signed 16-bit PCM samples (`[-32768, 32767]`, zero `libm`).
-pub i32 mp3_decode_frame_pcm16(
+/// into interleaved `float32` samples (nominal `[-1.0, +1.0]`, unclamped).
+pub i32 mp3_decode_frame_f32(
     out Mp3Decoder dec,
     noalias const u8[] src,
+    noalias float32[] out_pcm,
+    out Mp3FrameInfo out_info
+)
+modifies dec, out_pcm, out_info
+{
+    return mp3_decode_frame_f32_core(dec, src, out_pcm, out_info);
+}
+
+i32 mp3_decode_frame_pcm16_core(
+    out Mp3Decoder dec,
+    const u8[] src,
     noalias i16[] out_pcm,
     out Mp3FrameInfo out_info
 )
@@ -3197,7 +4606,7 @@ modifies dec, out_pcm, out_info
     if (gr_pcm > out_pcm.len) {
         return ERR_OUTPUT_TOO_SMALL;
     }
-    mp3_synth_granule_pcm16_slice(dec.qmf_state, dec.grbuf, dec.syn, nch, out_pcm[0..gr_pcm]);
+    mp3_synth_granule_pcm16_slice(dec.qmf_state, dec.grbuf, dec.syn, dec.pcm_tmp, nch, out_pcm[0..gr_pcm]);
     if (hdr.mpeg_version == 1u8) {
         const i32 drc1 = decode_granule_l3(dec, hdr, nch, total_main, 1, bc);
         if (drc1 != ERR_OK) {
@@ -3212,6 +4621,7 @@ modifies dec, out_pcm, out_info
             dec.qmf_state,
             dec.grbuf,
             dec.syn,
+            dec.pcm_tmp,
             nch,
             out_pcm[gr_pcm..gr_pcm * 2]
         );
@@ -3237,6 +4647,19 @@ modifies dec, out_pcm, out_info
     out_info.has_crc = hdr.has_crc;
     out_info.is_xing = 0u8;
     return ERR_OK;
+}
+
+/// Decodes one MPEG-1 / MPEG-2 / MPEG-2.5 Layer III frame starting at `src[0]`
+/// into interleaved signed 16-bit PCM samples (`[-32768, 32767]`, zero `libm`).
+pub i32 mp3_decode_frame_pcm16(
+    out Mp3Decoder dec,
+    noalias const u8[] src,
+    noalias i16[] out_pcm,
+    out Mp3FrameInfo out_info
+)
+modifies dec, out_pcm, out_info
+{
+    return mp3_decode_frame_pcm16_core(dec, src, out_pcm, out_info);
 }
 
 bool is_all_zero_tail(const u8[] src, usize pos, usize end_off)
@@ -3476,6 +4899,886 @@ modifies dec, out_pcm, out_info
 }
 
 // ============================================================================
+// Zero-Allocation Incremental Chunk-Streaming MP3 Decoder (`Mp3StreamDecoder`)
+// ============================================================================
+/// Initializes (or resets) a caller-owned `Mp3StreamDecoder` for arbitrary
+/// chunk-fed streaming (down to 1 byte per chunk, unlimited stream length).
+pub void mp3_stream_init(out Mp3StreamDecoder st)
+modifies st
+{
+    mp3_decoder_init(st.dec);
+    zero_u8_buf(st.in_buf, 0, MP3_STREAM_BUF_CAP);
+    st.read_pos = 0;
+    st.write_pos = 0;
+    st.id3_skip_rem = 0;
+    st.total_samples_per_channel = 0u64;
+    st.stream_magic = MP3_STREAM_MAGIC;
+    st.stream_sr = 0u32;
+    st.total_frames = 0u32;
+    st.sticky_err = ERR_OK;
+    st.stream_ch = 0u8;
+    st.has_format = 0u8;
+    st.id3_state = MP3_ID3_CHECK;
+    st.id3_tag_count = 0u8;
+    st.has_id3v2 = 0u8;
+    st.has_id3v1 = 0u8;
+    st.eof_flag = 0u8;
+    st.resync_active = 0u8;
+    st.has_resynced = 0u8;
+}
+
+/// Feeds an arbitrary chunk of MP3 bytes into `st`. Writes the number of bytes
+/// consumed from `chunk` to `out_consumed` (`<= chunk.len`). If `out_consumed < chunk.len`,
+/// drain decoded frames via `mp3_stream_decode_frame_*` and feed the remaining tail.
+pub i32 mp3_stream_feed(out Mp3StreamDecoder st, noalias const u8[] chunk, out usize out_consumed)
+ensures out_consumed <= chunk.len
+modifies st, out_consumed
+{
+    out_consumed = 0;
+    if (
+        st.stream_magic != MP3_STREAM_MAGIC || st.read_pos > st.write_pos || st.write_pos > MP3_STREAM_BUF_CAP || st.id3_state > MP3_ID3_DONE || st.eof_flag > 1u8 || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    if (st.eof_flag != 0u8) {
+        return ERR_INVALID_STATE;
+    }
+    usize src_pos = 0;
+    // Fast direct skip when currently discarding a multi-chunk ID3v2 body.
+    if (st.id3_state == MP3_ID3_SKIP_BODY && st.id3_skip_rem > 0) {
+        const usize buf_avail = st.write_pos - st.read_pos;
+        if (buf_avail > 0) {
+            if (buf_avail < st.id3_skip_rem) {
+                st.read_pos = st.write_pos;
+                st.id3_skip_rem -= buf_avail;
+            } else {
+                st.read_pos += st.id3_skip_rem;
+                st.id3_skip_rem = 0;
+            }
+        }
+        if (st.id3_skip_rem > 0 && chunk.len > 0) {
+            if (chunk.len < st.id3_skip_rem) {
+                src_pos = chunk.len;
+                st.id3_skip_rem -= chunk.len;
+            } else {
+                src_pos = st.id3_skip_rem;
+                st.id3_skip_rem = 0;
+            }
+        }
+        if (st.id3_skip_rem == 0) {
+            st.id3_state = MP3_ID3_CHECK;
+        }
+    }
+    const usize rem_in = chunk.len - src_pos;
+    if (rem_in == 0) {
+        out_consumed = src_pos;
+        return ERR_OK;
+    }
+    if (st.read_pos == st.write_pos) {
+        st.read_pos = 0;
+        st.write_pos = 0;
+    } else if (st.read_pos > 0 && MP3_STREAM_BUF_CAP - st.write_pos < rem_in) {
+        const usize avail = st.write_pos - st.read_pos;
+        shift_u8_left(st.in_buf, st.read_pos, avail);
+        st.read_pos = 0;
+        st.write_pos = avail;
+    }
+    const usize free_space = MP3_STREAM_BUF_CAP - st.write_pos;
+    if (rem_in <= free_space) {
+        copy_u8_buf(chunk, src_pos, st.in_buf, st.write_pos, rem_in);
+        st.write_pos += rem_in;
+        out_consumed = chunk.len;
+        return ERR_OK;
+    }
+    if (free_space > 0) {
+        copy_u8_buf(chunk, src_pos, st.in_buf, st.write_pos, free_space);
+        st.write_pos += free_space;
+        out_consumed = src_pos + free_space;
+        return ERR_OK;
+    }
+    out_consumed = src_pos;
+    return ERR_OK;
+}
+
+/// Signals end-of-input on `st` so final buffered frames, trailing ID3v1 tags,
+/// and zero padding can be flushed cleanly.
+pub i32 mp3_stream_set_eof(out Mp3StreamDecoder st)
+modifies st
+{
+    if (
+        st.stream_magic != MP3_STREAM_MAGIC || st.read_pos > st.write_pos || st.write_pos > MP3_STREAM_BUF_CAP || st.id3_state > MP3_ID3_DONE || st.eof_flag > 1u8 || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    st.eof_flag = 1u8;
+    return ERR_OK;
+}
+
+i32 mp3_stream_prepare_frame(out Mp3StreamDecoder st, out Mp3FrameHeader out_hdr)
+requires st.stream_magic == MP3_STREAM_MAGIC
+requires st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+requires st.id3_state <= MP3_ID3_DONE
+requires st.eof_flag <= 1u8
+ensures st.stream_magic == MP3_STREAM_MAGIC
+ensures st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+ensures st.id3_state <= MP3_ID3_DONE
+ensures st.eof_flag <= 1u8
+modifies st, out_hdr
+{
+    zero_frame_header(out_hdr);
+    // 1. Incrementally parse & skip leading / chained ID3v2 tags across arbitrary chunks.
+    for (u32 id3_iter = 0u32; id3_iter < 34u32; id3_iter++)
+    invariant id3_iter <= 34u32
+    invariant st.stream_magic == MP3_STREAM_MAGIC
+    invariant st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+    invariant st.id3_state <= MP3_ID3_DONE
+    invariant st.eof_flag <= 1u8
+    decreases 34u32 - id3_iter {
+        if (st.id3_state == MP3_ID3_DONE) {
+            break;
+        }
+        const usize r0 = st.read_pos;
+        const usize w0 = st.write_pos;
+        const usize avail = w0 - r0;
+        if (st.id3_state == MP3_ID3_SKIP_BODY) {
+            const usize rem_skip = st.id3_skip_rem;
+            if (avail > 0 && rem_skip > 0) {
+                if (avail < rem_skip) {
+                    st.read_pos = w0;
+                    st.id3_skip_rem = rem_skip - avail;
+                } else {
+                    st.read_pos = r0 + rem_skip;
+                    st.id3_skip_rem = 0;
+                }
+            }
+            if (st.id3_skip_rem > 0) {
+                if (st.eof_flag != 0u8) {
+                    st.sticky_err = ERR_TRUNCATED;
+                    return ERR_TRUNCATED;
+                }
+                return ERR_NEED_MORE_DATA;
+            }
+            st.id3_state = MP3_ID3_CHECK;
+            continue;
+        }
+        // MP3_ID3_CHECK
+        if (avail < 3) {
+            if (st.eof_flag != 0u8) {
+                st.id3_state = MP3_ID3_DONE;
+                break;
+            }
+            return ERR_NEED_MORE_DATA;
+        }
+        const usize r = st.read_pos;
+        if (st.in_buf[r] != 0x49u8 || st.in_buf[r + 1] != 0x44u8 || st.in_buf[r + 2] != 0x33u8) {
+            st.id3_state = MP3_ID3_DONE;
+            break;
+        }
+        if (avail < 10) {
+            if (st.eof_flag != 0u8) {
+                st.sticky_err = ERR_TRUNCATED;
+                return ERR_TRUNCATED;
+            }
+            return ERR_NEED_MORE_DATA;
+        }
+        if (st.id3_tag_count >= 16u8) {
+            st.sticky_err = ERR_INVALID_ID3;
+            return ERR_INVALID_ID3;
+        }
+        const u8 ver = st.in_buf[r + 3];
+        const u8 rev = st.in_buf[r + 4];
+        const u8 flags = st.in_buf[r + 5];
+        if (ver < 2u8 || ver > 4u8 || rev == 0xffu8) {
+            st.sticky_err = ERR_INVALID_ID3;
+            return ERR_INVALID_ID3;
+        }
+        const u8 bad_flag_mask = (ver == 2u8) ? 0x3fu8 : ((ver == 3u8) ? 0x1fu8 : 0x0fu8);
+        if ((flags & bad_flag_mask) != 0u8) {
+            st.sticky_err = ERR_INVALID_ID3;
+            return ERR_INVALID_ID3;
+        }
+        const u8 s0 = st.in_buf[r + 6];
+        const u8 s1 = st.in_buf[r + 7];
+        const u8 s2 = st.in_buf[r + 8];
+        const u8 s3 = st.in_buf[r + 9];
+        if (((s0 | s1 | s2 | s3) & 0x80u8) != 0u8) {
+            st.sticky_err = ERR_INVALID_ID3;
+            return ERR_INVALID_ID3;
+        }
+        const usize tag_body = (usize(s0) << 21) | (usize(s1) << 14) | (usize(s2) << 7) | usize(s3);
+        if (tag_body > MAX_MP3_STREAM_SIZE) {
+            st.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+        const usize footer_len = (ver == 4u8 && (flags & 0x10u8) != 0u8) ? 10 : 0;
+        st.read_pos = r + 10;
+        st.id3_skip_rem = tag_body + footer_len;
+        st.has_id3v2 = 1u8;
+        st.id3_tag_count += 1u8;
+        st.id3_state = MP3_ID3_SKIP_BODY;
+    }
+    // 2. Locate next complete valid MP3 frame (with garbage resync, ID3v1 & zero-tail handling).
+    for (usize scan = 0; scan < MP3_STREAM_BUF_CAP; scan++)
+    invariant scan <= MP3_STREAM_BUF_CAP
+    invariant st.stream_magic == MP3_STREAM_MAGIC
+    invariant st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+    invariant st.id3_state <= MP3_ID3_DONE
+    invariant st.eof_flag <= 1u8
+    decreases MP3_STREAM_BUF_CAP - scan {
+        const usize r = st.read_pos;
+        const usize w = st.write_pos;
+        const usize avail = w - r;
+        if (avail == 0) {
+            st.read_pos = 0;
+            st.write_pos = 0;
+            return (st.eof_flag != 0u8) ? ERR_EOF : ERR_NEED_MORE_DATA;
+        }
+        // Trailing ID3v1 "TAG" (128 bytes at EOF)
+        if (
+            avail >= 3 && st.in_buf[r] == 0x54u8 && st.in_buf[r + 1] == 0x41u8 && st.in_buf[r + 2] == 0x47u8
+        ) {
+            if (st.eof_flag != 0u8 && avail == 128) {
+                st.has_id3v1 = 1u8;
+                st.read_pos = w;
+                return ERR_EOF;
+            }
+            if (st.eof_flag == 0u8 && avail <= 128) {
+                return ERR_NEED_MORE_DATA;
+            }
+        }
+        // Clean zero-padding tail check (only when not currently resyncing past garbage)
+        if (st.resync_active == 0u8 && st.in_buf[r] == 0u8 && is_all_zero_tail(st.in_buf, r, w)) {
+            if (st.eof_flag != 0u8) {
+                st.read_pos = w;
+                return ERR_EOF;
+            }
+            if (avail < 2048) {
+                return ERR_NEED_MORE_DATA;
+            }
+        }
+        if (avail < 4) {
+            if (st.eof_flag == 0u8) {
+                return ERR_NEED_MORE_DATA;
+            }
+            st.read_pos = w;
+            if (st.resync_active != 0u8 || st.has_resynced != 0u8) {
+                if (st.total_frames > 0u32) {
+                    return ERR_EOF;
+                }
+                st.sticky_err = ERR_INVALID_SYNC;
+                return ERR_INVALID_SYNC;
+            }
+            st.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+        Mp3FrameHeader hdr;
+        const i32 hrc = mp3_parse_frame_header(st.in_buf[r..w], hdr);
+        if (hrc != ERR_OK || hdr.frame_bytes > 2048u32) {
+            st.resync_active = 1u8;
+            st.has_resynced = 1u8;
+            st.dec.reserv_len = 0u32;
+            st.read_pos = r + 1;
+            continue;
+        }
+        const usize fbytes = usize(hdr.frame_bytes);
+        if (st.resync_active != 0u8) {
+            // Confirm candidate sync during garbage resync to reject false 0xFF 0xE0 matches.
+            const bool fmt_matches = (st.has_format == 0u8 || (hdr.sample_rate == st.stream_sr && hdr.channels == st.stream_ch));
+            if (avail < fbytes) {
+                if (st.eof_flag == 0u8) {
+                    return ERR_NEED_MORE_DATA;
+                }
+                st.read_pos = r + 1;
+                continue;
+            }
+            if (avail < fbytes + 4) {
+                if (st.eof_flag == 0u8) {
+                    return ERR_NEED_MORE_DATA;
+                }
+                // Exact EOF or trailing zeros after a lone last frame: only accept if format matches.
+                if (fmt_matches && (avail == fbytes || is_all_zero_tail(st.in_buf, r + fbytes, w))) {
+                    st.resync_active = 0u8;
+                    out_hdr = hdr;
+                    return ERR_OK;
+                }
+                st.read_pos = r + 1;
+                continue;
+            }
+            // Verify next header (2-frame confirmation) or matching-format ID3v1/zero tail at EOF.
+            bool two_frame_ok = false;
+            bool eof_tail_ok = false;
+            Mp3FrameHeader nhdr;
+            if (mp3_parse_frame_header(st.in_buf[r + fbytes..w], nhdr) == ERR_OK) {
+                if (
+                    nhdr.mpeg_version == hdr.mpeg_version && nhdr.sample_rate == hdr.sample_rate && nhdr.channels == hdr.channels
+                ) {
+                    two_frame_ok = true;
+                }
+            } else if (
+                fmt_matches && st.eof_flag != 0u8 && avail == fbytes + 128 && st.in_buf[r + fbytes] == 0x54u8 && st.in_buf[r + fbytes + 1] == 0x41u8 && st.in_buf[r + fbytes + 2] == 0x47u8
+            ) {
+                eof_tail_ok = true;
+            } else if (fmt_matches && st.eof_flag != 0u8 && is_all_zero_tail(st.in_buf, r + fbytes, w)) {
+                eof_tail_ok = true;
+            }
+            if (!two_frame_ok && !eof_tail_ok) {
+                st.read_pos = r + 1;
+                continue;
+            }
+            if (!fmt_matches) {
+                st.sticky_err = ERR_FORMAT_CHANGED;
+                return ERR_FORMAT_CHANGED;
+            }
+            st.resync_active = 0u8;
+            out_hdr = hdr;
+            return ERR_OK;
+        }
+        if (avail < fbytes) {
+            if (st.eof_flag == 0u8) {
+                return ERR_NEED_MORE_DATA;
+            }
+            st.sticky_err = ERR_TRUNCATED;
+            return ERR_TRUNCATED;
+        }
+        if (st.has_format != 0u8 && (hdr.sample_rate != st.stream_sr || hdr.channels != st.stream_ch)) {
+            st.sticky_err = ERR_FORMAT_CHANGED;
+            return ERR_FORMAT_CHANGED;
+        }
+        out_hdr = hdr;
+        return ERR_OK;
+    }
+    return ERR_NEED_MORE_DATA;
+}
+
+i32 mp3_decode_loaded_frame_f32(
+    out Mp3Decoder dec,
+    const Mp3FrameHeader hdr,
+    usize total_main,
+    noalias float32[] out_pcm,
+    out Mp3FrameInfo out_info
+)
+requires hdr.frame_bytes <= 2048u32
+requires hdr.channels >= 1u8 && hdr.channels <= 2u8
+requires hdr.samples_per_channel <= 1152u32
+requires total_main <= MAX_MAINDATA_BYTES
+modifies dec, out_pcm, out_info
+{
+    zero_frame_info(out_info);
+    const usize nch = usize(hdr.channels);
+    const usize total_pcm = usize(hdr.samples_per_channel) * nch;
+    const usize gr_pcm = 576 * nch;
+    if (total_pcm > out_pcm.len || gr_pcm > out_pcm.len) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    zero_u8_buf(dec.ist_pos, 0, 80);
+    const usize main_bits = total_main * 8;
+    Mp3BitCursor bc = { .bit_pos = 0, .bit_limit = main_bits };
+    const i32 drc0 = decode_granule_l3(dec, hdr, nch, total_main, 0, bc);
+    if (drc0 != ERR_OK) {
+        dec.reserv_len = 0u32;
+        zero_f32_buf(out_pcm, 0, total_pcm);
+        return drc0;
+    }
+    mp3_synth_granule_f32_slice(dec.qmf_state, dec.grbuf, dec.syn, nch, out_pcm[0..gr_pcm]);
+    if (hdr.mpeg_version == 1u8) {
+        const i32 drc1 = decode_granule_l3(dec, hdr, nch, total_main, 1, bc);
+        if (drc1 != ERR_OK) {
+            dec.reserv_len = 0u32;
+            zero_f32_buf(out_pcm, 0, total_pcm);
+            return drc1;
+        }
+        if (gr_pcm * 2 > out_pcm.len) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        mp3_synth_granule_f32_slice(dec.qmf_state, dec.grbuf, dec.syn, nch, out_pcm[gr_pcm..gr_pcm * 2]);
+    }
+    save_reservoir_tail(dec, bc.bit_pos, total_main);
+    if (dec.frame_count < MAX_MP3_FRAMES) {
+        dec.frame_count += 1u32;
+    }
+    dec.sample_rate = hdr.sample_rate;
+    dec.bitrate_kbps = hdr.bitrate_kbps;
+    dec.channels = hdr.channels;
+    dec.mpeg_version = hdr.mpeg_version;
+    dec.channel_mode = hdr.channel_mode;
+    dec.mode_ext = hdr.mode_ext;
+    out_info.frame_bytes = usize(hdr.frame_bytes);
+    out_info.samples_per_channel = hdr.samples_per_channel;
+    out_info.sample_rate = hdr.sample_rate;
+    out_info.bitrate_kbps = hdr.bitrate_kbps;
+    out_info.mpeg_version = hdr.mpeg_version;
+    out_info.channels = hdr.channels;
+    out_info.channel_mode = hdr.channel_mode;
+    out_info.mode_ext = hdr.mode_ext;
+    out_info.has_crc = hdr.has_crc;
+    out_info.is_xing = 0u8;
+    return ERR_OK;
+}
+
+i32 mp3_decode_loaded_frame_pcm16(
+    out Mp3Decoder dec,
+    const Mp3FrameHeader hdr,
+    usize total_main,
+    noalias i16[] out_pcm,
+    out Mp3FrameInfo out_info
+)
+requires hdr.frame_bytes <= 2048u32
+requires hdr.channels >= 1u8 && hdr.channels <= 2u8
+requires hdr.samples_per_channel <= 1152u32
+requires total_main <= MAX_MAINDATA_BYTES
+modifies dec, out_pcm, out_info
+{
+    zero_frame_info(out_info);
+    const usize nch = usize(hdr.channels);
+    const usize total_pcm = usize(hdr.samples_per_channel) * nch;
+    const usize gr_pcm = 576 * nch;
+    if (total_pcm > out_pcm.len || gr_pcm > out_pcm.len) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    zero_u8_buf(dec.ist_pos, 0, 80);
+    const usize main_bits = total_main * 8;
+    Mp3BitCursor bc = { .bit_pos = 0, .bit_limit = main_bits };
+    const i32 drc0 = decode_granule_l3(dec, hdr, nch, total_main, 0, bc);
+    if (drc0 != ERR_OK) {
+        dec.reserv_len = 0u32;
+        zero_i16_buf(out_pcm, total_pcm);
+        return drc0;
+    }
+    mp3_synth_granule_pcm16_slice(dec.qmf_state, dec.grbuf, dec.syn, dec.pcm_tmp, nch, out_pcm[0..gr_pcm]);
+    if (hdr.mpeg_version == 1u8) {
+        const i32 drc1 = decode_granule_l3(dec, hdr, nch, total_main, 1, bc);
+        if (drc1 != ERR_OK) {
+            dec.reserv_len = 0u32;
+            zero_i16_buf(out_pcm, total_pcm);
+            return drc1;
+        }
+        if (gr_pcm * 2 > out_pcm.len) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        mp3_synth_granule_pcm16_slice(
+            dec.qmf_state,
+            dec.grbuf,
+            dec.syn,
+            dec.pcm_tmp,
+            nch,
+            out_pcm[gr_pcm..gr_pcm * 2]
+        );
+    }
+    save_reservoir_tail(dec, bc.bit_pos, total_main);
+    if (dec.frame_count < MAX_MP3_FRAMES) {
+        dec.frame_count += 1u32;
+    }
+    dec.sample_rate = hdr.sample_rate;
+    dec.bitrate_kbps = hdr.bitrate_kbps;
+    dec.channels = hdr.channels;
+    dec.mpeg_version = hdr.mpeg_version;
+    dec.channel_mode = hdr.channel_mode;
+    dec.mode_ext = hdr.mode_ext;
+    out_info.frame_bytes = usize(hdr.frame_bytes);
+    out_info.samples_per_channel = hdr.samples_per_channel;
+    out_info.sample_rate = hdr.sample_rate;
+    out_info.bitrate_kbps = hdr.bitrate_kbps;
+    out_info.mpeg_version = hdr.mpeg_version;
+    out_info.channels = hdr.channels;
+    out_info.channel_mode = hdr.channel_mode;
+    out_info.mode_ext = hdr.mode_ext;
+    out_info.has_crc = hdr.has_crc;
+    out_info.is_xing = 0u8;
+    return ERR_OK;
+}
+
+// Loads CRC/Xing/side-info/maindata from `st.in_buf[r..r+fbytes]` into `st.dec.maindata`.
+// Returns:
+//   `0`  (`ERR_OK`): audio frame ready in `st.dec.maindata[0..out_total_main]`
+//   `1`: Xing/Info/VBRI header frame handled (`out_info` populated)
+//   `< 0`: error (CRC mismatch, side-info error, reservoir underflow)
+i32 mp3_stream_load_frame(
+    out Mp3StreamDecoder st,
+    const Mp3FrameHeader hdr,
+    out usize out_total_main,
+    out Mp3FrameInfo out_info
+)
+requires st.stream_magic == MP3_STREAM_MAGIC
+requires st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+requires st.id3_state <= MP3_ID3_DONE && st.eof_flag <= 1u8
+requires hdr.frame_bytes <= 2048u32
+requires st.read_pos + usize(hdr.frame_bytes) <= st.write_pos
+requires hdr.channels >= 1u8 && hdr.channels <= 2u8
+requires hdr.side_info_bytes >= 9u8 && hdr.side_info_bytes <= 32u8
+ensures out_total_main <= MAX_MAINDATA_BYTES
+ensures st.stream_magic == MP3_STREAM_MAGIC
+ensures st.read_pos == old(st.read_pos) && st.write_pos == old(st.write_pos)
+ensures st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+ensures st.id3_state == old(st.id3_state) && st.eof_flag == old(st.eof_flag)
+ensures st.id3_state <= MP3_ID3_DONE && st.eof_flag <= 1u8
+modifies st, out_total_main, out_info
+{
+    out_total_main = 0;
+    zero_frame_info(out_info);
+    if (st.dec.magic != MP3_DEC_MAGIC || st.dec.reserv_len > u32(MAX_RESERVOIR_BYTES)) {
+        return ERR_INVALID_STATE;
+    }
+    const usize r = st.read_pos;
+    const usize fbytes = usize(hdr.frame_bytes);
+    const usize crc_bytes = (hdr.has_crc == 1u8) ? 2 : 0;
+    const usize side_start = 4 + crc_bytes;
+    const usize side_len = usize(hdr.side_info_bytes);
+    const usize payload_off = side_start + side_len;
+    if (payload_off > fbytes) {
+        st.dec.reserv_len = 0u32;
+        return ERR_INVALID_SYNC;
+    }
+    if (hdr.has_crc == 1u8) {
+        const u16 expected_crc = load_be16(st.in_buf, r + 4);
+        const u16 computed_crc = mp3_crc16(st.in_buf[r + 2..r + 4], st.in_buf[r + side_start..r + payload_off]);
+        if (computed_crc != expected_crc) {
+            st.dec.reserv_len = 0u32;
+            return ERR_CRC16_MISMATCH;
+        }
+    }
+    if (st.dec.frame_count == 0u32 && st.dec.has_xing == 0u8) {
+        u32 xf = 0u32;
+        u32 xb = 0u32;
+        u8 hl = 0u8;
+        u16 ed = 0u16;
+        u16 ep = 0u16;
+        if (detect_xing_or_vbri(st.in_buf[r..r + fbytes], hdr, xf, xb, hl, ed, ep)) {
+            st.dec.has_xing = 1u8;
+            st.dec.xing_frames = xf;
+            st.dec.xing_bytes = xb;
+            st.dec.has_lame_info = hl;
+            st.dec.encoder_delay = ed;
+            st.dec.encoder_padding = ep;
+            st.dec.sample_rate = hdr.sample_rate;
+            st.dec.bitrate_kbps = hdr.bitrate_kbps;
+            st.dec.channels = hdr.channels;
+            st.dec.mpeg_version = hdr.mpeg_version;
+            st.dec.channel_mode = hdr.channel_mode;
+            st.dec.mode_ext = hdr.mode_ext;
+            out_info.frame_bytes = fbytes;
+            out_info.samples_per_channel = 0u32;
+            out_info.sample_rate = hdr.sample_rate;
+            out_info.bitrate_kbps = hdr.bitrate_kbps;
+            out_info.mpeg_version = hdr.mpeg_version;
+            out_info.channels = hdr.channels;
+            out_info.channel_mode = hdr.channel_mode;
+            out_info.mode_ext = hdr.mode_ext;
+            out_info.has_crc = hdr.has_crc;
+            out_info.is_xing = 1u8;
+            return 1i32;
+        }
+    }
+    const u8 sr_idx = header_sr_idx(st.in_buf[r..r + 4]);
+    copy_u8_buf(st.in_buf, r + side_start, st.dec.maindata, 0, side_len);
+    u32 mdb_u32 = 0u32;
+    u32 part23_sum = 0u32;
+    const i32 sirc = read_side_info_loaded(st.dec, hdr, sr_idx, mdb_u32, part23_sum);
+    if (sirc != ERR_OK) {
+        st.dec.reserv_len = 0u32;
+        return sirc;
+    }
+    const usize frame_main_len = fbytes - payload_off;
+    const usize mdb = usize(mdb_u32);
+    const usize reserv = usize(st.dec.reserv_len);
+    if (mdb > reserv) {
+        if (reserv + frame_main_len <= MAX_MAINDATA_BYTES) {
+            copy_u8_buf(st.dec.reserv_buf, 0, st.dec.maindata, 0, reserv);
+            copy_u8_buf(st.in_buf, r + payload_off, st.dec.maindata, reserv, frame_main_len);
+            save_reservoir_tail(st.dec, 0, reserv + frame_main_len);
+        }
+        return ERR_RESERVOIR_UNDERFLOW;
+    }
+    const usize total_main = mdb + frame_main_len;
+    if (usize(part23_sum) > total_main * 8) {
+        st.dec.reserv_len = 0u32;
+        return ERR_INVALID_SIDE_INFO;
+    }
+    copy_u8_buf(st.dec.reserv_buf, reserv - mdb, st.dec.maindata, 0, mdb);
+    copy_u8_buf(st.in_buf, r + payload_off, st.dec.maindata, mdb, frame_main_len);
+    out_total_main = total_main;
+    return ERR_OK;
+}
+
+i32 mp3_stream_step_f32(
+    out Mp3StreamDecoder st,
+    noalias float32[] out_pcm,
+    out Mp3FrameInfo out_info
+)
+requires st.stream_magic == MP3_STREAM_MAGIC
+requires st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+requires st.id3_state <= MP3_ID3_DONE && st.eof_flag <= 1u8
+ensures st.stream_magic == MP3_STREAM_MAGIC
+ensures st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+ensures st.id3_state <= MP3_ID3_DONE && st.eof_flag <= 1u8
+modifies st, out_pcm, out_info
+{
+    zero_frame_info(out_info);
+    Mp3FrameHeader hdr;
+    const i32 prc = mp3_stream_prepare_frame(st, hdr);
+    if (prc != ERR_OK) {
+        return prc;
+    }
+    const usize fbytes = usize(hdr.frame_bytes);
+    const usize r = st.read_pos;
+    if (
+        fbytes == 0 || fbytes > 2048 || fbytes > st.write_pos - r || hdr.channels < 1u8 || hdr.channels > 2u8 || hdr.side_info_bytes < 9u8 || hdr.side_info_bytes > 32u8 || hdr.samples_per_channel > 1152u32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    const usize need_pcm = usize(hdr.samples_per_channel) * usize(hdr.channels);
+    if (out_pcm.len < need_pcm) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    usize total_main = 0;
+    Mp3FrameInfo fi;
+    const i32 lrc = mp3_stream_load_frame(st, hdr, total_main, fi);
+    if (lrc == 1i32) {
+        const usize rp = st.read_pos;
+        const usize wp = st.write_pos;
+        if (rp <= wp && fbytes <= wp - rp) {
+            st.read_pos = rp + fbytes;
+        }
+        out_info = fi;
+        return ERR_OK;
+    }
+    if (lrc == ERR_RESERVOIR_UNDERFLOW) {
+        const usize rp = st.read_pos;
+        const usize wp = st.write_pos;
+        if (fbytes <= wp - rp) {
+            st.read_pos = rp + fbytes;
+            return 3i32;
+        }
+        st.read_pos = wp;
+        return 3i32;
+    }
+    if (lrc == ERR_CRC16_MISMATCH || lrc == ERR_INVALID_SIDE_INFO || lrc == ERR_INVALID_SYNC) {
+        st.resync_active = 1u8;
+        st.has_resynced = 1u8;
+        if (st.read_pos < st.write_pos) {
+            st.read_pos = st.read_pos + 1;
+        }
+        return 3i32;
+    }
+    if (lrc != ERR_OK) {
+        st.sticky_err = lrc;
+        return lrc;
+    }
+    const i32 drc = mp3_decode_loaded_frame_f32(st.dec, hdr, total_main, out_pcm, fi);
+    if (drc == ERR_INVALID_SIDE_INFO || drc == ERR_INVALID_HUFFMAN) {
+        st.resync_active = 1u8;
+        st.has_resynced = 1u8;
+        if (st.read_pos < st.write_pos) {
+            st.read_pos = st.read_pos + 1;
+        }
+        return 3i32;
+    }
+    if (drc != ERR_OK) {
+        st.sticky_err = drc;
+        return drc;
+    }
+    const usize rp_ok = st.read_pos;
+    const usize wp_ok = st.write_pos;
+    if (rp_ok <= wp_ok && fbytes <= wp_ok - rp_ok) {
+        st.read_pos = rp_ok + fbytes;
+    }
+    if (st.has_format == 0u8) {
+        st.stream_sr = fi.sample_rate;
+        st.stream_ch = fi.channels;
+        st.has_format = 1u8;
+    }
+    if (st.total_frames < MAX_MP3_FRAMES) {
+        st.total_frames += 1u32;
+    }
+    if (
+        fi.samples_per_channel <= 1152u32 && st.total_samples_per_channel <= 0x0fff_ffff_ffff_ffffu64 - u64(
+            fi.samples_per_channel
+        )
+    ) {
+        st.total_samples_per_channel += u64(fi.samples_per_channel);
+    }
+    out_info = fi;
+    return ERR_OK;
+}
+
+/// Decodes the next available MP3 frame from chunk-fed `st` into interleaved
+/// `float32` PCM (`out_pcm` must hold at least `1152 * channels` samples).
+/// Returns:
+///   - `ERR_OK` (`0`): frame decoded (`out_info` populated; `samples_per_channel == 0` for Xing/VBRI).
+///   - `ERR_EOF` (`1`): end-of-stream cleanly reached after `mp3_stream_set_eof`.
+///   - `ERR_NEED_MORE_DATA` (`2`): feed more bytes via `mp3_stream_feed` or call `mp3_stream_set_eof`.
+///   - `< 0`: error (`ERR_OUTPUT_TOO_SMALL` leaves the frame buffered for retry).
+pub i32 mp3_stream_decode_frame_f32(
+    out Mp3StreamDecoder st,
+    noalias float32[] out_pcm,
+    out Mp3FrameInfo out_info
+)
+modifies st, out_pcm, out_info
+{
+    zero_frame_info(out_info);
+    if (
+        st.stream_magic != MP3_STREAM_MAGIC || st.read_pos > st.write_pos || st.write_pos > MP3_STREAM_BUF_CAP || st.id3_state > MP3_ID3_DONE || st.eof_flag > 1u8 || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    for (u32 attempt = 0u32; attempt < 64u32; attempt++)
+    invariant attempt <= 64u32
+    invariant st.stream_magic == MP3_STREAM_MAGIC
+    invariant st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+    invariant st.id3_state <= MP3_ID3_DONE
+    invariant st.eof_flag <= 1u8
+    decreases 64u32 - attempt {
+        const i32 rc = mp3_stream_step_f32(st, out_pcm, out_info);
+        if (rc != 3i32) {
+            return rc;
+        }
+    }
+    return ERR_NEED_MORE_DATA;
+}
+
+i32 mp3_stream_step_pcm16(
+    out Mp3StreamDecoder st,
+    noalias i16[] out_pcm,
+    out Mp3FrameInfo out_info
+)
+requires st.stream_magic == MP3_STREAM_MAGIC
+requires st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+requires st.id3_state <= MP3_ID3_DONE && st.eof_flag <= 1u8
+ensures st.stream_magic == MP3_STREAM_MAGIC
+ensures st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+ensures st.id3_state <= MP3_ID3_DONE && st.eof_flag <= 1u8
+modifies st, out_pcm, out_info
+{
+    zero_frame_info(out_info);
+    Mp3FrameHeader hdr;
+    const i32 prc = mp3_stream_prepare_frame(st, hdr);
+    if (prc != ERR_OK) {
+        return prc;
+    }
+    const usize fbytes = usize(hdr.frame_bytes);
+    const usize r = st.read_pos;
+    if (
+        fbytes == 0 || fbytes > 2048 || fbytes > st.write_pos - r || hdr.channels < 1u8 || hdr.channels > 2u8 || hdr.side_info_bytes < 9u8 || hdr.side_info_bytes > 32u8 || hdr.samples_per_channel > 1152u32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    const usize need_pcm = usize(hdr.samples_per_channel) * usize(hdr.channels);
+    if (out_pcm.len < need_pcm) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    usize total_main = 0;
+    Mp3FrameInfo fi;
+    const i32 lrc = mp3_stream_load_frame(st, hdr, total_main, fi);
+    if (lrc == 1i32) {
+        const usize rp = st.read_pos;
+        const usize wp = st.write_pos;
+        if (rp <= wp && fbytes <= wp - rp) {
+            st.read_pos = rp + fbytes;
+        }
+        out_info = fi;
+        return ERR_OK;
+    }
+    if (lrc == ERR_RESERVOIR_UNDERFLOW) {
+        const usize rp = st.read_pos;
+        const usize wp = st.write_pos;
+        if (fbytes <= wp - rp) {
+            st.read_pos = rp + fbytes;
+            return 3i32;
+        }
+        st.read_pos = wp;
+        return 3i32;
+    }
+    if (lrc == ERR_CRC16_MISMATCH || lrc == ERR_INVALID_SIDE_INFO || lrc == ERR_INVALID_SYNC) {
+        st.resync_active = 1u8;
+        st.has_resynced = 1u8;
+        if (st.read_pos < st.write_pos) {
+            st.read_pos = st.read_pos + 1;
+        }
+        return 3i32;
+    }
+    if (lrc != ERR_OK) {
+        st.sticky_err = lrc;
+        return lrc;
+    }
+    const i32 drc = mp3_decode_loaded_frame_pcm16(st.dec, hdr, total_main, out_pcm, fi);
+    if (drc == ERR_INVALID_SIDE_INFO || drc == ERR_INVALID_HUFFMAN) {
+        st.resync_active = 1u8;
+        st.has_resynced = 1u8;
+        if (st.read_pos < st.write_pos) {
+            st.read_pos = st.read_pos + 1;
+        }
+        return 3i32;
+    }
+    if (drc != ERR_OK) {
+        st.sticky_err = drc;
+        return drc;
+    }
+    const usize rp_ok = st.read_pos;
+    const usize wp_ok = st.write_pos;
+    if (rp_ok <= wp_ok && fbytes <= wp_ok - rp_ok) {
+        st.read_pos = rp_ok + fbytes;
+    }
+    if (st.has_format == 0u8) {
+        st.stream_sr = fi.sample_rate;
+        st.stream_ch = fi.channels;
+        st.has_format = 1u8;
+    }
+    if (st.total_frames < MAX_MP3_FRAMES) {
+        st.total_frames += 1u32;
+    }
+    if (
+        fi.samples_per_channel <= 1152u32 && st.total_samples_per_channel <= 0x0fff_ffff_ffff_ffffu64 - u64(
+            fi.samples_per_channel
+        )
+    ) {
+        st.total_samples_per_channel += u64(fi.samples_per_channel);
+    }
+    out_info = fi;
+    return ERR_OK;
+}
+
+/// Decodes the next available MP3 frame from chunk-fed `st` into interleaved
+/// signed 16-bit PCM (`out_pcm` must hold at least `1152 * channels` samples).
+pub i32 mp3_stream_decode_frame_pcm16(
+    out Mp3StreamDecoder st,
+    noalias i16[] out_pcm,
+    out Mp3FrameInfo out_info
+)
+modifies st, out_pcm, out_info
+{
+    zero_frame_info(out_info);
+    if (
+        st.stream_magic != MP3_STREAM_MAGIC || st.read_pos > st.write_pos || st.write_pos > MP3_STREAM_BUF_CAP || st.id3_state > MP3_ID3_DONE || st.eof_flag > 1u8 || st.sticky_err > 0i32
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (st.sticky_err != ERR_OK) {
+        return st.sticky_err;
+    }
+    for (u32 attempt = 0u32; attempt < 64u32; attempt++)
+    invariant attempt <= 64u32
+    invariant st.stream_magic == MP3_STREAM_MAGIC
+    invariant st.read_pos <= st.write_pos && st.write_pos <= MP3_STREAM_BUF_CAP
+    invariant st.id3_state <= MP3_ID3_DONE
+    invariant st.eof_flag <= 1u8
+    decreases 64u32 - attempt {
+        const i32 rc = mp3_stream_step_pcm16(st, out_pcm, out_info);
+        if (rc != 3i32) {
+            return rc;
+        }
+    }
+    return ERR_NEED_MORE_DATA;
+}
+
+// ============================================================================
 // C ABI Exports (`--checked-exports`)
 // ============================================================================
 export c void rhn_mp3_decoder_init(out Mp3Decoder dec)
@@ -3548,4 +5851,42 @@ export c i32 rhn_mp3_decode_stream_pcm16(
 modifies dec, out_pcm, out_info
 {
     return mp3_decode_stream_pcm16(dec, src, out_pcm, out_info);
+}
+
+export c void rhn_mp3_stream_init(out Mp3StreamDecoder st)
+modifies st
+{
+    mp3_stream_init(st);
+}
+
+export c i32 rhn_mp3_stream_feed(out Mp3StreamDecoder st, noalias const u8[] chunk, out usize out_consumed)
+modifies st, out_consumed
+{
+    return mp3_stream_feed(st, chunk, out_consumed);
+}
+
+export c i32 rhn_mp3_stream_set_eof(out Mp3StreamDecoder st)
+modifies st
+{
+    return mp3_stream_set_eof(st);
+}
+
+export c i32 rhn_mp3_stream_decode_frame_f32(
+    out Mp3StreamDecoder st,
+    noalias float32[] out_pcm,
+    out Mp3FrameInfo out_info
+)
+modifies st, out_pcm, out_info
+{
+    return mp3_stream_decode_frame_f32(st, out_pcm, out_info);
+}
+
+export c i32 rhn_mp3_stream_decode_frame_pcm16(
+    out Mp3StreamDecoder st,
+    noalias i16[] out_pcm,
+    out Mp3FrameInfo out_info
+)
+modifies st, out_pcm, out_info
+{
+    return mp3_stream_decode_frame_pcm16(st, out_pcm, out_info);
 }

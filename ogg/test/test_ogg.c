@@ -4,8 +4,9 @@
  *
  * Comprehensive C ABI unit, round-trip, RFC 3533 / RFC 7845 conformance,
  * live ffmpeg (.opus & .ogg) verification, multi-page >64 KiB spanning packet,
- * multiplexed serial filtering, 30+ adversarial CVE, PROT_NONE guard-page
- * truncation, and --checked-exports test suite for `ogg.stream`.
+ * multiplexed serial filtering, incremental `OggStreamDemuxer` chunk-streaming
+ * parity (1 B..4 KiB chunks), 30+ adversarial payloads, PROT_NONE guard-page truncation,
+ * and --checked-exports test suite for `ogg.stream`.
  */
 
 #define _GNU_SOURCE
@@ -20,6 +21,7 @@
 
 #define OGG_OK 0
 #define OGG_EOS 1
+#define OGG_NEED_MORE 2
 #define OGG_ERR_INVALID_ARG (-1)
 #define OGG_ERR_INVALID_STATE (-2)
 #define OGG_ERR_TRUNCATED (-3)
@@ -680,12 +682,204 @@ static void test_adversarial_and_checked_exports(void) {
     printf("PASS: ogg.stream 25+ adversarial CVEs & --checked-exports C ABI boundary suite\n");
 }
 
+static void test_chunk_streaming_and_chaining(void) {
+    /* Build a chained 2-link Ogg stream with a 150 KiB multi-page spanning packet in Link 1
+       (multiplexed with a distractor serial) and multi-packet pages in Link 2. */
+    const size_t big_len = 150000;
+    uint8_t* big_pkt = (uint8_t*)malloc(big_len);
+    uint8_t* ogg_buf = (uint8_t*)malloc(300000);
+    uint8_t* pkt_out = (uint8_t*)malloc(200000);
+    OggStreamDemuxer* st = (OggStreamDemuxer*)malloc(sizeof(OggStreamDemuxer));
+    CHECK(big_pkt && ogg_buf && pkt_out && st);
+    for (size_t i = 0; i < big_len; i++) big_pkt[i] = (uint8_t)((i * 37u + 13u) & 0xffu);
+
+    size_t opos = 0, w = 0;
+    const uint32_t s1 = 0x11112222u, s_other = 0x99998888u, s2 = 0x33334444u;
+    const uint8_t p1_bos[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const uint8_t p_other[4] = { 0xde, 0xad, 0xbe, 0xef };
+    CHECK(rhn_ogg_write_page(0ULL, s1, 0u, FLAG_BOS, 1, p1_bos, sizeof(p1_bos), ogg_buf + opos, 2048, &w) == OGG_OK);
+    opos += w;
+    CHECK(rhn_ogg_write_page(0ULL, s_other, 0u, FLAG_BOS | FLAG_EOS, 1, p_other, sizeof(p_other), ogg_buf + opos, 2048, &w) == OGG_OK);
+    opos += w;
+    /* 150 KiB spanning packet across 3 pages (65025 + 65025 + 19950) */
+    CHECK(rhn_ogg_write_page(GRANULE_UNSET, s1, 1u, 0u, 0, big_pkt, 65025, ogg_buf + opos, 70000, &w) == OGG_OK);
+    opos += w;
+    CHECK(rhn_ogg_write_page(GRANULE_UNSET, s1, 2u, FLAG_CONT, 0, big_pkt + 65025, 65025, ogg_buf + opos, 70000, &w) == OGG_OK);
+    opos += w;
+    CHECK(rhn_ogg_write_page(12345ULL, s1, 3u, FLAG_CONT | FLAG_EOS, 1, big_pkt + 130050, 19950, ogg_buf + opos, 70000, &w) == OGG_OK);
+    opos += w;
+
+    /* Link 2: chained logical stream with multi-packet page */
+    const uint8_t p2_bos[6] = { 'L', 'I', 'N', 'K', '2', '!' };
+    CHECK(rhn_ogg_write_page(0ULL, s2, 0u, FLAG_BOS, 1, p2_bos, sizeof(p2_bos), ogg_buf + opos, 2048, &w) == OGG_OK);
+    opos += w;
+    const uint8_t lac2[3] = { 5, 7, 3 };
+    const uint8_t pay2[16] = "AAAAAbbbbbbbCCC";
+    CHECK(rhn_ogg_write_page_segments(999ULL, s2, 1u, FLAG_EOS, lac2, 3, pay2, 15, ogg_buf + opos, 2048, &w) == OGG_OK);
+    opos += w;
+
+    /* Stream-decode across 1 B, 17 B, 256 B, 4096 B, and full-buffer chunk sizes */
+    const size_t chunk_sizes[] = { 1, 17, 256, 4096, opos };
+    for (size_t ci = 0; ci < sizeof(chunk_sizes) / sizeof(chunk_sizes[0]); ci++) {
+        size_t csz = chunk_sizes[ci];
+        rhn_ogg_stream_init(st);
+        size_t pos = 0;
+        int eof_sent = 0;
+        int link = 1;
+        int pkt_in_link = 0;
+        for (size_t guard = 0; guard < opos * 4 + 8192; guard++) {
+            if (pos < opos) {
+                size_t step = (opos - pos < csz) ? (opos - pos) : csz;
+                size_t cons = 0;
+                CHECK(rhn_ogg_stream_feed(st, ogg_buf + pos, step, &cons) == OGG_OK);
+                CHECK(cons <= step);
+                pos += cons;
+            } else if (!eof_sent) {
+                CHECK(rhn_ogg_stream_set_eof(st) == OGG_OK);
+                eof_sent = 1;
+            }
+            for (;;) {
+                OggPacketInfo pi;
+                int32_t rc = rhn_ogg_stream_next_packet(st, pkt_out, 200000, &pi);
+                if (rc == OGG_OK) {
+                    if (link == 1) {
+                        if (pkt_in_link == 0) {
+                            CHECK(pi.len == sizeof(p1_bos) && pi.is_bos == 1 && pi.serial == s1);
+                            CHECK(memcmp(pkt_out, p1_bos, sizeof(p1_bos)) == 0);
+                        } else if (pkt_in_link == 1) {
+                            CHECK(pi.len == big_len && pi.spanned_pages == 1 && pi.is_eos == 1 && pi.granule_pos == 12345ULL);
+                            CHECK(memcmp(pkt_out, big_pkt, big_len) == 0);
+                        } else {
+                            CHECK(0);
+                        }
+                    } else if (link == 2) {
+                        if (pkt_in_link == 0) {
+                            CHECK(pi.len == sizeof(p2_bos) && pi.is_bos == 1 && pi.serial == s2);
+                            CHECK(memcmp(pkt_out, p2_bos, sizeof(p2_bos)) == 0);
+                        } else if (pkt_in_link == 1) {
+                            CHECK(pi.len == 5 && pi.granule_pos == GRANULE_UNSET && memcmp(pkt_out, "AAAAA", 5) == 0);
+                        } else if (pkt_in_link == 2) {
+                            CHECK(pi.len == 7 && pi.granule_pos == GRANULE_UNSET && memcmp(pkt_out, "bbbbbbb", 7) == 0);
+                        } else if (pkt_in_link == 3) {
+                            CHECK(pi.len == 3 && pi.is_eos == 1 && pi.granule_pos == 999ULL && memcmp(pkt_out, "CCC", 3) == 0);
+                        } else {
+                            CHECK(0);
+                        }
+                    }
+                    pkt_in_link++;
+                    continue;
+                }
+                if (rc == OGG_NEED_MORE) break;
+                if (rc == OGG_EOS) {
+                    if (link == 1) {
+                        CHECK(pkt_in_link == 2);
+                        CHECK(rhn_ogg_stream_reset_for_chain(st) == OGG_OK);
+                        link = 2;
+                        pkt_in_link = 0;
+                        continue;
+                    } else if (link == 2) {
+                        CHECK(pkt_in_link == 4);
+                        CHECK(rhn_ogg_stream_reset_for_chain(st) == OGG_OK);
+                        link = 3;
+                        pkt_in_link = 0;
+                        continue;
+                    } else {
+                        goto chain_done;
+                    }
+                }
+                CHECK(0);
+            }
+        }
+    chain_done:
+        CHECK(link == 3 && pkt_in_link == 0 && pos == opos);
+    }
+
+    /* Checked-exports checks on rhn_ogg_stream_* */
+    int32_t res = 0;
+    size_t cons = 0;
+    OggPacketInfo pi;
+    CHECK(rhn_ogg_stream_init_checked(NULL) == RHENIUM_CHECKED_ERR_NULL_POINTER);
+    CHECK(rhn_ogg_stream_init_checked(st) == RHENIUM_CHECKED_OK);
+    CHECK(rhn_ogg_stream_feed_checked(st, NULL, 10, &cons, &res) == RHENIUM_CHECKED_ERR_NULL_POINTER);
+    CHECK(rhn_ogg_stream_feed_checked(st, (const uint8_t*)st, 10, &cons, &res) == RHENIUM_CHECKED_ERR_OVERLAP);
+    CHECK(rhn_ogg_stream_next_packet_checked(st, (uint8_t*)st, 128, &pi, &res) == RHENIUM_CHECKED_ERR_OVERLAP);
+    CHECK(rhn_ogg_stream_advance_to_next_bos_checked(NULL, &res) == RHENIUM_CHECKED_ERR_NULL_POINTER);
+
+    /* Multiplexed stream where Stream A hits EOS before Stream B's trailing non-BOS pages:
+     * (a) followed by clean EOF -> advance_to_next_bos returns 0 (clean EOF, no sticky error!)
+     * (b) followed by Link 2 BOS -> advance_to_next_bos skips Stream B tail & returns 1 (chain ready!) */
+    {
+        uint8_t mux_buf[4096];
+        size_t mpos = 0, mw = 0;
+        const uint8_t a0[4] = { 'A', 'B', 'O', 'S' };
+        const uint8_t b0[4] = { 'B', 'B', 'O', 'S' };
+        const uint8_t a1[4] = { 'A', 'E', 'O', 'S' };
+        const uint8_t b1[4] = { 'B', 'M', 'I', 'D' };
+        const uint8_t b2[4] = { 'B', 'E', 'O', 'S' };
+        const uint8_t c0[4] = { 'C', 'B', 'O', 'S' };
+        CHECK(rhn_ogg_write_page(0, 0x101u, 0, FLAG_BOS, 1, a0, 4, mux_buf + mpos, sizeof(mux_buf) - mpos, &mw) == OGG_OK); mpos += mw;
+        CHECK(rhn_ogg_write_page(0, 0x202u, 0, FLAG_BOS, 1, b0, 4, mux_buf + mpos, sizeof(mux_buf) - mpos, &mw) == OGG_OK); mpos += mw;
+        CHECK(rhn_ogg_write_page(10, 0x101u, 1, FLAG_EOS, 1, a1, 4, mux_buf + mpos, sizeof(mux_buf) - mpos, &mw) == OGG_OK); mpos += mw;
+        /* Trailing non-BOS pages from Stream B AFTER Stream A's EOS! */
+        CHECK(rhn_ogg_write_page(20, 0x202u, 1, 0x00, 1, b1, 4, mux_buf + mpos, sizeof(mux_buf) - mpos, &mw) == OGG_OK); mpos += mw;
+        CHECK(rhn_ogg_write_page(30, 0x202u, 2, FLAG_EOS, 1, b2, 4, mux_buf + mpos, sizeof(mux_buf) - mpos, &mw) == OGG_OK); mpos += mw;
+        size_t mpos_no_link2 = mpos;
+        CHECK(rhn_ogg_write_page(0, 0x303u, 0, FLAG_BOS | FLAG_EOS, 1, c0, 4, mux_buf + mpos, sizeof(mux_buf) - mpos, &mw) == OGG_OK); mpos += mw;
+
+        /* Case (a): ends after Stream B's trailing pages -> clean EOF */
+        rhn_ogg_stream_init(st);
+        CHECK(rhn_ogg_stream_feed(st, mux_buf, mpos_no_link2, &cons) == OGG_OK && cons == mpos_no_link2);
+        CHECK(rhn_ogg_stream_set_eof(st) == OGG_OK);
+        CHECK(rhn_ogg_stream_next_packet(st, pkt_out, 256, &pi) == OGG_OK && pi.len == 4 && memcmp(pkt_out, a0, 4) == 0);
+        CHECK(rhn_ogg_stream_next_packet(st, pkt_out, 256, &pi) == OGG_OK && pi.len == 4 && memcmp(pkt_out, a1, 4) == 0);
+        CHECK(rhn_ogg_stream_next_packet(st, pkt_out, 256, &pi) == OGG_EOS);
+        CHECK(rhn_ogg_stream_advance_to_next_bos(st) == OGG_OK); /* true EOF! */
+
+        /* Case (b): Link 2 follows Stream B's trailing pages (fed in 13-byte chunks!) */
+        rhn_ogg_stream_init(st);
+        size_t moff = 0;
+        int got_a = 0, got_c = 0, saw_chain = 0;
+        while (moff < mpos) {
+            size_t tk = (mpos - moff < 13u) ? (mpos - moff) : 13u;
+            CHECK(rhn_ogg_stream_feed(st, mux_buf + moff, tk, &cons) == OGG_OK);
+            moff += cons;
+            for (;;) {
+                int32_t rc = rhn_ogg_stream_next_packet(st, pkt_out, 256, &pi);
+                if (rc == OGG_OK) {
+                    if (!saw_chain) got_a++; else got_c++;
+                    continue;
+                }
+                if (rc == OGG_EOS && !saw_chain) {
+                    int32_t adv = rhn_ogg_stream_advance_to_next_bos(st);
+                    if (adv == OGG_NEED_MORE) break;
+                    CHECK(adv == OGG_EOS); /* real BOS of Link 2 found! */
+                    CHECK(rhn_ogg_stream_reset_for_chain(st) == OGG_OK);
+                    saw_chain = 1;
+                    continue;
+                }
+                break;
+            }
+        }
+        CHECK(rhn_ogg_stream_set_eof(st) == OGG_OK);
+        CHECK(rhn_ogg_stream_next_packet(st, pkt_out, 256, &pi) == OGG_EOS);
+        CHECK(rhn_ogg_stream_advance_to_next_bos(st) == OGG_OK);
+        CHECK(got_a == 2 && saw_chain == 1 && got_c == 1);
+    }
+
+    free(st);
+    free(pkt_out);
+    free(ogg_buf);
+    free(big_pkt);
+    printf("PASS: OggStreamDemuxer chunk streaming (1B/17B/256B/4K, 150 KiB spanning, multiplex, 2-link chain, checked-exports)\n");
+}
+
 int main(void) {
     test_crc_and_page_roundtrip();
     test_spanning_150k_and_multiplex();
     test_stream_header_inspectors();
     test_real_ffmpeg_ogg_and_opus();
     test_adversarial_and_checked_exports();
+    test_chunk_streaming_and_chaining();
     printf("ALL OGG TESTS PASSED (%llu assertions)\n", (unsigned long long)g_checks);
     return 0;
 }

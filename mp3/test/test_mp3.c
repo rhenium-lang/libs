@@ -4,15 +4,19 @@
  *   1. Unit tests for ID3v2.2/2.3/2.4 + footer + chained tags, ID3v1 trailer,
  *      frame header validation (MPEG-1/2/2.5), and ISO CRC-16.
  *   2. Real `ffmpeg` (`libmp3lame` vs `mp3float`) differential tests across
- *      14 configurations: CBR 128k/320k, VBR -q:a 2, Mono, Stereo, Joint-Stereo
- *      (MS + Intensity Stereo), 44.1/48/32 kHz (MPEG-1), 22.05/24/16 kHz
- *      (MPEG-2), 11.025/8 kHz (MPEG-2.5), ID3v2.3/2.4 + ID3v1 + Xing/LAME tags,
- *      sine sweeps, stereo chords, and sharp transients (short/start/stop blocks).
- *      Asserts ISO-compliant precision (RMS diff < 1e-4, correlation > 0.99999)
- *      and f32 <-> pcm16 consistency.
- *   3. 38+ adversarial MP3 CVE payloads & deterministic fuzz mutations.
+ *      14 encoded streams plus 2 crafted MPEG-2 mixed-block / intensity-stereo
+ *      fixtures (16 total): CBR 128k/320k, VBR -q:a 2, Mono, Stereo,
+ *      Joint-Stereo (MS + Intensity Stereo), 44.1/48/32 kHz (MPEG-1),
+ *      22.05/24/16 kHz (MPEG-2), 11.025/8 kHz (MPEG-2.5), ID3v2.3/2.4 +
+ *      ID3v1 + Xing/LAME tags, sine sweeps, stereo chords, and sharp
+ *      transients (short/start/stop blocks). Enforces ISO-compliant assertion
+ *      thresholds (RMS diff < 1e-4, correlation > 0.99999; measured worst
+ *      RMS < 6e-7) and f32 <-> pcm16 consistency.
+ *   3. 41 adversarial MP3 payloads & 64 deterministic fuzz mutations.
  *   4. PROT_NONE guard-page prefix-truncation torture across every byte prefix.
  *   5. --checked-exports C-ABI boundary validation (NULL, overlap, alignment).
+ *   6. Incremental `Mp3StreamDecoder` chunk-streaming parity (1 B..4 KiB chunks,
+ *      >16 KiB ID3v2, garbage resync, format-change detection, retry).
  *
  * Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
  * SPDX-License-Identifier: Apache-2.0 OR MIT
@@ -32,6 +36,7 @@
 
 #include "mp3_decoder.h"
 
+#define ERR_NEED_MORE_DATA      2
 #define ERR_EOF                 1
 #define ERR_OK                  0
 #define ERR_INVALID_ARG        -1
@@ -1227,6 +1232,335 @@ static void test_checked_exports(const uint8_t* sample_mp3, size_t sample_len) {
     printf("  [PASS] --checked-exports C-ABI boundary checks (NULL, overlap, alignment, valid)\n");
 }
 
+/* ============================================================================
+ * 6. Zero-Alloc Incremental Chunk-Streaming Tests (`Mp3StreamDecoder`)
+ * ============================================================================ */
+
+static size_t stream_decode_all_f32(const uint8_t* data, size_t len, size_t chunk_sz,
+                                    float* out_pcm, size_t out_cap, uint32_t* out_frames,
+                                    int32_t* out_final_rc) {
+    Mp3StreamDecoder* st = (Mp3StreamDecoder*)malloc(sizeof(Mp3StreamDecoder));
+    CHECK(st != NULL);
+    rhn_mp3_stream_init(st);
+    size_t pos = 0;
+    size_t pcm_pos = 0;
+    uint32_t frames = 0;
+    int eof_sent = 0;
+    int32_t final_rc = ERR_OK;
+
+    for (size_t guard = 0; guard < len * 4 + 4096; guard++) {
+        if (pos < len) {
+            size_t step = (len - pos < chunk_sz) ? (len - pos) : chunk_sz;
+            size_t consumed = 0;
+            int32_t frc = rhn_mp3_stream_feed(st, data + pos, step, &consumed);
+            CHECK_EQ_I32(frc, ERR_OK);
+            CHECK(consumed <= step);
+            pos += consumed;
+        } else if (!eof_sent) {
+            CHECK_EQ_I32(rhn_mp3_stream_set_eof(st), ERR_OK);
+            eof_sent = 1;
+        }
+        for (;;) {
+            Mp3FrameInfo fi;
+            int32_t drc = rhn_mp3_stream_decode_frame_f32(
+                st, out_pcm + pcm_pos, out_cap - pcm_pos, &fi);
+            if (drc == ERR_OK) {
+                if (fi.is_xing == 0) {
+                    size_t n = (size_t)fi.samples_per_channel * (size_t)fi.channels;
+                    CHECK(pcm_pos + n <= out_cap);
+                    pcm_pos += n;
+                    frames++;
+                }
+                continue;
+            }
+            if (drc == ERR_NEED_MORE_DATA) {
+                break;
+            }
+            final_rc = drc;
+            goto done;
+        }
+    }
+done:
+    free(st);
+    if (out_frames) *out_frames = frames;
+    if (out_final_rc) *out_final_rc = final_rc;
+    return pcm_pos;
+}
+
+static size_t stream_decode_all_pcm16(const uint8_t* data, size_t len, size_t chunk_sz,
+                                      int16_t* out_pcm, size_t out_cap, uint32_t* out_frames,
+                                      int32_t* out_final_rc) {
+    Mp3StreamDecoder* st = (Mp3StreamDecoder*)malloc(sizeof(Mp3StreamDecoder));
+    CHECK(st != NULL);
+    rhn_mp3_stream_init(st);
+    size_t pos = 0;
+    size_t pcm_pos = 0;
+    uint32_t frames = 0;
+    int eof_sent = 0;
+    int32_t final_rc = ERR_OK;
+
+    for (size_t guard = 0; guard < len * 4 + 4096; guard++) {
+        if (pos < len) {
+            size_t step = (len - pos < chunk_sz) ? (len - pos) : chunk_sz;
+            size_t consumed = 0;
+            int32_t frc = rhn_mp3_stream_feed(st, data + pos, step, &consumed);
+            CHECK_EQ_I32(frc, ERR_OK);
+            CHECK(consumed <= step);
+            pos += consumed;
+        } else if (!eof_sent) {
+            CHECK_EQ_I32(rhn_mp3_stream_set_eof(st), ERR_OK);
+            eof_sent = 1;
+        }
+        for (;;) {
+            Mp3FrameInfo fi;
+            int32_t drc = rhn_mp3_stream_decode_frame_pcm16(
+                st, out_pcm + pcm_pos, out_cap - pcm_pos, &fi);
+            if (drc == ERR_OK) {
+                if (fi.is_xing == 0) {
+                    size_t n = (size_t)fi.samples_per_channel * (size_t)fi.channels;
+                    CHECK(pcm_pos + n <= out_cap);
+                    pcm_pos += n;
+                    frames++;
+                }
+                continue;
+            }
+            if (drc == ERR_NEED_MORE_DATA) {
+                break;
+            }
+            final_rc = drc;
+            goto done;
+        }
+    }
+done:
+    free(st);
+    if (out_frames) *out_frames = frames;
+    if (out_final_rc) *out_final_rc = final_rc;
+    return pcm_pos;
+}
+
+static void test_chunk_streaming(const uint8_t* sample_mp3, size_t sample_len) {
+    CHECK(sample_mp3 != NULL && sample_len > 1000);
+    const size_t max_pcm = 262144;
+    float* ref_f32 = (float*)malloc(max_pcm * sizeof(float));
+    int16_t* ref_s16 = (int16_t*)malloc(max_pcm * sizeof(int16_t));
+    float* st_f32 = (float*)malloc(max_pcm * sizeof(float));
+    int16_t* st_s16 = (int16_t*)malloc(max_pcm * sizeof(int16_t));
+    Mp3Decoder* dec = (Mp3Decoder*)malloc(sizeof(Mp3Decoder));
+    CHECK(ref_f32 && ref_s16 && st_f32 && st_s16 && dec);
+
+    Mp3StreamInfo si;
+    CHECK_EQ_I32(rhn_mp3_decode_stream_f32(dec, sample_mp3, sample_len, ref_f32, max_pcm, &si), ERR_OK);
+    size_t ref_n = si.total_samples_per_channel * (size_t)si.channels;
+    uint32_t ref_frames = si.frame_count;
+    CHECK(ref_n > 0 && ref_frames > 0);
+    CHECK_EQ_I32(rhn_mp3_decode_stream_pcm16(dec, sample_mp3, sample_len, ref_s16, max_pcm, &si), ERR_OK);
+    CHECK(si.total_samples_per_channel * (size_t)si.channels == ref_n);
+
+    /* 1. Bit-exact parity across 1 B, 17 B, 256 B, 1024 B, 4096 B, and full-buffer chunks */
+    const size_t chunk_sizes[] = { 1, 17, 256, 1024, 4096, sample_len };
+    for (size_t ci = 0; ci < sizeof(chunk_sizes) / sizeof(chunk_sizes[0]); ci++) {
+        size_t csz = chunk_sizes[ci];
+        uint32_t nf = 0;
+        int32_t frc = 0;
+        size_t got_f = stream_decode_all_f32(sample_mp3, sample_len, csz, st_f32, max_pcm, &nf, &frc);
+        CHECK_EQ_I32(frc, ERR_EOF);
+        CHECK(nf == ref_frames);
+        CHECK(got_f == ref_n);
+        CHECK(memcmp(st_f32, ref_f32, ref_n * sizeof(float)) == 0);
+
+        uint32_t ns = 0;
+        int32_t src = 0;
+        size_t got_s = stream_decode_all_pcm16(sample_mp3, sample_len, csz, st_s16, max_pcm, &ns, &src);
+        CHECK_EQ_I32(src, ERR_EOF);
+        CHECK(ns == ref_frames);
+        CHECK(got_s == ref_n);
+        CHECK(memcmp(st_s16, ref_s16, ref_n * sizeof(int16_t)) == 0);
+    }
+
+    /* 2. Large (>16 KiB) multi-chunk ID3v2.4 + chained ID3v2.3 + trailing ID3v1 + zero-tail */
+    {
+        size_t tag1_body = 18000; /* > 8192 B internal staging buffer! */
+        size_t tag2_body = 300;
+        size_t total = (10 + tag1_body + 10) + (10 + tag2_body) + sample_len + 128;
+        uint8_t* wrapped = (uint8_t*)calloc(1, total);
+        CHECK(wrapped != NULL);
+        size_t p = 0;
+        /* ID3v2.4 with footer flag (0x10) */
+        wrapped[p + 0] = 'I'; wrapped[p + 1] = 'D'; wrapped[p + 2] = '3';
+        wrapped[p + 3] = 4; wrapped[p + 4] = 0; wrapped[p + 5] = 0x10;
+        wrapped[p + 6] = (uint8_t)((tag1_body >> 21) & 0x7fu);
+        wrapped[p + 7] = (uint8_t)((tag1_body >> 14) & 0x7fu);
+        wrapped[p + 8] = (uint8_t)((tag1_body >> 7) & 0x7fu);
+        wrapped[p + 9] = (uint8_t)(tag1_body & 0x7fu);
+        memset(wrapped + p + 10, 0xaa, tag1_body + 10);
+        p += 10 + tag1_body + 10;
+        /* Chained ID3v2.3 */
+        wrapped[p + 0] = 'I'; wrapped[p + 1] = 'D'; wrapped[p + 2] = '3';
+        wrapped[p + 3] = 3; wrapped[p + 4] = 0; wrapped[p + 5] = 0x00;
+        wrapped[p + 6] = (uint8_t)((tag2_body >> 21) & 0x7fu);
+        wrapped[p + 7] = (uint8_t)((tag2_body >> 14) & 0x7fu);
+        wrapped[p + 8] = (uint8_t)((tag2_body >> 7) & 0x7fu);
+        wrapped[p + 9] = (uint8_t)(tag2_body & 0x7fu);
+        memset(wrapped + p + 10, 0x55, tag2_body);
+        p += 10 + tag2_body;
+        /* Strip existing ID3v2/v1 from sample_mp3? No, sample_mp3 may already have ID3v2 -> chained 3rd tag works too! */
+        memcpy(wrapped + p, sample_mp3, sample_len);
+        p += sample_len;
+        /* Append trailing ID3v1 "TAG" (128 bytes) */
+        wrapped[p + 0] = 'T'; wrapped[p + 1] = 'A'; wrapped[p + 2] = 'G';
+        p += 128;
+
+        uint32_t nf = 0;
+        int32_t frc = 0;
+        size_t got = stream_decode_all_f32(wrapped, p, 37, st_f32, max_pcm, &nf, &frc);
+        CHECK_EQ_I32(frc, ERR_EOF);
+        CHECK(nf == ref_frames);
+        CHECK(got == ref_n);
+        CHECK(memcmp(st_f32, ref_f32, ref_n * sizeof(float)) == 0);
+        free(wrapped);
+    }
+
+    /* 3. Garbage resync (leading random bytes + false 0xFF 0xFB header before real MP3 frames) */
+    {
+        size_t id3_off = 0;
+        CHECK_EQ_I32(rhn_mp3_skip_id3v2(sample_mp3, sample_len, &id3_off), ERR_OK);
+        size_t raw_len = sample_len - id3_off;
+        size_t garbage_len = 513;
+        uint8_t* dirty = (uint8_t*)malloc(garbage_len + raw_len);
+        CHECK(dirty != NULL);
+        for (size_t i = 0; i < garbage_len; i++) {
+            dirty[i] = (uint8_t)((i * 73u + 19u) & 0xffu);
+        }
+        /* Inject false sync word inside garbage */
+        dirty[120] = 0xff; dirty[121] = 0xfb; dirty[122] = 0x90; dirty[123] = 0x00;
+        memcpy(dirty + garbage_len, sample_mp3 + id3_off, raw_len);
+
+        uint32_t nf = 0;
+        int32_t frc = 0;
+        size_t got = stream_decode_all_f32(dirty, garbage_len + raw_len, 61, st_f32, max_pcm, &nf, &frc);
+        CHECK_EQ_I32(frc, ERR_EOF);
+        CHECK(nf == ref_frames);
+        CHECK(got == ref_n);
+        CHECK(memcmp(st_f32, ref_f32, ref_n * sizeof(float)) == 0);
+        free(dirty);
+    }
+
+    /* 4. ERR_OUTPUT_TOO_SMALL non-destructive retry + --checked-exports on rhn_mp3_stream_* */
+    {
+        Mp3StreamDecoder* st = (Mp3StreamDecoder*)malloc(sizeof(Mp3StreamDecoder));
+        CHECK(st != NULL);
+        int32_t res = 0;
+        size_t cons = 0;
+        Mp3FrameInfo fi;
+        CHECK(rhn_mp3_stream_init_checked(NULL) == RHENIUM_CHECKED_ERR_NULL_POINTER);
+        CHECK(rhn_mp3_stream_init_checked(st) == RHENIUM_CHECKED_OK);
+        CHECK(rhn_mp3_stream_feed_checked(st, NULL, 16, &cons, &res) == RHENIUM_CHECKED_ERR_NULL_POINTER);
+        CHECK(rhn_mp3_stream_feed_checked(st, sample_mp3, sample_len, &cons, &res) == RHENIUM_CHECKED_OK);
+        CHECK_EQ_I32(res, ERR_OK);
+        CHECK(cons > 0);
+        /* Tiny output buffer triggers ERR_OUTPUT_TOO_SMALL without losing the buffered frame */
+        float tiny[8];
+        int32_t r_small = ERR_OK;
+        for (int tries = 0; tries < 4; tries++) {
+            r_small = rhn_mp3_stream_decode_frame_f32(st, tiny, 8, &fi);
+            if (r_small == ERR_OUTPUT_TOO_SMALL) break;
+            if (r_small == ERR_NEED_MORE_DATA && cons < sample_len) {
+                size_t c2 = 0;
+                CHECK_EQ_I32(rhn_mp3_stream_feed(st, sample_mp3 + cons, sample_len - cons, &c2), ERR_OK);
+                cons += c2;
+            }
+        }
+        CHECK_EQ_I32(r_small, ERR_OUTPUT_TOO_SMALL);
+        /* Retry with proper output buffer succeeds cleanly */
+        CHECK(rhn_mp3_stream_decode_frame_f32_checked(st, st_f32, 4096, &fi, &res) == RHENIUM_CHECKED_OK);
+        CHECK_EQ_I32(res, ERR_OK);
+        if (fi.is_xing != 0) {
+            CHECK(fi.samples_per_channel == 0);
+            CHECK(rhn_mp3_stream_decode_frame_f32_checked(st, st_f32, 4096, &fi, &res) == RHENIUM_CHECKED_OK);
+            CHECK_EQ_I32(res, ERR_OK);
+        }
+        CHECK(fi.samples_per_channel > 0);
+        /* Overlap check on rhn_mp3_stream_decode_frame_f32_checked */
+        CHECK(rhn_mp3_stream_decode_frame_f32_checked(st, (float*)st, 4096, &fi, &res)
+              == RHENIUM_CHECKED_ERR_OVERLAP);
+        free(st);
+    }
+
+    /* 5. Mid-stream format change returns sticky ERR_FORMAT_CHANGED (both f32 and pcm16):
+     *    tested back-to-back AND separated by mid-stream ID3v2 tag, ID3v1 tag, and garbage bytes! */
+    {
+        size_t id3_off = 0;
+        CHECK_EQ_I32(rhn_mp3_skip_id3v2(sample_mp3, sample_len, &id3_off), ERR_OK);
+        Mp3FrameHeader h0;
+        CHECK_EQ_I32(rhn_mp3_parse_frame_header(sample_mp3 + id3_off, sample_len - id3_off, &h0), ERR_OK);
+        size_t off1 = id3_off + h0.frame_bytes;
+        Mp3FrameHeader h1;
+        CHECK_EQ_I32(rhn_mp3_parse_frame_header(sample_mp3 + off1, sample_len - off1, &h1), ERR_OK);
+        size_t prefix_len = h0.frame_bytes + h1.frame_bytes;
+        /* Two valid MPEG-1 48 kHz mono silent frames (128 kbps -> 384 B each) */
+        size_t f_alt_len = 384;
+        uint8_t alt_frames[768];
+        memset(alt_frames, 0, sizeof(alt_frames));
+        alt_frames[0] = 0xff; alt_frames[1] = 0xfb; alt_frames[2] = 0x94; alt_frames[3] = 0xc0;
+        alt_frames[384] = 0xff; alt_frames[385] = 0xfb; alt_frames[386] = 0x94; alt_frames[387] = 0xc0;
+
+        /* 4 separator kinds: 0=none, 1=ID3v2.3 tag (42 B), 2=ID3v1 tag (128 B), 3=garbage (73 B) */
+        uint8_t sep_id3v2[42];
+        memset(sep_id3v2, 0x33, sizeof(sep_id3v2));
+        sep_id3v2[0] = 'I'; sep_id3v2[1] = 'D'; sep_id3v2[2] = '3';
+        sep_id3v2[3] = 3; sep_id3v2[4] = 0; sep_id3v2[5] = 0;
+        sep_id3v2[6] = 0; sep_id3v2[7] = 0; sep_id3v2[8] = 0; sep_id3v2[9] = 32;
+        uint8_t sep_id3v1[128];
+        memset(sep_id3v1, ' ', sizeof(sep_id3v1));
+        sep_id3v1[0] = 'T'; sep_id3v1[1] = 'A'; sep_id3v1[2] = 'G';
+        uint8_t sep_junk[73];
+        for (size_t j = 0; j < sizeof(sep_junk); j++) sep_junk[j] = (uint8_t)((j * 53u + 17u) & 0x7fu);
+
+        const uint8_t* seps[4] = { NULL, sep_id3v2, sep_id3v1, sep_junk };
+        const size_t sep_lens[4] = { 0, sizeof(sep_id3v2), sizeof(sep_id3v1), sizeof(sep_junk) };
+
+        Mp3StreamDecoder* st = (Mp3StreamDecoder*)malloc(sizeof(Mp3StreamDecoder));
+        CHECK(st != NULL);
+        for (int sk = 0; sk < 4; sk++) {
+            size_t mix_len = prefix_len + sep_lens[sk] + f_alt_len * 2u;
+            uint8_t* mix = (uint8_t*)malloc(mix_len);
+            CHECK(mix != NULL);
+            memcpy(mix, sample_mp3 + id3_off, prefix_len);
+            if (sep_lens[sk] > 0) memcpy(mix + prefix_len, seps[sk], sep_lens[sk]);
+            memcpy(mix + prefix_len + sep_lens[sk], alt_frames, f_alt_len * 2u);
+
+            for (int is_s16 = 0; is_s16 < 2; is_s16++) {
+                rhn_mp3_stream_init(st);
+                size_t cons = 0;
+                CHECK_EQ_I32(rhn_mp3_stream_feed(st, mix, mix_len, &cons), ERR_OK);
+                CHECK(cons == mix_len);
+                CHECK_EQ_I32(rhn_mp3_stream_set_eof(st), ERR_OK);
+                int32_t last_rc = ERR_OK;
+                Mp3FrameInfo fi;
+                for (int k = 0; k < 16; k++) {
+                    last_rc = is_s16 ? rhn_mp3_stream_decode_frame_pcm16(st, st_s16, 4096, &fi)
+                                     : rhn_mp3_stream_decode_frame_f32(st, st_f32, 4096, &fi);
+                    if (last_rc != ERR_OK) break;
+                }
+                CHECK_EQ_I32(last_rc, ERR_FORMAT_CHANGED);
+                /* Sticky error persists on subsequent call */
+                int32_t sticky_rc = is_s16 ? rhn_mp3_stream_decode_frame_pcm16(st, st_s16, 4096, &fi)
+                                           : rhn_mp3_stream_decode_frame_f32(st, st_f32, 4096, &fi);
+                CHECK_EQ_I32(sticky_rc, ERR_FORMAT_CHANGED);
+            }
+            free(mix);
+        }
+        free(st);
+    }
+
+    free(dec);
+    free(ref_f32);
+    free(ref_s16);
+    free(st_f32);
+    free(st_s16);
+    printf("  [PASS] Mp3StreamDecoder chunk streaming (1B/17B/256B/1K/4K bit-exact parity, >16K ID3v2, garbage resync, retry, checked-exports)\n");
+}
+
 int main(void) {
     printf("=== mp3.decoder (librhenium_mp3.a) Verification Suite ===\n");
     test_id3_and_headers();
@@ -1238,6 +1572,7 @@ int main(void) {
     test_adversarial_cves(sample_mp3, sample_len);
     test_guard_page_truncation(sample_mp3, sample_len);
     test_checked_exports(sample_mp3, sample_len);
+    test_chunk_streaming(sample_mp3, sample_len);
 
     free(sample_mp3);
     printf("=== ALL MP3 TESTS PASSED (%zu assertions) ===\n", g_assertions);

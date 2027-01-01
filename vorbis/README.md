@@ -1,8 +1,8 @@
 # Verified Ogg Vorbis I Audio Decoder (`vorbis`)
 
-Zero-`unsafe`, zero-allocation, zero-`libm` Xiph Ogg Vorbis I 1.0 audio decoder (`vorbis.decoder`), importing `ogg.stream` (`../ogg/ifaces`) for RFC 3533 container demuxing and header inspection.
+Pure-Rhenium, zero-`unsafe`, zero-allocation, zero-`libm` Xiph Ogg Vorbis I 1.0 audio decoder (`vorbis.decoder`), importing `ogg.stream` (`../ogg/ifaces`) for RFC 3533 container demuxing and header inspection.
 
-Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **3,223/3,223** elementary kernel-checked obligations, `domain_step=0`, zero libc/libm/runtime undefined symbols, zero trap instructions, `<= 4,096 B` call-graph stack budget). Differential conformance is verified against `ffmpeg` (`libvorbis` / `vorbis`) across mono, stereo, and 5.1 surround streams, 44.1 kHz and 48 kHz sample rates, qualities `-q:a 1..8`, and sharp short/long block transitions (exact frame-count parity, RMS error `< 4e-8`, correlation `1.00000000`).
+Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified with kernel-only proof certificates (`--no-abort-alloc --verify-translation --checked-exports`, **5,983/5,983** elementary kernel-checked obligations, `domain_step=0`, zero libc/libm/runtime undefined symbols, zero trap instructions, `<= 4,096 B` call-graph stack budget). Differential conformance is verified against `ffmpeg` (`libvorbis` / `vorbis`) across mono, stereo, and 5.1 surround streams, 44.1 kHz and 48 kHz sample rates, qualities `-q:a 1..8`, sharp short/long block transitions, and legacy Vorbis I §6.2 Floor 0 LSP streams (exact frame-count parity, RMS error `< 4e-8` on Floor 1 and relative RMS `< 2e-6` on Floor 0, correlation `1.00000000`).
 
 ## Module: `vorbis.decoder` (`vorbis_decoder.rhn`)
 
@@ -10,28 +10,31 @@ Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically
 - **Identification (`\x01vorbis`):** enforces version `0`, `1..8` channels, nonzero sample rate, `blocksize_0 <= blocksize_1` in `{64, 128, 256, 512, 1024, 2048, 4096, 8192}`, and framing flag.
 - **Comment (`\x03vorbis`):** strictly enforces vendor/comment string bounds and trailing framing bit.
 - **Setup (`\x05vorbis`):**
-  - **Codebooks (`1..256`):** sparse, dense, and ordered length lists; exact Vorbis I §3.2.1 prefix-tree construction into a fixed 65,536-node trie with both marker-table and exact `u64` Kraft-sum rejection of oversubscribed and undersubscribed trees; Errata 20150226 single-entry length-1 acceptance of both `0` and `1` bits; `lookup_type` `0`, `1` (implicit integer lattice root, computed on the fly), and `2` (explicit value list) with upper-exponent-clamped `float32_unpack` (preventing non-finite `float32` output).
+  - **Codebooks (`1..256`):** sparse, dense, and ordered length lists; exact Vorbis I §3.2.1 prefix-tree construction into a fixed 65,536-node trie with both marker-table and exact `u64` Kraft-sum rejection of oversubscribed and undersubscribed trees; Errata 20150226 single-entry length-1 acceptance of both `0` and `1` bits; adaptive 1..9-bit direct Huffman lookup LUTs (`huff_lut[65536]`); `lookup_type` `0`, `1`, and `2` VQ unpacking with division-free pre-expanded flat VQ (`vq_flat[131072]`) and overflow-clamped `float32_unpack`.
   - **Time-Domain Transforms:** verifies all entries are `0`.
-  - **Floor 1 (`1..64`):** partition classes, subclasses, master/subclass codebook bounds, hard `<= 65` `x_list` cap, strict `x_list` uniqueness (preventing `render_point`/`render_line` division-by-zero), and precomputed neighbors and sorted indices. (Legacy Floor 0 is rejected with `ERR_UNSUPPORTED_FORMAT`.)
+  - **Floor 0 (§6.2 Bark-Scale LSP, `1..64`):** complete setup parsing (`order`, `rate`, `bark_map_size`, `amplitude_bits`, `amplitude_offset`, `number_of_books`, and validated `book_list`), packet amplitude + VQ LSP decoding (`seq_p` cumulative handling), and pure-Rhenium zero-`libm` Bark-scale `atan`/`cos`/`sqrt`/`exp` §6.2.3 LSP floor curve synthesis.
+  - **Floor 1 (`1..64`):** partition classes, subclasses, master/subclass codebook bounds, hard `<= 65` `x_list` cap, strict `x_list` uniqueness (preventing `render_point`/`render_line` division-by-zero), and precomputed neighbors and sorted indices.
   - **Residues (`1..64`):** Formats `0`, `1`, and `2` with `begin <= end`, `1 <= part_size <= 65536`, `classifications <= 64`, `classifications^classbook_dim <= entries` (§8.6.1), scalar classbook (`1 <= dim <= 64`), and VQ stage books (`dim <= part_size`; 0-used-entry stage books are skipped cleanly at decode time).
   - **Mappings (`1..64`) & Modes (`1..64`):** submap muxing, polar coupling pairs enforcing `magnitude != angle` and in-range channels, reserved zero bits, `windowtype == 0`, `transformtype == 0`, and trailing framing bit.
 
-### Audio Synthesis & Ogg Stream Decoding
+### Audio Synthesis, SIMD Acceleration & Streaming APIs
 - **Packet API (`vorbis_decode_packet_f32`, `vorbis_decode_packet_pcm16`):**
-  - Mode & short/long window selection, Floor 1 piecewise-linear synthesis + `FLOOR1_fromdB_LOOKUP`, Residue 0/1/2 VQ decoding (with spec-compliant EOP truncation handling), reverse-order inverse polar channel coupling, Floor × Residue dot product, pure-Rhenium `float64` O(N log N) radix-2 FFT-IMDCT (power-of-2 `64..8192`, zero `libm`), precomputed Vorbis slope windowing, overlap-add, and pure-integer IEEE-754 F32-to-PCM16 rounding.
+  - Fast 64-bit LSB bit-reader (`load_le64` refill), adaptive direct Huffman LUTs, flat division-free VQ decode, Floor 0 LSP / Floor 1 piecewise-linear synthesis + `FLOOR1_fromdB_LOOKUP`, Residue 0/1/2 VQ decoding (with SIMD Residue 2 stereo de-interleave), branchless SIMD (`f32x8` AVX2+FMA / `f32x4` SSE2/NEON) inverse polar stereo coupling, precomputed-twiddle SIMD Radix-4/Radix-2 Float32 FFT-IMDCT (all power-of-2 block sizes `64..8192`, zero `libm`), SIMD Vorbis slope windowing, SIMD stereo overlap-add + interleave, and bit-identical IEEE-754 SIMD F32-to-PCM16 (`vnarrow_sat`).
   - Multi-channel output follows native Xiph Vorbis I §4.3.9 channel ordering (for 6 channels / 5.1: `FL, FC, FR, RL, RR, LFE`).
   - Output buffer length is validated atomically before mutating overlap state.
-- **Full Ogg Stream API (`vorbis_decode_ogg_f32`, `vorbis_decode_ogg_pcm16`):**
+- **One-Shot Ogg Stream API (`vorbis_decode_ogg_f32`, `vorbis_decode_ogg_pcm16`):**
   - Demuxes Ogg pages via `ogg.stream.OggDemuxer` into caller-provided `pkt_scratch`, decodes all three headers and audio packets (up to `16,777,216` packets; returns `ERR_INPUT_TOO_LARGE` rather than truncating if exceeded), and discards undecodable mid-stream audio packets per Vorbis I §4.3.1.
-  - Applies Vorbis I Appendix A.2 granule trimming: positive initial granule offsets, negative-start leading sample discard on non-EOS first audio pages, nil (0-segment) EOS page granule fallback, and `libvorbis`-style clamping of backdated EOS granules to at most the final packet's frame count.
+  - Applies Vorbis I Appendix A.2 granule trimming: positive initial granule offsets, negative-start leading sample discard on non-EOS first audio pages, nil (0-segment) EOS page granule fallback, and clamping of backdated EOS granules to at most the final packet's frame count.
   - Signals chained Ogg bitstreams via `ERR_CHAINED_STREAM` (`+1`) with `out_info.bytes_consumed` pointing at the exact start of the next link so callers can decode links with differing sample rates or channel counts.
+- **Incremental Chunk-Streaming API (`VorbisStreamDecoder`):**
+  - `vorbis_stream_init`, `vorbis_stream_feed`, `vorbis_stream_set_eof`, `vorbis_stream_get_info`, `vorbis_stream_next_pcm_f32`, and `vorbis_stream_next_pcm_pcm16`.
+  - Decodes arbitrarily long (live radio / multi-hour) Ogg Vorbis streams fed in arbitrary small byte chunks (tested down to 1-byte, 17-byte, 256-byte, and 4 KiB chunks) with zero heap allocation, matching one-shot `vorbis_decode_ogg_f32` / `_pcm16` bit-for-bit on the same CPU ISA across Appendix A.2 negative-start/positive-start trims (including long >130-packet first audio pages), nil-EOS trims, multiplexed streams with trailing non-BOS pages, and multi-link chained streams (`ERR_CHAINED_STREAM = 1`, `ERR_NEED_MORE_DATA = 2`, `ERR_EOF = 3`). Note: AVX2+FMA and SSE2/NEON float32 paths may differ in the lowest mantissa bit due to FMA rounding; scalar and SIMD PCM16 conversion use identical IEEE-754 round-to-nearest-even semantics.
 
 ## Workspace & C ABI Contract
 
-- `VorbisDecoder` is a caller-owned workspace struct (~1.45 MiB) holding setup tables, the 65,536-node Huffman trie pool, 65,536-float VQ pool, precomputed slope windows, overlap-add buffers, and FFT/synthesis scratch buffers. Allocate it statically or on the heap in C (`malloc(sizeof(VorbisDecoder))`); `vorbis.decoder` performs zero heap allocations and keeps its call-graph stack within `<= 4,096 B`.
-- Individual packets are capped at **16 MiB** (`16,777,216` B); Ogg streams are capped at **256 MiB** (`268,435,456` B).
-- Whole-file decode output buffers require up to `blocksize_1 / 2` (at most `4,096`) frames × `channels` of headroom above the final trimmed granule count to accommodate untrimmed leading/EOS packets before trimming.
-- All `export c` functions (`rhn_vorbis_*`) ship with `--checked-exports` `*_checked` wrappers checking non-null pointers, alignment, and `noalias` non-overlap. Callers must check both `status == RHENIUM_CHECKED_OK` and `*out_result == 0` (or `1` for `ERR_CHAINED_STREAM`).
+- `VorbisDecoder` (~2.25 MiB) and `VorbisStreamDecoder` (~3.31 MiB) are caller-owned workspace structs holding setup tables, Huffman trie/LUT pools, flat VQ pools, precomputed slope windows & FFT-IMDCT plans, overlap-add buffers, and (for `VorbisStreamDecoder`) the `OggStreamDemuxer` fixed 64 KiB page staging buffer and 1 MiB pending PCM ring. Allocate them statically or on the heap in C; `vorbis.decoder` performs zero heap allocations and keeps its call-graph stack within `<= 4,096 B`.
+- Individual packets are capped at **16 MiB** (`16,777,216` B); one-shot Ogg streams are capped at **256 MiB** (`268,435,456` B, and whole-file output buffers require up to `blocksize_1 / 2` — at most `4,096` — frames × `channels` of headroom before granule trimming); chunk-streaming `VorbisStreamDecoder` supports unbounded stream lengths.
+- All `export c` functions (`rhn_vorbis_*` and `rhn_vorbis_stream_*`) ship with `--checked-exports` `*_checked` wrappers checking non-null pointers, alignment, and `noalias` non-overlap. Callers must check both `status == RHENIUM_CHECKED_OK` and `*out_result == 0` (or `1` for `ERR_CHAINED_STREAM`, `2` for `ERR_NEED_MORE_DATA`, `3` for `ERR_EOF`).
 
 ## Build, Certify & Test
 
@@ -43,7 +46,7 @@ make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verif
 
 ## Licensing & Xiph.Org Foundation BSD-3-Clause Notice
 
-This Rhenium implementation is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`).
+This Rhenium implementation is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`), with SPDX expression `(Apache-2.0 OR MIT) AND BSD-3-Clause`.
 
 The decoding algorithms and the 256-entry `FLOOR1_fromdB_LOOKUP` table follow the Xiph.Org Foundation Vorbis I Specification and BSD-3-Clause `libvorbis` reference:
 

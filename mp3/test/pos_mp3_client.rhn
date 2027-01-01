@@ -72,3 +72,54 @@ modifies dec, out_pcm, out_info
 {
     return mp3.mp3_decode_stream_pcm16(dec, src, out_pcm, out_info);
 }
+
+pub i32 compose_mp3_chunk_stream_f32(
+    out mp3.Mp3StreamDecoder st,
+    noalias const u8[] src,
+    noalias float32[] out_pcm,
+    out usize out_samples
+)
+modifies st, out_pcm, out_samples
+{
+    out_samples = 0;
+    mp3.mp3_stream_init(st);
+    usize pos = 0;
+    usize pcm_pos = 0;
+    for (u32 iter = 0u32; iter < 512u32; iter++)
+    invariant iter <= 512u32
+    invariant pos <= src.len
+    invariant pcm_pos <= out_pcm.len
+    decreases 512u32 - iter {
+        if (pos < src.len) {
+            usize step = src.len - pos;
+            if (step > 256) {
+                step = 256;
+            }
+            usize consumed = 0;
+            const i32 frc = mp3.mp3_stream_feed(st, src[pos..pos + step], consumed);
+            if (frc != mp3.ERR_OK) {
+                return frc;
+            }
+            if (consumed <= src.len - pos) {
+                pos += consumed;
+            }
+        } else {
+            _ = mp3.mp3_stream_set_eof(st);
+        }
+        mp3.Mp3FrameInfo fi;
+        const i32 drc = mp3.mp3_stream_decode_frame_f32(st, out_pcm[pcm_pos..out_pcm.len], fi);
+        if (drc == mp3.ERR_OK) {
+            const usize n = usize(fi.samples_per_channel) * usize(fi.channels);
+            if (n <= out_pcm.len - pcm_pos) {
+                pcm_pos += n;
+            }
+        } else if (drc == mp3.ERR_EOF) {
+            out_samples = pcm_pos;
+            return mp3.ERR_OK;
+        } else if (drc != mp3.ERR_NEED_MORE_DATA) {
+            return drc;
+        }
+    }
+    out_samples = pcm_pos;
+    return mp3.ERR_OK;
+}
