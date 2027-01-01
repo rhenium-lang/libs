@@ -361,6 +361,15 @@ modifies cur, tlv
     }
     if (tlv.tag_byte != expected_tag) {
         cur.pos = saved_pos;
+        tlv.tag_byte = 0u8;
+        tlv.tag_class = 0u8;
+        tlv.constructed = 0u8;
+        tlv.pad0 = 0u8;
+        tlv.tag_number = 0u32;
+        tlv.tlv_start = 0;
+        tlv.tlv_len = 0;
+        tlv.val_start = 0;
+        tlv.val_len = 0;
         return DER_ERR_TAG_MISMATCH;
     }
     return DER_OK;

@@ -938,6 +938,9 @@ modifies out_cert, out_sans, out_san_written
         return X509_ERR_MALFORMED_DER;
     }
 
+    X509Cert tmp;
+    reset_cert(tmp);
+
     // 1. Outer Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
     der.DerCursor top;
     der.der_cursor_init(top, 0, src.len);
@@ -957,8 +960,8 @@ modifies out_cert, out_sans, out_san_written
     if (der.der_expect_tlv(src, outer, der.TAG_SEQUENCE, tbs_seq) != der.DER_OK) {
         return X509_ERR_MALFORMED_DER;
     }
-    out_cert.tbs_raw.start = tbs_seq.tlv_start;
-    out_cert.tbs_raw.len = tbs_seq.tlv_len;
+    tmp.tbs_raw.start = tbs_seq.tlv_start;
+    tmp.tbs_raw.len = tbs_seq.tlv_len;
 
     // 1b. outer signatureAlgorithm AlgorithmIdentifier
     X509Span outer_alg_raw;
@@ -981,9 +984,9 @@ modifies out_cert, out_sans, out_san_written
     if (outer.pos != outer.end) {
         return X509_ERR_TRAILING_DATA;
     }
-    out_cert.sig_value_bytes.start = sig_bits.start;
-    out_cert.sig_value_bytes.len = sig_bits.len;
-    out_cert.sig_value_unused_bits = sig_unused;
+    tmp.sig_value_bytes.start = sig_bits.start;
+    tmp.sig_value_bytes.len = sig_bits.len;
+    tmp.sig_value_unused_bits = sig_unused;
 
     // 2. Parse TBSCertificate contents.
     der.DerCursor tbs;
@@ -1017,7 +1020,7 @@ modifies out_cert, out_sans, out_san_written
             return X509_ERR_INVALID_VERSION;
         }
     }
-    out_cert.version = version;
+    tmp.version = version;
 
     // 2b. serialNumber INTEGER
     der.DerSpan ser_sp;
@@ -1025,9 +1028,9 @@ modifies out_cert, out_sans, out_san_written
     if (der.der_read_integer_span(src, tbs, ser_sp, ser_neg) != der.DER_OK) {
         return X509_ERR_INVALID_SERIAL;
     }
-    out_cert.serial_raw.start = ser_sp.start;
-    out_cert.serial_raw.len = ser_sp.len;
-    out_cert.serial_is_negative = ser_neg;
+    tmp.serial_raw.start = ser_sp.start;
+    tmp.serial_raw.len = ser_sp.len;
+    tmp.serial_is_negative = ser_neg;
 
     // 2c. inner signature AlgorithmIdentifier (MUST match outer byte-for-byte!)
     X509Span inner_alg_raw;
@@ -1040,10 +1043,10 @@ modifies out_cert, out_sans, out_san_written
     if (!der.der_bytes_eq(src, inner_alg_raw.start, inner_alg_raw.len, src, outer_alg_raw.start, outer_alg_raw.len)) {
         return X509_ERR_ALG_MISMATCH;
     }
-    out_cert.sig_alg_raw = inner_alg_raw;
-    out_cert.sig_alg_oid = inner_alg_oid;
-    out_cert.sig_alg_params = inner_alg_params;
-    out_cert.has_sig_alg_params = inner_has_params;
+    tmp.sig_alg_raw = inner_alg_raw;
+    tmp.sig_alg_oid = inner_alg_oid;
+    tmp.sig_alg_params = inner_alg_params;
+    tmp.has_sig_alg_params = inner_has_params;
 
     // 2d. issuer Name (MUST be non-empty per RFC 5280 §4.1.2.4)
     der.DerTlv issuer_seq;
@@ -1053,8 +1056,8 @@ modifies out_cert, out_sans, out_san_written
     if (validate_name_value(src, issuer_seq.val_start, issuer_seq.val_len, 0u8) != X509_OK) {
         return X509_ERR_INVALID_NAME;
     }
-    out_cert.issuer_raw.start = issuer_seq.tlv_start;
-    out_cert.issuer_raw.len = issuer_seq.tlv_len;
+    tmp.issuer_raw.start = issuer_seq.tlv_start;
+    tmp.issuer_raw.len = issuer_seq.tlv_len;
 
     // 2e. validity SEQUENCE { notBefore Time, notAfter Time }
     der.DerTlv val_seq;
@@ -1077,10 +1080,10 @@ modifies out_cert, out_sans, out_san_written
     if (not_after.epoch_sec < not_before.epoch_sec) {
         return X509_ERR_INVALID_VALIDITY;
     }
-    out_cert.not_before_epoch = not_before.epoch_sec;
-    out_cert.not_after_epoch = not_after.epoch_sec;
-    out_cert.not_before_is_generalized = not_before.is_generalized;
-    out_cert.not_after_is_generalized = not_after.is_generalized;
+    tmp.not_before_epoch = not_before.epoch_sec;
+    tmp.not_after_epoch = not_after.epoch_sec;
+    tmp.not_before_is_generalized = not_before.is_generalized;
+    tmp.not_after_is_generalized = not_after.is_generalized;
 
     // 2f. subject Name (may be empty only if critical SAN is present, checked below)
     der.DerTlv subject_seq;
@@ -1091,8 +1094,8 @@ modifies out_cert, out_sans, out_san_written
     if (validate_name_value(src, subject_seq.val_start, subject_seq.val_len, 1u8) != X509_OK) {
         return X509_ERR_INVALID_NAME;
     }
-    out_cert.subject_raw.start = subject_seq.tlv_start;
-    out_cert.subject_raw.len = subject_seq.tlv_len;
+    tmp.subject_raw.start = subject_seq.tlv_start;
+    tmp.subject_raw.len = subject_seq.tlv_len;
 
     // 2g. subjectPublicKeyInfo SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
     der.DerTlv spki_seq;
@@ -1116,14 +1119,14 @@ modifies out_cert, out_sans, out_san_written
     if (spki_key.len == 0 || spki_cur.pos != spki_cur.end) {
         return X509_ERR_INVALID_SPKI;
     }
-    out_cert.spki_raw.start = spki_seq.tlv_start;
-    out_cert.spki_raw.len = spki_seq.tlv_len;
-    out_cert.spki_alg_oid = spki_alg_oid;
-    out_cert.spki_alg_params = spki_alg_params;
-    out_cert.has_spki_alg_params = spki_has_params;
-    out_cert.spki_key_bytes.start = spki_key.start;
-    out_cert.spki_key_bytes.len = spki_key.len;
-    out_cert.spki_key_unused_bits = spki_unused;
+    tmp.spki_raw.start = spki_seq.tlv_start;
+    tmp.spki_raw.len = spki_seq.tlv_len;
+    tmp.spki_alg_oid = spki_alg_oid;
+    tmp.spki_alg_params = spki_alg_params;
+    tmp.has_spki_alg_params = spki_has_params;
+    tmp.spki_key_bytes.start = spki_key.start;
+    tmp.spki_key_bytes.len = spki_key.len;
+    tmp.spki_key_unused_bits = spki_unused;
 
     // 2h. Optional issuerUniqueID [1] IMPLICIT BIT STRING (v2 or v3 only)
     if (tbs.pos < tbs.end && src[tbs.pos] == 0x81u8) {
@@ -1139,7 +1142,7 @@ modifies out_cert, out_sans, out_san_written
         if (der.der_validate_bit_string_value(src, iuid_tlv.val_start, iuid_tlv.val_len, uid_bs, uid_unused) != der.DER_OK) {
             return X509_ERR_MALFORMED_DER;
         }
-        out_cert.has_issuer_uid = 1u8;
+        tmp.has_issuer_uid = 1u8;
     }
 
     // 2i. Optional subjectUniqueID [2] IMPLICIT BIT STRING (v2 or v3 only)
@@ -1156,10 +1159,11 @@ modifies out_cert, out_sans, out_san_written
         if (der.der_validate_bit_string_value(src, suid_tlv.val_start, suid_tlv.val_len, uid_bs, uid_unused) != der.DER_OK) {
             return X509_ERR_MALFORMED_DER;
         }
-        out_cert.has_subject_uid = 1u8;
+        tmp.has_subject_uid = 1u8;
     }
 
     // 2j. Optional extensions [3] EXPLICIT Extensions (v3 only)
+    usize san_written = 0;
     if (tbs.pos < tbs.end && src[tbs.pos] == 0xA3u8) {
         if (version != 3u8) {
             return X509_ERR_INVALID_VERSION;
@@ -1168,28 +1172,24 @@ modifies out_cert, out_sans, out_san_written
         if (der.der_expect_tlv(src, tbs, 0xA3u8, ext_wrap) != der.DER_OK) {
             return X509_ERR_INVALID_EXTENSION;
         }
-        const i32 erc = parse_extensions(src, ext_wrap.val_start, ext_wrap.val_len, out_cert, out_sans, out_san_written);
+        const i32 erc = parse_extensions(src, ext_wrap.val_start, ext_wrap.val_len, tmp, out_sans, san_written);
         if (erc != X509_OK) {
-            reset_cert(out_cert);
-            out_san_written = 0;
             return erc;
         }
     }
 
     if (tbs.pos != tbs.end) {
-        reset_cert(out_cert);
-        out_san_written = 0;
         return X509_ERR_INVALID_FIELD_ORDER;
     }
 
     // RFC 5280 §4.1.2.6: a CA certificate MUST have a non-empty subject; an end-entity
     // certificate with an empty subject MUST have a critical SubjectAltName extension.
-    if (subject_is_empty && (out_cert.is_ca != 0u8 || out_cert.has_san == 0u8 || out_cert.san_critical == 0u8)) {
-        reset_cert(out_cert);
-        out_san_written = 0;
+    if (subject_is_empty && (tmp.is_ca != 0u8 || tmp.has_san == 0u8 || tmp.san_critical == 0u8)) {
         return X509_ERR_EMPTY_SUBJECT_NO_CRIT_SAN;
     }
 
+    out_cert = tmp;
+    out_san_written = san_written;
     return X509_OK;
 }
 

@@ -1,6 +1,6 @@
 # Rhenium Libraries (`rhenium-lang/libs`)
 
-Statically verified, zero-`unsafe`, `--no-abort-alloc` codec and parsing libraries written in pure Rhenium. Each library compiles to a native static archive (`.a`), binary `.rhi` module interfaces, drop-in C ABI headers (`.h`), and offline-verifiable `.rhcert` v5 proof certificates certified under `--minimal-tcb` (`domain_step=0`, 100% elementary kernel-checked witnesses) and `--verify-translation`, with zero Rhenium runtime or heap-allocator dependencies.
+Statically verified, zero-`unsafe`, `--no-abort-alloc` codec and parsing libraries written in pure Rhenium. Each library compiles to a native static archive (`.a`), binary `.rhi` module interfaces, drop-in C ABI headers (`.h`), and offline-verifiable `.rhcert` v5 proof certificates certified under `--minimal-tcb` (`domain_step=0`, 100% elementary kernel-checked witnesses) and `--verify-translation`, with zero Rhenium runtime dependencies (33 of 35 libraries and `zlib` v2 / `png.filters` also have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`).
 
 ## Library Index
 

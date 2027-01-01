@@ -9,7 +9,7 @@ AR                  ?= ar
 BUILD_DIR ?= build
 IFACE_DIR ?= ifaces
 
-RHN_FLAGS ?= -O3 --mcpu=generic --no-abort-alloc --minimal-tcb --verify-translation
+RHN_FLAGS ?= -O3 --mcpu=generic --no-abort-alloc --minimal-tcb --verify-translation --checked-exports
 CFLAGS    ?= -O2 -Wall -Wextra
 
 RUN_DIR := $(if $(filter /%,$(BUILD_DIR)),$(BUILD_DIR),./$(BUILD_DIR))

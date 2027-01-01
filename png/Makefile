@@ -16,7 +16,7 @@ ZLIB_HEADERS   := $(ZLIB_BUILD_DIR)/zlib_checksum.h $(ZLIB_BUILD_DIR)/zlib_infla
 BUILD_DIR ?= build
 IFACE_DIR ?= ifaces
 
-RHN_FLAGS ?= -O2 -g --mcpu=generic --no-abort-alloc --minimal-tcb --verify-translation
+RHN_FLAGS ?= -O2 -g --mcpu=generic --no-abort-alloc --minimal-tcb --verify-translation --checked-exports
 CFLAGS    ?= -O2 -Wall -Wextra
 
 RUN_DIR := $(if $(filter /%,$(BUILD_DIR)),$(BUILD_DIR),./$(BUILD_DIR))

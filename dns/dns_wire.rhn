@@ -1859,8 +1859,16 @@ pub i32 validate_packet(const u8[] msg, out DnsHeader out_hdr)
 requires msg.len <= MAX_DNS_MSG_LEN
 modifies out_hdr
 {
+    out_hdr.id = 0u16;
+    out_hdr.flags = 0u16;
+    out_hdr.qdcount = 0u16;
+    out_hdr.ancount = 0u16;
+    out_hdr.nscount = 0u16;
+    out_hdr.arcount = 0u16;
+
+    DnsHeader hdr;
     DnsCursor cur;
-    const i32 irc = cursor_init(msg, cur, out_hdr);
+    const i32 irc = cursor_init(msg, cur, hdr);
     if (irc != DNS_OK) {
         return irc;
     }
@@ -1871,7 +1879,7 @@ modifies out_hdr
         wire_scratch[i] = 0u8;
     }
 
-    const usize qcount = usize(out_hdr.qdcount);
+    const usize qcount = usize(hdr.qdcount);
     for (usize q = 0; q < qcount; q++)
     invariant q <= qcount
     invariant cur.pos <= msg.len
@@ -1889,7 +1897,7 @@ modifies out_hdr
     }
     cur.q_rem = 0u16;
 
-    const usize total_rrs = usize(out_hdr.ancount) + usize(out_hdr.nscount) + usize(out_hdr.arcount);
+    const usize total_rrs = usize(hdr.ancount) + usize(hdr.nscount) + usize(hdr.arcount);
     u8[1004] esc_scratch;
     for (usize i = 0; i < 1004; i++)
     invariant i <= 1004
@@ -1917,6 +1925,7 @@ modifies out_hdr
     if (cur.pos != msg.len) {
         return DNS_ERR_TRAILING_DATA;
     }
+    out_hdr = hdr;
     return DNS_OK;
 }
 

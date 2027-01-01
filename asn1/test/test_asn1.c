@@ -1011,7 +1011,12 @@ static void test_adversarial_x509(const uint8_t *real_ecdsa, size_t real_ecdsa_l
         Buf b;
         SynthOpts o = {.version_mode = 2, .alg_mismatch = 1};
         build_synth_cert(&b, &o);
+        memset(&cert, 0xAA, sizeof(cert));
         CHECK(rhn_x509_parse_cert(b.data, b.len, &cert, sans, 16, &w) == -6, "reject outer/inner alg OID mismatch");
+        X509Cert zero_cert;
+        memset(&zero_cert, 0, sizeof(zero_cert));
+        CHECK(memcmp(&cert, &zero_cert, sizeof(cert)) == 0 && w == 0,
+              "x509_parse_cert zeroes output struct on mid-parse error");
     }
 
     // 4. Outer vs inner signatureAlgorithm params mismatch

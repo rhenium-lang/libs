@@ -333,6 +333,10 @@ static void test_full_compressed_response_and_all_rdata(void) {
         pkt_u8(&p, 0x99);
         CHECK(rhn_dns_validate_packet(p.b, p.len, &vh) == -3,
               "P2 validate_packet rejects trailing garbage");
+        DnsHeader zero_vh;
+        memset(&zero_vh, 0, sizeof(zero_vh));
+        CHECK(memcmp(&vh, &zero_vh, sizeof(vh)) == 0,
+              "validate_packet zeroes out_hdr on error");
     }
 }
 
