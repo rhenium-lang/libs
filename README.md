@@ -22,6 +22,9 @@ Statically verified, zero-`unsafe`, `--no-abort-alloc` codec and parsing librari
 | [`uri/`](uri/README.md) | `uri.rfc3986` | Strict RFC 3986 URI & URI-reference zero-alloc span parser, strict atomic IPv4 & IPv6 (`::` + embedded IPv4) parsers, §5.2.4 `remove_dot_segments`, and percent-coding with `--checked-exports` | 714 |
 | [`regex/`](regex/README.md) | `regex.nfa` | Guaranteed linear-time $O(n \cdot m)$ ReDoS-proof Thompson NFA / PikeVM regex compiler & engine in caller-owned workspace with up to 8 capture groups, greedy/lazy `{m,n}`, and `--checked-exports` | 1,454 |
 | [`csv/`](csv/README.md) | `csv.pull` | Zero-allocation RFC 4180 SIMD CSV pull parser (`CsvReader`), strict `unescape_field`, and atomic escaping `CsvWriter` with `--checked-exports` | 358 |
+| [`hash/`](hash/README.md) | `hash.crc32c`, `hash.xxh64`, `hash.siphash` | Slice-by-8 RFC 3720 CRC-32C (Castagnoli), streaming + one-shot xxHash64, and `secret`-typed constant-time SipHash-2-4 & SipHash-1-3 keyed PRF with `--checked-exports` | 502 (63 + 201 + 238) |
+| [`archive/`](archive/README.md) | `archive.gzip`, `archive.tar` | RFC 1952 multi-member Gzip over `zlib.*` (FEXTRA/FNAME/FCOMMENT/FHCRC + strict CRC-32/ISIZE) and streaming POSIX `ustar`/PAX/GNU Tar reader/writer with Tar-Slip path & link sanitizer | 1,604 (265 + 1,339) |
+| [`image/`](image/README.md) | `image.qoi`, `image.gif`, `image.bmp` | Lossless QOI v1.0 encoder/decoder, GIF87a/89a multi-frame decoder with verified 2..12-bit LZW & disposal 0..3, and CVE-hardened Windows BMP v1/v3/v4/v5 (1/4/8/16/24/32-bit, BITFIELDS, RLE8) | 1,856 (348 + 886 + 622) |
 
 Looking for DOM-style JSON? The verified RFC 8259 DOM JSON library (`json.string`, `json.number`, `json.codec`, plus `Rhenium::JsonValue`) ships in [`rhenium-lang/rhenium/libs/json`](https://github.com/rhenium-lang/rhenium/tree/main/libs/json).
 
@@ -65,6 +68,9 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 - **URI (`uri/`):** Inputs are capped at **256 MiB**; non-empty ports are bounded to `0..=65535`; `parse_ipv4` and `parse_ipv6` are atomic on failure; `remove_dot_segments` guarantees sufficient scratch capacity when `dst.len >= src.len`.
 - **Regex (`regex/`):** Caller-owned `RegexProg` (512 states, 64 byte classes, group 0 + 8 captures, nesting depth 32, `MAX_REPEAT = 256`) and reusable `RegexWork` (inputs up to **256 MiB**). Zero backtracking; strict $O(n \cdot m)$ worst-case execution.
 - **CSV (`csv/`):** Caller-owned `CsvReader` / `CsvWriter` over slices up to **256 MiB**, sticky error states, strict rejection of malformed quotes/CR/LF and unexpected buffer mutation past EOF, and atomic `CsvWriter` buffer-size checks.
+- **Hash (`hash/`):** `rhn_crc32c`, `rhn_xxh64`, `rhn_xxh64_update`, and `rhn_siphash_update` process arbitrarily large buffers in 256 MiB internal chunks; one-shot `rhn_siphash*` calls are capped at **256 MiB** (`268,435,456` B). `SipHashState` keys and words carry `secret` constant-time types and are zeroized on finalization or validation failure.
+- **Archive (`archive/`):** Gzip compression inputs are capped at **256 MiB** and compressed/decompressed streams at **512 MiB** (reusing caller-owned `zlib` workspaces); Tar archives are capped at **512 MiB** with PAX/GNU extended headers capped at **1 MiB**. Per-entry Tar-Slip checks reject `..`, leading `/`, trailing `/` or `/.` on links, `\`, drive prefixes, NUL bytes, and single-entry symlink escapes; extractors should combine with `rhn_tar_path_traverses_prefix` or `O_NOFOLLOW` / `openat2(RESOLVE_BENEATH)` against multi-entry symlink chains.
+- **Image (`image/`):** QOI, GIF, and BMP enforce strict dimension (`<= 16384 × 16384`) and RGBA pixel-buffer (**64 MiB**) limits. `GifDecoder` houses a caller-owned 4096-entry LZW dictionary with input-bounded code iteration and consecutive-clear spin-bomb rejection; BMP rejects `INT32_MIN` height negation, negative widths, stride overflows, top-down RLE8, OOB palettes, and truncated RLE8 streams lacking EOB.
 
 ---
 
@@ -73,10 +79,10 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 Prerequisites: `rheniumc`, `rhenium-verify-cert`, GNU Make, a C compiler (`cc`/`clang`/`gcc`), `ar`, and system `zlib-devel` + `libpng-devel` + OpenSSL (`libssl-dev`/`openssl`) for differential C test suites.
 
 ```bash
-# Build static archives, .rhi interfaces, C headers, and verify all 31 --minimal-tcb .rhcert v5 certificates
+# Build static archives, .rhi interfaces, C headers, and verify all 39 --minimal-tcb .rhcert v5 certificates
 make lib
 
-# Run full differential, round-trip, and adversarial test suites across all 16 libraries
+# Run full differential, round-trip, and adversarial test suites across all 19 libraries
 make check
 ```
 
@@ -97,4 +103,4 @@ Original Rhenium code in this repository is dual-licensed under:
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.
+at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `image`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.

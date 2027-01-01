@@ -41,6 +41,9 @@ lib:
 	$(MAKE) -C uri       lib $(MAKE_VARS)
 	$(MAKE) -C regex     lib $(MAKE_VARS)
 	$(MAKE) -C csv       lib $(MAKE_VARS)
+	$(MAKE) -C hash      lib $(MAKE_VARS)
+	$(MAKE) -C archive   lib $(MAKE_VARS)
+	$(MAKE) -C image     lib $(MAKE_VARS)
 
 test:
 	$(MAKE) -C decimal   test $(MAKE_VARS)
@@ -59,6 +62,9 @@ test:
 	$(MAKE) -C uri       test $(MAKE_VARS)
 	$(MAKE) -C regex     test $(MAKE_VARS)
 	$(MAKE) -C csv       test $(MAKE_VARS)
+	$(MAKE) -C hash      test $(MAKE_VARS)
+	$(MAKE) -C archive   test $(MAKE_VARS)
+	$(MAKE) -C image     test $(MAKE_VARS)
 
 check: test
 
@@ -67,6 +73,9 @@ bench:
 	$(MAKE) -C crypto bench $(MAKE_VARS)
 
 clean:
+	$(MAKE) -C image     clean
+	$(MAKE) -C archive   clean
+	$(MAKE) -C hash      clean
 	$(MAKE) -C csv       clean
 	$(MAKE) -C regex     clean
 	$(MAKE) -C uri       clean
@@ -86,7 +95,7 @@ clean:
 
 help:
 	@echo "rhenium-lang/libs targets:"
-	@echo "  make lib    - Build & certify all 16 verified libraries (31 modules)"
+	@echo "  make lib    - Build & certify all 19 verified libraries (39 modules)"
 	@echo "  make check  - Build, verify .rhcert v5 proofs (--minimal-tcb), and run all test suites"
 	@echo "  make test   - Alias for make check"
 	@echo "  make bench  - Run SIMD-accelerated Rhenium benchmarks (png vs libpng/zlib and crypto vs OpenSSL)"
