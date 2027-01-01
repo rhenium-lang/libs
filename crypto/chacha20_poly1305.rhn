@@ -1876,9 +1876,9 @@ export c i32 rhn_poly1305_mac(
 /// C ABI: Constant-time one-shot Poly1305 MAC verification.
 /// Returns `0` on valid tag, `-1` on invalid lengths, or `-2` on tag mismatch.
 export c i32 rhn_poly1305_verify(
-    noalias const secret u8[] key,
-    noalias const u8[] data,
-    noalias const u8[] expected_tag
+    const secret u8[] key,
+    const u8[] data,
+    const u8[] expected_tag
 )
 {
     if (key.len != 32 || data.len > MAX_MSG_SIZE || expected_tag.len != 16) {
@@ -1894,10 +1894,10 @@ export c i32 rhn_poly1305_verify(
 /// C ABI: RFC 8439 ChaCha20-Poly1305 AEAD seal.
 /// Returns `0` on success or `-1` on invalid buffer lengths.
 export c i32 rhn_chacha20_poly1305_seal(
-    noalias const secret u8[] key,
-    noalias const u8[] nonce,
-    noalias const u8[] aad,
-    noalias const secret u8[] plaintext,
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const secret u8[] plaintext,
     noalias u8[] ciphertext,
     noalias u8[] tag
 )
@@ -1916,11 +1916,11 @@ export c i32 rhn_chacha20_poly1305_seal(
 /// Returns `0` on valid decryption, `-1` on invalid buffer lengths, or `-2` on MAC mismatch
 /// (in which case `plaintext` is zeroized).
 export c i32 rhn_chacha20_poly1305_open(
-    noalias const secret u8[] key,
-    noalias const u8[] nonce,
-    noalias const u8[] aad,
-    noalias const u8[] ciphertext,
-    noalias const u8[] tag,
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const u8[] ciphertext,
+    const u8[] tag,
     noalias secret u8[] plaintext
 )
 {

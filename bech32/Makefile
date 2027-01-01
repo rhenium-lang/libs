@@ -40,10 +40,12 @@ LIB     := $(BUILD_DIR)/librhenium_bech32.a
 all: lib
 
 crypto-deps:
-	@$(MAKE) -C "$(CRYPTO_DIR)" lib \
-		RHENIUMC="$(RHENIUMC_DEP)" RHENIUM_VERIFY_CERT="$(RHENIUM_VERIFY_CERT_DEP)" \
-		CC="$(CC)" AR="$(AR)" \
-		BUILD_DIR="$(abspath $(CRYPTO_BUILD_DIR))" IFACE_DIR="$(abspath $(CRYPTO_IFACE_DIR))"
+	@if [ ! -f "$(CRYPTO_LIB)" ] || [ ! -f "$(CRYPTO_IFACE)" ]; then \
+		$(MAKE) -C "$(CRYPTO_DIR)" lib \
+			RHENIUMC="$(RHENIUMC_DEP)" RHENIUM_VERIFY_CERT="$(RHENIUM_VERIFY_CERT_DEP)" \
+			CC="$(CC)" AR="$(AR)" \
+			BUILD_DIR="$(abspath $(CRYPTO_BUILD_DIR))" IFACE_DIR="$(abspath $(CRYPTO_IFACE_DIR))"; \
+	fi
 
 ifeq ($(filter clean,$(MAKECMDGOALS)),)
 _CONFIG_SYNC := $(shell mkdir -p "$(BUILD_DIR)" && (printf '%s\n' '$(CONFIG_SIG)' | cmp -s - "$(CONFIG_STAMP)" 2>/dev/null || printf '%s\n' '$(CONFIG_SIG)' > "$(CONFIG_STAMP)"))

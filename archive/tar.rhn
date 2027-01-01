@@ -2074,7 +2074,7 @@ export c i32 rhn_tar_validate_path(noalias const u8[] path) {
     return tar_validate_path(path);
 }
 
-export c i32 rhn_tar_path_traverses_prefix(noalias const u8[] path, noalias const u8[] link_path) {
+export c i32 rhn_tar_path_traverses_prefix(const u8[] path, const u8[] link_path) {
     if (path.len > MAX_ARCHIVE_SIZE || link_path.len > MAX_ARCHIVE_SIZE) {
         return ERR_INVALID_ARG;
     }
@@ -2082,8 +2082,8 @@ export c i32 rhn_tar_path_traverses_prefix(noalias const u8[] path, noalias cons
 }
 
 export c i32 rhn_tar_validate_link_target(
-    noalias const u8[] entry_path,
-    noalias const u8[] target,
+    const u8[] entry_path,
+    const u8[] target,
     u8 is_hardlink
 )
 {
@@ -2144,16 +2144,16 @@ export c i32 rhn_tar_writer_init(out TarWriter w, usize capacity) {
 export c i32 rhn_tar_writer_add_entry(
     out TarWriter w,
     noalias u8[] dst,
-    noalias const u8[] path,
+    const u8[] path,
     u8 typeflag,
-    noalias const u8[] linkname,
-    noalias const u8[] data,
+    const u8[] linkname,
+    const u8[] data,
     u32 mode,
     u32 uid,
     u32 gid,
     u64 mtime,
-    noalias const u8[] uname,
-    noalias const u8[] gname
+    const u8[] uname,
+    const u8[] gname
 )
 {
     if (dst.len > MAX_ARCHIVE_SIZE || path.len > 65536 || linkname.len > 65536 || data.len > MAX_ARCHIVE_SIZE) {

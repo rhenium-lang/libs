@@ -964,8 +964,8 @@ export c i32 rhn_ed25519_keypair(
 
 /// C ABI: Deterministic RFC 8032 Ed25519 signing from 32-byte `secret` seed.
 export c i32 rhn_ed25519_sign(
-    noalias const secret u8[] seed,
-    noalias const u8[] msg,
+    const secret u8[] seed,
+    const u8[] msg,
     noalias u8[] out_sig
 )
 {
@@ -980,9 +980,9 @@ export c i32 rhn_ed25519_sign(
 /// Returns `0` (`ERR_OK`) on valid signature, `-1` (`ERR_INVALID_ARG`) on bad lengths,
 /// or `-2` (`ERR_AUTH_FAILED`) on invalid/malformed/non-canonical signature or small-order key.
 export c i32 rhn_ed25519_verify(
-    noalias const u8[] public_key,
-    noalias const u8[] msg,
-    noalias const u8[] sig
+    const u8[] public_key,
+    const u8[] msg,
+    const u8[] sig
 )
 {
     if (public_key.len != 32 || msg.len > MAX_MSG_SIZE || sig.len != 64) {

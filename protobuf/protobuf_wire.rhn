@@ -1434,7 +1434,7 @@ modifies w
 {
     w.pos = 0;
     w.flags = flags;
-    w.err = (flags > 3u32) ? ERR_INVALID_ARG : ERR_OK;
+    w.err = (flags > 7u32) ? ERR_INVALID_ARG : ERR_OK;
 }
 
 inline i32 fail_writer(out PbWriter w, i32 code)

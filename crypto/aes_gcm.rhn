@@ -1757,10 +1757,10 @@ export c i32 rhn_aes256_encrypt_block(
 
 /// C ABI: NIST SP 800-38D AES-128-GCM seal.
 export c i32 rhn_aes128_gcm_seal(
-    noalias const secret u8[] key,
-    noalias const u8[] nonce,
-    noalias const u8[] aad,
-    noalias const secret u8[] plaintext,
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const secret u8[] plaintext,
     noalias u8[] ciphertext,
     noalias u8[] tag
 )
@@ -1779,11 +1779,11 @@ export c i32 rhn_aes128_gcm_seal(
 /// Fail-closed: zeroizes `plaintext` on authentication failure (`-2`) and on invalid arguments
 /// (`-1`, whenever `plaintext.len <= MAX_MSG_SIZE`).
 export c i32 rhn_aes128_gcm_open(
-    noalias const secret u8[] key,
-    noalias const u8[] nonce,
-    noalias const u8[] aad,
-    noalias const u8[] ciphertext,
-    noalias const u8[] tag,
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const u8[] ciphertext,
+    const u8[] tag,
     noalias secret u8[] plaintext
 )
 {
@@ -1801,10 +1801,10 @@ export c i32 rhn_aes128_gcm_open(
 
 /// C ABI: NIST SP 800-38D AES-256-GCM seal.
 export c i32 rhn_aes256_gcm_seal(
-    noalias const secret u8[] key,
-    noalias const u8[] nonce,
-    noalias const u8[] aad,
-    noalias const secret u8[] plaintext,
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const secret u8[] plaintext,
     noalias u8[] ciphertext,
     noalias u8[] tag
 )
@@ -1823,11 +1823,11 @@ export c i32 rhn_aes256_gcm_seal(
 /// Fail-closed: zeroizes `plaintext` on authentication failure (`-2`) and on invalid arguments
 /// (`-1`, whenever `plaintext.len <= MAX_MSG_SIZE`).
 export c i32 rhn_aes256_gcm_open(
-    noalias const secret u8[] key,
-    noalias const u8[] nonce,
-    noalias const u8[] aad,
-    noalias const u8[] ciphertext,
-    noalias const u8[] tag,
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const u8[] ciphertext,
+    const u8[] tag,
     noalias secret u8[] plaintext
 )
 {

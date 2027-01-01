@@ -2195,8 +2195,8 @@ modifies w, dst
 export c u32 rhn_ini_writer_write_subsection(
     out IniWriter w,
     noalias u8[] dst,
-    noalias const u8[] section,
-    noalias const u8[] subsection
+    const u8[] section,
+    const u8[] subsection
 )
 modifies w, dst
 {
@@ -2211,8 +2211,8 @@ modifies w, dst
 export c u32 rhn_ini_writer_write_kv(
     out IniWriter w,
     noalias u8[] dst,
-    noalias const u8[] key,
-    noalias const u8[] val
+    const u8[] key,
+    const u8[] val
 )
 modifies w, dst
 {

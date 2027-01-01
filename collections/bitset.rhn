@@ -223,8 +223,8 @@ modifies out_bit
 /// Computes `dst = a & b` over `[0 .. num_bits)`, zeroing trailing padding bits in `dst`.
 pub i32 bitset_and(
     noalias u64[] dst,
-    noalias const u64[] a,
-    noalias const u64[] b,
+    const u64[] a,
+    const u64[] b,
     usize num_bits
 )
 modifies dst
@@ -253,8 +253,8 @@ modifies dst
 /// Computes `dst = a | b` over `[0 .. num_bits)`, zeroing trailing padding bits in `dst`.
 pub i32 bitset_or(
     noalias u64[] dst,
-    noalias const u64[] a,
-    noalias const u64[] b,
+    const u64[] a,
+    const u64[] b,
     usize num_bits
 )
 modifies dst
@@ -283,8 +283,8 @@ modifies dst
 /// Computes `dst = a ^ b` over `[0 .. num_bits)`, zeroing trailing padding bits in `dst`.
 pub i32 bitset_xor(
     noalias u64[] dst,
-    noalias const u64[] a,
-    noalias const u64[] b,
+    const u64[] a,
+    const u64[] b,
     usize num_bits
 )
 modifies dst
@@ -680,8 +680,8 @@ modifies out_bit
 
 export c i32 rhn_bitset_and(
     noalias u64[] dst,
-    noalias const u64[] a,
-    noalias const u64[] b,
+    const u64[] a,
+    const u64[] b,
     usize num_bits
 )
 modifies dst
@@ -691,8 +691,8 @@ modifies dst
 
 export c i32 rhn_bitset_or(
     noalias u64[] dst,
-    noalias const u64[] a,
-    noalias const u64[] b,
+    const u64[] a,
+    const u64[] b,
     usize num_bits
 )
 modifies dst
@@ -702,8 +702,8 @@ modifies dst
 
 export c i32 rhn_bitset_xor(
     noalias u64[] dst,
-    noalias const u64[] a,
-    noalias const u64[] b,
+    const u64[] a,
+    const u64[] b,
     usize num_bits
 )
 modifies dst
