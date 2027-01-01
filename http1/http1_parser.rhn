@@ -473,8 +473,86 @@ ensures result <= end
     return p;
 }
 
-// Validate an RFC 3986 IPv6 address literal inside `[...]`:
-// at most one `::`, no `:::`, hex groups of 1..4 hex digits, total <= 8 groups.
+inline bool has_dot_before_colon(const u8[] src, usize pos, usize end)
+requires src.len <= MAX_HTTP_LEN
+requires pos <= end && end <= src.len
+{
+    usize i = pos;
+    while (i < end && i - pos < 16)
+    invariant i >= pos && i <= end
+    decreases end - i {
+        const u8 c = src[i];
+        if (c == b'.') {
+            return true;
+        }
+        if (c == b':') {
+            return false;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Validate a strict RFC 3986 §3.2.2 `IPv4address` (`dec-octet "." dec-octet "." dec-octet "." dec-octet`)
+// over `src[start..end]`, rejecting leading zeros (e.g. `01`), values > 255, or trailing chars.
+bool is_valid_ipv4_range(const u8[] src, usize start, usize end)
+requires src.len <= MAX_HTTP_LEN
+requires start <= end && end <= src.len
+{
+    const usize n = end - start;
+    if (n < 7 || n > 15) {
+        return false;
+    }
+    usize p = start;
+    for (usize oct = 0; oct < 4; oct++)
+    invariant oct <= 4
+    invariant p >= start && p <= end
+    decreases 4 - oct {
+        if (p >= end) {
+            return false;
+        }
+        const u8 d0 = src[p];
+        if (d0 < b'0' || d0 > b'9') {
+            return false;
+        }
+        u32 val = u32(d0 - b'0');
+        p += 1;
+        if (p < end) {
+            const u8 d1 = src[p];
+            if (d1 >= b'0' && d1 <= b'9') {
+                if (d0 == b'0') {
+                    return false; // RFC 3986 forbids leading zeros in dec-octet
+                }
+                val = val * 10u32 + u32(d1 - b'0');
+                p += 1;
+                if (p < end) {
+                    const u8 d2 = src[p];
+                    if (d2 >= b'0' && d2 <= b'9') {
+                        val = val * 10u32 + u32(d2 - b'0');
+                        p += 1;
+                        if (p < end && src[p] >= b'0' && src[p] <= b'9') {
+                            return false; // > 3 digits
+                        }
+                    }
+                }
+            }
+        }
+        if (val > 255u32) {
+            return false;
+        }
+        if (oct < 3) {
+            if (p >= end || src[p] != b'.') {
+                return false;
+            }
+            p += 1;
+        }
+    }
+    return p == end;
+}
+
+// Validate an RFC 3986 §3.2.2 IPv6 address literal inside `[...]`:
+// at most one `::`, no `:::`, hex groups of 1..4 hex digits, optional trailing
+// embedded IPv4 (`ls32` = 2 16-bit groups, e.g. `::ffff:127.0.0.1`), total <= 8 groups.
 bool is_valid_ipv6_literal(const u8[] src, usize start, usize end)
 requires src.len <= MAX_HTTP_LEN
 requires start <= end && end <= src.len
@@ -498,11 +576,27 @@ requires start <= end && end <= src.len
         if (p >= end) {
             return true; // `::`
         }
+        if (src[p] == b':') {
+            return false; // `:::` forbidden
+        }
     }
 
     while (p < end)
     invariant p <= end
+    invariant groups <= 8u32
     decreases end - p {
+        if (has_dot_before_colon(src, p, end)) {
+            // Trailing RFC 3986 embedded IPv4 (`ls32` = 2 16-bit groups).
+            if (groups > 6u32) {
+                return false;
+            }
+            if (!is_valid_ipv4_range(src, p, end)) {
+                return false;
+            }
+            groups += 2u32;
+            p = end;
+            break;
+        }
         if (groups >= 8u32) {
             return false;
         }

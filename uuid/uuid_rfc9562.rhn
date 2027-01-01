@@ -1338,7 +1338,7 @@ modifies out_uuid
 }
 
 /// C ABI: Build RFC 9562 UUIDv5 via standalone FIPS 180-4 SHA-1 (`name.len <= 256 MiB`).
-export c i32 rhn_uuid_build_v5(noalias const u8[] ns16, noalias const u8[] name, noalias u8[] out_uuid)
+export c i32 rhn_uuid_build_v5(const u8[] ns16, const u8[] name, noalias u8[] out_uuid)
 modifies out_uuid
 {
     if (out_uuid.len != UUID_BYTES_LEN) {

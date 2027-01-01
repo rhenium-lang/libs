@@ -1835,11 +1835,11 @@ modifies out_buf, pos
 }
 
 export c i32 rhn_dns_encode_rr_raw(
-    noalias const u8[] name,
+    const u8[] name,
     u16 rtype,
     u16 rclass,
     u32 ttl,
-    noalias const u8[] rdata,
+    const u8[] rdata,
     noalias u8[] out_buf,
     out usize pos
 )

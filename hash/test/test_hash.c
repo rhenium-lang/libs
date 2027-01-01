@@ -370,6 +370,26 @@ static void test_siphash(void) {
     check_i32("sip24/checked_st", (int32_t)cst, (int32_t)RHENIUM_CHECKED_OK);
     check_i32("sip24/checked_rc", rc, 0);
     check_u64("sip24/checked_val", ch, 0xa129ca6149be45e5ULL);
+
+    // Regression: read-only key==data aliasing under --checked-exports
+    uint64_t ch2 = 0, ch13 = 0;
+    check_i32("sip24/checked_alias_st", (int32_t)rhn_siphash24_checked(key, 16, key, 16, &ch2, &rc), (int32_t)RHENIUM_CHECKED_OK);
+    check_i32("sip24/checked_alias_rc", rc, 0);
+    check_i32("sip24/checked_verify_alias_st", (int32_t)rhn_siphash24_verify_checked(key, 16, key, 16, ch2, &rc), (int32_t)RHENIUM_CHECKED_OK);
+    check_i32("sip24/checked_verify_alias_rc", rc, 0);
+    check_i32("sip13/checked_alias_st", (int32_t)rhn_siphash13_checked(key, 16, key, 16, &ch13, &rc), (int32_t)RHENIUM_CHECKED_OK);
+    check_i32("sip13/checked_alias_rc", rc, 0);
+    check_i32("sip13/checked_verify_alias_st", (int32_t)rhn_siphash13_verify_checked(key, 16, key, 16, ch13, &rc), (int32_t)RHENIUM_CHECKED_OK);
+    check_i32("sip13/checked_verify_alias_rc", rc, 0);
+    // Output out_hash MUST still reject overlap with key/data
+    _Alignas(8) uint8_t aligned_key[16];
+    memcpy(aligned_key, key, 16);
+    check_i32("sip24/checked_out_overlap",
+              (int32_t)rhn_siphash24_checked(aligned_key, 16, msg, 16, (uint64_t *)(void *)aligned_key, &rc),
+              (int32_t)RHENIUM_CHECKED_ERR_OVERLAP);
+    check_i32("sip13/checked_out_overlap",
+              (int32_t)rhn_siphash13_checked(aligned_key, 16, msg, 16, (uint64_t *)(void *)aligned_key, &rc),
+              (int32_t)RHENIUM_CHECKED_ERR_OVERLAP);
 }
 
 int main(void) {

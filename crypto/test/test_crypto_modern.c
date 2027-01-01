@@ -1247,6 +1247,26 @@ static int test_modern_checked_exports(void) {
     if (rhn_ed25519_sign_checked(key, 32, pt, 32, key, 32, &rc) != RHENIUM_CHECKED_ERR_OVERLAP) return 1;
     if (rhn_ed25519_verify_checked(NULL, 32, pt, 32, sig, 64, &rc) != RHENIUM_CHECKED_ERR_NULL_POINTER) return 1;
 
+    // 5. Regression: read-only input slice aliasing across sha512/hkdf/aes_block/x25519
+    if (rhn_hmac_sha512_checked(key, 32, key, 32, d64, 64, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_hmac_sha512_verify_checked(key, 32, key, 32, d64, 64, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_hmac_sha384_checked(key, 32, key, 32, d64, 48, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_hmac_sha384_verify_checked(key, 32, key, 32, d64, 48, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_hkdf_sha256_extract_checked(key, 16, key, 16, dec, 32, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_hkdf_sha256_expand_checked(key, 32, key, 16, ct, 32, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_hkdf_sha256_checked(key, 16, key, 16, key, 16, dec, 32, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_hkdf_sha512_extract_checked(key, 16, key, 16, d64, 64, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_hkdf_sha512_expand_checked(d64, 64, d64, 16, ct, 32, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_hkdf_sha512_checked(key, 16, key, 16, key, 16, d64, 64, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_aes128_encrypt_block_checked(key, 16, key, 16, ct, 16, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_aes256_encrypt_block_checked(key, 32, key, 16, ct, 16, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    if (rhn_x25519_checked(key, 32, key, 32, sh, 32, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+    // Output slice MUST still reject overlap with read-only inputs
+    if (rhn_hkdf_sha512_checked(d64, 16, d64, 16, d64, 16, d64, 64, &rc) != RHENIUM_CHECKED_ERR_OVERLAP) return 1;
+    if (rhn_hkdf_sha256_checked(dec, 16, dec, 16, dec, 16, dec, 32, &rc) != RHENIUM_CHECKED_ERR_OVERLAP) return 1;
+    if (rhn_aes256_encrypt_block_checked(d64, 32, d64, 16, d64, 16, &rc) != RHENIUM_CHECKED_ERR_OVERLAP) return 1;
+    if (rhn_x25519_checked(sh, 32, key, 32, sh, 32, &rc) != RHENIUM_CHECKED_ERR_OVERLAP) return 1;
+
     printf("PASS: --checked-exports boundary wrapper tests across sha512, aes_gcm, x25519, ed25519\n");
     return 0;
 }

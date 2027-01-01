@@ -1328,6 +1328,23 @@ static int test_checked_exports(void) {
             return 1;
         }
     }
+    // Regression: read-only input slice aliasing MUST be allowed by --checked-exports
+    {
+        uint8_t d32[32], blk64[64], mac16[16];
+        if (rhn_hmac_sha256_checked(key, 32, key, 32, d32, 32, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+        if (rhn_hmac_sha256_verify_checked(key, 32, key, 32, d32, 32, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+        if (rhn_blake3_keyed_hash_checked(key, 32, key, 32, d32, 32, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+        if (rhn_blake3_keyed_verify_checked(key, 32, key, 32, d32, 32, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+        if (rhn_blake3_derive_key_checked(key, 16, key, 16, d32, 32, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+        if (rhn_chacha20_block_checked(key, 32, 0, key, 12, blk64, 64, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+        if (rhn_chacha20_xor_checked(key, 32, 1, key, 12, key, 16, out, 16, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+        if (rhn_poly1305_mac_checked(key, 32, key, 16, mac16, 16, &rc) != RHENIUM_CHECKED_OK || rc != 0) return 1;
+        // Output slice MUST still reject overlap with read-only inputs
+        if (rhn_hmac_sha256_checked(d32, 32, d32, 32, d32, 32, &rc) != RHENIUM_CHECKED_ERR_OVERLAP) return 1;
+        if (rhn_blake3_keyed_hash_checked(d32, 32, d32, 32, d32, 32, &rc) != RHENIUM_CHECKED_ERR_OVERLAP) return 1;
+        if (rhn_chacha20_xor_checked(blk64, 32, 1, blk64, 12, blk64, 16, blk64, 16, &rc) != RHENIUM_CHECKED_ERR_OVERLAP) return 1;
+        if (rhn_poly1305_mac_checked(blk64, 32, blk64, 16, blk64, 16, &rc) != RHENIUM_CHECKED_ERR_OVERLAP) return 1;
+    }
     printf("PASS: --checked-exports boundary wrapper tests (OK / -1 / -2 / -3 / NULL / OVERLAP / MISALIGNED / SIZE_OVERFLOW)\n");
     return 0;
 }

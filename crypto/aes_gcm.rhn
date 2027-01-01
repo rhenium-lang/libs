@@ -1715,8 +1715,8 @@ modifies plaintext
 
 /// C ABI: FIPS 197 AES-128 single-block encryption.
 export c i32 rhn_aes128_encrypt_block(
-    noalias const secret u8[] key,
-    noalias const secret u8[] in_block,
+    const secret u8[] key,
+    const secret u8[] in_block,
     noalias u8[] out_block
 )
 {
@@ -1736,8 +1736,8 @@ export c i32 rhn_aes128_encrypt_block(
 
 /// C ABI: FIPS 197 AES-256 single-block encryption.
 export c i32 rhn_aes256_encrypt_block(
-    noalias const secret u8[] key,
-    noalias const secret u8[] in_block,
+    const secret u8[] key,
+    const secret u8[] in_block,
     noalias u8[] out_block
 )
 {

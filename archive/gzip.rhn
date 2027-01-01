@@ -154,10 +154,12 @@ modifies info
         return ERR_INVALID_HEADER;
     }
 
-    info.mtime = load_le32(src, member_off + 4);
-    info.xfl = src[member_off + 8];
-    info.os = src[member_off + 9];
-    info.flags = flg;
+    GzipHeaderInfo tmp;
+    reset_header_info(tmp);
+    tmp.mtime = load_le32(src, member_off + 4);
+    tmp.xfl = src[member_off + 8];
+    tmp.os = src[member_off + 9];
+    tmp.flags = flg;
 
     usize p = member_off + 10;
 
@@ -170,8 +172,8 @@ modifies info
         if (xlen > src.len - p) {
             return ERR_TRUNCATED;
         }
-        info.extra_offset = u32(p);
-        info.extra_len = u32(xlen);
+        tmp.extra_offset = u32(p);
+        tmp.extra_len = u32(xlen);
         p += xlen;
     }
     if (p > src.len) {
@@ -188,8 +190,8 @@ modifies info
         if (p >= src.len) {
             return ERR_TRUNCATED;
         }
-        info.fname_offset = u32(start);
-        info.fname_len = u32(p - start);
+        tmp.fname_offset = u32(start);
+        tmp.fname_len = u32(p - start);
         p += 1;
     }
 
@@ -203,8 +205,8 @@ modifies info
         if (p >= src.len) {
             return ERR_TRUNCATED;
         }
-        info.fcomment_offset = u32(start);
-        info.fcomment_len = u32(p - start);
+        tmp.fcomment_offset = u32(start);
+        tmp.fcomment_len = u32(p - start);
         p += 1;
     }
 
@@ -219,11 +221,23 @@ modifies info
         if (actual_hcrc != expected_hcrc) {
             return ERR_HEADER_CRC_MISMATCH;
         }
-        info.has_hcrc = 1u8;
-        info.hcrc = expected_hcrc;
+        tmp.has_hcrc = 1u8;
+        tmp.hcrc = expected_hcrc;
         p += 2;
     }
 
+    info.mtime = tmp.mtime;
+    info.xfl = tmp.xfl;
+    info.os = tmp.os;
+    info.flags = tmp.flags;
+    info.extra_offset = tmp.extra_offset;
+    info.extra_len = tmp.extra_len;
+    info.fname_offset = tmp.fname_offset;
+    info.fname_len = tmp.fname_len;
+    info.fcomment_offset = tmp.fcomment_offset;
+    info.fcomment_len = tmp.fcomment_len;
+    info.has_hcrc = tmp.has_hcrc;
+    info.hcrc = tmp.hcrc;
     info.header_len = u32(p - member_off);
     return ERR_OK;
 }
@@ -399,7 +413,7 @@ modifies dst, out_hdr_len
 /// Compress `src` into an RFC 1952 gzip stream with optional metadata fields
 /// (`extra`, `fname`, `fcomment`, `emit_hcrc`) and caller-owned deflate workspace.
 pub i32 gzip_compress_ex_ws(
-    noalias const u8[] src,
+    const u8[] src,
     noalias u8[] dst,
     u8 level,
     u32 mtime,
@@ -568,14 +582,14 @@ export c i32 rhn_gzip_compress_ws(
 }
 
 export c i32 rhn_gzip_compress_ex_ws(
-    noalias const u8[] src,
+    const u8[] src,
     noalias u8[] dst,
     u8 level,
     u32 mtime,
     u8 os,
-    noalias const u8[] extra,
-    noalias const u8[] fname,
-    noalias const u8[] fcomment,
+    const u8[] extra,
+    const u8[] fname,
+    const u8[] fcomment,
     u8 emit_hcrc,
     noalias u32[] ws,
     out usize out_written

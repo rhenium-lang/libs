@@ -1455,8 +1455,8 @@ export c void rhn_hmac_sha512_zeroize(out HmacSha512State st) {
 
 /// C ABI: One-shot RFC 2104 / RFC 4231 HMAC-SHA512.
 export c i32 rhn_hmac_sha512(
-    noalias const secret u8[] key,
-    noalias const secret u8[] msg,
+    const secret u8[] key,
+    const secret u8[] msg,
     noalias u8[] out_mac
 )
 {
@@ -1476,9 +1476,9 @@ export c i32 rhn_hmac_sha512(
 
 /// C ABI: Constant-time one-shot HMAC-SHA512 verification.
 export c i32 rhn_hmac_sha512_verify(
-    noalias const secret u8[] key,
-    noalias const secret u8[] msg,
-    noalias const u8[] expected_mac
+    const secret u8[] key,
+    const secret u8[] msg,
+    const u8[] expected_mac
 )
 {
     if (key.len > MAX_MSG_SIZE || msg.len > MAX_MSG_SIZE || expected_mac.len != 64) {
@@ -1558,8 +1558,8 @@ export c void rhn_hmac_sha384_zeroize(out HmacSha384State st) {
 
 /// C ABI: One-shot RFC 2104 / RFC 4231 HMAC-SHA384.
 export c i32 rhn_hmac_sha384(
-    noalias const secret u8[] key,
-    noalias const secret u8[] msg,
+    const secret u8[] key,
+    const secret u8[] msg,
     noalias u8[] out_mac
 )
 {
@@ -1579,9 +1579,9 @@ export c i32 rhn_hmac_sha384(
 
 /// C ABI: Constant-time one-shot HMAC-SHA384 verification.
 export c i32 rhn_hmac_sha384_verify(
-    noalias const secret u8[] key,
-    noalias const secret u8[] msg,
-    noalias const u8[] expected_mac
+    const secret u8[] key,
+    const secret u8[] msg,
+    const u8[] expected_mac
 )
 {
     if (key.len > MAX_MSG_SIZE || msg.len > MAX_MSG_SIZE || expected_mac.len != 48) {
@@ -1592,8 +1592,8 @@ export c i32 rhn_hmac_sha384_verify(
 
 /// C ABI: RFC 5869 HKDF-SHA256 Extract (`salt` may be empty; `out_prk` must be 32 bytes).
 export c i32 rhn_hkdf_sha256_extract(
-    noalias const secret u8[] salt,
-    noalias const secret u8[] ikm,
+    const secret u8[] salt,
+    const secret u8[] ikm,
     noalias secret u8[] out_prk
 )
 {
@@ -1606,8 +1606,8 @@ export c i32 rhn_hkdf_sha256_extract(
 
 /// C ABI: RFC 5869 HKDF-SHA256 Expand (`prk.len >= 32`, `out_okm.len <= 8160`).
 export c i32 rhn_hkdf_sha256_expand(
-    noalias const secret u8[] prk,
-    noalias const u8[] info,
+    const secret u8[] prk,
+    const u8[] info,
     noalias secret u8[] out_okm
 )
 {
@@ -1621,9 +1621,9 @@ export c i32 rhn_hkdf_sha256_expand(
 
 /// C ABI: One-shot RFC 5869 HKDF-SHA256 (`out_okm.len <= 8160`).
 export c i32 rhn_hkdf_sha256(
-    noalias const secret u8[] salt,
-    noalias const secret u8[] ikm,
-    noalias const u8[] info,
+    const secret u8[] salt,
+    const secret u8[] ikm,
+    const u8[] info,
     noalias secret u8[] out_okm
 )
 {
@@ -1637,8 +1637,8 @@ export c i32 rhn_hkdf_sha256(
 
 /// C ABI: RFC 5869 HKDF-SHA512 Extract (`salt` may be empty; `out_prk` must be 64 bytes).
 export c i32 rhn_hkdf_sha512_extract(
-    noalias const secret u8[] salt,
-    noalias const secret u8[] ikm,
+    const secret u8[] salt,
+    const secret u8[] ikm,
     noalias secret u8[] out_prk
 )
 {
@@ -1651,8 +1651,8 @@ export c i32 rhn_hkdf_sha512_extract(
 
 /// C ABI: RFC 5869 HKDF-SHA512 Expand (`prk.len >= 64`, `out_okm.len <= 16320`).
 export c i32 rhn_hkdf_sha512_expand(
-    noalias const secret u8[] prk,
-    noalias const u8[] info,
+    const secret u8[] prk,
+    const u8[] info,
     noalias secret u8[] out_okm
 )
 {
@@ -1666,9 +1666,9 @@ export c i32 rhn_hkdf_sha512_expand(
 
 /// C ABI: One-shot RFC 5869 HKDF-SHA512 (`out_okm.len <= 16320`).
 export c i32 rhn_hkdf_sha512(
-    noalias const secret u8[] salt,
-    noalias const secret u8[] ikm,
-    noalias const u8[] info,
+    const secret u8[] salt,
+    const secret u8[] ikm,
+    const u8[] info,
     noalias secret u8[] out_okm
 )
 {

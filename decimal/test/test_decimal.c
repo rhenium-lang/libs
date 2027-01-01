@@ -304,6 +304,20 @@ int main(int argc, char **argv) {
             fails++;
         }
 
+        // Verify --checked-exports C-boundary wrapper
+        double v_chk = 0.0;
+        size_t c_chk = 0;
+        uint32_t rc_chk = 99;
+        if (rhn_decimal_parse_f64_checked((const uint8_t *)"3.141592653589793", 17, &v_chk, &c_chk, &rc_chk) != RHENIUM_CHECKED_OK ||
+            rc_chk != 0 || c_chk != 17 || v_chk != 3.141592653589793) {
+            fprintf(stderr, "FAIL [decimal_checked]: rc=%u cons=%zu\n", rc_chk, c_chk);
+            fails++;
+        }
+        if (rhn_decimal_parse_f64_checked(NULL, 4, &v_chk, &c_chk, &rc_chk) != RHENIUM_CHECKED_ERR_NULL_POINTER) {
+            fprintf(stderr, "FAIL [decimal_checked_null]\n");
+            fails++;
+        }
+
         free(huge);
     }
 

@@ -2260,8 +2260,8 @@ modifies out_buf
 }
 
 i32 blake3_keyed_hash_multichunk(
-    noalias const secret u8[] key,
-    noalias const secret u8[] input,
+    const secret u8[] key,
+    const secret u8[] input,
     noalias u8[] out_buf
 )
 requires key.len == 32
@@ -2278,8 +2278,8 @@ modifies out_buf
 }
 
 void blake3_keyed_compute_multichunk(
-    noalias const secret u8[] key,
-    noalias const secret u8[] input,
+    const secret u8[] key,
+    const secret u8[] input,
     noalias secret u8[] out_tag
 )
 requires key.len == 32
@@ -2296,7 +2296,7 @@ modifies out_tag
 
 i32 blake3_derive_key_multichunk(
     const secret u32[] ctx_key_words,
-    noalias const secret u8[] key_material,
+    const secret u8[] key_material,
     noalias secret u8[] out_key
 )
 requires ctx_key_words.len == 8
@@ -2404,8 +2404,8 @@ export c i32 rhn_blake3_hash(noalias const u8[] input, noalias u8[] out_buf) {
 
 /// C ABI: One-shot keyed BLAKE3 MAC/XOF with a 32-byte `secret` key.
 export c i32 rhn_blake3_keyed_hash(
-    noalias const secret u8[] key,
-    noalias const secret u8[] input,
+    const secret u8[] key,
+    const secret u8[] input,
     noalias u8[] out_buf
 )
 {
@@ -2435,9 +2435,9 @@ export c i32 rhn_blake3_keyed_hash(
 /// C ABI: Constant-time one-shot 32-byte keyed BLAKE3 verification.
 /// Returns `0` on valid MAC, `-1` on invalid lengths, or `-2` on MAC mismatch.
 export c i32 rhn_blake3_keyed_verify(
-    noalias const secret u8[] key,
-    noalias const secret u8[] input,
-    noalias const u8[] expected_tag
+    const secret u8[] key,
+    const secret u8[] input,
+    const u8[] expected_tag
 )
 {
     if (key.len != 32 || input.len > MAX_MSG_SIZE || expected_tag.len != 32) {
@@ -2469,8 +2469,8 @@ export c i32 rhn_blake3_keyed_verify(
 
 /// C ABI: One-shot BLAKE3 key derivation from `context` string and `secret` key material.
 export c i32 rhn_blake3_derive_key(
-    noalias const u8[] context,
-    noalias const secret u8[] key_material,
+    const u8[] context,
+    const secret u8[] key_material,
     noalias secret u8[] out_key
 )
 {

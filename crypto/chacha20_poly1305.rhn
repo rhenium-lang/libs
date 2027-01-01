@@ -1771,9 +1771,9 @@ modifies plaintext
 
 /// C ABI: Compute one 64-byte RFC 8439 ChaCha20 block.
 export c i32 rhn_chacha20_block(
-    noalias const secret u8[] key,
+    const secret u8[] key,
     u32 counter,
-    noalias const u8[] nonce,
+    const u8[] nonce,
     noalias u8[] out_block
 )
 {
@@ -1795,10 +1795,10 @@ export c i32 rhn_chacha20_block(
 /// C ABI: Encrypt or decrypt with RFC 8439 ChaCha20 stream cipher.
 /// Returns `0` on success, `-1` on invalid lengths, or `-3` if the 32-bit block counter would wrap.
 export c i32 rhn_chacha20_xor(
-    noalias const secret u8[] key,
+    const secret u8[] key,
     u32 init_counter,
-    noalias const u8[] nonce,
-    noalias const secret u8[] input,
+    const u8[] nonce,
+    const secret u8[] input,
     noalias secret u8[] output
 )
 {
@@ -1854,8 +1854,8 @@ export c void rhn_poly1305_zeroize(out Poly1305State st) {
 
 /// C ABI: One-shot RFC 8439 Poly1305 MAC computation.
 export c i32 rhn_poly1305_mac(
-    noalias const secret u8[] key,
-    noalias const u8[] data,
+    const secret u8[] key,
+    const u8[] data,
     noalias u8[] out_tag
 )
 {

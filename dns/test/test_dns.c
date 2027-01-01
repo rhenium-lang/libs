@@ -726,6 +726,16 @@ static void test_adversarial_dns_bombs(void) {
         CHECK(rhn_dns_decode_name_checked(overlap, 32, 12, overlap + 8, 32, &nl, &wl, &no, &rc)
                   == RHENIUM_CHECKED_ERR_OVERLAP,
               "checked-exports rejects overlapping msg and out_name");
+        // Regression: rhn_dns_encode_rr_raw_checked allows read-only name/rdata aliasing
+        const uint8_t shared[4] = {'a', 'b', 'c', 'd'};
+        uint8_t rr_out[64];
+        size_t rr_pos = 0;
+        CHECK(rhn_dns_encode_rr_raw_checked(shared, 4, 1, 1, 60, shared, 4, rr_out, sizeof(rr_out), &rr_pos, &rc)
+                  == RHENIUM_CHECKED_OK && rc == 0,
+              "checked-exports allows read-only name/rdata aliasing in rhn_dns_encode_rr_raw_checked");
+        CHECK(rhn_dns_encode_rr_raw_checked(rr_out, 4, 1, 1, 60, shared, 4, rr_out, sizeof(rr_out), &rr_pos, &rc)
+                  == RHENIUM_CHECKED_ERR_OVERLAP,
+              "checked-exports still rejects dst overlapping name in rhn_dns_encode_rr_raw_checked");
     }
 }
 

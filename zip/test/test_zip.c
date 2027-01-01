@@ -1400,6 +1400,14 @@ static void test_tampered_and_checked_exports(void) {
     }
     CHECK_EQ_U64(rhn_zip_extract_entry_checked(z.data, z.len, &z_e, &lim, z.data, z.len, g_inflate_ws, ZIP_INFLATE_WORKSPACE_U32_LEN, &written, &rc),
                  RHENIUM_CHECKED_ERR_OVERLAP);
+    /* Regression: rhn_zip_find_entry_checked allows zero-copy target_name slice inside file */
+    {
+        ZipEntry found_e;
+        uint32_t frc = 999;
+        CHECK_EQ_U64(rhn_zip_find_entry_checked(z.data, z.len, &z_arc, z.data + z_e.name_offset, z_e.name_len, &found_e, &frc),
+                     RHENIUM_CHECKED_OK);
+        CHECK_EQ_U64(frc, ZIP_ERR_OK);
+    }
 
     _Alignas(8) uint8_t misalign_buf[sizeof(ZipArchive) + 16];
     memset(misalign_buf, 0, sizeof(misalign_buf));

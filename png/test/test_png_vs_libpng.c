@@ -1077,6 +1077,24 @@ int main(void) {
     // 6. Adversarial malformed PNG CVE suite
     verify_adversarial_pngs();
 
+#ifdef RHENIUM_CHECKED_STATUS_DEFINED
+    // 7. Regression: read-only pixels/palette/trns aliasing under --checked-exports
+    {
+        uint8_t shared[6] = {0, 1, 0, 255, 0, 255};
+        uint8_t out_buf[512];
+        int64_t enc_rc = 0;
+        TEST_CHECK(rhn_png_encode_checked(shared, 1, 1, 1, 3, 8, 0, 0, 1, shared, 6, shared, 2, NULL, 0, out_buf, sizeof(out_buf), &enc_rc) == RHENIUM_CHECKED_OK);
+        TEST_CHECK(enc_rc > 0);
+        enc_rc = 0;
+        TEST_CHECK(rhn_png_encode_fast_checked(shared, 1, 1, 1, 3, 8, 0, 0, 1, shared, 6, shared, 2, NULL, 0, out_buf, sizeof(out_buf), &enc_rc) == RHENIUM_CHECKED_OK);
+        TEST_CHECK(enc_rc > 0);
+        // Output buffer MUST still reject overlap with read-only inputs
+        TEST_CHECK(rhn_png_encode_checked(out_buf, 1, 1, 1, 3, 8, 0, 0, 1, shared, 6, shared, 2, NULL, 0, out_buf, sizeof(out_buf), &enc_rc) == RHENIUM_CHECKED_ERR_OVERLAP);
+        TEST_CHECK(rhn_png_encode_fast_checked(out_buf, 1, 1, 1, 3, 8, 0, 0, 1, shared, 6, shared, 2, NULL, 0, out_buf, sizeof(out_buf), &enc_rc) == RHENIUM_CHECKED_ERR_OVERLAP);
+        printf("  [PASS] --checked-exports allows read-only pixels/palette/trns aliasing & rejects output overlap\n");
+    }
+#endif
+
     printf("=== ALL %d PNG CROSS-VERIFICATION CASES (113 BIDIRECTIONAL + 1 MULTI-IDAT) + PROBE & ADVERSARIAL TESTS PASSED 100%% ===\n", g_cases_passed);
     return 0;
 }

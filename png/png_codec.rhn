@@ -2187,7 +2187,7 @@ export c i64 rhn_png_decode(
 
 /// C ABI PNG encoder (Path A default / Path B with `--cfg fast_encode`).
 export c i64 rhn_png_encode(
-    noalias const u8[] pixels,
+    const u8[] pixels,
     u32 width,
     u32 height,
     u8 color_type,
@@ -2195,9 +2195,9 @@ export c i64 rhn_png_encode(
     u8 interlace,
     u8 filter_mode,
     u8 level,
-    noalias const u8[] palette,
-    noalias const u8[] trns,
-    noalias const u8[] sbit,
+    const u8[] palette,
+    const u8[] trns,
+    const u8[] sbit,
     noalias u8[] out_png
 )
 {
@@ -2240,7 +2240,7 @@ export c i64 rhn_png_encode(
 
 /// C ABI fast-mode PNG encoder (Path B single-IDAT RFC 2083 profile).
 export c i64 rhn_png_encode_fast(
-    noalias const u8[] pixels,
+    const u8[] pixels,
     u32 width,
     u32 height,
     u8 color_type,
@@ -2248,9 +2248,9 @@ export c i64 rhn_png_encode_fast(
     u8 interlace,
     u8 filter_mode,
     u8 level,
-    noalias const u8[] palette,
-    noalias const u8[] trns,
-    noalias const u8[] sbit,
+    const u8[] palette,
+    const u8[] trns,
+    const u8[] sbit,
     noalias u8[] out_png
 )
 {

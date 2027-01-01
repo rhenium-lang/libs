@@ -879,6 +879,9 @@ static void test_checked_exports_wrappers(void) {
     CHECK(rhn_uuid_build_v5_checked(ns, 16, NULL, 0, u2, 16, &rc) == RHENIUM_CHECKED_OK && rc == ERR_OK,
           "v5 empty NULL name");
     expect_uuid_str(u2, "4ebd0208-8328-5d69-8c44-ec50939c0967", "v5 empty NULL name digest");
+    // Regression: read-only ns16 == name aliasing allowed under --checked-exports
+    CHECK(rhn_uuid_build_v5_checked(ns, 16, ns, 16, u2, 16, &rc) == RHENIUM_CHECKED_OK && rc == ERR_OK,
+          "v5 read-only ns16==name alias");
     CHECK(rhn_uuid_parse_checked(NULL, 0, u2, 16, &rc) == RHENIUM_CHECKED_OK && rc == ERR_INVALID_SYNTAX,
           "parse empty NULL");
     CHECK(rhn_ulid_format_checked(u, 16, NULL, 0, &len, &rc) == RHENIUM_CHECKED_OK &&

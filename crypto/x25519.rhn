@@ -917,8 +917,8 @@ modifies out_public
 /// Returns `0` (`ERR_OK`) on success, `-1` (`ERR_INVALID_ARG`) on wrong slice lengths,
 /// or `-4` (`ERR_LOW_ORDER`) if the computed shared secret is all-zero (low-order peer point).
 export c i32 rhn_x25519(
-    noalias const secret u8[] secret_key,
-    noalias const u8[] peer_public,
+    const secret u8[] secret_key,
+    const u8[] peer_public,
     noalias secret u8[] out_shared
 )
 {

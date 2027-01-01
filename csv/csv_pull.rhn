@@ -242,6 +242,7 @@ ensures result >= start && result <= src.len
 /// Initialize a `CsvReader` with configurable `delimiter` (e.g. `,`, `\t`, `;`)
 /// and option flags (`OPT_DEFAULT` or `OPT_STRICT_CRLF`).
 pub i32 reader_init(out CsvReader r, u8 delimiter, u32 opts)
+ensures r.pos == 0
 modifies r
 {
     r = { .pos = 0, .err = ERR_OK, .opts = 0u32, .delimiter = b',', .state = ST_EOF, .initialized = 0u8, .pad0 = 0u8, };

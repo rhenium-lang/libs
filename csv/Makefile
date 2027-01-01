@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 .DELETE_ON_ERROR:
-.PHONY: all lib verify check test clean
+.PHONY: all lib verify check test test-rhenium-clients clean
 
 RHENIUMC            ?= rheniumc
 RHENIUM_VERIFY_CERT ?= rhenium-verify-cert
@@ -60,10 +60,14 @@ verify: $(CERTS)
 
 lib: $(LIB) $(IFACES) $(HEADERS) verify
 
+test-rhenium-clients: $(IFACES)
+	"$(RHENIUMC)" test/pos_rhenium_client.rhn --check --minimal-tcb -I "$(IFACE_DIR)"
+	@echo "PASS: native Rhenium CSV client contracts compose cleanly under --minimal-tcb"
+
 $(BUILD_DIR)/test_csv: test/test_csv.c $(LIB) $(HEADERS) $(CONFIG_STAMP)
 	"$(CC)" $(CFLAGS) -I"$(BUILD_DIR)" "$<" "$(LIB)" -o "$@"
 
-test: lib $(BUILD_DIR)/test_csv
+test: lib test-rhenium-clients $(BUILD_DIR)/test_csv
 	"$(RUN_DIR)/test_csv"
 
 check: test

@@ -233,6 +233,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAILED with %d errors\n", fails);
         return 1;
     }
+
+    // Verify --checked-exports C-boundary wrapper
+    {
+        const uint8_t doc[] = "{\"ok\":true}";
+        JsonScanStats cst;
+        uint32_t crc = 99;
+        if (rhn_json_pull_scan_doc_checked(doc, sizeof(doc) - 1, &cst, &crc) != RHENIUM_CHECKED_OK ||
+            crc != 0 || cst.objects != 1 || cst.bools != 1) {
+            fprintf(stderr, "FAIL: rhn_json_pull_scan_doc_checked rc=%u\n", crc);
+            return 1;
+        }
+        if (rhn_json_pull_scan_doc_checked(NULL, 4, &cst, &crc) != RHENIUM_CHECKED_ERR_NULL_POINTER) {
+            fprintf(stderr, "FAIL: rhn_json_pull_scan_doc_checked NULL\n");
+            return 1;
+        }
+    }
+
     printf("PASS: json.pull RFC 8259 + streaming pull + corpus tests passed (0 errors)\n");
     return 0;
 }

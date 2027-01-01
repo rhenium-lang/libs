@@ -325,7 +325,38 @@ static void test_gzip(void) {
     check_i32("gzip/corrupt_hcrc",
               rhn_gzip_decompress_ws(comp, ex_comp_len, decomp, 1024, inf_ws, 6144, &dummy_out, &dummy_mem),
               -4);
+    // Regression: rhn_gzip_parse_header MUST zero all fields on error (no partial metadata leak!)
+    {
+        GzipHeaderInfo err_hdr, zero_hdr;
+        memset(&err_hdr, 0xA5, sizeof(err_hdr));
+        memset(&zero_hdr, 0, sizeof(zero_hdr));
+        check_i32("gzip/corrupt_hcrc_parse", rhn_gzip_parse_header(comp, ex_comp_len, 0, &err_hdr), -4);
+        check_bytes("gzip/corrupt_hcrc_zeroed", (const uint8_t *)&err_hdr, (const uint8_t *)&zero_hdr, sizeof(err_hdr));
+    }
     comp[eh2.header_len - 1] ^= 0x01u;
+
+    // Regression: rhn_gzip_compress_ex_ws_checked MUST allow read-only aliasing across src/extra/fname/fcomment
+    {
+        const uint8_t shared_meta[] = "same_meta";
+        uint8_t alias_buf[512];
+        size_t alias_len = 0;
+        int32_t alias_rc = -99;
+        rhenium_checked_status_t ast = rhn_gzip_compress_ex_ws_checked(
+            shared_meta, 9, alias_buf, sizeof(alias_buf), 6, 1234u, 3,
+            shared_meta, 9, shared_meta, 9, shared_meta, 9, 1,
+            def_ws, 196608, &alias_len, &alias_rc
+        );
+        check_i32("gzip/checked_alias_st", (int32_t)ast, (int32_t)RHENIUM_CHECKED_OK);
+        check_i32("gzip/checked_alias_rc", alias_rc, 0);
+        check_i32("gzip/checked_alias_nonzero", alias_len > 18 ? 1 : 0, 1);
+        // Output dst MUST still reject overlap with read-only inputs
+        rhenium_checked_status_t ost = rhn_gzip_compress_ex_ws_checked(
+            alias_buf, 9, alias_buf, sizeof(alias_buf), 6, 1234u, 3,
+            shared_meta, 9, shared_meta, 9, shared_meta, 9, 1,
+            def_ws, 196608, &alias_len, &alias_rc
+        );
+        check_i32("gzip/checked_out_overlap", (int32_t)ost, (int32_t)RHENIUM_CHECKED_ERR_OVERLAP);
+    }
 
     // Flip reserved flag bit (0x20)
     comp[3] |= 0x20u;

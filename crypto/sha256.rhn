@@ -842,8 +842,8 @@ export c void rhn_hmac_sha256_zeroize(out HmacSha256State st) {
 
 /// C ABI: One-shot RFC 2104 / RFC 4231 HMAC-SHA256.
 export c i32 rhn_hmac_sha256(
-    noalias const secret u8[] key,
-    noalias const secret u8[] msg,
+    const secret u8[] key,
+    const secret u8[] msg,
     noalias u8[] out_mac
 )
 {
@@ -864,9 +864,9 @@ export c i32 rhn_hmac_sha256(
 /// C ABI: Constant-time one-shot HMAC-SHA256 verification.
 /// Returns `0` on match, `-1` on invalid lengths, or `-2` on MAC mismatch.
 export c i32 rhn_hmac_sha256_verify(
-    noalias const secret u8[] key,
-    noalias const secret u8[] msg,
-    noalias const u8[] expected_mac
+    const secret u8[] key,
+    const secret u8[] msg,
+    const u8[] expected_mac
 )
 {
     if (key.len > MAX_MSG_SIZE || msg.len > MAX_MSG_SIZE || expected_mac.len != 32) {

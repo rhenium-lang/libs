@@ -1,0 +1,42 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium composition check importing `csv.pull` via `.rhi`.
+//! Regression test: `reader_init` must establish `r.pos == 0` so callers can
+//! invoke `reader_next` immediately without a redundant `r.pos <= src.len` guard.
+module csv.pos_rhenium_client;
+
+import csv.pull as csv;
+
+pub i32 count_csv_fields(const u8[] src, out usize out_fields)
+requires src.len <= csv.MAX_INPUT_SIZE
+modifies out_fields
+{
+    out_fields = 0;
+    csv.CsvReader r;
+    const i32 irc = csv.reader_init(r, b',', 0u32);
+    if (irc != csv.ERR_OK) {
+        return irc;
+    }
+
+    usize fields = 0;
+    for (usize step = 0; step < 10_000; step++)
+    invariant step <= 10_000
+    invariant r.pos <= src.len
+    invariant fields <= 10_000
+    decreases 10_000 - step {
+        csv.CsvToken tok;
+        const i32 rc = csv.reader_next(src, r, tok);
+        if (rc == csv.ERR_EOF) {
+            out_fields = fields;
+            return csv.ERR_OK;
+        }
+        if (rc != csv.ERR_OK) {
+            return rc;
+        }
+        if (tok.kind == csv.TOK_FIELD && fields < 10_000) {
+            fields += 1;
+        }
+    }
+    out_fields = fields;
+    return csv.ERR_OK;
+}

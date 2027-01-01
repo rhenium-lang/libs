@@ -560,6 +560,39 @@ static void test_smuggling_and_adversarial_cves(void) {
               "P2 uninitialized header cursor rejected");
     }
 
+    // RFC 3986 §3.2.2 IPv4-embedded / IPv4-mapped IPv6 Host literals (valid & invalid)
+    {
+        static const char *valid_v6_hosts[] = {
+            "GET / HTTP/1.1\r\nHost: [::ffff:127.0.0.1]\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [::ffff:127.0.0.1]:8080\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [::127.0.0.1]\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [64:ff9b::192.0.2.33]:443\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [0:0:0:0:0:ffff:192.168.1.1]\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [::ffff:0.0.0.0]\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [::ffff:255.255.255.255]\r\n\r\n",
+        };
+        for (size_t i = 0; i < sizeof(valid_v6_hosts) / sizeof(valid_v6_hosts[0]); i++) {
+            HttpRequest r;
+            HttpHeader hdrs[4];
+            CHECK(rhn_http1_parse_request((const uint8_t *)valid_v6_hosts[i], strlen(valid_v6_hosts[i]), &r, hdrs, 4) == 0
+                      && r.has_host == 1,
+                  "valid RFC 3986 IPv4-embedded IPv6 Host literal");
+        }
+
+        static const char *invalid_v6_hosts[] = {
+            "GET / HTTP/1.1\r\nHost: [::ffff:256.0.0.1]\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [::ffff:01.0.0.1]\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:1.2.3.4]\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [1:2:3:4:5:6::1.2.3.4]\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [::1.2.3]\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [::1.2.3.4.5]\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [:::1]\r\n\r\n",
+        };
+        for (size_t i = 0; i < sizeof(invalid_v6_hosts) / sizeof(invalid_v6_hosts[0]); i++) {
+            expect_req_err("invalid IPv4-embedded IPv6 Host", invalid_v6_hosts[i], strlen(invalid_v6_hosts[i]), -18);
+        }
+    }
+
     // --checked-exports C-boundary validation
     {
         HttpRequest r;

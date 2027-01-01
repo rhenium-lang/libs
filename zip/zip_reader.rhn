@@ -1825,7 +1825,7 @@ modifies out_arc, out_summary
 }
 
 export c u32 rhn_zip_find_entry(
-    noalias const u8[] file,
+    const u8[] file,
     out ZipArchive arc,
     const u8[] target_name,
     out ZipEntry out_entry
