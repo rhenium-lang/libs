@@ -1,0 +1,1975 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room RFC 1035 + EDNS0 (RFC 6891) DNS wire parser and encoder (`dns.wire`).
+//!
+//! Features & Security Invariants:
+//!   - Parses 12-byte DNS headers + Question / Answer / Authority / Additional sections
+//!     via a zero-allocation streaming cursor (`DnsCursor`).
+//!   - Decodes common RDATA types with exact RDLENGTH boundary checks:
+//!     `A`, `AAAA`, `CNAME`, `NS`, `PTR`, `MX`, `TXT`, `SOA`, `SRV`, and `OPT` (EDNS0).
+//!   - Mathematically proved compression-pointer loop immunity:
+//!       * Enforces RFC 1035 max 63-byte labels and max 255-byte uncompressed wire name.
+//!       * Rejects reserved label types (`0x40`/`0x80`), pointers into the 12-byte header
+//!         (`< 12`), out-of-bounds pointers (`>= msg.len`), self-pointers, forward pointers,
+//!         cyclic pointer loops, and overlapping back-jumps via a monotonically shrinking
+//!         `jump_limit` (`ptr < jump_limit && ptr < cur`) plus hop cap (`<= 128`), proved
+//!         terminating with `decreases (256 - wire_len) + (DNS_MAX_PTR_HOPS - hops)`.
+//!   - Enforces RFC 6891 EDNS0 OPT invariants: Additional section only, root owner name
+//!     only, at most one OPT RR per message, and exact EDNS option TLV bounds.
+//!   - Full wire encoder for DNS headers, domain names, questions, and RRs (`A`, `AAAA`,
+//!     `CNAME`/`NS`/`PTR`, `MX`, `TXT`, `SOA`, `SRV`, `OPT`).
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+module dns.wire;
+
+pub const i32 DNS_OK = 0;
+pub const i32 DNS_STATUS_EOF = 1;
+
+pub const i32 DNS_ERR_INVALID_ARG = -1;
+pub const i32 DNS_ERR_TRUNCATED = -2;
+pub const i32 DNS_ERR_TRAILING_DATA = -3;
+pub const i32 DNS_ERR_INVALID_LABEL_TYPE = -4;
+pub const i32 DNS_ERR_LABEL_TOO_LONG = -5;
+pub const i32 DNS_ERR_NAME_TOO_LONG = -6;
+pub const i32 DNS_ERR_PTR_OUT_OF_BOUNDS = -7;
+pub const i32 DNS_ERR_PTR_LOOP_OR_FORWARD = -8;
+pub const i32 DNS_ERR_PTR_TOO_MANY_HOPS = -9;
+pub const i32 DNS_ERR_BUFFER_TOO_SMALL = -10;
+pub const i32 DNS_ERR_INVALID_RDATA = -11;
+pub const i32 DNS_ERR_INVALID_OPT = -12;
+pub const i32 DNS_ERR_INVALID_NAME_SYNTAX = -13;
+
+pub const usize MAX_DNS_MSG_LEN = 65_535;
+pub const usize DNS_HEADER_LEN = 12;
+pub const usize DNS_MAX_LABEL_LEN = 63;
+pub const usize DNS_MAX_WIRE_NAME = 255;
+pub const usize DNS_MAX_ESCAPED_NAME = 1_004;
+pub const usize DNS_MAX_PTR_HOPS = 128;
+
+// Standard DNS RR Types.
+pub const u16 TYPE_A = 1u16;
+pub const u16 TYPE_NS = 2u16;
+pub const u16 TYPE_CNAME = 5u16;
+pub const u16 TYPE_SOA = 6u16;
+pub const u16 TYPE_PTR = 12u16;
+pub const u16 TYPE_MX = 15u16;
+pub const u16 TYPE_TXT = 16u16;
+pub const u16 TYPE_AAAA = 28u16;
+pub const u16 TYPE_SRV = 33u16;
+pub const u16 TYPE_OPT = 41u16;
+
+// Standard DNS Classes.
+pub const u16 CLASS_IN = 1u16;
+pub const u16 CLASS_CH = 3u16;
+pub const u16 CLASS_HS = 4u16;
+pub const u16 CLASS_ANY = 255u16;
+
+// DNS Sections.
+pub const u8 SEC_QUESTION = 0u8;
+pub const u8 SEC_ANSWER = 1u8;
+pub const u8 SEC_AUTHORITY = 2u8;
+pub const u8 SEC_ADDITIONAL = 3u8;
+
+pub struct DnsHeader {
+    u16 id;
+    u16 flags;
+    u16 qdcount;
+    u16 ancount;
+    u16 nscount;
+    u16 arcount;
+}
+
+pub struct DnsCursor {
+    usize pos;
+    u16 q_rem;
+    u16 an_rem;
+    u16 ns_rem;
+    u16 ar_rem;
+    u8 opt_seen;
+    u8 active;
+    u16 pad0;
+    u32 pad1;
+}
+
+pub struct DnsQuestion {
+    usize name_offset;
+    usize name_len;
+    usize wire_name_len;
+    u16 qtype;
+    u16 qclass;
+    u32 pad0;
+}
+
+pub struct DnsRecord {
+    u8 section;
+    u8 pad0;
+    u16 rtype;
+    u16 rclass;
+    u16 rdlength;
+    u32 ttl;
+    u32 pad1;
+    usize name_offset;
+    usize name_len;
+    usize wire_name_len;
+    usize rdata_offset;
+}
+
+pub struct DnsRdataA {
+    u8[4] addr;
+}
+
+pub struct DnsRdataAaaa {
+    u8[16] addr;
+}
+
+pub struct DnsRdataSoa {
+    usize mname_len;
+    usize rname_len;
+    u32 serial;
+    u32 refresh;
+    u32 retry;
+    u32 expire;
+    u32 minimum;
+    u32 pad0;
+}
+
+pub struct DnsRdataSrv {
+    u16 priority;
+    u16 weight;
+    u16 port;
+    u16 pad0;
+    usize target_len;
+}
+
+pub struct DnsRdataOpt {
+    u16 udp_payload_size;
+    u16 z_flags;
+    u8 extended_rcode;
+    u8 edns_version;
+    u8 dnssec_ok;
+    u8 pad0;
+    u32 option_count;
+    u32 pad1;
+}
+
+pub struct DnsEdnsOption {
+    u16 code;
+    u16 len;
+    u32 pad0;
+    usize data_offset;
+}
+
+pub struct DnsTxtSegment {
+    usize data_offset;
+    usize len;
+}
+
+// ============================================================================
+// Internal Byte Copy Helper (backwards copy avoids external `memcpy` emission)
+// ============================================================================
+
+void copy_bytes_no_memcpy(
+    noalias u8[] dst,
+    usize dst_off,
+    const u8[] src,
+    usize src_off,
+    usize count
+)
+requires dst_off <= dst.len && count <= dst.len - dst_off
+requires src_off <= src.len && count <= src.len - src_off
+modifies dst
+{
+    usize k = count;
+    while (k > 0)
+    invariant k <= count
+    decreases k {
+        k -= 1;
+        assert dst_off + k < dst.len;
+        assert src_off + k < src.len;
+        dst[dst_off + k] = src[src_off + k];
+    }
+}
+
+// ============================================================================
+// DNS Header Parser & Cursor Initialization
+// ============================================================================
+
+/// Parse a 12-byte RFC 1035 DNS header.
+pub i32 parse_header(const u8[] msg, out DnsHeader out_hdr)
+requires msg.len <= MAX_DNS_MSG_LEN
+modifies out_hdr
+{
+    out_hdr.id = 0u16;
+    out_hdr.flags = 0u16;
+    out_hdr.qdcount = 0u16;
+    out_hdr.ancount = 0u16;
+    out_hdr.nscount = 0u16;
+    out_hdr.arcount = 0u16;
+
+    if (msg.len < DNS_HEADER_LEN) {
+        return DNS_ERR_TRUNCATED;
+    }
+    out_hdr.id = load_be16(msg, 0);
+    out_hdr.flags = load_be16(msg, 2);
+    out_hdr.qdcount = load_be16(msg, 4);
+    out_hdr.ancount = load_be16(msg, 6);
+    out_hdr.nscount = load_be16(msg, 8);
+    out_hdr.arcount = load_be16(msg, 10);
+    return DNS_OK;
+}
+
+/// Parse DNS header and initialize a streaming `DnsCursor` positioned at byte 12.
+pub i32 cursor_init(const u8[] msg, out DnsCursor cur, out DnsHeader out_hdr)
+requires msg.len <= MAX_DNS_MSG_LEN
+ensures cur.pos <= msg.len
+modifies cur, out_hdr
+{
+    cur.pos = 0;
+    cur.q_rem = 0u16;
+    cur.an_rem = 0u16;
+    cur.ns_rem = 0u16;
+    cur.ar_rem = 0u16;
+    cur.opt_seen = 0u8;
+    cur.active = 0u8;
+    cur.pad0 = 0u16;
+    cur.pad1 = 0u32;
+
+    if (msg.len < DNS_HEADER_LEN) {
+        out_hdr.id = 0u16;
+        out_hdr.flags = 0u16;
+        out_hdr.qdcount = 0u16;
+        out_hdr.ancount = 0u16;
+        out_hdr.nscount = 0u16;
+        out_hdr.arcount = 0u16;
+        return DNS_ERR_TRUNCATED;
+    }
+    const i32 rc = parse_header(msg, out_hdr);
+    if (rc != DNS_OK) {
+        return rc;
+    }
+    cur.pos = DNS_HEADER_LEN;
+    cur.q_rem = out_hdr.qdcount;
+    cur.an_rem = out_hdr.ancount;
+    cur.ns_rem = out_hdr.nscount;
+    cur.ar_rem = out_hdr.arcount;
+    cur.opt_seen = 0u8;
+    cur.active = 1u8;
+    return DNS_OK;
+}
+
+// ============================================================================
+// Mathematically Proved Loop-Immune Domain Name Decoders
+// ============================================================================
+
+// Write one wire label into `out_name[out_pos..]` using unambiguous RFC 1035 §5.1 escaping:
+//   - `.` and `\` -> `\.` and `\\`
+//   - non-printable / space / non-ASCII (`< 0x21` or `> 0x7E`, including NUL) -> `\DDD`
+//   - all other printable ASCII (`0x21..0x7E`) -> literal byte.
+// Prevents label-dot ambiguity spoofing (`"example.com"` vs `"example\.com"`) and C-string NUL truncation.
+i32 write_escaped_label(
+    const u8[] msg,
+    usize label_start,
+    usize llen,
+    noalias u8[] out_name,
+    usize out_pos,
+    out usize out_new_pos
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires label_start <= msg.len && llen <= msg.len - label_start
+requires out_name.len <= MAX_DNS_MSG_LEN
+requires out_pos <= out_name.len
+ensures out_new_pos <= out_name.len
+modifies out_name, out_new_pos
+{
+    out_new_pos = out_pos;
+    usize wp = out_pos;
+    for (usize i = 0; i < llen; i++)
+    invariant i <= llen
+    invariant wp <= out_name.len
+    decreases llen - i {
+        assert label_start + i < msg.len;
+        const u8 c = msg[label_start + i];
+        if (c == b'.' || c == b'\\') {
+            if (out_name.len - wp < 2) {
+                return DNS_ERR_BUFFER_TOO_SMALL;
+            }
+            out_name[wp + 0] = b'\\';
+            out_name[wp + 1] = c;
+            wp += 2;
+            assert wp <= out_name.len;
+        } else if (c < 0x21u8 || c > 0x7Eu8) {
+            if (out_name.len - wp < 4) {
+                return DNS_ERR_BUFFER_TOO_SMALL;
+            }
+            const u32 v = u32(c);
+            const u32 d0 = v / 100u32;
+            const u32 d1 = (v / 10u32) % 10u32;
+            const u32 d2 = v % 10u32;
+            out_name[wp + 0] = b'\\';
+            out_name[wp + 1] = u8(48u32 + d0);
+            out_name[wp + 2] = u8(48u32 + d1);
+            out_name[wp + 3] = u8(48u32 + d2);
+            wp += 4;
+            assert wp <= out_name.len;
+        } else {
+            if (wp >= out_name.len) {
+                return DNS_ERR_BUFFER_TOO_SMALL;
+            }
+            out_name[wp] = c;
+            wp += 1;
+            assert wp <= out_name.len;
+        }
+    }
+    out_new_pos = wp;
+    return DNS_OK;
+}
+
+/// Decode a possibly-compressed DNS domain name at `start_off` into unambiguous
+/// RFC 1035 §5.1 escaped presentation format in `out_name` (root `0x00` decodes to `"."`,
+/// literal `.` / `\` inside labels are escaped as `\.` / `\\`, and bytes outside `0x21..0x7E`
+/// including NUL are escaped as `\DDD`).
+///
+/// Proves compression-pointer loop immunity and bounds safety:
+///   - Enforces max 63-byte labels and max 255-byte expanded wire name.
+///   - Rejects reserved label types (`0x40`/`0x80`), header pointers (`< 12`),
+///     out-of-bounds pointers (`>= msg.len`), forward pointers, self-pointers,
+///     and overlapping/cyclic pointer chains (`ptr >= jump_limit || ptr >= cur`).
+///   - Termination proved via `decreases (256 - wire_len) + (DNS_MAX_PTR_HOPS - hops)`.
+pub i32 decode_name(
+    const u8[] msg,
+    usize start_off,
+    noalias u8[] out_name,
+    out usize out_name_len,
+    out usize out_wire_len,
+    out usize out_next_off
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires start_off <= msg.len
+requires out_name.len <= MAX_DNS_MSG_LEN
+ensures out_name_len <= out_name.len
+ensures out_wire_len <= DNS_MAX_WIRE_NAME
+ensures out_next_off <= msg.len
+modifies out_name, out_name_len, out_wire_len, out_next_off
+{
+    out_name_len = 0;
+    out_wire_len = 0;
+    out_next_off = start_off;
+
+    if (start_off < DNS_HEADER_LEN || start_off >= msg.len) {
+        return DNS_ERR_TRUNCATED;
+    }
+
+    usize cur = start_off;
+    usize jump_limit = start_off;
+    usize wire_len = 0;
+    usize hops = 0;
+    usize out_pos = 0;
+    usize next_off = start_off;
+    bool jumped = false;
+    bool finished = false;
+
+    while (cur < msg.len)
+    invariant cur <= msg.len
+    invariant jump_limit <= msg.len
+    invariant wire_len <= DNS_MAX_WIRE_NAME
+    invariant hops <= DNS_MAX_PTR_HOPS
+    invariant out_pos <= out_name.len
+    invariant next_off <= msg.len
+    decreases (256 - wire_len) + (DNS_MAX_PTR_HOPS - hops) {
+        const u8 b = msg[cur];
+        if (b == 0x00u8) {
+            if (wire_len >= DNS_MAX_WIRE_NAME) {
+                return DNS_ERR_NAME_TOO_LONG;
+            }
+            wire_len += 1;
+            if (!jumped) {
+                next_off = cur + 1;
+            }
+            finished = true;
+            break;
+        }
+
+        if (b <= 63u8) {
+            // Regular label of length 1..63 (b != 0 already handled above).
+            const usize llen = usize(b);
+            if (cur + 1 >= msg.len) {
+                return DNS_ERR_TRUNCATED;
+            }
+            if (llen > msg.len - (cur + 1)) {
+                return DNS_ERR_TRUNCATED;
+            }
+            // Need room for (1 + llen) label bytes plus at least 1 trailing root byte (<= 255).
+            const usize next_wire = wire_len + 1 + llen;
+            if (next_wire > DNS_MAX_WIRE_NAME - 1) {
+                return DNS_ERR_NAME_TOO_LONG;
+            }
+            const usize next_cur = cur + 1 + llen;
+            assert next_cur <= msg.len;
+            assert next_wire <= DNS_MAX_WIRE_NAME - 1;
+            assert next_wire > wire_len;
+            usize wp = out_pos;
+            if (wp > 0) {
+                if (wp >= out_name.len) {
+                    return DNS_ERR_BUFFER_TOO_SMALL;
+                }
+                out_name[wp] = b'.';
+                wp += 1;
+            }
+            usize new_wp = wp;
+            const i32 wrc = write_escaped_label(msg, cur + 1, llen, out_name, wp, new_wp);
+            if (wrc != DNS_OK) {
+                return wrc;
+            }
+            out_pos = new_wp;
+            wire_len = next_wire;
+            cur = next_cur;
+            continue;
+        } else if (b >= 0xC0u8) {
+            // RFC 1035 §4.1.4 compression pointer (strict backward-only acyclicity).
+            if (msg.len - cur < 2) {
+                return DNS_ERR_TRUNCATED;
+            }
+            const usize ptr = (usize(b & 0x3Fu8) << 8) | usize(msg[cur + 1]);
+            if (!jumped) {
+                next_off = cur + 2;
+                jumped = true;
+            }
+            if (ptr < DNS_HEADER_LEN || ptr >= msg.len) {
+                return DNS_ERR_PTR_OUT_OF_BOUNDS;
+            }
+            if (ptr >= cur || ptr >= jump_limit) {
+                return DNS_ERR_PTR_LOOP_OR_FORWARD;
+            }
+            if (hops >= DNS_MAX_PTR_HOPS) {
+                return DNS_ERR_PTR_TOO_MANY_HOPS;
+            }
+            hops += 1;
+            jump_limit = ptr;
+            cur = ptr;
+            continue;
+        } else {
+            // Reserved label types 0x40 / 0x80 (RFC 6891 deprecates EDNS0 extended labels).
+            return DNS_ERR_INVALID_LABEL_TYPE;
+        }
+    }
+
+    if (!finished) {
+        return DNS_ERR_TRUNCATED;
+    }
+
+    // Root domain (wire_len == 1, out_pos == 0) decodes to "." in presentation form.
+    if (out_pos == 0) {
+        if (out_name.len < 1) {
+            return DNS_ERR_BUFFER_TOO_SMALL;
+        }
+        out_name[0] = b'.';
+        out_pos = 1;
+    }
+
+    out_name_len = out_pos;
+    out_wire_len = wire_len;
+    out_next_off = next_off;
+    return DNS_OK;
+}
+
+/// Decode a possibly-compressed DNS domain name into uncompressed canonical wire format
+/// (`\x03www\x07example\x03com\x00`, max 255 bytes), preserving exact binary label octets.
+pub i32 decode_name_wire(
+    const u8[] msg,
+    usize start_off,
+    noalias u8[] out_wire,
+    out usize out_wire_len,
+    out usize out_next_off
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires start_off <= msg.len
+requires out_wire.len <= MAX_DNS_MSG_LEN
+ensures out_wire_len <= out_wire.len
+ensures out_wire_len <= DNS_MAX_WIRE_NAME
+ensures out_next_off <= msg.len
+modifies out_wire, out_wire_len, out_next_off
+{
+    out_wire_len = 0;
+    out_next_off = start_off;
+
+    if (start_off < DNS_HEADER_LEN || start_off >= msg.len) {
+        return DNS_ERR_TRUNCATED;
+    }
+
+    usize cur = start_off;
+    usize jump_limit = start_off;
+    usize wire_len = 0;
+    usize hops = 0;
+    usize next_off = start_off;
+    bool jumped = false;
+    bool finished = false;
+
+    while (cur < msg.len)
+    invariant cur <= msg.len
+    invariant jump_limit <= msg.len
+    invariant wire_len <= DNS_MAX_WIRE_NAME
+    invariant wire_len <= out_wire.len
+    invariant hops <= DNS_MAX_PTR_HOPS
+    invariant next_off <= msg.len
+    decreases (256 - wire_len) + (DNS_MAX_PTR_HOPS - hops) {
+        const u8 b = msg[cur];
+        if (b == 0x00u8) {
+            if (wire_len >= DNS_MAX_WIRE_NAME) {
+                return DNS_ERR_NAME_TOO_LONG;
+            }
+            if (wire_len >= out_wire.len) {
+                return DNS_ERR_BUFFER_TOO_SMALL;
+            }
+            out_wire[wire_len] = 0x00u8;
+            wire_len += 1;
+            if (!jumped) {
+                next_off = cur + 1;
+            }
+            finished = true;
+            break;
+        }
+
+        if (b <= 63u8) {
+            const usize llen = usize(b);
+            if (cur + 1 >= msg.len) {
+                return DNS_ERR_TRUNCATED;
+            }
+            if (llen > msg.len - (cur + 1)) {
+                return DNS_ERR_TRUNCATED;
+            }
+            const usize next_w = wire_len + 1 + llen;
+            if (next_w > DNS_MAX_WIRE_NAME - 1) {
+                return DNS_ERR_NAME_TOO_LONG;
+            }
+            const usize next_cur = cur + 1 + llen;
+            assert next_cur <= msg.len;
+            assert next_w <= DNS_MAX_WIRE_NAME - 1;
+            assert next_w > wire_len;
+            if (1 + llen > out_wire.len - wire_len) {
+                return DNS_ERR_BUFFER_TOO_SMALL;
+            }
+            assert next_w <= out_wire.len;
+            copy_bytes_no_memcpy(out_wire, wire_len, msg, cur, 1 + llen);
+            wire_len = next_w;
+            cur = next_cur;
+            continue;
+        } else if (b >= 0xC0u8) {
+            if (msg.len - cur < 2) {
+                return DNS_ERR_TRUNCATED;
+            }
+            const usize ptr = (usize(b & 0x3Fu8) << 8) | usize(msg[cur + 1]);
+            if (!jumped) {
+                next_off = cur + 2;
+                jumped = true;
+            }
+            if (ptr < DNS_HEADER_LEN || ptr >= msg.len) {
+                return DNS_ERR_PTR_OUT_OF_BOUNDS;
+            }
+            if (ptr >= cur || ptr >= jump_limit) {
+                return DNS_ERR_PTR_LOOP_OR_FORWARD;
+            }
+            if (hops >= DNS_MAX_PTR_HOPS) {
+                return DNS_ERR_PTR_TOO_MANY_HOPS;
+            }
+            hops += 1;
+            jump_limit = ptr;
+            cur = ptr;
+            continue;
+        } else {
+            return DNS_ERR_INVALID_LABEL_TYPE;
+        }
+    }
+
+    if (!finished) {
+        return DNS_ERR_TRUNCATED;
+    }
+
+    out_wire_len = wire_len;
+    out_next_off = next_off;
+    return DNS_OK;
+}
+
+// ============================================================================
+// Streaming Question & Resource Record Parsers
+// ============================================================================
+
+/// Read the next Question entry from `cur` into `out_name` and `out_q`.
+/// Returns `DNS_STATUS_EOF` (`1`) when all questions have been read.
+pub i32 next_question(
+    const u8[] msg,
+    out DnsCursor cur,
+    noalias u8[] out_name,
+    out DnsQuestion out_q
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires cur.pos <= msg.len
+requires out_name.len <= MAX_DNS_MSG_LEN
+ensures cur.pos <= msg.len
+ensures out_q.name_len <= out_name.len
+modifies cur, out_name, out_q
+{
+    out_q.name_offset = 0;
+    out_q.name_len = 0;
+    out_q.wire_name_len = 0;
+    out_q.qtype = 0u16;
+    out_q.qclass = 0u16;
+    out_q.pad0 = 0u32;
+
+    if (cur.active != 1u8) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    if (cur.q_rem == 0u16) {
+        return DNS_STATUS_EOF;
+    }
+
+    const usize name_off = cur.pos;
+    usize name_len = 0;
+    usize wire_len = 0;
+    usize next_off = 0;
+    const i32 nrc = decode_name(msg, name_off, out_name, name_len, wire_len, next_off);
+    if (nrc != DNS_OK) {
+        return nrc;
+    }
+    if (msg.len - next_off < 4) {
+        return DNS_ERR_TRUNCATED;
+    }
+
+    out_q.name_offset = name_off;
+    out_q.name_len = name_len;
+    out_q.wire_name_len = wire_len;
+    out_q.qtype = load_be16(msg, next_off);
+    out_q.qclass = load_be16(msg, next_off + 2);
+    cur.pos = next_off + 4;
+    cur.q_rem -= 1u16;
+    return DNS_OK;
+}
+
+/// Read the next Resource Record across Answer, Authority, and Additional sections.
+/// Requires all Questions to have been consumed first (`cur.q_rem == 0`).
+/// Enforces RFC 6891 EDNS0 OPT placement rules (Additional section only, root owner
+/// name only, at most one OPT RR per packet).
+/// Returns `DNS_STATUS_EOF` (`1`) when all RRs have been read.
+pub i32 next_record(
+    const u8[] msg,
+    out DnsCursor cur,
+    noalias u8[] out_name,
+    out DnsRecord out_rr
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires cur.pos <= msg.len
+requires out_name.len <= MAX_DNS_MSG_LEN
+ensures cur.pos <= msg.len
+ensures out_rr.name_len <= out_name.len
+ensures out_rr.rdata_offset <= msg.len
+ensures usize(out_rr.rdlength) <= msg.len - out_rr.rdata_offset
+modifies cur, out_name, out_rr
+{
+    out_rr.section = 0u8;
+    out_rr.pad0 = 0u8;
+    out_rr.rtype = 0u16;
+    out_rr.rclass = 0u16;
+    out_rr.rdlength = 0u16;
+    out_rr.ttl = 0u32;
+    out_rr.pad1 = 0u32;
+    out_rr.name_offset = 0;
+    out_rr.name_len = 0;
+    out_rr.wire_name_len = 0;
+    out_rr.rdata_offset = 0;
+
+    if (cur.active != 1u8 || cur.q_rem != 0u16) {
+        return DNS_ERR_INVALID_ARG;
+    }
+
+    u8 sec = 0u8;
+    u16 new_an = cur.an_rem;
+    u16 new_ns = cur.ns_rem;
+    u16 new_ar = cur.ar_rem;
+    if (cur.an_rem > 0u16) {
+        sec = SEC_ANSWER;
+        new_an = cur.an_rem - 1u16;
+    } else if (cur.ns_rem > 0u16) {
+        sec = SEC_AUTHORITY;
+        new_ns = cur.ns_rem - 1u16;
+    } else if (cur.ar_rem > 0u16) {
+        sec = SEC_ADDITIONAL;
+        new_ar = cur.ar_rem - 1u16;
+    } else {
+        return DNS_STATUS_EOF;
+    }
+
+    const usize name_off = cur.pos;
+    usize name_len = 0;
+    usize wire_len = 0;
+    usize next_off = 0;
+    const i32 nrc = decode_name(msg, name_off, out_name, name_len, wire_len, next_off);
+    if (nrc != DNS_OK) {
+        return nrc;
+    }
+    if (msg.len - next_off < 10) {
+        return DNS_ERR_TRUNCATED;
+    }
+
+    const u16 rtype = load_be16(msg, next_off);
+    const u16 rclass = load_be16(msg, next_off + 2);
+    const u32 ttl = load_be32(msg, next_off + 4);
+    const u16 rdlength = load_be16(msg, next_off + 8);
+    const usize rdata_off = next_off + 10;
+
+    if (usize(rdlength) > msg.len - rdata_off) {
+        return DNS_ERR_TRUNCATED;
+    }
+
+    // RFC 6891 §6.1.1 & §6.1.2: OPT pseudo-RR must appear only in Additional,
+    // must have root owner name (wire_len == 1), and at most once per packet.
+    if (rtype == TYPE_OPT) {
+        if (sec != SEC_ADDITIONAL || wire_len != 1 || cur.opt_seen != 0u8) {
+            return DNS_ERR_INVALID_OPT;
+        }
+        cur.opt_seen = 1u8;
+    }
+
+    out_rr.section = sec;
+    out_rr.rtype = rtype;
+    out_rr.rclass = rclass;
+    out_rr.rdlength = rdlength;
+    out_rr.ttl = ttl;
+    out_rr.name_offset = name_off;
+    out_rr.name_len = name_len;
+    out_rr.wire_name_len = wire_len;
+    out_rr.rdata_offset = rdata_off;
+
+    cur.pos = rdata_off + usize(rdlength);
+    cur.an_rem = new_an;
+    cur.ns_rem = new_ns;
+    cur.ar_rem = new_ar;
+    return DNS_OK;
+}
+
+// ============================================================================
+// Common RDATA Decoders (A, AAAA, CNAME/NS/PTR, MX, TXT, SOA, SRV, OPT/EDNS0)
+// ============================================================================
+
+/// Decode an `A` (IPv4) RDATA record (`rdlength == 4`).
+pub i32 decode_rdata_a(
+    const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    out DnsRdataA out_a
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires rdata_off <= msg.len && usize(rdlength) <= msg.len - rdata_off
+modifies out_a
+{
+    out_a.addr[0] = 0u8;
+    out_a.addr[1] = 0u8;
+    out_a.addr[2] = 0u8;
+    out_a.addr[3] = 0u8;
+    if (rdlength != 4u16) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+    out_a.addr[0] = msg[rdata_off + 0];
+    out_a.addr[1] = msg[rdata_off + 1];
+    out_a.addr[2] = msg[rdata_off + 2];
+    out_a.addr[3] = msg[rdata_off + 3];
+    return DNS_OK;
+}
+
+/// Decode an `AAAA` (IPv6) RDATA record (`rdlength == 16`).
+pub i32 decode_rdata_aaaa(
+    const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    out DnsRdataAaaa out_aaaa
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires rdata_off <= msg.len && usize(rdlength) <= msg.len - rdata_off
+modifies out_aaaa
+{
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        out_aaaa.addr[i] = 0u8;
+    }
+    if (rdlength != 16u16) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        assert rdata_off + i < msg.len;
+        out_aaaa.addr[i] = msg[rdata_off + i];
+    }
+    return DNS_OK;
+}
+
+/// Decode a single-domain-name RDATA record (`CNAME`, `NS`, `PTR`), verifying exact RDLENGTH consumption.
+pub i32 decode_rdata_name(
+    const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    noalias u8[] out_name,
+    out usize out_name_len
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires rdata_off <= msg.len && usize(rdlength) <= msg.len - rdata_off
+requires out_name.len <= MAX_DNS_MSG_LEN
+ensures out_name_len <= out_name.len
+modifies out_name, out_name_len
+{
+    out_name_len = 0;
+    if (rdlength == 0u16) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+    usize wire_len = 0;
+    usize next_off = 0;
+    const i32 rc = decode_name(msg, rdata_off, out_name, out_name_len, wire_len, next_off);
+    if (rc != DNS_OK) {
+        return rc;
+    }
+    if (next_off != rdata_off + usize(rdlength)) {
+        out_name_len = 0;
+        return DNS_ERR_INVALID_RDATA;
+    }
+    return DNS_OK;
+}
+
+/// Decode an `MX` RDATA record (`u16 preference` + exchange domain name), verifying exact RDLENGTH.
+pub i32 decode_rdata_mx(
+    const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    out u16 out_preference,
+    noalias u8[] out_exchange,
+    out usize out_exchange_len
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires rdata_off <= msg.len && usize(rdlength) <= msg.len - rdata_off
+requires out_exchange.len <= MAX_DNS_MSG_LEN
+ensures out_exchange_len <= out_exchange.len
+modifies out_preference, out_exchange, out_exchange_len
+{
+    out_preference = 0u16;
+    out_exchange_len = 0;
+    if (rdlength < 3u16) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+    const u16 pref = load_be16(msg, rdata_off);
+    usize wire_len = 0;
+    usize next_off = 0;
+    const i32 rc = decode_name(msg, rdata_off + 2, out_exchange, out_exchange_len, wire_len, next_off);
+    if (rc != DNS_OK) {
+        return rc;
+    }
+    if (next_off != rdata_off + usize(rdlength)) {
+        out_exchange_len = 0;
+        return DNS_ERR_INVALID_RDATA;
+    }
+    out_preference = pref;
+    return DNS_OK;
+}
+
+/// Iterate individual `<character-string>` segments inside a `TXT` RR's RDATA span
+/// (preserves exact DNS-SD segment boundaries without concatenation).
+pub i32 next_txt_segment(
+    const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    out usize pos,
+    out DnsTxtSegment out_seg
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires rdata_off <= msg.len && usize(rdlength) <= msg.len - rdata_off
+requires pos >= rdata_off && pos <= rdata_off + usize(rdlength)
+ensures pos >= rdata_off && pos <= rdata_off + usize(rdlength)
+ensures out_seg.data_offset <= msg.len
+ensures out_seg.len <= msg.len - out_seg.data_offset
+modifies pos, out_seg
+{
+    out_seg.data_offset = 0;
+    out_seg.len = 0;
+    if (rdlength == 0u16) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+    const usize end = rdata_off + usize(rdlength);
+    if (pos >= end) {
+        return DNS_STATUS_EOF;
+    }
+    const usize slen = usize(msg[pos]);
+    const usize data_off = pos + 1;
+    if (slen > end - data_off) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+    pos = data_off + slen;
+    out_seg.data_offset = data_off;
+    out_seg.len = slen;
+    return DNS_OK;
+}
+
+/// Decode a `TXT` RDATA record (1+ `<character-string>` segments), concatenating into `out_text`.
+pub i32 decode_rdata_txt(
+    const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    noalias u8[] out_text,
+    out usize out_text_len,
+    out u32 out_seg_count
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires rdata_off <= msg.len && usize(rdlength) <= msg.len - rdata_off
+requires out_text.len <= MAX_DNS_MSG_LEN
+ensures out_text_len <= out_text.len
+modifies out_text, out_text_len, out_seg_count
+{
+    out_text_len = 0;
+    out_seg_count = 0u32;
+    if (rdlength == 0u16) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+    const usize end = rdata_off + usize(rdlength);
+    usize p = rdata_off;
+    usize wp = 0;
+    u32 segs = 0u32;
+
+    while (p < end)
+    invariant p >= rdata_off
+    invariant p <= end
+    invariant wp <= out_text.len
+    decreases end - p {
+        const usize slen = usize(msg[p]);
+        const usize data_p = p + 1;
+        if (slen > end - data_p) {
+            return DNS_ERR_INVALID_RDATA;
+        }
+        if (slen > out_text.len - wp) {
+            return DNS_ERR_BUFFER_TOO_SMALL;
+        }
+        const usize next_wp = wp + slen;
+        const usize next_p = data_p + slen;
+        assert next_wp <= out_text.len;
+        assert next_p <= end;
+        assert next_p > p;
+        copy_bytes_no_memcpy(out_text, wp, msg, data_p, slen);
+        wp = next_wp;
+        p = next_p;
+        if (segs < 0xFFFFFFFFu32) {
+            segs += 1u32;
+        }
+    }
+
+    out_text_len = wp;
+    out_seg_count = segs;
+    return DNS_OK;
+}
+
+/// Decode an `SOA` RDATA record (`mname`, `rname`, 5 x big-endian `u32`), verifying exact RDLENGTH.
+pub i32 decode_rdata_soa(
+    const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    noalias u8[] out_mname,
+    noalias u8[] out_rname,
+    out DnsRdataSoa out_soa
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires rdata_off <= msg.len && usize(rdlength) <= msg.len - rdata_off
+requires out_mname.len <= MAX_DNS_MSG_LEN
+requires out_rname.len <= MAX_DNS_MSG_LEN
+ensures out_soa.mname_len <= out_mname.len
+ensures out_soa.rname_len <= out_rname.len
+modifies out_mname, out_rname, out_soa
+{
+    out_soa.mname_len = 0;
+    out_soa.rname_len = 0;
+    out_soa.serial = 0u32;
+    out_soa.refresh = 0u32;
+    out_soa.retry = 0u32;
+    out_soa.expire = 0u32;
+    out_soa.minimum = 0u32;
+    out_soa.pad0 = 0u32;
+
+    if (rdlength < 22u16) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+    const usize rdata_end = rdata_off + usize(rdlength);
+
+    usize mlen = 0;
+    usize mwire = 0;
+    usize p1 = 0;
+    const i32 rc1 = decode_name(msg, rdata_off, out_mname, mlen, mwire, p1);
+    if (rc1 != DNS_OK) {
+        return rc1;
+    }
+    if (p1 > rdata_end || rdata_end - p1 < 21) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+
+    usize rlen = 0;
+    usize rwire = 0;
+    usize p2 = 0;
+    const i32 rc2 = decode_name(msg, p1, out_rname, rlen, rwire, p2);
+    if (rc2 != DNS_OK) {
+        return rc2;
+    }
+    if (p2 > rdata_end || rdata_end - p2 != 20) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+
+    out_soa.mname_len = mlen;
+    out_soa.rname_len = rlen;
+    out_soa.serial = load_be32(msg, p2 + 0);
+    out_soa.refresh = load_be32(msg, p2 + 4);
+    out_soa.retry = load_be32(msg, p2 + 8);
+    out_soa.expire = load_be32(msg, p2 + 12);
+    out_soa.minimum = load_be32(msg, p2 + 16);
+    return DNS_OK;
+}
+
+/// Decode an `SRV` RDATA record (RFC 2782: `priority`, `weight`, `port`, `target`), verifying exact RDLENGTH.
+pub i32 decode_rdata_srv(
+    const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    noalias u8[] out_target,
+    out DnsRdataSrv out_srv
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires rdata_off <= msg.len && usize(rdlength) <= msg.len - rdata_off
+requires out_target.len <= MAX_DNS_MSG_LEN
+ensures out_srv.target_len <= out_target.len
+modifies out_target, out_srv
+{
+    out_srv.priority = 0u16;
+    out_srv.weight = 0u16;
+    out_srv.port = 0u16;
+    out_srv.pad0 = 0u16;
+    out_srv.target_len = 0;
+
+    if (rdlength < 7u16) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+    const u16 prio = load_be16(msg, rdata_off + 0);
+    const u16 weight = load_be16(msg, rdata_off + 2);
+    const u16 port = load_be16(msg, rdata_off + 4);
+
+    usize tlen = 0;
+    usize twire = 0;
+    usize next_off = 0;
+    const i32 rc = decode_name(msg, rdata_off + 6, out_target, tlen, twire, next_off);
+    if (rc != DNS_OK) {
+        return rc;
+    }
+    if (next_off != rdata_off + usize(rdlength)) {
+        return DNS_ERR_INVALID_RDATA;
+    }
+
+    out_srv.priority = prio;
+    out_srv.weight = weight;
+    out_srv.port = port;
+    out_srv.target_len = tlen;
+    return DNS_OK;
+}
+
+/// Validate and unpack an EDNS0 `OPT` pseudo-RR (RFC 6891 §6.1.2).
+pub i32 decode_rdata_opt(
+    const u8[] msg,
+    const DnsRecord rr,
+    out DnsRdataOpt out_opt
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires rr.rdata_offset <= msg.len && usize(rr.rdlength) <= msg.len - rr.rdata_offset
+modifies out_opt
+{
+    out_opt.udp_payload_size = 0u16;
+    out_opt.z_flags = 0u16;
+    out_opt.extended_rcode = 0u8;
+    out_opt.edns_version = 0u8;
+    out_opt.dnssec_ok = 0u8;
+    out_opt.pad0 = 0u8;
+    out_opt.option_count = 0u32;
+    out_opt.pad1 = 0u32;
+
+    if (rr.rtype != TYPE_OPT || rr.section != SEC_ADDITIONAL || rr.wire_name_len != 1) {
+        return DNS_ERR_INVALID_OPT;
+    }
+
+    // Validate all EDNS0 {option-code: u16, option-len: u16, option-data[option-len]} tuples.
+    const usize end = rr.rdata_offset + usize(rr.rdlength);
+    usize p = rr.rdata_offset;
+    u32 count = 0u32;
+
+    while (p < end)
+    invariant p >= rr.rdata_offset
+    invariant p <= end
+    decreases end - p {
+        if (end - p < 4) {
+            return DNS_ERR_INVALID_OPT;
+        }
+        const usize olen = usize(load_be16(msg, p + 2));
+        const usize hdr_end = p + 4;
+        if (olen > end - hdr_end) {
+            return DNS_ERR_INVALID_OPT;
+        }
+        p = hdr_end + olen;
+        if (count < 0xFFFFFFFFu32) {
+            count += 1u32;
+        }
+    }
+
+    out_opt.udp_payload_size = rr.rclass;
+    out_opt.extended_rcode = u8((rr.ttl >> 24u32) & 0xFFu32);
+    out_opt.edns_version = u8((rr.ttl >> 16u32) & 0xFFu32);
+    out_opt.dnssec_ok = ((rr.ttl & 0x00008000u32) != 0u32) ? 1u8 : 0u8;
+    out_opt.z_flags = u16(rr.ttl & 0x00007FFFu32);
+    out_opt.option_count = count;
+    return DNS_OK;
+}
+
+/// Iterate individual EDNS0 options inside an `OPT` RR's RDATA span.
+pub i32 next_edns_option(
+    const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    out usize pos,
+    out DnsEdnsOption out_opt
+)
+requires msg.len <= MAX_DNS_MSG_LEN
+requires rdata_off <= msg.len && usize(rdlength) <= msg.len - rdata_off
+requires pos >= rdata_off && pos <= rdata_off + usize(rdlength)
+ensures pos >= rdata_off && pos <= rdata_off + usize(rdlength)
+ensures out_opt.data_offset <= msg.len
+ensures usize(out_opt.len) <= msg.len - out_opt.data_offset
+modifies pos, out_opt
+{
+    out_opt.code = 0u16;
+    out_opt.len = 0u16;
+    out_opt.pad0 = 0u32;
+    out_opt.data_offset = 0;
+
+    const usize end = rdata_off + usize(rdlength);
+    if (pos >= end) {
+        return DNS_STATUS_EOF;
+    }
+    if (end - pos < 4) {
+        return DNS_ERR_INVALID_OPT;
+    }
+    const u16 code = load_be16(msg, pos);
+    const u16 olen = load_be16(msg, pos + 2);
+    const usize data_off = pos + 4;
+    if (usize(olen) > end - data_off) {
+        return DNS_ERR_INVALID_OPT;
+    }
+    pos = data_off + usize(olen);
+    out_opt.code = code;
+    out_opt.len = olen;
+    out_opt.data_offset = data_off;
+    return DNS_OK;
+}
+
+// ============================================================================
+// DNS Wire Encoder (Header, Domain Name, Question, and Common RRs)
+// ============================================================================
+
+/// Encode a 12-byte DNS header into `out_buf[0..12]`.
+pub i32 encode_header(const DnsHeader hdr, noalias u8[] out_buf, out usize out_pos)
+requires out_buf.len <= MAX_DNS_MSG_LEN
+ensures out_pos <= out_buf.len
+modifies out_buf, out_pos
+{
+    out_pos = 0;
+    if (out_buf.len < DNS_HEADER_LEN) {
+        return DNS_ERR_BUFFER_TOO_SMALL;
+    }
+    store_be16(out_buf, 0, hdr.id);
+    store_be16(out_buf, 2, hdr.flags);
+    store_be16(out_buf, 4, hdr.qdcount);
+    store_be16(out_buf, 6, hdr.ancount);
+    store_be16(out_buf, 8, hdr.nscount);
+    store_be16(out_buf, 10, hdr.arcount);
+    out_pos = DNS_HEADER_LEN;
+    return DNS_OK;
+}
+
+// Encode one RFC 1035 §5.1 presentation label (supporting `\.`, `\\`, and `\DDD` 000..255 escapes)
+// starting at `dotted[start..end)` into `out_buf[wp..]`. Writes 1-byte length prefix + unescaped bytes.
+i32 encode_one_label(
+    const u8[] dotted,
+    usize start,
+    usize end,
+    noalias u8[] out_buf,
+    usize wp,
+    usize cur_wire_len,
+    out usize out_next_ip,
+    out usize out_next_wp,
+    out usize out_next_wire
+)
+requires dotted.len <= MAX_DNS_MSG_LEN
+requires start < end && end <= dotted.len
+requires out_buf.len <= MAX_DNS_MSG_LEN
+requires wp <= out_buf.len
+requires cur_wire_len <= DNS_MAX_WIRE_NAME
+ensures out_next_ip >= start
+ensures out_next_ip <= end
+ensures out_next_wp <= out_buf.len
+ensures out_next_wire <= DNS_MAX_WIRE_NAME
+modifies out_buf, out_next_ip, out_next_wp, out_next_wire
+{
+    out_next_ip = start;
+    out_next_wp = wp;
+    out_next_wire = cur_wire_len;
+
+    if (out_buf.len - wp < 2) {
+        return DNS_ERR_BUFFER_TOO_SMALL;
+    }
+    usize p = start;
+    usize dst = wp + 1;
+    usize llen = 0;
+
+    while (p < end)
+    invariant p >= start
+    invariant p <= end
+    invariant dst >= wp + 1
+    invariant dst <= out_buf.len
+    invariant llen <= DNS_MAX_LABEL_LEN
+    decreases end - p {
+        const u8 c = dotted[p];
+        if (c == 0x00u8) {
+            return DNS_ERR_INVALID_NAME_SYNTAX;
+        }
+        if (c == b'.') {
+            break;
+        }
+        u8 out_b = c;
+        usize step = 1;
+        if (c == b'\\') {
+            if (end - p < 2) {
+                return DNS_ERR_INVALID_NAME_SYNTAX;
+            }
+            const u8 c1 = dotted[p + 1];
+            if (c1 == 0x00u8) {
+                return DNS_ERR_INVALID_NAME_SYNTAX;
+            }
+            if (c1 >= b'0' && c1 <= b'9') {
+                if (end - p < 4) {
+                    return DNS_ERR_INVALID_NAME_SYNTAX;
+                }
+                const u8 c2 = dotted[p + 2];
+                const u8 c3 = dotted[p + 3];
+                if (c2 < b'0' || c2 > b'9' || c3 < b'0' || c3 > b'9') {
+                    return DNS_ERR_INVALID_NAME_SYNTAX;
+                }
+                const u32 v = u32(c1 - b'0') * 100u32 + u32(c2 - b'0') * 10u32 + u32(c3 - b'0');
+                if (v > 255u32) {
+                    return DNS_ERR_INVALID_NAME_SYNTAX;
+                }
+                out_b = u8(v);
+                step = 4;
+            } else {
+                out_b = c1;
+                step = 2;
+            }
+        }
+        if (step > end - p) {
+            return DNS_ERR_INVALID_NAME_SYNTAX;
+        }
+        p += step;
+        if (llen >= DNS_MAX_LABEL_LEN) {
+            return DNS_ERR_LABEL_TOO_LONG;
+        }
+        if (dst >= out_buf.len) {
+            return DNS_ERR_BUFFER_TOO_SMALL;
+        }
+        out_buf[dst] = out_b;
+        dst += 1;
+        llen += 1;
+    }
+
+    if (llen == 0) {
+        return DNS_ERR_INVALID_NAME_SYNTAX;
+    }
+    if (cur_wire_len + 1 + llen > DNS_MAX_WIRE_NAME - 1) {
+        return DNS_ERR_NAME_TOO_LONG;
+    }
+    out_buf[wp] = u8(llen);
+    out_next_ip = p;
+    out_next_wp = dst;
+    out_next_wire = cur_wire_len + 1 + llen;
+    return DNS_OK;
+}
+
+/// Encode an RFC 1035 §5.1 presentation domain name (`"www.example.com"`,
+/// `"www.example.com."`, `"."`, `""`, or escaped labels like `"a\\.b.com"` / `"a\\000b.com"`)
+/// into RFC 1035 wire labels at `out_buf[pos..]`.
+/// Rejects empty labels (`"a..b"`), leading unescaped dot (`".a"`), double trailing dot
+/// (`"a.b.."`), malformed escapes, labels `> 63` bytes, wire names `> 255` bytes, and raw NUL bytes.
+pub i32 encode_name(
+    const u8[] dotted,
+    noalias u8[] out_buf,
+    out usize pos
+)
+requires dotted.len <= MAX_DNS_MSG_LEN
+requires out_buf.len <= MAX_DNS_MSG_LEN
+requires pos <= out_buf.len
+ensures pos <= out_buf.len
+modifies out_buf, pos
+{
+    const usize start_pos = pos;
+    // Root domain: "" or "." -> single 0x00 byte.
+    if (dotted.len == 0 || (dotted.len == 1 && dotted[0] == b'.')) {
+        if (out_buf.len - start_pos < 1) {
+            return DNS_ERR_BUFFER_TOO_SMALL;
+        }
+        out_buf[start_pos] = 0x00u8;
+        pos = start_pos + 1;
+        return DNS_OK;
+    }
+
+    // Reject leading unescaped dot (e.g. ".example.com" or "..").
+    if (dotted[0] == b'.') {
+        return DNS_ERR_INVALID_NAME_SYNTAX;
+    }
+
+    usize ip = 0;
+    usize wp = start_pos;
+    usize wire_len = 0;
+
+    while (ip < dotted.len)
+    invariant ip <= dotted.len
+    invariant wp <= out_buf.len
+    invariant wire_len <= DNS_MAX_WIRE_NAME
+    decreases dotted.len - ip {
+        usize next_ip = ip;
+        usize next_wp = wp;
+        usize next_wire = wire_len;
+        const i32 lrc = encode_one_label(dotted, ip, dotted.len, out_buf, wp, wire_len,
+                                         next_ip, next_wp, next_wire);
+        if (lrc != DNS_OK) {
+            return lrc;
+        }
+        if (next_ip <= ip) {
+            return DNS_ERR_INVALID_NAME_SYNTAX;
+        }
+        wp = next_wp;
+        wire_len = next_wire;
+
+        if (next_ip >= dotted.len) {
+            break;
+        }
+        // dotted[next_ip] == '.' (unescaped label separator).
+        if (next_ip + 1 == dotted.len) {
+            // Single trailing unescaped root dot (e.g. "example.com.") -> done!
+            break;
+        }
+        if (dotted[next_ip + 1] == b'.') {
+            // Double dot ("a..b" or "a.b..") is illegal.
+            return DNS_ERR_INVALID_NAME_SYNTAX;
+        }
+        ip = next_ip + 1;
+    }
+
+    // Write root 0x00 label terminator.
+    if (out_buf.len - wp < 1) {
+        return DNS_ERR_BUFFER_TOO_SMALL;
+    }
+    out_buf[wp] = 0x00u8;
+    pos = wp + 1;
+    return DNS_OK;
+}
+
+/// Encode a DNS Question (`QNAME + QTYPE + QCLASS`) at `out_buf[pos..]`.
+pub i32 encode_question(
+    const u8[] name,
+    u16 qtype,
+    u16 qclass,
+    noalias u8[] out_buf,
+    out usize pos
+)
+requires name.len <= MAX_DNS_MSG_LEN
+requires out_buf.len <= MAX_DNS_MSG_LEN
+requires pos <= out_buf.len
+ensures pos <= out_buf.len
+modifies out_buf, pos
+{
+    usize p = pos;
+    const i32 nrc = encode_name(name, out_buf, p);
+    if (nrc != DNS_OK) {
+        return nrc;
+    }
+    if (out_buf.len - p < 4) {
+        return DNS_ERR_BUFFER_TOO_SMALL;
+    }
+    store_be16(out_buf, p + 0, qtype);
+    store_be16(out_buf, p + 2, qclass);
+    pos = p + 4;
+    return DNS_OK;
+}
+
+/// Encode a Resource Record with raw `rdata` bytes (`NAME + TYPE + CLASS + TTL + RDLENGTH + RDATA`).
+pub i32 encode_rr_raw(
+    const u8[] name,
+    u16 rtype,
+    u16 rclass,
+    u32 ttl,
+    const u8[] rdata,
+    noalias u8[] out_buf,
+    out usize pos
+)
+requires name.len <= MAX_DNS_MSG_LEN
+requires rdata.len <= MAX_DNS_MSG_LEN
+requires out_buf.len <= MAX_DNS_MSG_LEN
+requires pos <= out_buf.len
+ensures pos <= out_buf.len
+modifies out_buf, pos
+{
+    usize p = pos;
+    const i32 nrc = encode_name(name, out_buf, p);
+    if (nrc != DNS_OK) {
+        return nrc;
+    }
+    if (out_buf.len - p < 10) {
+        return DNS_ERR_BUFFER_TOO_SMALL;
+    }
+    if (rdata.len > out_buf.len - (p + 10)) {
+        return DNS_ERR_BUFFER_TOO_SMALL;
+    }
+    store_be16(out_buf, p + 0, rtype);
+    store_be16(out_buf, p + 2, rclass);
+    store_be32(out_buf, p + 4, ttl);
+    store_be16(out_buf, p + 8, u16(rdata.len));
+    const usize next_p = p + 10 + rdata.len;
+    assert next_p <= out_buf.len;
+    copy_bytes_no_memcpy(out_buf, p + 10, rdata, 0, rdata.len);
+    pos = next_p;
+    return DNS_OK;
+}
+
+/// Encode an EDNS0 `OPT` pseudo-RR (RFC 6891 §6.1.2) with root owner name `0x00`
+/// and optional raw EDNS option bytes `options_rdata`.
+pub i32 encode_rr_opt(
+    u16 udp_payload_size,
+    u8 extended_rcode,
+    u8 edns_version,
+    u8 dnssec_ok,
+    u16 z_flags,
+    const u8[] options_rdata,
+    noalias u8[] out_buf,
+    out usize pos
+)
+requires options_rdata.len <= MAX_DNS_MSG_LEN
+requires out_buf.len <= MAX_DNS_MSG_LEN
+requires pos <= out_buf.len
+ensures pos <= out_buf.len
+modifies out_buf, pos
+{
+    const usize p = pos;
+    if (out_buf.len - p < 11) {
+        return DNS_ERR_BUFFER_TOO_SMALL;
+    }
+    if (options_rdata.len > out_buf.len - (p + 11)) {
+        return DNS_ERR_BUFFER_TOO_SMALL;
+    }
+    const u32 do_bit = (dnssec_ok != 0u8) ? 0x00008000u32 : 0u32;
+    const u32 ttl = (u32(extended_rcode) << 24u32)
+        | (u32(edns_version) << 16u32)
+        | do_bit
+        | (u32(z_flags) & 0x00007FFFu32);
+
+    out_buf[p + 0] = 0x00u8; // root name
+    store_be16(out_buf, p + 1, TYPE_OPT);
+    store_be16(out_buf, p + 3, udp_payload_size);
+    store_be32(out_buf, p + 5, ttl);
+    store_be16(out_buf, p + 9, u16(options_rdata.len));
+    const usize next_p = p + 11 + options_rdata.len;
+    assert next_p <= out_buf.len;
+    copy_bytes_no_memcpy(out_buf, p + 11, options_rdata, 0, options_rdata.len);
+    pos = next_p;
+    return DNS_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c i32 rhn_dns_parse_header(noalias const u8[] msg, out DnsHeader out_hdr)
+modifies out_hdr
+{
+    out_hdr.id = 0u16;
+    out_hdr.flags = 0u16;
+    out_hdr.qdcount = 0u16;
+    out_hdr.ancount = 0u16;
+    out_hdr.nscount = 0u16;
+    out_hdr.arcount = 0u16;
+    if (msg.len > MAX_DNS_MSG_LEN) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return parse_header(msg, out_hdr);
+}
+
+export c i32 rhn_dns_cursor_init(noalias const u8[] msg, out DnsCursor cur, out DnsHeader out_hdr)
+modifies cur, out_hdr
+{
+    cur.pos = 0;
+    cur.q_rem = 0u16;
+    cur.an_rem = 0u16;
+    cur.ns_rem = 0u16;
+    cur.ar_rem = 0u16;
+    cur.opt_seen = 0u8;
+    cur.active = 0u8;
+    cur.pad0 = 0u16;
+    cur.pad1 = 0u32;
+    out_hdr.id = 0u16;
+    out_hdr.flags = 0u16;
+    out_hdr.qdcount = 0u16;
+    out_hdr.ancount = 0u16;
+    out_hdr.nscount = 0u16;
+    out_hdr.arcount = 0u16;
+    if (msg.len > MAX_DNS_MSG_LEN) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return cursor_init(msg, cur, out_hdr);
+}
+
+export c i32 rhn_dns_decode_name(
+    noalias const u8[] msg,
+    usize start_off,
+    noalias u8[] out_name,
+    out usize out_name_len,
+    out usize out_wire_len,
+    out usize out_next_off
+)
+modifies out_name, out_name_len, out_wire_len, out_next_off
+{
+    out_name_len = 0;
+    out_wire_len = 0;
+    out_next_off = 0;
+    if (msg.len > MAX_DNS_MSG_LEN || start_off > msg.len || out_name.len > MAX_DNS_MSG_LEN) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return decode_name(msg, start_off, out_name, out_name_len, out_wire_len, out_next_off);
+}
+
+export c i32 rhn_dns_decode_name_wire(
+    noalias const u8[] msg,
+    usize start_off,
+    noalias u8[] out_wire,
+    out usize out_wire_len,
+    out usize out_next_off
+)
+modifies out_wire, out_wire_len, out_next_off
+{
+    out_wire_len = 0;
+    out_next_off = 0;
+    if (msg.len > MAX_DNS_MSG_LEN || start_off > msg.len || out_wire.len > MAX_DNS_MSG_LEN) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return decode_name_wire(msg, start_off, out_wire, out_wire_len, out_next_off);
+}
+
+export c i32 rhn_dns_next_question(
+    noalias const u8[] msg,
+    out DnsCursor cur,
+    noalias u8[] out_name,
+    out DnsQuestion out_q
+)
+modifies cur, out_name, out_q
+{
+    out_q.name_offset = 0;
+    out_q.name_len = 0;
+    out_q.wire_name_len = 0;
+    out_q.qtype = 0u16;
+    out_q.qclass = 0u16;
+    out_q.pad0 = 0u32;
+    if (msg.len > MAX_DNS_MSG_LEN || cur.pos > msg.len || out_name.len > MAX_DNS_MSG_LEN) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return next_question(msg, cur, out_name, out_q);
+}
+
+export c i32 rhn_dns_next_record(
+    noalias const u8[] msg,
+    out DnsCursor cur,
+    noalias u8[] out_name,
+    out DnsRecord out_rr
+)
+modifies cur, out_name, out_rr
+{
+    out_rr.section = 0u8;
+    out_rr.pad0 = 0u8;
+    out_rr.rtype = 0u16;
+    out_rr.rclass = 0u16;
+    out_rr.rdlength = 0u16;
+    out_rr.ttl = 0u32;
+    out_rr.pad1 = 0u32;
+    out_rr.name_offset = 0;
+    out_rr.name_len = 0;
+    out_rr.wire_name_len = 0;
+    out_rr.rdata_offset = 0;
+    if (msg.len > MAX_DNS_MSG_LEN || cur.pos > msg.len || out_name.len > MAX_DNS_MSG_LEN) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return next_record(msg, cur, out_name, out_rr);
+}
+
+export c i32 rhn_dns_decode_rdata_a(
+    noalias const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    out DnsRdataA out_a
+)
+modifies out_a
+{
+    out_a.addr[0] = 0u8;
+    out_a.addr[1] = 0u8;
+    out_a.addr[2] = 0u8;
+    out_a.addr[3] = 0u8;
+    if (msg.len > MAX_DNS_MSG_LEN || rdata_off > msg.len || usize(rdlength) > msg.len - rdata_off) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return decode_rdata_a(msg, rdata_off, rdlength, out_a);
+}
+
+export c i32 rhn_dns_decode_rdata_aaaa(
+    noalias const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    out DnsRdataAaaa out_aaaa
+)
+modifies out_aaaa
+{
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        out_aaaa.addr[i] = 0u8;
+    }
+    if (msg.len > MAX_DNS_MSG_LEN || rdata_off > msg.len || usize(rdlength) > msg.len - rdata_off) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return decode_rdata_aaaa(msg, rdata_off, rdlength, out_aaaa);
+}
+
+export c i32 rhn_dns_decode_rdata_name(
+    noalias const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    noalias u8[] out_name,
+    out usize out_name_len
+)
+modifies out_name, out_name_len
+{
+    out_name_len = 0;
+    if (msg.len > MAX_DNS_MSG_LEN || rdata_off > msg.len || usize(rdlength) > msg.len - rdata_off
+        || out_name.len > MAX_DNS_MSG_LEN)
+    {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return decode_rdata_name(msg, rdata_off, rdlength, out_name, out_name_len);
+}
+
+export c i32 rhn_dns_decode_rdata_mx(
+    noalias const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    out u16 out_preference,
+    noalias u8[] out_exchange,
+    out usize out_exchange_len
+)
+modifies out_preference, out_exchange, out_exchange_len
+{
+    out_preference = 0u16;
+    out_exchange_len = 0;
+    if (msg.len > MAX_DNS_MSG_LEN || rdata_off > msg.len || usize(rdlength) > msg.len - rdata_off
+        || out_exchange.len > MAX_DNS_MSG_LEN)
+    {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return decode_rdata_mx(msg, rdata_off, rdlength, out_preference, out_exchange, out_exchange_len);
+}
+
+export c i32 rhn_dns_decode_rdata_txt(
+    noalias const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    noalias u8[] out_text,
+    out usize out_text_len,
+    out u32 out_seg_count
+)
+modifies out_text, out_text_len, out_seg_count
+{
+    out_text_len = 0;
+    out_seg_count = 0u32;
+    if (msg.len > MAX_DNS_MSG_LEN || rdata_off > msg.len || usize(rdlength) > msg.len - rdata_off
+        || out_text.len > MAX_DNS_MSG_LEN)
+    {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return decode_rdata_txt(msg, rdata_off, rdlength, out_text, out_text_len, out_seg_count);
+}
+
+export c i32 rhn_dns_decode_rdata_soa(
+    noalias const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    noalias u8[] out_mname,
+    noalias u8[] out_rname,
+    out DnsRdataSoa out_soa
+)
+modifies out_mname, out_rname, out_soa
+{
+    out_soa.mname_len = 0;
+    out_soa.rname_len = 0;
+    out_soa.serial = 0u32;
+    out_soa.refresh = 0u32;
+    out_soa.retry = 0u32;
+    out_soa.expire = 0u32;
+    out_soa.minimum = 0u32;
+    out_soa.pad0 = 0u32;
+    if (msg.len > MAX_DNS_MSG_LEN || rdata_off > msg.len || usize(rdlength) > msg.len - rdata_off
+        || out_mname.len > MAX_DNS_MSG_LEN || out_rname.len > MAX_DNS_MSG_LEN)
+    {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return decode_rdata_soa(msg, rdata_off, rdlength, out_mname, out_rname, out_soa);
+}
+
+export c i32 rhn_dns_decode_rdata_srv(
+    noalias const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    noalias u8[] out_target,
+    out DnsRdataSrv out_srv
+)
+modifies out_target, out_srv
+{
+    out_srv.priority = 0u16;
+    out_srv.weight = 0u16;
+    out_srv.port = 0u16;
+    out_srv.pad0 = 0u16;
+    out_srv.target_len = 0;
+    if (msg.len > MAX_DNS_MSG_LEN || rdata_off > msg.len || usize(rdlength) > msg.len - rdata_off
+        || out_target.len > MAX_DNS_MSG_LEN)
+    {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return decode_rdata_srv(msg, rdata_off, rdlength, out_target, out_srv);
+}
+
+export c i32 rhn_dns_decode_rdata_opt(
+    noalias const u8[] msg,
+    out DnsRecord rr,
+    out DnsRdataOpt out_opt
+)
+modifies out_opt
+{
+    out_opt.udp_payload_size = 0u16;
+    out_opt.z_flags = 0u16;
+    out_opt.extended_rcode = 0u8;
+    out_opt.edns_version = 0u8;
+    out_opt.dnssec_ok = 0u8;
+    out_opt.pad0 = 0u8;
+    out_opt.option_count = 0u32;
+    out_opt.pad1 = 0u32;
+    if (msg.len > MAX_DNS_MSG_LEN || rr.rdata_offset > msg.len || usize(rr.rdlength) > msg.len - rr.rdata_offset) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return decode_rdata_opt(msg, rr, out_opt);
+}
+
+export c i32 rhn_dns_next_edns_option(
+    noalias const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    out usize pos,
+    out DnsEdnsOption out_opt
+)
+modifies pos, out_opt
+{
+    out_opt.code = 0u16;
+    out_opt.len = 0u16;
+    out_opt.pad0 = 0u32;
+    out_opt.data_offset = 0;
+    if (msg.len > MAX_DNS_MSG_LEN || rdata_off > msg.len || usize(rdlength) > msg.len - rdata_off) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    if (pos < rdata_off || pos > rdata_off + usize(rdlength)) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return next_edns_option(msg, rdata_off, rdlength, pos, out_opt);
+}
+
+export c i32 rhn_dns_encode_header(out DnsHeader hdr, noalias u8[] out_buf, out usize out_pos)
+modifies out_buf, out_pos
+{
+    out_pos = 0;
+    if (out_buf.len > MAX_DNS_MSG_LEN) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return encode_header(hdr, out_buf, out_pos);
+}
+
+export c i32 rhn_dns_encode_name(
+    noalias const u8[] dotted,
+    noalias u8[] out_buf,
+    out usize pos
+)
+modifies out_buf, pos
+{
+    if (dotted.len > MAX_DNS_MSG_LEN || out_buf.len > MAX_DNS_MSG_LEN || pos > out_buf.len) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return encode_name(dotted, out_buf, pos);
+}
+
+export c i32 rhn_dns_encode_question(
+    noalias const u8[] name,
+    u16 qtype,
+    u16 qclass,
+    noalias u8[] out_buf,
+    out usize pos
+)
+modifies out_buf, pos
+{
+    if (name.len > MAX_DNS_MSG_LEN || out_buf.len > MAX_DNS_MSG_LEN || pos > out_buf.len) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return encode_question(name, qtype, qclass, out_buf, pos);
+}
+
+export c i32 rhn_dns_encode_rr_raw(
+    noalias const u8[] name,
+    u16 rtype,
+    u16 rclass,
+    u32 ttl,
+    noalias const u8[] rdata,
+    noalias u8[] out_buf,
+    out usize pos
+)
+modifies out_buf, pos
+{
+    if (name.len > MAX_DNS_MSG_LEN || rdata.len > MAX_DNS_MSG_LEN
+        || out_buf.len > MAX_DNS_MSG_LEN || pos > out_buf.len)
+    {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return encode_rr_raw(name, rtype, rclass, ttl, rdata, out_buf, pos);
+}
+
+/// Validate an entire DNS packet strictly: header, every Question, every RR across
+/// Answer/Authority/Additional, OPT placement/structure, and zero trailing bytes.
+pub i32 validate_packet(const u8[] msg, out DnsHeader out_hdr)
+requires msg.len <= MAX_DNS_MSG_LEN
+modifies out_hdr
+{
+    DnsCursor cur;
+    const i32 irc = cursor_init(msg, cur, out_hdr);
+    if (irc != DNS_OK) {
+        return irc;
+    }
+    u8[255] wire_scratch;
+    for (usize i = 0; i < 255; i++)
+    invariant i <= 255
+    decreases 255 - i {
+        wire_scratch[i] = 0u8;
+    }
+
+    const usize qcount = usize(out_hdr.qdcount);
+    for (usize q = 0; q < qcount; q++)
+    invariant q <= qcount
+    invariant cur.pos <= msg.len
+    decreases qcount - q {
+        usize wlen = 0;
+        usize next_off = 0;
+        const i32 nrc = decode_name_wire(msg, cur.pos, wire_scratch, wlen, next_off);
+        if (nrc != DNS_OK) {
+            return nrc;
+        }
+        if (msg.len - next_off < 4) {
+            return DNS_ERR_TRUNCATED;
+        }
+        cur.pos = next_off + 4;
+    }
+    cur.q_rem = 0u16;
+
+    const usize total_rrs = usize(out_hdr.ancount) + usize(out_hdr.nscount) + usize(out_hdr.arcount);
+    u8[1004] esc_scratch;
+    for (usize i = 0; i < 1004; i++)
+    invariant i <= 1004
+    decreases 1004 - i {
+        esc_scratch[i] = 0u8;
+    }
+    for (usize r = 0; r < total_rrs; r++)
+    invariant r <= total_rrs
+    invariant cur.pos <= msg.len
+    decreases total_rrs - r {
+        DnsRecord rr;
+        const i32 rrc = next_record(msg, cur, esc_scratch, rr);
+        if (rrc != DNS_OK) {
+            return rrc;
+        }
+        if (rr.rtype == TYPE_OPT) {
+            DnsRdataOpt opt;
+            const i32 orc = decode_rdata_opt(msg, rr, opt);
+            if (orc != DNS_OK) {
+                return orc;
+            }
+        }
+    }
+
+    if (cur.pos != msg.len) {
+        return DNS_ERR_TRAILING_DATA;
+    }
+    return DNS_OK;
+}
+
+export c i32 rhn_dns_next_txt_segment(
+    noalias const u8[] msg,
+    usize rdata_off,
+    u16 rdlength,
+    out usize pos,
+    out DnsTxtSegment out_seg
+)
+modifies pos, out_seg
+{
+    out_seg.data_offset = 0;
+    out_seg.len = 0;
+    if (msg.len > MAX_DNS_MSG_LEN || rdata_off > msg.len || usize(rdlength) > msg.len - rdata_off) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    if (pos < rdata_off || pos > rdata_off + usize(rdlength)) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return next_txt_segment(msg, rdata_off, rdlength, pos, out_seg);
+}
+
+export c i32 rhn_dns_validate_packet(noalias const u8[] msg, out DnsHeader out_hdr)
+modifies out_hdr
+{
+    out_hdr.id = 0u16;
+    out_hdr.flags = 0u16;
+    out_hdr.qdcount = 0u16;
+    out_hdr.ancount = 0u16;
+    out_hdr.nscount = 0u16;
+    out_hdr.arcount = 0u16;
+    if (msg.len > MAX_DNS_MSG_LEN) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return validate_packet(msg, out_hdr);
+}
+
+export c i32 rhn_dns_encode_rr_opt(
+    u16 udp_payload_size,
+    u8 extended_rcode,
+    u8 edns_version,
+    u8 dnssec_ok,
+    u16 z_flags,
+    noalias const u8[] options_rdata,
+    noalias u8[] out_buf,
+    out usize pos
+)
+modifies out_buf, pos
+{
+    if (options_rdata.len > MAX_DNS_MSG_LEN || out_buf.len > MAX_DNS_MSG_LEN || pos > out_buf.len) {
+        return DNS_ERR_INVALID_ARG;
+    }
+    return encode_rr_opt(udp_payload_size, extended_rcode, edns_version, dnssec_ok, z_flags,
+                         options_rdata, out_buf, pos);
+}

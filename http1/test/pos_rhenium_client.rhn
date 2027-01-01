@@ -1,0 +1,33 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium composition check importing `http1.parser` via `.rhi`.
+module http1.pos_rhenium_client;
+
+import http1.parser as http;
+
+pub i32 parse_req_and_chunk(
+    const u8[] req_buf,
+    noalias http.HttpHeader[] hdrs,
+    const u8[] body_buf,
+    noalias u8[] out_body,
+    out http.HttpRequest out_req,
+    out usize out_body_len
+)
+requires req_buf.len <= http.MAX_HTTP_LEN
+requires body_buf.len <= http.MAX_HTTP_LEN
+requires out_body.len <= http.MAX_HTTP_LEN
+modifies hdrs, out_body, out_req, out_body_len
+{
+    out_body_len = 0;
+    const i32 rc = http.parse_request(req_buf, out_req, hdrs);
+    if (rc != http.HTTP_OK) {
+        return rc;
+    }
+    if (out_req.is_chunked != 0u8) {
+        http.HttpChunkDecoder dec;
+        http.chunk_decoder_init(dec);
+        usize consumed = 0;
+        return http.chunk_decode(dec, body_buf, out_body, consumed, out_body_len);
+    }
+    return http.HTTP_OK;
+}

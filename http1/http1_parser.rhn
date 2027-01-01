@@ -1,0 +1,2237 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room smuggling-proof RFC 9110 / RFC 9112 HTTP/1.1 streaming parser
+//! and chunked transfer-encoding decoder (`http1.parser`).
+//!
+//! Features & Security Invariants:
+//!   - Zero-allocation Request-Line (`METHOD SP request-target SP HTTP/1.x CRLF`),
+//!     Status-Line (`HTTP/1.x SP 3DIGIT [SP [reason]] CRLF`), Header Fields (both
+//!     streaming `HttpHeaderCursor` and caller-owned `HttpHeader[]` array with zero
+//!     silent truncation), and full streaming Chunked Transfer-Encoding decoder
+//!     (`HttpChunkDecoder`, handling arbitrary 1-byte input and output splits).
+//!   - Strict smuggling immunity:
+//!       * Rejects bare LF, bare CR, obs-fold (leading SP/HTAB), whitespace before `:`,
+//!         invalid `tchar` header names/methods, NUL bytes and disallowed CTLs.
+//!       * Rejects simultaneous `Transfer-Encoding` + `Content-Length` (`CL.TE`/`TE.CL`).
+//!       * Rejects duplicate/conflicting `Content-Length` headers and `u64` overflow.
+//!       * Enforces strict RFC 9112 `Transfer-Encoding` validation (rejects obfuscated/
+//!         unknown codings, duplicate `chunked`, codings after `chunked`, non-chunked TE
+//!         on requests, and TE on HTTP/1.0 requests — `TE.TE` defense).
+//!       * Rejects duplicate `Host` headers, missing `Host` on HTTP/1.1 requests,
+//!         userinfo/whitespace/path smuggling in `Host`, and CL/TE on 1xx/204 responses.
+//!       * Strict chunked decoder: rejects hex overflow, leading/trailing spaces around
+//!         chunk-size without `;`, malformed chunk extensions/quoted-strings, missing
+//!         CRLF, and framing headers (`Content-Length`/`Transfer-Encoding`/`Host`/
+//!         `Trailer`) inside trailers; sticky error state.
+//!   - Clean `HTTP_INCOMPLETE` (`1`) vs `HTTP_OK` (`0`) vs specific negative error
+//!     codes for incremental socket buffers (byte-by-byte identical to full buffers).
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+module http1.parser;
+
+pub const i32 HTTP_OK = 0;
+pub const i32 HTTP_INCOMPLETE = 1;
+
+pub const i32 HTTP_ERR_INVALID_ARG = -1;
+pub const i32 HTTP_ERR_INVALID_METHOD = -2;
+pub const i32 HTTP_ERR_INVALID_TARGET = -3;
+pub const i32 HTTP_ERR_INVALID_VERSION = -4;
+pub const i32 HTTP_ERR_INVALID_STATUS = -5;
+pub const i32 HTTP_ERR_INVALID_REASON = -6;
+pub const i32 HTTP_ERR_BARE_LF = -7;
+pub const i32 HTTP_ERR_BARE_CR = -8;
+pub const i32 HTTP_ERR_OBS_FOLD = -9;
+pub const i32 HTTP_ERR_INVALID_HEADER_NAME = -10;
+pub const i32 HTTP_ERR_INVALID_HEADER_VALUE = -11;
+pub const i32 HTTP_ERR_SMUGGLING_CL_TE = -12;
+pub const i32 HTTP_ERR_CONFLICTING_CL = -13;
+pub const i32 HTTP_ERR_INVALID_CL = -14;
+pub const i32 HTTP_ERR_INVALID_TE = -15;
+pub const i32 HTTP_ERR_DUPLICATE_HOST = -16;
+pub const i32 HTTP_ERR_MISSING_HOST = -17;
+pub const i32 HTTP_ERR_INVALID_HOST = -18;
+pub const i32 HTTP_ERR_TOO_MANY_HEADERS = -19;
+pub const i32 HTTP_ERR_INVALID_FRAMING = -20;
+pub const i32 HTTP_ERR_CHUNK_SIZE = -21;
+pub const i32 HTTP_ERR_CHUNK_EXT = -22;
+pub const i32 HTTP_ERR_CHUNK_CRLF = -23;
+pub const i32 HTTP_ERR_CHUNK_TRAILER = -24;
+pub const i32 HTTP_ERR_CHUNK_OVERFLOW = -25;
+
+pub const usize MAX_HTTP_LEN = 16_777_216; // 16 MiB
+pub const u32 MAX_CHUNK_EXT_BYTES = 8_192u32;
+pub const u32 MAX_TRAILER_BYTES = 16_384u32;
+pub const u8 MAX_CHUNK_SIZE_HEX_DIGITS = 16u8;
+
+// RFC 9112 §3.2 request-target forms.
+pub const u8 TARGET_FORM_ORIGIN = 0u8;
+pub const u8 TARGET_FORM_ABSOLUTE = 1u8;
+pub const u8 TARGET_FORM_AUTHORITY = 2u8;
+pub const u8 TARGET_FORM_ASTERISK = 3u8;
+
+// Chunk decoder state constants.
+const u8 CST_SIZE_START = 0u8;
+const u8 CST_SIZE_HEX = 1u8;
+const u8 CST_EXT_BWS_PRE_SEMI = 2u8;
+const u8 CST_EXT_NAME_BWS = 3u8;
+const u8 CST_EXT_NAME = 4u8;
+const u8 CST_EXT_AFTER_NAME_BWS = 5u8;
+const u8 CST_EXT_VAL_BWS = 6u8;
+const u8 CST_EXT_TOKEN = 7u8;
+const u8 CST_EXT_QSTR = 8u8;
+const u8 CST_EXT_QSTR_ESC = 9u8;
+const u8 CST_EXT_AFTER_QSTR = 10u8;
+const u8 CST_SIZE_LF = 11u8;
+const u8 CST_DATA = 12u8;
+const u8 CST_DATA_CR = 13u8;
+const u8 CST_DATA_LF = 14u8;
+const u8 CST_TRAILER_START = 15u8;
+const u8 CST_TRAILER_NAME = 16u8;
+const u8 CST_TRAILER_VALUE = 17u8;
+const u8 CST_TRAILER_LF = 18u8;
+const u8 CST_TRAILER_END_LF = 19u8;
+const u8 CST_DONE = 20u8;
+const u8 CST_ERROR = 21u8;
+
+pub struct HttpSpan {
+    usize start;
+    usize len;
+}
+
+pub struct HttpHeader {
+    HttpSpan name;
+    HttpSpan value;
+}
+
+pub struct HttpRequest {
+    HttpSpan method;
+    HttpSpan target;
+    HttpSpan host;
+    u8 version_major;
+    u8 version_minor;
+    u8 target_form;
+    u8 has_content_length;
+    u8 is_chunked;
+    u8 has_transfer_encoding;
+    u8 has_other_te_coding;
+    u8 has_host;
+    u8 connection_close;
+    u8 connection_keep_alive;
+    u16 pad0;
+    u32 pad1;
+    u64 content_length;
+    usize header_count;
+    usize bytes_consumed;
+}
+
+pub struct HttpResponse {
+    HttpSpan reason;
+    u8 version_major;
+    u8 version_minor;
+    u16 status_code;
+    u8 has_content_length;
+    u8 is_chunked;
+    u8 has_transfer_encoding;
+    u8 has_other_te_coding;
+    u8 connection_close;
+    u8 connection_keep_alive;
+    u16 pad0;
+    u32 pad1;
+    u64 content_length;
+    usize header_count;
+    usize bytes_consumed;
+}
+
+/// Streaming header cursor (O(1) stack state enforcing full smuggling invariants).
+pub struct HttpHeaderCursor {
+    usize pos;
+    u8 active;
+    u8 is_request;
+    u8 version_minor;
+    u8 has_content_length;
+    u16 status_code;
+    u8 is_chunked;
+    u8 has_transfer_encoding;
+    u8 has_other_te_coding;
+    u8 has_host;
+    u8 connection_close;
+    u8 connection_keep_alive;
+    u8 done;
+    u8 pad0;
+    u16 pad1;
+    i32 err_code;
+    u64 content_length;
+    usize header_count;
+    HttpSpan host;
+}
+
+/// Streaming RFC 9112 §7.1 Chunked Transfer-Encoding decoder state.
+pub struct HttpChunkDecoder {
+    u64 chunk_remaining;
+    u64 total_decoded;
+    u32 ext_bytes;
+    u32 trailer_bytes;
+    u32 trailer_count;
+    i32 err_code;
+    u8 state;
+    u8 size_digits;
+    u8 trailer_name_len;
+    u8 trailer_name_overflow;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+    u8[32] trailer_name;
+}
+
+// ============================================================================
+// RFC 9110 / RFC 9112 Character Classification Helpers
+// ============================================================================
+
+inline bool is_tchar(u8 c) {
+    if ((c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9')) {
+        return true;
+    }
+    return c == b'!' || c == b'#' || c == b'$' || c == b'%' || c == b'&'
+        || c == b'\'' || c == b'*' || c == b'+' || c == b'-' || c == b'.'
+        || c == b'^' || c == b'_' || c == b'`' || c == b'|' || c == b'~';
+}
+
+inline bool is_ows(u8 c) {
+    return c == 0x20u8 || c == 0x09u8;
+}
+
+inline bool is_field_vchar_or_obs(u8 c) {
+    return c == 0x09u8 || (c >= 0x20u8 && c != 0x7Fu8);
+}
+
+inline u8 ascii_lower(u8 c) {
+    if (c >= b'A' && c <= b'Z') {
+        return c + 32u8;
+    }
+    return c;
+}
+
+inline bool span_eq_ci_lit(const u8[] src, usize start, usize len, const u8[] lit)
+requires src.len <= MAX_HTTP_LEN
+requires start <= src.len && len <= src.len - start
+{
+    if (len != lit.len) {
+        return false;
+    }
+    for (usize i = 0; i < len; i++)
+    invariant i <= len
+    decreases len - i {
+        if (ascii_lower(src[start + i]) != lit[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool span_eq_exact_lit(const u8[] src, usize start, usize len, const u8[] lit)
+requires src.len <= MAX_HTTP_LEN
+requires start <= src.len && len <= src.len - start
+{
+    if (len != lit.len) {
+        return false;
+    }
+    for (usize i = 0; i < len; i++)
+    invariant i <= len
+    decreases len - i {
+        if (src[start + i] != lit[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool spans_eq_ci(
+    const u8[] src,
+    usize a_start,
+    usize a_len,
+    usize b_start,
+    usize b_len
+)
+requires src.len <= MAX_HTTP_LEN
+requires a_start <= src.len && a_len <= src.len - a_start
+requires b_start <= src.len && b_len <= src.len - b_start
+{
+    if (a_len != b_len) {
+        return false;
+    }
+    for (usize i = 0; i < a_len; i++)
+    invariant i <= a_len
+    decreases a_len - i {
+        if (ascii_lower(src[a_start + i]) != ascii_lower(src[b_start + i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const u8[7] LIT_OPTIONS = { b'O', b'P', b'T', b'I', b'O', b'N', b'S' };
+const u8[7] LIT_CONNECT = { b'C', b'O', b'N', b'N', b'E', b'C', b'T' };
+const u8[14] LIT_CONTENT_LENGTH = {
+    b'c', b'o', b'n', b't', b'e', b'n', b't', b'-', b'l', b'e', b'n', b'g', b't', b'h',
+};
+const u8[17] LIT_TRANSFER_ENCODING = {
+    b't', b'r', b'a', b'n', b's', b'f', b'e', b'r', b'-', b'e', b'n', b'c', b'o', b'd', b'i', b'n', b'g',
+};
+const u8[4] LIT_HOST = { b'h', b'o', b's', b't' };
+const u8[10] LIT_CONNECTION = { b'c', b'o', b'n', b'n', b'e', b'c', b't', b'i', b'o', b'n' };
+const u8[7] LIT_TRAILER = { b't', b'r', b'a', b'i', b'l', b'e', b'r' };
+
+const u8[7] LIT_CHUNKED = { b'c', b'h', b'u', b'n', b'k', b'e', b'd' };
+const u8[4] LIT_GZIP = { b'g', b'z', b'i', b'p' };
+const u8[6] LIT_XGZIP = { b'x', b'-', b'g', b'z', b'i', b'p' };
+const u8[7] LIT_DEFLATE = { b'd', b'e', b'f', b'l', b'a', b't', b'e' };
+const u8[8] LIT_COMPRESS = { b'c', b'o', b'm', b'p', b'r', b'e', b's', b's' };
+const u8[10] LIT_XCOMPRESS = { b'x', b'-', b'c', b'o', b'm', b'p', b'r', b'e', b's', b's' };
+const u8[5] LIT_CLOSE = { b'c', b'l', b'o', b's', b'e' };
+const u8[10] LIT_KEEP_ALIVE = { b'k', b'e', b'e', b'p', b'-', b'a', b'l', b'i', b'v', b'e' };
+
+// ============================================================================
+// Security-Hardened Header Value Validators
+// ============================================================================
+
+// Parse strict RFC 9110 §8.6 Content-Length (`1*DIGIT`, no signs/spaces/commas/overflow).
+i32 parse_content_length_value(const u8[] src, usize start, usize len, out u64 out_val)
+requires src.len <= MAX_HTTP_LEN
+requires start <= src.len && len <= src.len - start
+modifies out_val
+{
+    out_val = 0u64;
+    if (len == 0) {
+        return HTTP_ERR_INVALID_CL;
+    }
+    u64 acc = 0u64;
+    for (usize i = 0; i < len; i++)
+    invariant i <= len
+    decreases len - i {
+        const u8 c = src[start + i];
+        if (c < b'0' || c > b'9') {
+            return HTTP_ERR_INVALID_CL;
+        }
+        const u64 d = u64(c - b'0');
+        // u64::MAX == 18_446_744_073_709_551_615
+        if (acc > 1_844_674_407_370_955_161u64) {
+            return HTTP_ERR_INVALID_CL;
+        }
+        if (acc == 1_844_674_407_370_955_161u64) {
+            if (d > 5u64) {
+                return HTTP_ERR_INVALID_CL;
+            }
+            acc = 18_446_744_073_709_551_610u64 + d;
+        } else {
+            acc = acc * 10u64 + d;
+        }
+    }
+    out_val = acc;
+    return HTTP_OK;
+}
+
+inline usize find_comma(const u8[] src, usize pos, usize end)
+requires src.len <= MAX_HTTP_LEN
+requires pos <= end && end <= src.len
+ensures result >= pos
+ensures result <= end
+{
+    usize p = pos;
+    while (p < end && src[p] != b',')
+    invariant p >= pos
+    invariant p <= end
+    decreases end - p {
+        p += 1;
+    }
+    return p;
+}
+
+inline usize trim_ows_left(const u8[] src, usize start, usize end)
+requires src.len <= MAX_HTTP_LEN
+requires start <= end && end <= src.len
+ensures result >= start
+ensures result <= end
+{
+    usize p = start;
+    while (p < end && is_ows(src[p]))
+    invariant p >= start
+    invariant p <= end
+    decreases end - p {
+        p += 1;
+    }
+    return p;
+}
+
+inline usize trim_ows_right(const u8[] src, usize start, usize end)
+requires src.len <= MAX_HTTP_LEN
+requires start <= end && end <= src.len
+ensures result >= start
+ensures result <= end
+{
+    usize p = end;
+    while (p > start && is_ows(src[p - 1]))
+    invariant p >= start
+    invariant p <= end
+    decreases p - start {
+        p -= 1;
+    }
+    return p;
+}
+
+// Validate comma-separated Transfer-Encoding header value (strict RFC 9112 §6.1 & §6.3).
+i32 parse_transfer_encoding_value(
+    const u8[] src,
+    usize start,
+    usize len,
+    out u8 io_is_chunked,
+    out u8 io_has_other
+)
+requires src.len <= MAX_HTTP_LEN
+requires start <= src.len && len <= src.len - start
+requires io_is_chunked <= 1u8
+requires io_has_other <= 1u8
+ensures io_is_chunked <= 1u8
+ensures io_has_other <= 1u8
+modifies io_is_chunked, io_has_other
+{
+    if (len == 0) {
+        return HTTP_ERR_INVALID_TE;
+    }
+    const usize end = start + len;
+    usize p = start;
+    bool has_coding = false;
+    u8 chunked = io_is_chunked;
+    u8 other = io_has_other;
+
+    while (p < end)
+    invariant p >= start
+    invariant p <= end
+    invariant chunked <= 1u8
+    invariant other <= 1u8
+    decreases end - p {
+        const usize seg_end = find_comma(src, p, end);
+        const usize ts = trim_ows_left(src, p, seg_end);
+        const usize te = trim_ows_right(src, ts, seg_end);
+        const usize tlen = te - ts;
+        if (tlen == 0) {
+            return HTTP_ERR_INVALID_TE;
+        }
+        // Nothing may follow `chunked`, and `chunked` must not appear twice.
+        if (chunked != 0u8) {
+            return HTTP_ERR_INVALID_TE;
+        }
+        if (span_eq_ci_lit(src, ts, tlen, LIT_CHUNKED)) {
+            chunked = 1u8;
+        } else if (span_eq_ci_lit(src, ts, tlen, LIT_GZIP)
+            || span_eq_ci_lit(src, ts, tlen, LIT_XGZIP)
+            || span_eq_ci_lit(src, ts, tlen, LIT_DEFLATE)
+            || span_eq_ci_lit(src, ts, tlen, LIT_COMPRESS)
+            || span_eq_ci_lit(src, ts, tlen, LIT_XCOMPRESS))
+        {
+            // Valid non-chunked RFC 9112 transfer-coding.
+            other = 1u8;
+        } else {
+            return HTTP_ERR_INVALID_TE;
+        }
+        has_coding = true;
+        if (seg_end >= end) {
+            break;
+        }
+        // Trailing comma with nothing after is rejected!
+        if (seg_end + 1 >= end) {
+            return HTTP_ERR_INVALID_TE;
+        }
+        p = seg_end + 1;
+    }
+
+    if (!has_coding) {
+        return HTTP_ERR_INVALID_TE;
+    }
+    io_is_chunked = chunked;
+    io_has_other = other;
+    return HTTP_OK;
+}
+
+inline bool is_hex_byte(u8 c) {
+    return (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F');
+}
+
+inline usize scan_ipv6_hex_end(const u8[] src, usize pos, usize end)
+requires src.len <= MAX_HTTP_LEN
+requires pos <= end && end <= src.len
+ensures result >= pos
+ensures result <= end
+{
+    usize p = pos;
+    while (p < end && is_hex_byte(src[p]))
+    invariant p >= pos
+    invariant p <= end
+    decreases end - p {
+        p += 1;
+    }
+    return p;
+}
+
+// Validate an RFC 3986 IPv6 address literal inside `[...]`:
+// at most one `::`, no `:::`, hex groups of 1..4 hex digits, total <= 8 groups.
+bool is_valid_ipv6_literal(const u8[] src, usize start, usize end)
+requires src.len <= MAX_HTTP_LEN
+requires start <= end && end <= src.len
+{
+    if (start >= end) {
+        return false;
+    }
+    usize p = start;
+    u32 groups = 0u32;
+    bool has_dcolon = false;
+
+    if (src[start] == b':') {
+        if (end - start < 2) {
+            return false;
+        }
+        if (src[start + 1] != b':') {
+            return false;
+        }
+        has_dcolon = true;
+        p = start + 2;
+        if (p >= end) {
+            return true; // `::`
+        }
+    }
+
+    while (p < end)
+    invariant p <= end
+    decreases end - p {
+        if (groups >= 8u32) {
+            return false;
+        }
+        const usize g_end = scan_ipv6_hex_end(src, p, end);
+        const usize hlen = g_end - p;
+        if (hlen == 0 || hlen > 4) {
+            return false;
+        }
+        p = g_end;
+        groups += 1u32;
+        if (p >= end) {
+            break;
+        }
+        if (src[p] == b':') {
+            p += 1;
+            if (p >= end) {
+                return false; // trailing single ':'
+            }
+            if (src[p] == b':') {
+                if (has_dcolon) {
+                    return false; // second '::' forbidden
+                }
+                has_dcolon = true;
+                p += 1;
+                if (p >= end) {
+                    break;
+                }
+                if (src[p] == b':') {
+                    return false; // ':::' forbidden
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+
+    if (has_dcolon) {
+        return groups < 8u32;
+    }
+    return groups == 8u32;
+}
+
+// Validate Host header value (`uri-host [ ":" port ]`, rejecting whitespace, userinfo `@`, `/`, `?`, `#`, `\`).
+// When `require_port != 0`, a non-empty numeric `:port` is mandatory (for `CONNECT` authority-form).
+bool is_valid_host_value(const u8[] src, usize start, usize len, u8 require_port)
+requires src.len <= MAX_HTTP_LEN
+requires start <= src.len && len <= src.len - start
+{
+    if (len == 0) {
+        return false;
+    }
+    const usize end = start + len;
+    usize p = start;
+
+    if (src[p] == b'[') {
+        // IPv6 literal: `[...]` optionally followed by `:port`
+        p += 1;
+        const usize lit_start = p;
+        while (p < end && src[p] != b']')
+        invariant p >= lit_start
+        invariant p <= end
+        decreases end - p {
+            p += 1;
+        }
+        if (p == lit_start || p >= end || src[p] != b']') {
+            return false;
+        }
+        if (!is_valid_ipv6_literal(src, lit_start, p)) {
+            return false;
+        }
+        p += 1;
+        if (p == end) {
+            return require_port == 0u8;
+        }
+        if (src[p] != b':') {
+            return false;
+        }
+        p += 1;
+    } else {
+        // reg-name / IPv4 up to optional ':'
+        const usize host_start = p;
+        while (p < end && src[p] != b':')
+        invariant p >= host_start
+        invariant p <= end
+        decreases end - p {
+            const u8 c = src[p];
+            if (c == b'%') {
+                // RFC 3986 pct-encoded = "%" HEXDIG HEXDIG
+                if (end - p < 3 || !is_hex_byte(src[p + 1]) || !is_hex_byte(src[p + 2])) {
+                    return false;
+                }
+                p += 3;
+                continue;
+            }
+            const bool ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+                || (c >= b'0' && c <= b'9') || c == b'-' || c == b'.' || c == b'_'
+                || c == b'~' || c == b'!' || c == b'$' || c == b'&'
+                || c == b'\'' || c == b'(' || c == b')' || c == b'*' || c == b'+'
+                || c == b',' || c == b';' || c == b'=';
+            if (!ok) {
+                return false;
+            }
+            p += 1;
+        }
+        if (p == host_start) {
+            return false;
+        }
+        if (p == end) {
+            return require_port == 0u8;
+        }
+        // src[p] == ':'
+        p += 1;
+    }
+
+    // Optional port after ':': empty port `host:` is legal per RFC 3986 unless require_port != 0.
+    if (p == end) {
+        return require_port == 0u8;
+    }
+    u32 port = 0u32;
+    while (p < end)
+    invariant p >= start
+    invariant p <= end
+    invariant port <= 65535u32
+    decreases end - p {
+        const u8 c = src[p];
+        if (c < b'0' || c > b'9') {
+            return false;
+        }
+        const u32 d = u32(c - b'0');
+        if (port > 6553u32) {
+            return false;
+        }
+        if (port == 6553u32) {
+            if (d > 5u32) {
+                return false;
+            }
+            port = 65530u32 + d;
+        } else {
+            port = port * 10u32 + d;
+        }
+        p += 1;
+    }
+    return true;
+}
+
+// Validate RFC 9112 §3.2 request-target form against the HTTP method.
+// Rejects fragments (`#`), `@` SSRF targets, `*` on non-OPTIONS, and non-authority targets on CONNECT.
+i32 validate_request_target(
+    const u8[] src,
+    usize method_start,
+    usize method_len,
+    usize tgt_start,
+    usize tgt_len,
+    out u8 out_target_form,
+    out HttpSpan out_abs_host
+)
+requires src.len <= MAX_HTTP_LEN
+requires method_start <= src.len && method_len <= src.len - method_start
+requires tgt_start <= src.len && tgt_len <= src.len - tgt_start
+ensures out_target_form <= 3u8
+ensures out_abs_host.start <= src.len
+ensures out_abs_host.len <= src.len
+ensures out_abs_host.start + out_abs_host.len <= src.len
+modifies out_target_form, out_abs_host
+{
+    out_target_form = TARGET_FORM_ORIGIN;
+    out_abs_host.start = 0;
+    out_abs_host.len = 0;
+
+    if (tgt_len == 0) {
+        return HTTP_ERR_INVALID_TARGET;
+    }
+    const usize tgt_end = tgt_start + tgt_len;
+    // RFC 9112 §3.2: fragment '#' is forbidden in request-target.
+    for (usize i = tgt_start; i < tgt_end; i++)
+    invariant i >= tgt_start
+    invariant i <= tgt_end
+    decreases tgt_end - i {
+        if (src[i] == b'#') {
+            return HTTP_ERR_INVALID_TARGET;
+        }
+    }
+
+    if (span_eq_exact_lit(src, method_start, method_len, LIT_CONNECT)) {
+        // CONNECT MUST use authority-form (`host:port`).
+        if (!is_valid_host_value(src, tgt_start, tgt_len, 1u8)) {
+            return HTTP_ERR_INVALID_TARGET;
+        }
+        out_target_form = TARGET_FORM_AUTHORITY;
+        out_abs_host.start = tgt_start;
+        out_abs_host.len = tgt_len;
+        return HTTP_OK;
+    }
+
+    if (tgt_len == 1 && src[tgt_start] == b'*') {
+        // Asterisk-form '*' is ONLY legal for OPTIONS (RFC 9112 §3.2.4).
+        if (!span_eq_exact_lit(src, method_start, method_len, LIT_OPTIONS)) {
+            return HTTP_ERR_INVALID_TARGET;
+        }
+        out_target_form = TARGET_FORM_ASTERISK;
+        return HTTP_OK;
+    }
+
+    if (src[tgt_start] == b'/') {
+        // Origin-form: absolute-path [ "?" query ]
+        out_target_form = TARGET_FORM_ORIGIN;
+        return HTTP_OK;
+    }
+
+    // Otherwise MUST be absolute-form: scheme "://" authority [ "/" ... | "?" ... ]
+    const u8 s0 = src[tgt_start];
+    if (!((s0 >= b'a' && s0 <= b'z') || (s0 >= b'A' && s0 <= b'Z'))) {
+        return HTTP_ERR_INVALID_TARGET;
+    }
+    usize p = tgt_start + 1;
+    while (p < tgt_end && src[p] != b':')
+    invariant p >= tgt_start + 1
+    invariant p <= tgt_end
+    decreases tgt_end - p {
+        const u8 c = src[p];
+        const bool ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9') || c == b'+' || c == b'-' || c == b'.';
+        if (!ok) {
+            return HTTP_ERR_INVALID_TARGET;
+        }
+        p += 1;
+    }
+    // Require "://"
+    if (tgt_end - p < 3 || src[p] != b':' || src[p + 1] != b'/' || src[p + 2] != b'/') {
+        return HTTP_ERR_INVALID_TARGET;
+    }
+    const usize auth_start = p + 3;
+    usize auth_end = auth_start;
+    while (auth_end < tgt_end && src[auth_end] != b'/' && src[auth_end] != b'?')
+    invariant auth_end >= auth_start
+    invariant auth_end <= tgt_end
+    decreases tgt_end - auth_end {
+        auth_end += 1;
+    }
+    const usize auth_len = auth_end - auth_start;
+    if (!is_valid_host_value(src, auth_start, auth_len, 0u8)) {
+        return HTTP_ERR_INVALID_TARGET;
+    }
+    out_target_form = TARGET_FORM_ABSOLUTE;
+    out_abs_host.start = auth_start;
+    out_abs_host.len = auth_len;
+    return HTTP_OK;
+}
+
+// Parse Connection header tokens (`close`, `keep-alive`).
+void parse_connection_value(
+    const u8[] src,
+    usize start,
+    usize len,
+    out u8 io_close,
+    out u8 io_keep_alive
+)
+requires src.len <= MAX_HTTP_LEN
+requires start <= src.len && len <= src.len - start
+requires io_close <= 1u8 && io_keep_alive <= 1u8
+ensures io_close <= 1u8 && io_keep_alive <= 1u8
+modifies io_close, io_keep_alive
+{
+    u8 c_close = io_close;
+    u8 c_ka = io_keep_alive;
+    const usize end = start + len;
+    usize p = start;
+    while (p < end)
+    invariant p >= start
+    invariant p <= end
+    invariant c_close <= 1u8
+    invariant c_ka <= 1u8
+    decreases end - p {
+        const usize seg_end = find_comma(src, p, end);
+        const usize ts = trim_ows_left(src, p, seg_end);
+        const usize te = trim_ows_right(src, ts, seg_end);
+        const usize tlen = te - ts;
+        if (span_eq_ci_lit(src, ts, tlen, LIT_CLOSE)) {
+            c_close = 1u8;
+        } else if (span_eq_ci_lit(src, ts, tlen, LIT_KEEP_ALIVE)) {
+            c_ka = 1u8;
+        }
+        if (seg_end >= end) {
+            break;
+        }
+        p = seg_end + 1;
+    }
+    io_close = c_close;
+    io_keep_alive = c_ka;
+}
+
+// ============================================================================
+// Request-Line & Status-Line Parsers (strict INCOMPLETE vs INVALID)
+// ============================================================================
+
+// Match exact 8-byte `HTTP/1.0` or `HTTP/1.1` at `src[pos..]`.
+i32 parse_http_version(const u8[] src, usize pos, out u8 out_minor)
+requires src.len <= MAX_HTTP_LEN
+requires pos <= src.len
+ensures out_minor <= 1u8
+modifies out_minor
+{
+    out_minor = 0u8;
+    const u8[7] prefix = { b'H', b'T', b'T', b'P', b'/', b'1', b'.' };
+    for (usize i = 0; i < 7; i++)
+    invariant i <= 7
+    decreases 7 - i {
+        if (pos + i >= src.len) {
+            return HTTP_INCOMPLETE;
+        }
+        const u8 c = src[pos + i];
+        if (c != prefix[i]) {
+            if (c == 0x0Au8) { return HTTP_ERR_BARE_LF; }
+            if (c == 0x0Du8) { return HTTP_ERR_BARE_CR; }
+            return HTTP_ERR_INVALID_VERSION;
+        }
+    }
+    if (pos + 7 >= src.len) {
+        return HTTP_INCOMPLETE;
+    }
+    const u8 mv = src[pos + 7];
+    if (mv == b'0') {
+        out_minor = 0u8;
+        return HTTP_OK;
+    }
+    if (mv == b'1') {
+        out_minor = 1u8;
+        return HTTP_OK;
+    }
+    if (mv == 0x0Au8) { return HTTP_ERR_BARE_LF; }
+    if (mv == 0x0Du8) { return HTTP_ERR_BARE_CR; }
+    return HTTP_ERR_INVALID_VERSION;
+}
+
+/// Parse an HTTP/1.x Request-Line (`METHOD SP request-target SP HTTP/1.x CRLF`).
+/// On `HTTP_OK`, `out_next_pos` points to the first byte of the header section.
+pub i32 parse_request_line(
+    const u8[] src,
+    out HttpSpan out_method,
+    out HttpSpan out_target,
+    out u8 out_minor,
+    out usize out_next_pos
+)
+requires src.len <= MAX_HTTP_LEN
+ensures out_method.start <= src.len
+ensures out_method.len <= src.len
+ensures out_method.start + out_method.len <= src.len
+ensures out_target.start <= src.len
+ensures out_target.len <= src.len
+ensures out_target.start + out_target.len <= src.len
+ensures out_minor <= 1u8
+ensures out_next_pos <= src.len
+modifies out_method, out_target, out_minor, out_next_pos
+{
+    out_method.start = 0;
+    out_method.len = 0;
+    out_target.start = 0;
+    out_target.len = 0;
+    out_minor = 0u8;
+    out_next_pos = 0;
+
+    if (src.len == 0) {
+        return HTTP_INCOMPLETE;
+    }
+
+    // 1. Method (1*tchar) + SP
+    usize p = 0;
+    while (p < src.len)
+    invariant p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == 0x20u8) {
+            break;
+        }
+        if (c == 0x0Au8) { return HTTP_ERR_BARE_LF; }
+        if (c == 0x0Du8) { return HTTP_ERR_BARE_CR; }
+        if (!is_tchar(c)) {
+            return HTTP_ERR_INVALID_METHOD;
+        }
+        p += 1;
+    }
+    if (p == src.len) {
+        return HTTP_INCOMPLETE;
+    }
+    if (p == 0) {
+        return HTTP_ERR_INVALID_METHOD;
+    }
+    const usize method_len = p;
+    p += 1; // skip SP
+
+    // 2. Request-Target (1*VCHAR: 0x21..0x7E) + SP
+    const usize target_start = p;
+    while (p < src.len)
+    invariant p >= target_start && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == 0x20u8) {
+            break;
+        }
+        if (c == 0x0Au8) { return HTTP_ERR_BARE_LF; }
+        if (c == 0x0Du8) { return HTTP_ERR_BARE_CR; }
+        if (c < 0x21u8 || c > 0x7Eu8) {
+            return HTTP_ERR_INVALID_TARGET;
+        }
+        p += 1;
+    }
+    if (p == src.len) {
+        return HTTP_INCOMPLETE;
+    }
+    if (p == target_start) {
+        return HTTP_ERR_INVALID_TARGET;
+    }
+    const usize target_len = p - target_start;
+    p += 1; // skip SP
+
+    // Validate request-target form & reject fragments / invalid forms immediately
+    // (before waiting for HTTP-version bytes so streaming INCOMPLETE vs INVALID stays exact).
+    u8 tgt_form = TARGET_FORM_ORIGIN;
+    HttpSpan abs_host;
+    const i32 trc = validate_request_target(src, 0, method_len, target_start, target_len, tgt_form, abs_host);
+    if (trc != HTTP_OK) {
+        return trc;
+    }
+
+    // 3. HTTP/1.x + CRLF
+    u8 minor = 0u8;
+    const i32 vrc = parse_http_version(src, p, minor);
+    if (vrc != HTTP_OK) {
+        return vrc;
+    }
+    if (src.len - p < 9) {
+        return HTTP_INCOMPLETE;
+    }
+    const u8 cr = src[p + 8];
+    if (cr == 0x0Au8) {
+        return HTTP_ERR_BARE_LF;
+    }
+    if (cr != 0x0Du8) {
+        return HTTP_ERR_INVALID_VERSION;
+    }
+    if (src.len - p < 10) {
+        return HTTP_INCOMPLETE;
+    }
+    if (src[p + 9] != 0x0Au8) {
+        return HTTP_ERR_BARE_CR;
+    }
+
+    out_method.start = 0;
+    out_method.len = method_len;
+    out_target.start = target_start;
+    out_target.len = target_len;
+    out_minor = minor;
+    out_next_pos = p + 10;
+    return HTTP_OK;
+}
+
+/// Parse an HTTP/1.x Status-Line (`HTTP/1.x SP 3DIGIT [SP [reason]] CRLF`).
+/// On `HTTP_OK`, `out_next_pos` points to the first byte of the header section.
+pub i32 parse_status_line(
+    const u8[] src,
+    out u8 out_minor,
+    out u16 out_status,
+    out HttpSpan out_reason,
+    out usize out_next_pos
+)
+requires src.len <= MAX_HTTP_LEN
+ensures out_minor <= 1u8
+ensures out_reason.start <= src.len
+ensures out_reason.len <= src.len
+ensures out_reason.start + out_reason.len <= src.len
+ensures out_next_pos <= src.len
+modifies out_minor, out_status, out_reason, out_next_pos
+{
+    out_minor = 0u8;
+    out_status = 0u16;
+    out_reason.start = 0;
+    out_reason.len = 0;
+    out_next_pos = 0;
+
+    if (src.len == 0) {
+        return HTTP_INCOMPLETE;
+    }
+
+    u8 minor = 0u8;
+    const i32 vrc = parse_http_version(src, 0, minor);
+    if (vrc != HTTP_OK) {
+        return vrc;
+    }
+    if (src.len < 9) {
+        return HTTP_INCOMPLETE;
+    }
+    if (src[8] != 0x20u8) {
+        if (src[8] == 0x0Au8) { return HTTP_ERR_BARE_LF; }
+        if (src[8] == 0x0Du8) { return HTTP_ERR_BARE_CR; }
+        return HTTP_ERR_INVALID_VERSION;
+    }
+
+    // 3DIGIT status-code (100..999).
+    u16 code = 0u16;
+    for (usize i = 0; i < 3; i++)
+    invariant i <= 3
+    invariant code <= 999u16
+    decreases 3 - i {
+        if (9 + i >= src.len) {
+            return HTTP_INCOMPLETE;
+        }
+        const u8 c = src[9 + i];
+        if (c == 0x0Au8) { return HTTP_ERR_BARE_LF; }
+        if (c == 0x0Du8) { return HTTP_ERR_BARE_CR; }
+        if (c < b'0' || c > b'9') {
+            return HTTP_ERR_INVALID_STATUS;
+        }
+        if (i == 0 && c == b'0') {
+            return HTTP_ERR_INVALID_STATUS;
+        }
+        if (code > 99u16) {
+            return HTTP_ERR_INVALID_STATUS;
+        }
+        code = code * 10u16 + u16(c - b'0');
+    }
+
+    if (src.len < 13) {
+        return HTTP_INCOMPLETE;
+    }
+    usize p = 12;
+    const u8 sep = src[p];
+    if (sep == 0x0Au8) {
+        return HTTP_ERR_BARE_LF;
+    }
+    if (sep == 0x0Du8) {
+        // RFC 9112 §4 allows optional SP when reason-phrase is omitted (`HTTP/1.1 200\r\n`).
+        if (src.len < 14) {
+            return HTTP_INCOMPLETE;
+        }
+        if (src[13] != 0x0Au8) {
+            return HTTP_ERR_BARE_CR;
+        }
+        out_minor = minor;
+        out_status = code;
+        out_reason.start = 12;
+        out_reason.len = 0;
+        out_next_pos = 14;
+        return HTTP_OK;
+    }
+    if (sep != 0x20u8) {
+        return HTTP_ERR_INVALID_STATUS;
+    }
+    p = 13;
+
+    // Reason-phrase: *( HTAB / SP / VCHAR / obs-text ) CRLF
+    const usize reason_start = p;
+    while (p < src.len)
+    invariant p >= reason_start && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == 0x0Du8) {
+            if (p + 1 >= src.len) {
+                return HTTP_INCOMPLETE;
+            }
+            if (src[p + 1] != 0x0Au8) {
+                return HTTP_ERR_BARE_CR;
+            }
+            out_minor = minor;
+            out_status = code;
+            out_reason.start = reason_start;
+            out_reason.len = p - reason_start;
+            out_next_pos = p + 2;
+            return HTTP_OK;
+        }
+        if (c == 0x0Au8) {
+            return HTTP_ERR_BARE_LF;
+        }
+        if (!is_field_vchar_or_obs(c)) {
+            return HTTP_ERR_INVALID_REASON;
+        }
+        p += 1;
+    }
+    return HTTP_INCOMPLETE;
+}
+
+// ============================================================================
+// Streaming Header Field Cursor & Smuggling Guard
+// ============================================================================
+
+/// Initialize a streaming header cursor right after a parsed request-line.
+pub void header_cursor_init_request(out HttpHeaderCursor cur, usize start_pos, u8 version_minor)
+requires version_minor <= 1u8
+ensures cur.active == 1u8
+ensures cur.pos == start_pos
+ensures cur.version_minor <= 1u8
+ensures cur.is_chunked == 0u8
+ensures cur.has_other_te_coding == 0u8
+ensures cur.connection_close == 0u8
+ensures cur.connection_keep_alive == 0u8
+modifies cur
+{
+    cur.pos = start_pos;
+    cur.active = 1u8;
+    cur.is_request = 1u8;
+    cur.version_minor = version_minor;
+    cur.has_content_length = 0u8;
+    cur.status_code = 0u16;
+    cur.is_chunked = 0u8;
+    cur.has_transfer_encoding = 0u8;
+    cur.has_other_te_coding = 0u8;
+    cur.has_host = 0u8;
+    cur.connection_close = 0u8;
+    cur.connection_keep_alive = 0u8;
+    cur.done = 0u8;
+    cur.pad0 = 0u8;
+    cur.pad1 = 0u16;
+    cur.err_code = 0;
+    cur.content_length = 0u64;
+    cur.header_count = 0;
+    cur.host.start = 0;
+    cur.host.len = 0;
+}
+
+/// Initialize a streaming header cursor right after a parsed status-line.
+pub void header_cursor_init_response(
+    out HttpHeaderCursor cur,
+    usize start_pos,
+    u8 version_minor,
+    u16 status_code
+)
+requires version_minor <= 1u8
+ensures cur.active == 1u8
+ensures cur.pos == start_pos
+ensures cur.version_minor <= 1u8
+ensures cur.is_chunked == 0u8
+ensures cur.has_other_te_coding == 0u8
+ensures cur.connection_close == 0u8
+ensures cur.connection_keep_alive == 0u8
+modifies cur
+{
+    cur.pos = start_pos;
+    cur.active = 1u8;
+    cur.is_request = 0u8;
+    cur.version_minor = version_minor;
+    cur.has_content_length = 0u8;
+    cur.status_code = status_code;
+    cur.is_chunked = 0u8;
+    cur.has_transfer_encoding = 0u8;
+    cur.has_other_te_coding = 0u8;
+    cur.has_host = 0u8;
+    cur.connection_close = 0u8;
+    cur.connection_keep_alive = 0u8;
+    cur.done = 0u8;
+    cur.pad0 = 0u8;
+    cur.pad1 = 0u16;
+    cur.err_code = 0;
+    cur.content_length = 0u64;
+    cur.header_count = 0;
+    cur.host.start = 0;
+    cur.host.len = 0;
+}
+
+inline i32 fail_header_cursor(out HttpHeaderCursor cur, i32 err)
+modifies cur
+{
+    cur.err_code = err;
+    return err;
+}
+
+/// Parse the next header field from `src` at `cur.pos`.
+/// Returns:
+///   - `HTTP_OK` (`0`) with `out_has_header == 1`: valid header written to `out_hdr`.
+///   - `HTTP_OK` (`0`) with `out_has_header == 0`: end-of-headers (`\r\n`) reached and
+///     all message-level framing invariants (`Host`, `TE` finality) passed; `cur.pos`
+///     points to the first byte of the message body.
+///   - `HTTP_INCOMPLETE` (`1`): more bytes needed (cursor unchanged so caller can retry).
+///   - `< 0`: fatal protocol/smuggling error (recorded in `cur.err_code`).
+pub i32 next_header(
+    const u8[] src,
+    out HttpHeaderCursor cur,
+    out HttpHeader out_hdr,
+    out u8 out_has_header
+)
+requires src.len <= MAX_HTTP_LEN
+requires cur.pos <= src.len
+requires cur.is_chunked <= 1u8
+requires cur.has_other_te_coding <= 1u8
+requires cur.connection_close <= 1u8 && cur.connection_keep_alive <= 1u8
+ensures cur.pos <= src.len
+ensures cur.is_chunked <= 1u8
+ensures cur.has_other_te_coding <= 1u8
+ensures cur.connection_close <= 1u8 && cur.connection_keep_alive <= 1u8
+ensures out_has_header <= 1u8
+modifies cur, out_hdr, out_has_header
+{
+    out_hdr.name.start = 0;
+    out_hdr.name.len = 0;
+    out_hdr.value.start = 0;
+    out_hdr.value.len = 0;
+    out_has_header = 0u8;
+
+    if (cur.active != 1u8 || cur.version_minor > 1u8) {
+        cur.host.start = 0;
+        cur.host.len = 0;
+        return HTTP_ERR_INVALID_ARG;
+    }
+    if (cur.host.start > src.len) {
+        cur.host.start = 0;
+        cur.host.len = 0;
+        return HTTP_ERR_INVALID_ARG;
+    }
+    if (cur.host.len > src.len - cur.host.start) {
+        cur.host.start = 0;
+        cur.host.len = 0;
+        return HTTP_ERR_INVALID_ARG;
+    }
+
+    if (cur.err_code != 0) {
+        return cur.err_code;
+    }
+    if (cur.done != 0u8) {
+        return HTTP_OK;
+    }
+
+    usize p = cur.pos;
+    if (p >= src.len) {
+        return HTTP_INCOMPLETE;
+    }
+
+    const u8 first = src[p];
+    if (first == 0x0Du8) {
+        if (p + 1 >= src.len) {
+            return HTTP_INCOMPLETE;
+        }
+        if (src[p + 1] != 0x0Au8) {
+            return fail_header_cursor(cur, HTTP_ERR_BARE_CR);
+        }
+        // End of headers CRLF. Enforce message-level RFC 9112 framing invariants!
+        if (cur.is_request != 0u8) {
+            if (cur.version_minor == 1u8 && cur.has_host == 0u8) {
+                return fail_header_cursor(cur, HTTP_ERR_MISSING_HOST);
+            }
+            // RFC 9112 §6.3 Rule 3: if Transfer-Encoding is present in a request,
+            // `chunked` MUST be the final transfer-coding.
+            if (cur.has_transfer_encoding != 0u8 && cur.is_chunked == 0u8) {
+                return fail_header_cursor(cur, HTTP_ERR_INVALID_TE);
+            }
+        }
+        cur.pos = p + 2;
+        cur.done = 1u8;
+        out_has_header = 0u8;
+        return HTTP_OK;
+    }
+    if (first == 0x0Au8) {
+        return fail_header_cursor(cur, HTTP_ERR_BARE_LF);
+    }
+    if (first == 0x20u8 || first == 0x09u8) {
+        return fail_header_cursor(cur, HTTP_ERR_OBS_FOLD);
+    }
+
+    // Parse field-name (1*tchar followed immediately by ':').
+    const usize name_start = p;
+    while (p < src.len)
+    invariant p >= name_start && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == b':') {
+            break;
+        }
+        if (c == 0x0Au8) { return fail_header_cursor(cur, HTTP_ERR_BARE_LF); }
+        if (c == 0x0Du8) { return fail_header_cursor(cur, HTTP_ERR_BARE_CR); }
+        if (!is_tchar(c)) {
+            return fail_header_cursor(cur, HTTP_ERR_INVALID_HEADER_NAME);
+        }
+        p += 1;
+    }
+    if (p == src.len) {
+        return HTTP_INCOMPLETE;
+    }
+    if (p == name_start) {
+        return fail_header_cursor(cur, HTTP_ERR_INVALID_HEADER_NAME);
+    }
+    const usize name_len = p - name_start;
+    assert name_start <= src.len && name_len <= src.len - name_start;
+    p += 1; // skip ':'
+
+    // Parse field-value up to strict CRLF.
+    const usize raw_val_start = p;
+    while (p < src.len)
+    invariant p >= raw_val_start && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == 0x0Du8) {
+            if (p + 1 >= src.len) {
+                return HTTP_INCOMPLETE;
+            }
+            if (src[p + 1] != 0x0Au8) {
+                return fail_header_cursor(cur, HTTP_ERR_BARE_CR);
+            }
+            break;
+        }
+        if (c == 0x0Au8) {
+            return fail_header_cursor(cur, HTTP_ERR_BARE_LF);
+        }
+        if (!is_field_vchar_or_obs(c)) {
+            return fail_header_cursor(cur, HTTP_ERR_INVALID_HEADER_VALUE);
+        }
+        p += 1;
+    }
+    if (p == src.len) {
+        return HTTP_INCOMPLETE;
+    }
+    const usize raw_val_end = p;
+    if (src.len - p < 2) {
+        return HTTP_INCOMPLETE;
+    }
+    const usize next_pos = p + 2;
+
+    // Trim leading & trailing OWS (SP / HTAB) per RFC 9110 §5.5.
+    usize vs = raw_val_start;
+    while (vs < raw_val_end && is_ows(src[vs]))
+    invariant vs >= raw_val_start && vs <= raw_val_end
+    decreases raw_val_end - vs {
+        vs += 1;
+    }
+    usize ve = raw_val_end;
+    while (ve > vs && is_ows(src[ve - 1]))
+    invariant ve >= vs && ve <= raw_val_end
+    decreases ve - vs {
+        ve -= 1;
+    }
+    const usize vlen = ve - vs;
+
+    // Enforce smuggling & framing semantics on security-critical headers.
+    const bool resp_no_body_framing = (cur.is_request == 0u8)
+        && ((cur.status_code >= 100u16 && cur.status_code <= 199u16) || cur.status_code == 204u16);
+
+    if (span_eq_ci_lit(src, name_start, name_len, LIT_CONTENT_LENGTH)) {
+        if (resp_no_body_framing) {
+            return fail_header_cursor(cur, HTTP_ERR_INVALID_FRAMING);
+        }
+        if (cur.has_transfer_encoding != 0u8) {
+            return fail_header_cursor(cur, HTTP_ERR_SMUGGLING_CL_TE);
+        }
+        if (cur.has_content_length != 0u8) {
+            return fail_header_cursor(cur, HTTP_ERR_CONFLICTING_CL);
+        }
+        u64 cl_val = 0u64;
+        const i32 clrc = parse_content_length_value(src, vs, vlen, cl_val);
+        if (clrc != HTTP_OK) {
+            return fail_header_cursor(cur, clrc);
+        }
+        cur.has_content_length = 1u8;
+        cur.content_length = cl_val;
+    } else if (span_eq_ci_lit(src, name_start, name_len, LIT_TRANSFER_ENCODING)) {
+        if (resp_no_body_framing) {
+            return fail_header_cursor(cur, HTTP_ERR_INVALID_FRAMING);
+        }
+        // RFC 9112 §6.1: Transfer-Encoding is forbidden in ANY HTTP/1.0 message (request or response).
+        if (cur.version_minor == 0u8) {
+            return fail_header_cursor(cur, HTTP_ERR_INVALID_FRAMING);
+        }
+        if (cur.has_content_length != 0u8) {
+            return fail_header_cursor(cur, HTTP_ERR_SMUGGLING_CL_TE);
+        }
+        u8 chunked = cur.is_chunked;
+        u8 other = cur.has_other_te_coding;
+        const i32 terc = parse_transfer_encoding_value(src, vs, vlen, chunked, other);
+        if (terc != HTTP_OK) {
+            return fail_header_cursor(cur, terc);
+        }
+        cur.has_transfer_encoding = 1u8;
+        cur.is_chunked = chunked;
+        cur.has_other_te_coding = other;
+    } else if (cur.is_request != 0u8 && span_eq_ci_lit(src, name_start, name_len, LIT_HOST)) {
+        if (cur.has_host != 0u8) {
+            return fail_header_cursor(cur, HTTP_ERR_DUPLICATE_HOST);
+        }
+        if (!is_valid_host_value(src, vs, vlen, 0u8)) {
+            return fail_header_cursor(cur, HTTP_ERR_INVALID_HOST);
+        }
+        cur.has_host = 1u8;
+        cur.host.start = vs;
+        cur.host.len = vlen;
+    } else if (span_eq_ci_lit(src, name_start, name_len, LIT_CONNECTION)) {
+        u8 c_close = cur.connection_close;
+        u8 c_ka = cur.connection_keep_alive;
+        parse_connection_value(src, vs, vlen, c_close, c_ka);
+        cur.connection_close = c_close;
+        cur.connection_keep_alive = c_ka;
+    }
+
+    cur.pos = next_pos;
+    if (cur.header_count < MAX_HTTP_LEN) {
+        cur.header_count += 1;
+    }
+    out_hdr.name.start = name_start;
+    out_hdr.name.len = name_len;
+    out_hdr.value.start = vs;
+    out_hdr.value.len = vlen;
+    out_has_header = 1u8;
+    return HTTP_OK;
+}
+
+// ============================================================================
+// Whole-Head Request & Response Parsers (caller-owned HttpHeader[] array)
+// ============================================================================
+
+inline void reset_request(out HttpRequest req)
+modifies req
+{
+    req.method.start = 0;
+    req.method.len = 0;
+    req.target.start = 0;
+    req.target.len = 0;
+    req.host.start = 0;
+    req.host.len = 0;
+    req.version_major = 0u8;
+    req.version_minor = 0u8;
+    req.target_form = 0u8;
+    req.has_content_length = 0u8;
+    req.is_chunked = 0u8;
+    req.has_transfer_encoding = 0u8;
+    req.has_other_te_coding = 0u8;
+    req.has_host = 0u8;
+    req.connection_close = 0u8;
+    req.connection_keep_alive = 0u8;
+    req.pad0 = 0u16;
+    req.pad1 = 0u32;
+    req.content_length = 0u64;
+    req.header_count = 0;
+    req.bytes_consumed = 0;
+}
+
+inline void reset_response(out HttpResponse resp)
+modifies resp
+{
+    resp.reason.start = 0;
+    resp.reason.len = 0;
+    resp.version_major = 0u8;
+    resp.version_minor = 0u8;
+    resp.status_code = 0u16;
+    resp.has_content_length = 0u8;
+    resp.is_chunked = 0u8;
+    resp.has_transfer_encoding = 0u8;
+    resp.has_other_te_coding = 0u8;
+    resp.connection_close = 0u8;
+    resp.connection_keep_alive = 0u8;
+    resp.pad0 = 0u16;
+    resp.pad1 = 0u32;
+    resp.content_length = 0u64;
+    resp.header_count = 0;
+    resp.bytes_consumed = 0;
+}
+
+/// Parse a complete HTTP/1.x request head (request-line + all headers + final CRLF).
+/// Returns `HTTP_ERR_TOO_MANY_HEADERS` if headers exceed `out_headers.len` (never silently truncates).
+pub i32 parse_request(
+    const u8[] src,
+    out HttpRequest out_req,
+    noalias HttpHeader[] out_headers
+)
+requires src.len <= MAX_HTTP_LEN
+modifies out_req, out_headers
+{
+    reset_request(out_req);
+    HttpSpan method;
+    HttpSpan target;
+    u8 minor = 0u8;
+    usize next_pos = 0;
+    const i32 lrc = parse_request_line(src, method, target, minor, next_pos);
+    if (lrc != HTTP_OK) {
+        return lrc;
+    }
+
+    u8 tgt_form = TARGET_FORM_ORIGIN;
+    HttpSpan abs_host;
+    const i32 trc = validate_request_target(src, method.start, method.len, target.start, target.len, tgt_form, abs_host);
+    if (trc != HTTP_OK) {
+        return trc;
+    }
+
+    HttpHeaderCursor cur;
+    header_cursor_init_request(cur, next_pos, minor);
+    usize count = 0;
+    usize pos = next_pos;
+
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant cur.pos == pos
+    invariant cur.is_chunked <= 1u8
+    invariant cur.has_other_te_coding <= 1u8
+    invariant cur.connection_close <= 1u8 && cur.connection_keep_alive <= 1u8
+    invariant count <= out_headers.len
+    decreases src.len - pos {
+        HttpHeader hdr;
+        u8 has_hdr = 0u8;
+        const i32 hrc = next_header(src, cur, hdr, has_hdr);
+        if (hrc != HTTP_OK) {
+            return hrc;
+        }
+        if (has_hdr == 0u8) {
+            // RFC 9112 §3.2.2 / §3.2.3: for absolute-form and CONNECT authority-form,
+            // reject any Host header that disagrees with the target authority!
+            HttpSpan effective_host = cur.host;
+            u8 effective_has_host = cur.has_host;
+            if (tgt_form == TARGET_FORM_ABSOLUTE || tgt_form == TARGET_FORM_AUTHORITY) {
+                if (cur.has_host != 0u8) {
+                    if (cur.host.start > src.len) {
+                        return HTTP_ERR_INVALID_HOST;
+                    }
+                    if (cur.host.len > src.len - cur.host.start) {
+                        return HTTP_ERR_INVALID_HOST;
+                    }
+                    if (!spans_eq_ci(src, cur.host.start, cur.host.len, abs_host.start, abs_host.len)) {
+                        return HTTP_ERR_INVALID_HOST;
+                    }
+                }
+                effective_host = abs_host;
+                effective_has_host = 1u8;
+            }
+            out_req.method = method;
+            out_req.target = target;
+            out_req.host = effective_host;
+            out_req.version_major = 1u8;
+            out_req.version_minor = minor;
+            out_req.target_form = tgt_form;
+            out_req.has_content_length = cur.has_content_length;
+            out_req.is_chunked = cur.is_chunked;
+            out_req.has_transfer_encoding = cur.has_transfer_encoding;
+            out_req.has_other_te_coding = cur.has_other_te_coding;
+            out_req.has_host = effective_has_host;
+            out_req.connection_close = cur.connection_close;
+            out_req.connection_keep_alive = cur.connection_keep_alive;
+            out_req.content_length = cur.content_length;
+            out_req.header_count = count;
+            out_req.bytes_consumed = cur.pos;
+            return HTTP_OK;
+        }
+        if (cur.pos <= pos) {
+            return HTTP_ERR_INVALID_HEADER_NAME;
+        }
+        if (count >= out_headers.len) {
+            return HTTP_ERR_TOO_MANY_HEADERS;
+        }
+        out_headers[count] = hdr;
+        count += 1;
+        pos = cur.pos;
+    }
+    return HTTP_INCOMPLETE;
+}
+
+/// Parse a complete HTTP/1.x response head (status-line + all headers + final CRLF).
+/// Returns `HTTP_ERR_TOO_MANY_HEADERS` if headers exceed `out_headers.len` (never silently truncates).
+pub i32 parse_response(
+    const u8[] src,
+    out HttpResponse out_resp,
+    noalias HttpHeader[] out_headers
+)
+requires src.len <= MAX_HTTP_LEN
+modifies out_resp, out_headers
+{
+    reset_response(out_resp);
+    u8 minor = 0u8;
+    u16 status = 0u16;
+    HttpSpan reason;
+    usize next_pos = 0;
+    const i32 lrc = parse_status_line(src, minor, status, reason, next_pos);
+    if (lrc != HTTP_OK) {
+        return lrc;
+    }
+
+    HttpHeaderCursor cur;
+    header_cursor_init_response(cur, next_pos, minor, status);
+    usize count = 0;
+    usize pos = next_pos;
+
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant cur.pos == pos
+    invariant cur.is_chunked <= 1u8
+    invariant cur.has_other_te_coding <= 1u8
+    invariant cur.connection_close <= 1u8 && cur.connection_keep_alive <= 1u8
+    invariant count <= out_headers.len
+    decreases src.len - pos {
+        HttpHeader hdr;
+        u8 has_hdr = 0u8;
+        const i32 hrc = next_header(src, cur, hdr, has_hdr);
+        if (hrc != HTTP_OK) {
+            return hrc;
+        }
+        if (has_hdr == 0u8) {
+            out_resp.reason = reason;
+            out_resp.version_major = 1u8;
+            out_resp.version_minor = minor;
+            out_resp.status_code = status;
+            out_resp.has_content_length = cur.has_content_length;
+            out_resp.is_chunked = cur.is_chunked;
+            out_resp.has_transfer_encoding = cur.has_transfer_encoding;
+            out_resp.has_other_te_coding = cur.has_other_te_coding;
+            out_resp.connection_close = cur.connection_close;
+            out_resp.connection_keep_alive = cur.connection_keep_alive;
+            out_resp.content_length = cur.content_length;
+            out_resp.header_count = count;
+            out_resp.bytes_consumed = cur.pos;
+            return HTTP_OK;
+        }
+        if (cur.pos <= pos) {
+            return HTTP_ERR_INVALID_HEADER_NAME;
+        }
+        if (count >= out_headers.len) {
+            return HTTP_ERR_TOO_MANY_HEADERS;
+        }
+        out_headers[count] = hdr;
+        count += 1;
+        pos = cur.pos;
+    }
+    return HTTP_INCOMPLETE;
+}
+
+// ============================================================================
+// Streaming RFC 9112 §7.1 Chunked Transfer-Encoding Decoder
+// ============================================================================
+
+/// Initialize a streaming `HttpChunkDecoder`.
+pub void chunk_decoder_init(out HttpChunkDecoder dec)
+modifies dec
+{
+    dec.chunk_remaining = 0u64;
+    dec.total_decoded = 0u64;
+    dec.ext_bytes = 0u32;
+    dec.trailer_bytes = 0u32;
+    dec.trailer_count = 0u32;
+    dec.err_code = 0;
+    dec.state = CST_SIZE_START;
+    dec.size_digits = 0u8;
+    dec.trailer_name_len = 0u8;
+    dec.trailer_name_overflow = 0u8;
+    dec.active = 1u8;
+    dec.pad0 = 0u8;
+    dec.pad1 = 0u16;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        dec.trailer_name[i] = 0u8;
+    }
+}
+
+inline bool is_hex_digit(u8 c) {
+    return (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F');
+}
+
+inline u64 hex_digit_val(u8 c)
+ensures result <= 15u64
+{
+    if (c >= b'0' && c <= b'9') { return u64(c - b'0'); }
+    if (c >= b'a' && c <= b'f') { return u64(c - b'a') + 10u64; }
+    if (c >= b'A' && c <= b'F') { return u64(c - b'A') + 10u64; }
+    return 0u64;
+}
+
+inline bool trailer_buf_eq(const u8[] buf, usize len, const u8[] lit)
+requires buf.len == 32 && len <= 32
+{
+    if (len != lit.len) {
+        return false;
+    }
+    for (usize i = 0; i < len; i++)
+    invariant i <= len
+    decreases len - i {
+        if (buf[i] != lit[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool is_forbidden_trailer(const u8[] buf, usize len, u8 overflow)
+requires buf.len == 32 && len <= 32
+{
+    if (overflow != 0u8) {
+        return false;
+    }
+    return trailer_buf_eq(buf, len, LIT_CONTENT_LENGTH)
+        || trailer_buf_eq(buf, len, LIT_TRANSFER_ENCODING)
+        || trailer_buf_eq(buf, len, LIT_HOST)
+        || trailer_buf_eq(buf, len, LIT_TRAILER);
+}
+
+inline i32 fail_chunk(out HttpChunkDecoder dec, i32 err, usize sp, usize dp, out usize out_consumed, out usize out_written)
+ensures out_consumed == sp
+ensures out_written == dp
+modifies dec, out_consumed, out_written
+{
+    dec.state = CST_ERROR;
+    dec.err_code = err;
+    out_consumed = sp;
+    out_written = dp;
+    return err;
+}
+
+/// Incrementally decode chunked-transfer bytes from `src` into `dst`.
+/// Returns:
+///   - `HTTP_OK` (`0`): complete chunked body (`0\r\n[trailers]\r\n`) decoded;
+///     `out_consumed` is the exact offset of the first trailing byte in `src`.
+///   - `HTTP_INCOMPLETE` (`1`): feed more input bytes or drain `dst[0..out_written]`
+///     and resume from `src[out_consumed..]`.
+///   - `< 0`: fatal protocol/smuggling error (sticky in `dec`).
+pub i32 chunk_decode(
+    out HttpChunkDecoder dec,
+    const u8[] src,
+    noalias u8[] dst,
+    out usize out_consumed,
+    out usize out_written
+)
+requires src.len <= MAX_HTTP_LEN
+requires dst.len <= MAX_HTTP_LEN
+ensures out_consumed <= src.len
+ensures out_written <= dst.len
+modifies dec, dst, out_consumed, out_written
+{
+    out_consumed = 0;
+    out_written = 0;
+
+    if (dec.active != 1u8 || dec.state > CST_ERROR || dec.trailer_name_len > 32u8) {
+        return HTTP_ERR_INVALID_ARG;
+    }
+    if (dec.state == CST_DATA) {
+        if (dec.chunk_remaining == 0u64) {
+            return HTTP_ERR_INVALID_ARG;
+        }
+    }
+    if (dec.state == CST_ERROR) {
+        return (dec.err_code != 0) ? dec.err_code : HTTP_ERR_CHUNK_SIZE;
+    }
+    if (dec.state == CST_DONE) {
+        return HTTP_OK;
+    }
+
+    usize sp = 0;
+    usize dp = 0;
+
+    while (sp < src.len)
+    invariant sp <= src.len
+    invariant dp <= dst.len
+    invariant dec.trailer_name_len <= 32u8
+    decreases src.len - sp {
+        const u8 st = dec.state;
+        if (st == CST_DATA) {
+            if (dec.chunk_remaining == 0u64) {
+                return fail_chunk(dec, HTTP_ERR_INVALID_ARG, sp, dp, out_consumed, out_written);
+            }
+            if (dp >= dst.len) {
+                out_consumed = sp;
+                out_written = dp;
+                return HTTP_INCOMPLETE;
+            }
+            const usize in_avail = src.len - sp;
+            const usize out_avail = dst.len - dp;
+            usize take = (in_avail < out_avail) ? in_avail : out_avail;
+            if (dec.chunk_remaining < u64(take)) {
+                take = usize(dec.chunk_remaining);
+            }
+            assert take >= 1;
+            assert take <= in_avail;
+            assert take <= out_avail;
+            const usize next_sp = sp + take;
+            const usize next_dp = dp + take;
+            assert next_sp > sp;
+            assert next_sp <= src.len;
+            assert next_dp <= dst.len;
+            if (dec.total_decoded > 0xFFFFFFFFFFFFFFFFu64 - u64(take)) {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_OVERFLOW, sp, dp, out_consumed, out_written);
+            }
+            // Copy backwards so LLVM never synthesizes external `memcpy` call.
+            usize k = take;
+            while (k > 0)
+            invariant k <= take
+            decreases k {
+                k -= 1;
+                assert sp + k < src.len && dp + k < dst.len;
+                dst[dp + k] = src[sp + k];
+            }
+            sp = next_sp;
+            dp = next_dp;
+            dec.chunk_remaining -= u64(take);
+            dec.total_decoded += u64(take);
+            if (dec.chunk_remaining == 0u64) {
+                dec.state = CST_DATA_CR;
+            } else if (dp >= dst.len) {
+                out_consumed = sp;
+                out_written = dp;
+                return HTTP_INCOMPLETE;
+            }
+            continue;
+        }
+
+        const u8 c = src[sp];
+        sp += 1;
+
+        if (st == CST_SIZE_START) {
+            if (is_hex_digit(c)) {
+                dec.chunk_remaining = hex_digit_val(c);
+                dec.size_digits = 1u8;
+                dec.state = CST_SIZE_HEX;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_SIZE, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_SIZE_HEX) {
+            if (is_hex_digit(c)) {
+                // Cap total hex digits at 16 (prevents unlimited leading-zero DoS & u64 overflow).
+                if (dec.size_digits >= MAX_CHUNK_SIZE_HEX_DIGITS || dec.chunk_remaining > 0x0FFFFFFFFFFFFFFFu64) {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_SIZE, sp, dp, out_consumed, out_written);
+                }
+                dec.size_digits += 1u8;
+                dec.chunk_remaining = (dec.chunk_remaining << 4u64) | hex_digit_val(c);
+            } else if (c == 0x0Du8) {
+                dec.state = CST_SIZE_LF;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else if (c == b';') {
+                // Cumulative per-body chunk-extension budget (CVE-2023-39326 defense).
+                if (dec.ext_bytes >= MAX_CHUNK_EXT_BYTES) {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+                }
+                dec.ext_bytes += 1u32;
+                dec.state = CST_EXT_NAME_BWS;
+            } else if (is_ows(c)) {
+                if (dec.ext_bytes >= MAX_CHUNK_EXT_BYTES) {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+                }
+                dec.ext_bytes += 1u32;
+                dec.state = CST_EXT_BWS_PRE_SEMI;
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_SIZE, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_EXT_BWS_PRE_SEMI) {
+            if (dec.ext_bytes >= MAX_CHUNK_EXT_BYTES) {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+            dec.ext_bytes += 1u32;
+            if (is_ows(c)) {
+                // stay
+            } else if (c == b';') {
+                dec.state = CST_EXT_NAME_BWS;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_EXT_NAME_BWS) {
+            if (dec.ext_bytes >= MAX_CHUNK_EXT_BYTES) {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+            dec.ext_bytes += 1u32;
+            if (is_ows(c)) {
+                // stay
+            } else if (is_tchar(c)) {
+                dec.state = CST_EXT_NAME;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_EXT_NAME) {
+            if (c == 0x0Du8) {
+                dec.state = CST_SIZE_LF;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else {
+                if (dec.ext_bytes >= MAX_CHUNK_EXT_BYTES) {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+                }
+                dec.ext_bytes += 1u32;
+                if (is_tchar(c)) {
+                    // stay
+                } else if (is_ows(c)) {
+                    dec.state = CST_EXT_AFTER_NAME_BWS;
+                } else if (c == b'=') {
+                    dec.state = CST_EXT_VAL_BWS;
+                } else if (c == b';') {
+                    dec.state = CST_EXT_NAME_BWS;
+                } else {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+                }
+            }
+        } else if (st == CST_EXT_AFTER_NAME_BWS) {
+            if (dec.ext_bytes >= MAX_CHUNK_EXT_BYTES) {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+            dec.ext_bytes += 1u32;
+            if (is_ows(c)) {
+                // stay
+            } else if (c == b'=') {
+                dec.state = CST_EXT_VAL_BWS;
+            } else if (c == b';') {
+                dec.state = CST_EXT_NAME_BWS;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_EXT_VAL_BWS) {
+            if (dec.ext_bytes >= MAX_CHUNK_EXT_BYTES) {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+            dec.ext_bytes += 1u32;
+            if (is_ows(c)) {
+                // stay
+            } else if (c == b'"') {
+                dec.state = CST_EXT_QSTR;
+            } else if (is_tchar(c)) {
+                dec.state = CST_EXT_TOKEN;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_EXT_TOKEN) {
+            if (c == 0x0Du8) {
+                dec.state = CST_SIZE_LF;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else {
+                if (dec.ext_bytes >= MAX_CHUNK_EXT_BYTES) {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+                }
+                dec.ext_bytes += 1u32;
+                if (is_tchar(c)) {
+                    // stay
+                } else if (is_ows(c)) {
+                    dec.state = CST_EXT_BWS_PRE_SEMI;
+                } else if (c == b';') {
+                    dec.state = CST_EXT_NAME_BWS;
+                } else {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+                }
+            }
+        } else if (st == CST_EXT_QSTR) {
+            if (dec.ext_bytes >= MAX_CHUNK_EXT_BYTES) {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+            dec.ext_bytes += 1u32;
+            if (c == b'"') {
+                dec.state = CST_EXT_AFTER_QSTR;
+            } else if (c == b'\\') {
+                dec.state = CST_EXT_QSTR_ESC;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else if (c == 0x0Du8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_CR, sp, dp, out_consumed, out_written);
+            } else if (is_field_vchar_or_obs(c)) {
+                // valid qdtext
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_EXT_QSTR_ESC) {
+            if (dec.ext_bytes >= MAX_CHUNK_EXT_BYTES) {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+            dec.ext_bytes += 1u32;
+            if (is_field_vchar_or_obs(c)) {
+                dec.state = CST_EXT_QSTR;
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_EXT_AFTER_QSTR) {
+            if (c == 0x0Du8) {
+                dec.state = CST_SIZE_LF;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else {
+                if (dec.ext_bytes >= MAX_CHUNK_EXT_BYTES) {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+                }
+                dec.ext_bytes += 1u32;
+                if (is_ows(c)) {
+                    dec.state = CST_EXT_BWS_PRE_SEMI;
+                } else if (c == b';') {
+                    dec.state = CST_EXT_NAME_BWS;
+                } else {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_EXT, sp, dp, out_consumed, out_written);
+                }
+            }
+        } else if (st == CST_SIZE_LF) {
+            if (c != 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_CR, sp, dp, out_consumed, out_written);
+            }
+            if (dec.chunk_remaining == 0u64) {
+                dec.state = CST_TRAILER_START;
+            } else {
+                dec.state = CST_DATA;
+            }
+        } else if (st == CST_DATA_CR) {
+            if (c == 0x0Du8) {
+                dec.state = CST_DATA_LF;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_CRLF, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_DATA_LF) {
+            if (c != 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_CRLF, sp, dp, out_consumed, out_written);
+            }
+            dec.state = CST_SIZE_START;
+        } else if (st == CST_TRAILER_START) {
+            if (c == 0x0Du8) {
+                dec.state = CST_TRAILER_END_LF;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else if (is_ows(c)) {
+                return fail_chunk(dec, HTTP_ERR_OBS_FOLD, sp, dp, out_consumed, out_written);
+            } else if (is_tchar(c)) {
+                if (dec.trailer_bytes >= MAX_TRAILER_BYTES) {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_TRAILER, sp, dp, out_consumed, out_written);
+                }
+                dec.trailer_bytes += 1u32;
+                dec.trailer_name[0] = ascii_lower(c);
+                dec.trailer_name_len = 1u8;
+                dec.trailer_name_overflow = 0u8;
+                dec.state = CST_TRAILER_NAME;
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_TRAILER, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_TRAILER_NAME) {
+            if (dec.trailer_bytes >= MAX_TRAILER_BYTES) {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_TRAILER, sp, dp, out_consumed, out_written);
+            }
+            dec.trailer_bytes += 1u32;
+            if (c == b':') {
+                if (is_forbidden_trailer(dec.trailer_name, usize(dec.trailer_name_len), dec.trailer_name_overflow)) {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_TRAILER, sp, dp, out_consumed, out_written);
+                }
+                if (dec.trailer_count < 0xFFFFFFFFu32) {
+                    dec.trailer_count += 1u32;
+                }
+                dec.state = CST_TRAILER_VALUE;
+            } else if (is_tchar(c)) {
+                const u8 tlen = dec.trailer_name_len;
+                if (tlen < 32u8) {
+                    dec.trailer_name[usize(tlen)] = ascii_lower(c);
+                    dec.trailer_name_len = tlen + 1u8;
+                } else {
+                    dec.trailer_name_overflow = 1u8;
+                }
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else if (c == 0x0Du8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_CR, sp, dp, out_consumed, out_written);
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_TRAILER, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_TRAILER_VALUE) {
+            if (c == 0x0Du8) {
+                dec.state = CST_TRAILER_LF;
+            } else if (c == 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_LF, sp, dp, out_consumed, out_written);
+            } else if (is_field_vchar_or_obs(c)) {
+                if (dec.trailer_bytes >= MAX_TRAILER_BYTES) {
+                    return fail_chunk(dec, HTTP_ERR_CHUNK_TRAILER, sp, dp, out_consumed, out_written);
+                }
+                dec.trailer_bytes += 1u32;
+            } else {
+                return fail_chunk(dec, HTTP_ERR_CHUNK_TRAILER, sp, dp, out_consumed, out_written);
+            }
+        } else if (st == CST_TRAILER_LF) {
+            if (c != 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_CR, sp, dp, out_consumed, out_written);
+            }
+            dec.state = CST_TRAILER_START;
+        } else if (st == CST_TRAILER_END_LF) {
+            if (c != 0x0Au8) {
+                return fail_chunk(dec, HTTP_ERR_BARE_CR, sp, dp, out_consumed, out_written);
+            }
+            dec.state = CST_DONE;
+            out_consumed = sp;
+            out_written = dp;
+            return HTTP_OK;
+        } else {
+            return fail_chunk(dec, HTTP_ERR_INVALID_ARG, sp, dp, out_consumed, out_written);
+        }
+    }
+
+    out_consumed = sp;
+    out_written = dp;
+    return HTTP_INCOMPLETE;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c i32 rhn_http1_parse_request_line(
+    noalias const u8[] src,
+    out HttpSpan out_method,
+    out HttpSpan out_target,
+    out u8 out_minor,
+    out usize out_next_pos
+)
+modifies out_method, out_target, out_minor, out_next_pos
+{
+    out_method.start = 0;
+    out_method.len = 0;
+    out_target.start = 0;
+    out_target.len = 0;
+    out_minor = 0u8;
+    out_next_pos = 0;
+    if (src.len > MAX_HTTP_LEN) {
+        return HTTP_ERR_INVALID_ARG;
+    }
+    return parse_request_line(src, out_method, out_target, out_minor, out_next_pos);
+}
+
+export c i32 rhn_http1_parse_status_line(
+    noalias const u8[] src,
+    out u8 out_minor,
+    out u16 out_status,
+    out HttpSpan out_reason,
+    out usize out_next_pos
+)
+modifies out_minor, out_status, out_reason, out_next_pos
+{
+    out_minor = 0u8;
+    out_status = 0u16;
+    out_reason.start = 0;
+    out_reason.len = 0;
+    out_next_pos = 0;
+    if (src.len > MAX_HTTP_LEN) {
+        return HTTP_ERR_INVALID_ARG;
+    }
+    return parse_status_line(src, out_minor, out_status, out_reason, out_next_pos);
+}
+
+export c i32 rhn_http1_header_cursor_init_request(out HttpHeaderCursor cur, usize start_pos, u8 version_minor)
+modifies cur
+{
+    if (version_minor > 1u8 || start_pos > MAX_HTTP_LEN) {
+        header_cursor_init_request(cur, 0, 0u8);
+        cur.err_code = HTTP_ERR_INVALID_ARG;
+        return HTTP_ERR_INVALID_ARG;
+    }
+    header_cursor_init_request(cur, start_pos, version_minor);
+    return HTTP_OK;
+}
+
+export c i32 rhn_http1_header_cursor_init_response(
+    out HttpHeaderCursor cur,
+    usize start_pos,
+    u8 version_minor,
+    u16 status_code
+)
+modifies cur
+{
+    if (version_minor > 1u8 || start_pos > MAX_HTTP_LEN) {
+        header_cursor_init_response(cur, 0, 0u8, 0u16);
+        cur.err_code = HTTP_ERR_INVALID_ARG;
+        return HTTP_ERR_INVALID_ARG;
+    }
+    header_cursor_init_response(cur, start_pos, version_minor, status_code);
+    return HTTP_OK;
+}
+
+export c i32 rhn_http1_next_header(
+    noalias const u8[] src,
+    out HttpHeaderCursor cur,
+    out HttpHeader out_hdr,
+    out u8 out_has_header
+)
+modifies cur, out_hdr, out_has_header
+{
+    out_hdr.name.start = 0;
+    out_hdr.name.len = 0;
+    out_hdr.value.start = 0;
+    out_hdr.value.len = 0;
+    out_has_header = 0u8;
+    if (src.len > MAX_HTTP_LEN || cur.pos > src.len || cur.active != 1u8 || cur.version_minor > 1u8
+        || cur.is_chunked > 1u8 || cur.has_other_te_coding > 1u8
+        || cur.connection_close > 1u8 || cur.connection_keep_alive > 1u8)
+    {
+        return HTTP_ERR_INVALID_ARG;
+    }
+    return next_header(src, cur, out_hdr, out_has_header);
+}
+
+export c i32 rhn_http1_parse_request(
+    noalias const u8[] src,
+    out HttpRequest out_req,
+    noalias HttpHeader[] out_headers
+)
+modifies out_req, out_headers
+{
+    reset_request(out_req);
+    if (src.len > MAX_HTTP_LEN) {
+        return HTTP_ERR_INVALID_ARG;
+    }
+    return parse_request(src, out_req, out_headers);
+}
+
+export c i32 rhn_http1_parse_response(
+    noalias const u8[] src,
+    out HttpResponse out_resp,
+    noalias HttpHeader[] out_headers
+)
+modifies out_resp, out_headers
+{
+    reset_response(out_resp);
+    if (src.len > MAX_HTTP_LEN) {
+        return HTTP_ERR_INVALID_ARG;
+    }
+    return parse_response(src, out_resp, out_headers);
+}
+
+export c void rhn_http1_chunk_decoder_init(out HttpChunkDecoder dec)
+modifies dec
+{
+    chunk_decoder_init(dec);
+}
+
+export c i32 rhn_http1_chunk_decode(
+    out HttpChunkDecoder dec,
+    noalias const u8[] src,
+    noalias u8[] dst,
+    out usize out_consumed,
+    out usize out_written
+)
+modifies dec, dst, out_consumed, out_written
+{
+    out_consumed = 0;
+    out_written = 0;
+    if (src.len > MAX_HTTP_LEN || dst.len > MAX_HTTP_LEN) {
+        return HTTP_ERR_INVALID_ARG;
+    }
+    return chunk_decode(dec, src, dst, out_consumed, out_written);
+}

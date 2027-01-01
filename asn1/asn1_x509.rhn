@@ -1,0 +1,1238 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room strict RFC 5280 X.509v3 certificate inspector (`asn1.x509`)
+//! built directly on verified `asn1.der`.
+//!
+//! Zero-allocation slice-span inspector enforcing strict DER & RFC 5280 invariants:
+//!   - Rejects trailing garbage after the outer `Certificate` SEQUENCE or inside any
+//!     nested SEQUENCE/SET/extension value.
+//!   - Enforces exact DER byte-for-byte equality between `tbsCertificate.signature`
+//!     and outer `Certificate.signatureAlgorithm` (algorithm OID + parameters mismatch
+//!     defense).
+//!   - Enforces strict DER DEFAULT omission (rejects explicit `[0] INTEGER 0` for v1,
+//!     explicit `critical = FALSE`, and explicit `BasicConstraints.cA = FALSE`).
+//!   - Enforces version-gated fields (`issuerUniqueID`/`subjectUniqueID` require v2+,
+//!     `extensions` requires v3) in strict field order.
+//!   - Validates `Issuer`/`Subject` `Name` RDN structures, `Validity` UTC epoch
+//!     timestamps (strict calendar dates, no fractional seconds, `notAfter >= notBefore`),
+//!     and `SubjectPublicKeyInfo`.
+//!   - Rejects ALL duplicate extension OIDs across the entire certificate (up to 64
+//!     extensions), parses `BasicConstraints` (`isCA`/`pathLen`, rejecting `pathLen`
+//!     when `!isCA`), `KeyUsage` (enforcing X.690 §11.2.2 named-bit-string minimality),
+//!     and `SubjectAltName` (rejecting NUL/non-ASCII in DNS/RFC822/URI and non-4/16-byte
+//!     IP addresses), plus counts unrecognized critical extensions.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+module asn1.x509;
+
+import asn1.der as der;
+
+pub const i32 X509_OK = 0;
+pub const i32 X509_ERR_INVALID_ARG = -1;
+pub const i32 X509_ERR_MALFORMED_DER = -2;
+pub const i32 X509_ERR_TRAILING_DATA = -3;
+pub const i32 X509_ERR_INVALID_VERSION = -4;
+pub const i32 X509_ERR_INVALID_SERIAL = -5;
+pub const i32 X509_ERR_ALG_MISMATCH = -6;
+pub const i32 X509_ERR_INVALID_ALG_ID = -7;
+pub const i32 X509_ERR_INVALID_NAME = -8;
+pub const i32 X509_ERR_INVALID_VALIDITY = -9;
+pub const i32 X509_ERR_INVALID_SPKI = -10;
+pub const i32 X509_ERR_INVALID_SIGNATURE = -11;
+pub const i32 X509_ERR_INVALID_FIELD_ORDER = -12;
+pub const i32 X509_ERR_INVALID_EXTENSION = -13;
+pub const i32 X509_ERR_DUPLICATE_EXTENSION = -14;
+pub const i32 X509_ERR_TOO_MANY_EXTENSIONS = -15;
+pub const i32 X509_ERR_INVALID_SAN = -16;
+pub const i32 X509_ERR_EMPTY_SUBJECT_NO_CRIT_SAN = -17;
+pub const i32 X509_STATUS_EOF = 1;
+
+pub const usize MAX_EXTENSIONS = 64;
+
+// RFC 5280 §4.2.1.3 KeyUsage bit flags (bit N = 1 << N).
+pub const u16 KU_DIGITAL_SIGNATURE = 0x0001u16;
+pub const u16 KU_CONTENT_COMMITMENT = 0x0002u16;
+pub const u16 KU_KEY_ENCIPHERMENT = 0x0004u16;
+pub const u16 KU_DATA_ENCIPHERMENT = 0x0008u16;
+pub const u16 KU_KEY_AGREEMENT = 0x0010u16;
+pub const u16 KU_KEY_CERT_SIGN = 0x0020u16;
+pub const u16 KU_CRL_SIGN = 0x0040u16;
+pub const u16 KU_ENCIPHER_ONLY = 0x0080u16;
+pub const u16 KU_DECIPHER_ONLY = 0x0100u16;
+
+// RFC 5280 §4.2.1.6 GeneralName context tag numbers.
+pub const u8 SAN_OTHER_NAME = 0u8;
+pub const u8 SAN_RFC822_NAME = 1u8;
+pub const u8 SAN_DNS_NAME = 2u8;
+pub const u8 SAN_X400_ADDRESS = 3u8;
+pub const u8 SAN_DIRECTORY_NAME = 4u8;
+pub const u8 SAN_EDI_PARTY_NAME = 5u8;
+pub const u8 SAN_URI = 6u8;
+pub const u8 SAN_IP_ADDRESS = 7u8;
+pub const u8 SAN_REGISTERED_ID = 8u8;
+
+// Standard X.509v3 extension OID DER value bytes (id-ce = 2.5.29 = 0x55 0x1D).
+const u8[3] OID_KEY_USAGE = { 0x55u8, 0x1Du8, 0x0Fu8 };         // 2.5.29.15
+const u8[3] OID_SUBJECT_ALT_NAME = { 0x55u8, 0x1Du8, 0x11u8 };  // 2.5.29.17
+const u8[3] OID_BASIC_CONSTRAINTS = { 0x55u8, 0x1Du8, 0x13u8 }; // 2.5.29.19
+
+pub struct X509Span {
+    usize start;
+    usize len;
+}
+
+pub struct X509SanEntry {
+    u8 kind;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+    X509Span value;
+}
+
+pub struct X509Cert {
+    u8 version;
+    u8 serial_is_negative;
+    u8 has_sig_alg_params;
+    u8 has_spki_alg_params;
+    u8 spki_key_unused_bits;
+    u8 sig_value_unused_bits;
+    u8 has_issuer_uid;
+    u8 has_subject_uid;
+    u8 has_extensions;
+    u8 has_basic_constraints;
+    u8 basic_constraints_critical;
+    u8 is_ca;
+    u8 has_path_len;
+    u8 has_key_usage;
+    u8 key_usage_critical;
+    u8 has_san;
+    u8 san_critical;
+    u8 not_before_is_generalized;
+    u8 not_after_is_generalized;
+    u8 pad0;
+    u16 key_usage_bits;
+    u16 pad1;
+    u32 path_len;
+    u32 extension_count;
+    u32 unknown_critical_count;
+    u32 san_total_count;
+    i64 not_before_epoch;
+    i64 not_after_epoch;
+    X509Span tbs_raw;
+    X509Span serial_raw;
+    X509Span sig_alg_raw;
+    X509Span sig_alg_oid;
+    X509Span sig_alg_params;
+    X509Span issuer_raw;
+    X509Span subject_raw;
+    X509Span spki_raw;
+    X509Span spki_alg_oid;
+    X509Span spki_alg_params;
+    X509Span spki_key_bytes;
+    X509Span sig_value_bytes;
+    X509Span san_ext_raw;
+}
+
+inline void reset_cert(out X509Cert cert)
+modifies cert
+{
+    cert.version = 0u8;
+    cert.serial_is_negative = 0u8;
+    cert.has_sig_alg_params = 0u8;
+    cert.has_spki_alg_params = 0u8;
+    cert.spki_key_unused_bits = 0u8;
+    cert.sig_value_unused_bits = 0u8;
+    cert.has_issuer_uid = 0u8;
+    cert.has_subject_uid = 0u8;
+    cert.has_extensions = 0u8;
+    cert.has_basic_constraints = 0u8;
+    cert.basic_constraints_critical = 0u8;
+    cert.is_ca = 0u8;
+    cert.has_path_len = 0u8;
+    cert.has_key_usage = 0u8;
+    cert.key_usage_critical = 0u8;
+    cert.has_san = 0u8;
+    cert.san_critical = 0u8;
+    cert.not_before_is_generalized = 0u8;
+    cert.not_after_is_generalized = 0u8;
+    cert.pad0 = 0u8;
+    cert.key_usage_bits = 0u16;
+    cert.pad1 = 0u16;
+    cert.path_len = 0u32;
+    cert.extension_count = 0u32;
+    cert.unknown_critical_count = 0u32;
+    cert.san_total_count = 0u32;
+    cert.not_before_epoch = 0i64;
+    cert.not_after_epoch = 0i64;
+    cert.tbs_raw.start = 0;
+    cert.tbs_raw.len = 0;
+    cert.serial_raw.start = 0;
+    cert.serial_raw.len = 0;
+    cert.sig_alg_raw.start = 0;
+    cert.sig_alg_raw.len = 0;
+    cert.sig_alg_oid.start = 0;
+    cert.sig_alg_oid.len = 0;
+    cert.sig_alg_params.start = 0;
+    cert.sig_alg_params.len = 0;
+    cert.issuer_raw.start = 0;
+    cert.issuer_raw.len = 0;
+    cert.subject_raw.start = 0;
+    cert.subject_raw.len = 0;
+    cert.spki_raw.start = 0;
+    cert.spki_raw.len = 0;
+    cert.spki_alg_oid.start = 0;
+    cert.spki_alg_oid.len = 0;
+    cert.spki_alg_params.start = 0;
+    cert.spki_alg_params.len = 0;
+    cert.spki_key_bytes.start = 0;
+    cert.spki_key_bytes.len = 0;
+    cert.sig_value_bytes.start = 0;
+    cert.sig_value_bytes.len = 0;
+    cert.san_ext_raw.start = 0;
+    cert.san_ext_raw.len = 0;
+}
+
+// Parse an `AlgorithmIdentifier ::= SEQUENCE { algorithm OID, parameters ANY OPTIONAL }`.
+i32 parse_alg_id(
+    const u8[] src,
+    out der.DerCursor cur,
+    out X509Span out_raw,
+    out X509Span out_oid,
+    out X509Span out_params,
+    out u8 out_has_params
+)
+requires src.len <= der.MAX_DER_LEN
+requires cur.pos <= cur.end && cur.end <= src.len
+ensures cur.pos <= cur.end
+ensures cur.end == old(cur.end)
+ensures out_raw.start <= src.len
+ensures out_raw.len <= src.len
+ensures out_raw.start + out_raw.len <= src.len
+ensures out_oid.start <= src.len
+ensures out_oid.len <= src.len
+ensures out_oid.start + out_oid.len <= src.len
+ensures out_params.start <= src.len
+ensures out_params.len <= src.len
+ensures out_params.start + out_params.len <= src.len
+ensures out_has_params <= 1u8
+modifies cur, out_raw, out_oid, out_params, out_has_params
+{
+    out_raw.start = 0;
+    out_raw.len = 0;
+    out_oid.start = 0;
+    out_oid.len = 0;
+    out_params.start = 0;
+    out_params.len = 0;
+    out_has_params = 0u8;
+
+    der.DerTlv seq;
+    const i32 rc = der.der_expect_tlv(src, cur, der.TAG_SEQUENCE, seq);
+    if (rc != der.DER_OK) {
+        return X509_ERR_INVALID_ALG_ID;
+    }
+
+    der.DerCursor inner;
+    der.der_cursor_init(inner, seq.val_start, seq.val_start + seq.val_len);
+
+    der.DerSpan oid_sp;
+    usize arc_count = 0;
+    const i32 orc = der.der_read_oid(src, inner, oid_sp, arc_count);
+    if (orc != der.DER_OK) {
+        return X509_ERR_INVALID_ALG_ID;
+    }
+
+    if (inner.pos < inner.end) {
+        der.DerTlv param_tlv;
+        const i32 prc = der.der_read_tlv(src, inner, param_tlv);
+        if (prc != der.DER_OK) {
+            return X509_ERR_INVALID_ALG_ID;
+        }
+        if (inner.pos != inner.end) {
+            return X509_ERR_INVALID_ALG_ID;
+        }
+        out_raw.start = seq.tlv_start;
+        out_raw.len = seq.tlv_len;
+        out_oid.start = oid_sp.start;
+        out_oid.len = oid_sp.len;
+        out_params.start = param_tlv.tlv_start;
+        out_params.len = param_tlv.tlv_len;
+        out_has_params = 1u8;
+        return X509_OK;
+    }
+
+    out_raw.start = seq.tlv_start;
+    out_raw.len = seq.tlv_len;
+    out_oid.start = oid_sp.start;
+    out_oid.len = oid_sp.len;
+    out_params.start = 0;
+    out_params.len = 0;
+    out_has_params = 0u8;
+    return X509_OK;
+}
+
+// Validate a DER X.501 `Name ::= SEQUENCE OF SET SIZE (1..MAX) OF SEQUENCE { OID, ANY }`.
+i32 validate_name_value(const u8[] src, usize val_start, usize val_len, u8 allow_empty)
+requires src.len <= der.MAX_DER_LEN
+requires val_start <= src.len && val_len <= src.len - val_start
+{
+    if (val_len == 0) {
+        return (allow_empty != 0u8) ? X509_OK : X509_ERR_INVALID_NAME;
+    }
+    const usize name_end = val_start + val_len;
+    usize rdn_pos = val_start;
+
+    while (rdn_pos < name_end)
+    invariant rdn_pos <= name_end
+    decreases name_end - rdn_pos {
+        der.DerCursor rdn_cur;
+        der.der_cursor_init(rdn_cur, rdn_pos, name_end);
+        der.DerTlv rdn_set;
+        const i32 rrc = der.der_expect_tlv(src, rdn_cur, der.TAG_SET, rdn_set);
+        if (rrc != der.DER_OK) {
+            return X509_ERR_INVALID_NAME;
+        }
+        const usize next_rdn = rdn_cur.pos;
+        if (next_rdn <= rdn_pos) {
+            return X509_ERR_INVALID_NAME;
+        }
+        if (rdn_set.val_len == 0) {
+            return X509_ERR_INVALID_NAME;
+        }
+        const usize rdn_end = rdn_set.val_start + rdn_set.val_len;
+        usize atv_pos = rdn_set.val_start;
+        while (atv_pos < rdn_end)
+        invariant atv_pos >= rdn_set.val_start && atv_pos <= rdn_end
+        decreases rdn_end - atv_pos {
+            der.DerCursor atv_cur;
+            der.der_cursor_init(atv_cur, atv_pos, rdn_end);
+            der.DerTlv atv_seq;
+            const i32 arc = der.der_expect_tlv(src, atv_cur, der.TAG_SEQUENCE, atv_seq);
+            if (arc != der.DER_OK) {
+                return X509_ERR_INVALID_NAME;
+            }
+            const usize next_atv = atv_cur.pos;
+            if (next_atv <= atv_pos) {
+                return X509_ERR_INVALID_NAME;
+            }
+            atv_pos = next_atv;
+            der.DerCursor fcur;
+            der.der_cursor_init(fcur, atv_seq.val_start, atv_seq.val_start + atv_seq.val_len);
+            der.DerSpan oid_sp;
+            usize oid_arcs = 0;
+            if (der.der_read_oid(src, fcur, oid_sp, oid_arcs) != der.DER_OK) {
+                return X509_ERR_INVALID_NAME;
+            }
+            der.DerTlv val_tlv;
+            if (der.der_read_tlv(src, fcur, val_tlv) != der.DER_OK) {
+                return X509_ERR_INVALID_NAME;
+            }
+            if (fcur.pos != fcur.end) {
+                return X509_ERR_INVALID_NAME;
+            }
+        }
+        rdn_pos = next_rdn;
+    }
+    return X509_OK;
+}
+
+// Validate non-empty IA5String (ASCII 0x01..0x7F; explicitly rejects NUL 0x00 and non-ASCII).
+bool is_valid_nonempty_ia5_no_nul(const u8[] src, usize start, usize len)
+requires src.len <= der.MAX_DER_LEN
+requires start <= src.len && len <= src.len - start
+{
+    if (len == 0) {
+        return false;
+    }
+    for (usize i = 0; i < len; i++)
+    invariant i <= len
+    decreases len - i {
+        const u8 c = src[start + i];
+        if (c == 0x00u8 || c >= 0x80u8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Validate non-empty dNSName (printable non-space ASCII 0x21..0x7E; rejects NUL, CTLs, spaces, non-ASCII).
+bool is_valid_nonempty_dns_ia5(const u8[] src, usize start, usize len)
+requires src.len <= der.MAX_DER_LEN
+requires start <= src.len && len <= src.len - start
+{
+    if (len == 0) {
+        return false;
+    }
+    for (usize i = 0; i < len; i++)
+    invariant i <= len
+    decreases len - i {
+        const u8 c = src[start + i];
+        if (c < 0x21u8 || c > 0x7Eu8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Validate non-empty sequence of DER TLVs inside `[start, start + len)`.
+bool validate_nonempty_tlv_seq(const u8[] src, usize start, usize len)
+requires src.len <= der.MAX_DER_LEN
+requires start <= src.len && len <= src.len - start
+{
+    if (len == 0) {
+        return false;
+    }
+    const usize end = start + len;
+    usize p = start;
+    while (p < end)
+    invariant p <= end
+    decreases end - p {
+        der.DerCursor c;
+        der.der_cursor_init(c, p, end);
+        der.DerTlv t;
+        if (der.der_read_tlv(src, c, t) != der.DER_OK) {
+            return false;
+        }
+        const usize next_p = c.pos;
+        if (next_p <= p) {
+            return false;
+        }
+        p = next_p;
+    }
+    return true;
+}
+
+// Parse one GeneralName entry from a SubjectAltName SEQUENCE value cursor.
+pub i32 x509_next_san(
+    const u8[] src,
+    usize san_seq_start,
+    usize san_seq_len,
+    out usize pos,
+    out X509SanEntry out_entry
+)
+requires src.len <= der.MAX_DER_LEN
+requires san_seq_start <= src.len && san_seq_len <= src.len - san_seq_start
+requires pos >= san_seq_start && pos <= san_seq_start + san_seq_len
+ensures pos >= san_seq_start && pos <= san_seq_start + san_seq_len
+ensures out_entry.value.start <= src.len
+ensures out_entry.value.len <= src.len
+ensures out_entry.value.start + out_entry.value.len <= src.len
+modifies pos, out_entry
+{
+    out_entry.kind = 0u8;
+    out_entry.pad0 = 0u8;
+    out_entry.pad1 = 0u16;
+    out_entry.pad2 = 0u32;
+    out_entry.value.start = 0;
+    out_entry.value.len = 0;
+
+    const usize end = san_seq_start + san_seq_len;
+    if (pos == end) {
+        return X509_STATUS_EOF;
+    }
+
+    der.DerCursor cur;
+    der.der_cursor_init(cur, pos, end);
+    der.DerTlv tlv;
+    const i32 rc = der.der_read_tlv(src, cur, tlv);
+    if (rc != der.DER_OK || cur.pos <= pos) {
+        return X509_ERR_INVALID_SAN;
+    }
+    if (tlv.tag_class != der.TAG_CLASS_CONTEXT || tlv.tag_number > 8u32) {
+        return X509_ERR_INVALID_SAN;
+    }
+
+    const u8 kind = u8(tlv.tag_number);
+    if (kind == SAN_OTHER_NAME) {
+        // [0] IMPLICIT OtherName ::= SEQUENCE { type-id OID, value [0] EXPLICIT ANY }
+        if (tlv.constructed == 0u8) {
+            return X509_ERR_INVALID_SAN;
+        }
+        der.DerCursor ic;
+        der.der_cursor_init(ic, tlv.val_start, tlv.val_start + tlv.val_len);
+        der.DerSpan oid_sp;
+        usize arcs = 0;
+        if (der.der_read_oid(src, ic, oid_sp, arcs) != der.DER_OK) {
+            return X509_ERR_INVALID_SAN;
+        }
+        der.DerTlv val_wrap;
+        if (der.der_expect_tlv(src, ic, 0xA0u8, val_wrap) != der.DER_OK) {
+            return X509_ERR_INVALID_SAN;
+        }
+        if (ic.pos != ic.end) {
+            return X509_ERR_INVALID_SAN;
+        }
+        // Require exactly one valid DER TLV inside [0] EXPLICIT value wrapper.
+        der.DerCursor vc;
+        der.der_cursor_init(vc, val_wrap.val_start, val_wrap.val_start + val_wrap.val_len);
+        der.DerTlv inner_val;
+        if (der.der_read_tlv(src, vc, inner_val) != der.DER_OK || vc.pos != vc.end) {
+            return X509_ERR_INVALID_SAN;
+        }
+    } else if (kind == SAN_X400_ADDRESS) {
+        // [3] IMPLICIT ORAddress: must be constructed and contain non-empty valid DER TLV(s).
+        if (tlv.constructed == 0u8) {
+            return X509_ERR_INVALID_SAN;
+        }
+        if (!validate_nonempty_tlv_seq(src, tlv.val_start, tlv.val_len)) {
+            return X509_ERR_INVALID_SAN;
+        }
+    } else if (kind == SAN_EDI_PARTY_NAME) {
+        // [5] IMPLICIT EDIPartyName ::= SEQUENCE { nameAssigner [0] OPTIONAL, partyName [1] }
+        if (tlv.constructed == 0u8) {
+            return X509_ERR_INVALID_SAN;
+        }
+        der.DerCursor ic;
+        der.der_cursor_init(ic, tlv.val_start, tlv.val_start + tlv.val_len);
+        if (ic.pos >= ic.end) {
+            return X509_ERR_INVALID_SAN;
+        }
+        if (src[ic.pos] == 0xA0u8) {
+            der.DerTlv na_wrap;
+            if (der.der_expect_tlv(src, ic, 0xA0u8, na_wrap) != der.DER_OK) {
+                return X509_ERR_INVALID_SAN;
+            }
+            der.DerCursor nac;
+            der.der_cursor_init(nac, na_wrap.val_start, na_wrap.val_start + na_wrap.val_len);
+            der.DerTlv na_val;
+            if (der.der_read_tlv(src, nac, na_val) != der.DER_OK || nac.pos != nac.end) {
+                return X509_ERR_INVALID_SAN;
+            }
+        }
+        der.DerTlv pn_wrap;
+        if (der.der_expect_tlv(src, ic, 0xA1u8, pn_wrap) != der.DER_OK || ic.pos != ic.end) {
+            return X509_ERR_INVALID_SAN;
+        }
+        der.DerCursor pnc;
+        der.der_cursor_init(pnc, pn_wrap.val_start, pn_wrap.val_start + pn_wrap.val_len);
+        der.DerTlv pn_val;
+        if (der.der_read_tlv(src, pnc, pn_val) != der.DER_OK || pnc.pos != pnc.end) {
+            return X509_ERR_INVALID_SAN;
+        }
+    } else if (kind == SAN_DIRECTORY_NAME) {
+        // [4] EXPLICIT Name (RFC 5280 §4.2.1.6: non-empty Name required).
+        if (tlv.constructed == 0u8) {
+            return X509_ERR_INVALID_SAN;
+        }
+        der.DerCursor ic;
+        der.der_cursor_init(ic, tlv.val_start, tlv.val_start + tlv.val_len);
+        der.DerTlv name_seq;
+        if (der.der_expect_tlv(src, ic, der.TAG_SEQUENCE, name_seq) != der.DER_OK) {
+            return X509_ERR_INVALID_SAN;
+        }
+        if (ic.pos != ic.end) {
+            return X509_ERR_INVALID_SAN;
+        }
+        if (validate_name_value(src, name_seq.val_start, name_seq.val_len, 0u8) != X509_OK) {
+            return X509_ERR_INVALID_SAN;
+        }
+    } else if (kind == SAN_DNS_NAME) {
+        // IMPLICIT IA5String: primitive only, reject NUL, CTLs, spaces, and non-ASCII.
+        if (tlv.constructed != 0u8) {
+            return X509_ERR_INVALID_SAN;
+        }
+        if (!is_valid_nonempty_dns_ia5(src, tlv.val_start, tlv.val_len)) {
+            return X509_ERR_INVALID_SAN;
+        }
+    } else if (kind == SAN_RFC822_NAME || kind == SAN_URI) {
+        // IMPLICIT IA5String: primitive only, reject NUL and non-ASCII.
+        if (tlv.constructed != 0u8) {
+            return X509_ERR_INVALID_SAN;
+        }
+        if (!is_valid_nonempty_ia5_no_nul(src, tlv.val_start, tlv.val_len)) {
+            return X509_ERR_INVALID_SAN;
+        }
+    } else if (kind == SAN_IP_ADDRESS) {
+        // IMPLICIT OCTET STRING: RFC 5280 §4.2.1.6 strictly 4 (IPv4) or 16 (IPv6) octets.
+        if (tlv.constructed != 0u8) {
+            return X509_ERR_INVALID_SAN;
+        }
+        if (tlv.val_len != 4 && tlv.val_len != 16) {
+            return X509_ERR_INVALID_SAN;
+        }
+    } else {
+        // SAN_REGISTERED_ID [8] IMPLICIT OBJECT IDENTIFIER.
+        if (tlv.constructed != 0u8) {
+            return X509_ERR_INVALID_SAN;
+        }
+        usize arcs = 0;
+        if (der.der_validate_oid_value(src, tlv.val_start, tlv.val_len, arcs) != der.DER_OK) {
+            return X509_ERR_INVALID_SAN;
+        }
+    }
+
+    pos = cur.pos;
+    out_entry.kind = kind;
+    out_entry.value.start = tlv.val_start;
+    out_entry.value.len = tlv.val_len;
+    return X509_OK;
+}
+
+// Parse BasicConstraints extension value (`2.5.29.19`).
+i32 parse_basic_constraints(
+    const u8[] src,
+    usize val_start,
+    usize val_len,
+    out u8 out_is_ca,
+    out u8 out_has_path_len,
+    out u32 out_path_len
+)
+requires src.len <= der.MAX_DER_LEN
+requires val_start <= src.len && val_len <= src.len - val_start
+ensures out_is_ca <= 1u8
+ensures out_has_path_len <= 1u8
+modifies out_is_ca, out_has_path_len, out_path_len
+{
+    out_is_ca = 0u8;
+    out_has_path_len = 0u8;
+    out_path_len = 0u32;
+
+    der.DerCursor ext_cur;
+    der.der_cursor_init(ext_cur, val_start, val_start + val_len);
+    der.DerTlv seq;
+    if (der.der_expect_tlv(src, ext_cur, der.TAG_SEQUENCE, seq) != der.DER_OK) {
+        return X509_ERR_INVALID_EXTENSION;
+    }
+    if (ext_cur.pos != ext_cur.end) {
+        return X509_ERR_INVALID_EXTENSION;
+    }
+
+    der.DerCursor cur;
+    der.der_cursor_init(cur, seq.val_start, seq.val_start + seq.val_len);
+    if (cur.pos >= cur.end) {
+        return X509_OK;
+    }
+
+    // Optional cA BOOLEAN DEFAULT FALSE (DER forbids explicit FALSE!).
+    const u8 next_tag = src[cur.pos];
+    if (next_tag == der.TAG_BOOLEAN) {
+        u8 ca_val = 0u8;
+        if (der.der_read_boolean(src, cur, ca_val) != der.DER_OK) {
+            return X509_ERR_INVALID_EXTENSION;
+        }
+        if (ca_val == 0u8) {
+            // X.690 §11.5: DEFAULT FALSE must not be encoded in DER.
+            return X509_ERR_INVALID_EXTENSION;
+        }
+        out_is_ca = 1u8;
+    }
+
+    if (cur.pos < cur.end) {
+        // RFC 5280 §4.2.1.9: pathLenConstraint must not appear unless cA is TRUE.
+        if (out_is_ca == 0u8) {
+            return X509_ERR_INVALID_EXTENSION;
+        }
+        u64 plen = 0u64;
+        if (der.der_read_integer_u64(src, cur, plen) != der.DER_OK) {
+            return X509_ERR_INVALID_EXTENSION;
+        }
+        if (plen > 0xFFFFFFFFu64) {
+            return X509_ERR_INVALID_EXTENSION;
+        }
+        out_has_path_len = 1u8;
+        out_path_len = u32(plen);
+    }
+
+    if (cur.pos != cur.end) {
+        return X509_ERR_INVALID_EXTENSION;
+    }
+    return X509_OK;
+}
+
+// Parse KeyUsage extension value (`2.5.29.15`), enforcing X.690 §11.2.2 named-bit-string DER.
+i32 parse_key_usage(const u8[] src, usize val_start, usize val_len, out u16 out_bits)
+requires src.len <= der.MAX_DER_LEN
+requires val_start <= src.len && val_len <= src.len - val_start
+modifies out_bits
+{
+    out_bits = 0u16;
+    der.DerCursor ext_cur;
+    der.der_cursor_init(ext_cur, val_start, val_start + val_len);
+    der.DerSpan bs;
+    u8 unused = 0u8;
+    if (der.der_read_bit_string(src, ext_cur, bs, unused) != der.DER_OK) {
+        return X509_ERR_INVALID_EXTENSION;
+    }
+    if (ext_cur.pos != ext_cur.end) {
+        return X509_ERR_INVALID_EXTENSION;
+    }
+    // RFC 5280 §4.2.1.3: at least 1 bit must be set; 9 bits defined (max 2 bytes, unused >= 7 if 2 bytes).
+    if (bs.len == 0 || bs.len > 2) {
+        return X509_ERR_INVALID_EXTENSION;
+    }
+    if (bs.len == 2 && unused < 7u8) {
+        return X509_ERR_INVALID_EXTENSION;
+    }
+    // X.690 §11.2.2: trailing zero bits must be stripped in DER named bit strings.
+    const u8 last = src[bs.start + bs.len - 1];
+    if (((u32(last) >> u32(unused)) & 1u32) == 0u32) {
+        return X509_ERR_INVALID_EXTENSION;
+    }
+
+    const u8 b0 = src[bs.start];
+    u16 bits = 0u16;
+    if ((b0 & 0x80u8) != 0u8) { bits |= KU_DIGITAL_SIGNATURE; }
+    if ((b0 & 0x40u8) != 0u8) { bits |= KU_CONTENT_COMMITMENT; }
+    if ((b0 & 0x20u8) != 0u8) { bits |= KU_KEY_ENCIPHERMENT; }
+    if ((b0 & 0x10u8) != 0u8) { bits |= KU_DATA_ENCIPHERMENT; }
+    if ((b0 & 0x08u8) != 0u8) { bits |= KU_KEY_AGREEMENT; }
+    if ((b0 & 0x04u8) != 0u8) { bits |= KU_KEY_CERT_SIGN; }
+    if ((b0 & 0x02u8) != 0u8) { bits |= KU_CRL_SIGN; }
+    if ((b0 & 0x01u8) != 0u8) { bits |= KU_ENCIPHER_ONLY; }
+    if (bs.len == 2) {
+        const u8 b1 = src[bs.start + 1];
+        if ((b1 & 0x80u8) != 0u8) { bits |= KU_DECIPHER_ONLY; }
+    }
+    out_bits = bits;
+    return X509_OK;
+}
+
+// Parse SubjectAltName extension value (`2.5.29.17`), storing up to `out_sans.len` entries.
+i32 parse_san_extension(
+    const u8[] src,
+    usize val_start,
+    usize val_len,
+    noalias X509SanEntry[] out_sans,
+    out usize out_san_written,
+    out u32 out_san_total,
+    out X509Span out_san_seq
+)
+requires src.len <= der.MAX_DER_LEN
+requires val_start <= src.len && val_len <= src.len - val_start
+ensures out_san_written <= out_sans.len
+ensures out_san_seq.start <= src.len
+ensures out_san_seq.len <= src.len
+ensures out_san_seq.start + out_san_seq.len <= src.len
+modifies out_sans, out_san_written, out_san_total, out_san_seq
+{
+    out_san_written = 0;
+    out_san_total = 0u32;
+    out_san_seq.start = 0;
+    out_san_seq.len = 0;
+
+    der.DerCursor ext_cur;
+    der.der_cursor_init(ext_cur, val_start, val_start + val_len);
+    der.DerTlv seq;
+    if (der.der_expect_tlv(src, ext_cur, der.TAG_SEQUENCE, seq) != der.DER_OK) {
+        return X509_ERR_INVALID_SAN;
+    }
+    if (ext_cur.pos != ext_cur.end) {
+        return X509_ERR_INVALID_SAN;
+    }
+    // RFC 5280 §4.2.1.6: GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName.
+    if (seq.val_len == 0) {
+        return X509_ERR_INVALID_SAN;
+    }
+
+    const usize seq_start = seq.val_start;
+    const usize seq_len = seq.val_len;
+    const usize seq_end = seq_start + seq_len;
+    usize p = seq_start;
+    usize written = 0;
+    u32 total = 0u32;
+
+    while (p < seq_end)
+    invariant p >= seq_start && p <= seq_end
+    invariant written <= out_sans.len
+    decreases seq_end - p {
+        const usize prev_p = p;
+        X509SanEntry ent;
+        const i32 rc = x509_next_san(src, seq_start, seq_len, p, ent);
+        if (rc != X509_OK || p <= prev_p) {
+            return X509_ERR_INVALID_SAN;
+        }
+        if (total == 0xFFFFFFFFu32) {
+            return X509_ERR_INVALID_SAN;
+        }
+        total += 1u32;
+        if (written < out_sans.len) {
+            out_sans[written] = ent;
+            written += 1;
+        }
+    }
+
+    out_san_written = written;
+    out_san_total = total;
+    out_san_seq.start = seq_start;
+    out_san_seq.len = seq_len;
+    return X509_OK;
+}
+
+// Parse X.509v3 `[3] EXPLICIT Extensions` SEQUENCE.
+i32 parse_extensions(
+    const u8[] src,
+    usize wrap_start,
+    usize wrap_len,
+    out X509Cert cert,
+    noalias X509SanEntry[] out_sans,
+    out usize out_san_written
+)
+requires src.len <= der.MAX_DER_LEN
+requires wrap_start <= src.len && wrap_len <= src.len - wrap_start
+ensures out_san_written <= out_sans.len
+modifies cert, out_sans, out_san_written
+{
+    out_san_written = 0;
+    der.DerCursor wcur;
+    der.der_cursor_init(wcur, wrap_start, wrap_start + wrap_len);
+    der.DerTlv exts_seq;
+    if (der.der_expect_tlv(src, wcur, der.TAG_SEQUENCE, exts_seq) != der.DER_OK) {
+        return X509_ERR_INVALID_EXTENSION;
+    }
+    if (wcur.pos != wcur.end) {
+        return X509_ERR_INVALID_EXTENSION;
+    }
+    // RFC 5280 §4.1: Extensions ::= SEQUENCE SIZE (1..MAX) OF Extension.
+    if (exts_seq.val_len == 0) {
+        return X509_ERR_INVALID_EXTENSION;
+    }
+
+    usize[64] seen_starts;
+    usize[64] seen_lens;
+    usize seen_count = 0;
+    u32 unk_crit = 0u32;
+
+    const usize exts_end = exts_seq.val_start + exts_seq.val_len;
+    usize ext_pos = exts_seq.val_start;
+
+    while (ext_pos < exts_end)
+    invariant ext_pos <= exts_end
+    invariant seen_count <= MAX_EXTENSIONS
+    invariant out_san_written <= out_sans.len
+    decreases exts_end - ext_pos {
+        der.DerCursor cur;
+        der.der_cursor_init(cur, ext_pos, exts_end);
+        der.DerTlv ext_seq;
+        if (der.der_expect_tlv(src, cur, der.TAG_SEQUENCE, ext_seq) != der.DER_OK) {
+            return X509_ERR_INVALID_EXTENSION;
+        }
+        const usize next_ext_pos = cur.pos;
+        if (next_ext_pos <= ext_pos) {
+            return X509_ERR_INVALID_EXTENSION;
+        }
+
+        der.DerCursor ecur;
+        der.der_cursor_init(ecur, ext_seq.val_start, ext_seq.val_start + ext_seq.val_len);
+
+        der.DerSpan oid_sp;
+        usize oid_arcs = 0;
+        if (der.der_read_oid(src, ecur, oid_sp, oid_arcs) != der.DER_OK) {
+            return X509_ERR_INVALID_EXTENSION;
+        }
+
+        // RFC 5280 §4.2: reject ANY duplicate extension OID across the certificate.
+        for (usize i = 0; i < seen_count; i++)
+        invariant i <= seen_count && seen_count <= MAX_EXTENSIONS
+        decreases seen_count - i {
+            const usize s_off = seen_starts[i];
+            const usize s_len = seen_lens[i];
+            if (s_off <= src.len && s_len <= src.len - s_off) {
+                if (der.der_bytes_eq(src, s_off, s_len, src, oid_sp.start, oid_sp.len)) {
+                    return X509_ERR_DUPLICATE_EXTENSION;
+                }
+            }
+        }
+        if (seen_count >= MAX_EXTENSIONS) {
+            return X509_ERR_TOO_MANY_EXTENSIONS;
+        }
+        seen_starts[seen_count] = oid_sp.start;
+        seen_lens[seen_count] = oid_sp.len;
+        seen_count += 1;
+
+        // Optional `critical BOOLEAN DEFAULT FALSE` (DER forbids explicit FALSE).
+        u8 critical = 0u8;
+        if (ecur.pos >= ecur.end) {
+            return X509_ERR_INVALID_EXTENSION;
+        }
+        if (src[ecur.pos] == der.TAG_BOOLEAN) {
+            u8 bval = 0u8;
+            if (der.der_read_boolean(src, ecur, bval) != der.DER_OK) {
+                return X509_ERR_INVALID_EXTENSION;
+            }
+            if (bval == 0u8) {
+                return X509_ERR_INVALID_EXTENSION;
+            }
+            critical = 1u8;
+        }
+
+        der.DerSpan ext_val;
+        if (der.der_read_octet_string(src, ecur, ext_val) != der.DER_OK) {
+            return X509_ERR_INVALID_EXTENSION;
+        }
+        if (ecur.pos != ecur.end) {
+            return X509_ERR_INVALID_EXTENSION;
+        }
+
+        // Dispatch standard RFC 5280 extensions.
+        if (der.der_bytes_eq(src, oid_sp.start, oid_sp.len, OID_BASIC_CONSTRAINTS, 0, 3)) {
+            u8 is_ca = 0u8;
+            u8 has_pl = 0u8;
+            u32 pl = 0u32;
+            const i32 brc = parse_basic_constraints(src, ext_val.start, ext_val.len, is_ca, has_pl, pl);
+            if (brc != X509_OK) {
+                return brc;
+            }
+            cert.has_basic_constraints = 1u8;
+            cert.basic_constraints_critical = critical;
+            cert.is_ca = is_ca;
+            cert.has_path_len = has_pl;
+            cert.path_len = pl;
+        } else if (der.der_bytes_eq(src, oid_sp.start, oid_sp.len, OID_KEY_USAGE, 0, 3)) {
+            u16 ku = 0u16;
+            const i32 krc = parse_key_usage(src, ext_val.start, ext_val.len, ku);
+            if (krc != X509_OK) {
+                return krc;
+            }
+            cert.has_key_usage = 1u8;
+            cert.key_usage_critical = critical;
+            cert.key_usage_bits = ku;
+        } else if (der.der_bytes_eq(src, oid_sp.start, oid_sp.len, OID_SUBJECT_ALT_NAME, 0, 3)) {
+            usize written = 0;
+            u32 total = 0u32;
+            X509Span san_seq;
+            const i32 src_rc = parse_san_extension(src, ext_val.start, ext_val.len, out_sans, written, total, san_seq);
+            if (src_rc != X509_OK) {
+                return src_rc;
+            }
+            out_san_written = written;
+            cert.has_san = 1u8;
+            cert.san_critical = critical;
+            cert.san_total_count = total;
+            cert.san_ext_raw = san_seq;
+        } else {
+            // Unknown extension: extnValue must contain a single well-formed DER TLV per RFC 5280 §4.1.
+            der.DerCursor ucur;
+            der.der_cursor_init(ucur, ext_val.start, ext_val.start + ext_val.len);
+            der.DerTlv utlv;
+            if (der.der_read_tlv(src, ucur, utlv) != der.DER_OK || ucur.pos != ucur.end) {
+                return X509_ERR_INVALID_EXTENSION;
+            }
+            if (critical != 0u8 && unk_crit < 0xFFFFFFFFu32) {
+                unk_crit += 1u32;
+            }
+        }
+        ext_pos = next_ext_pos;
+    }
+
+    cert.has_extensions = 1u8;
+    cert.extension_count = u32(seen_count);
+    cert.unknown_critical_count = unk_crit;
+    return X509_OK;
+}
+
+/// Parse a complete DER-encoded X.509 certificate into `out_cert` and `out_sans`.
+pub i32 x509_parse_cert(
+    const u8[] src,
+    out X509Cert out_cert,
+    noalias X509SanEntry[] out_sans,
+    out usize out_san_written
+)
+requires src.len <= der.MAX_DER_LEN
+ensures out_san_written <= out_sans.len
+modifies out_cert, out_sans, out_san_written
+{
+    reset_cert(out_cert);
+    out_san_written = 0;
+
+    if (src.len == 0) {
+        return X509_ERR_MALFORMED_DER;
+    }
+
+    // 1. Outer Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    der.DerCursor top;
+    der.der_cursor_init(top, 0, src.len);
+    der.DerTlv cert_seq;
+    if (der.der_expect_tlv(src, top, der.TAG_SEQUENCE, cert_seq) != der.DER_OK) {
+        return X509_ERR_MALFORMED_DER;
+    }
+    if (top.pos != top.end) {
+        return X509_ERR_TRAILING_DATA;
+    }
+
+    der.DerCursor outer;
+    der.der_cursor_init(outer, cert_seq.val_start, cert_seq.val_start + cert_seq.val_len);
+
+    // 1a. tbsCertificate SEQUENCE
+    der.DerTlv tbs_seq;
+    if (der.der_expect_tlv(src, outer, der.TAG_SEQUENCE, tbs_seq) != der.DER_OK) {
+        return X509_ERR_MALFORMED_DER;
+    }
+    out_cert.tbs_raw.start = tbs_seq.tlv_start;
+    out_cert.tbs_raw.len = tbs_seq.tlv_len;
+
+    // 1b. outer signatureAlgorithm AlgorithmIdentifier
+    X509Span outer_alg_raw;
+    X509Span outer_alg_oid;
+    X509Span outer_alg_params;
+    u8 outer_has_params = 0u8;
+    if (parse_alg_id(src, outer, outer_alg_raw, outer_alg_oid, outer_alg_params, outer_has_params) != X509_OK) {
+        return X509_ERR_INVALID_ALG_ID;
+    }
+
+    // 1c. outer signatureValue BIT STRING
+    der.DerSpan sig_bits;
+    u8 sig_unused = 0u8;
+    if (der.der_read_bit_string(src, outer, sig_bits, sig_unused) != der.DER_OK) {
+        return X509_ERR_INVALID_SIGNATURE;
+    }
+    if (sig_bits.len == 0) {
+        return X509_ERR_INVALID_SIGNATURE;
+    }
+    if (outer.pos != outer.end) {
+        return X509_ERR_TRAILING_DATA;
+    }
+    out_cert.sig_value_bytes.start = sig_bits.start;
+    out_cert.sig_value_bytes.len = sig_bits.len;
+    out_cert.sig_value_unused_bits = sig_unused;
+
+    // 2. Parse TBSCertificate contents.
+    der.DerCursor tbs;
+    der.der_cursor_init(tbs, tbs_seq.val_start, tbs_seq.val_start + tbs_seq.val_len);
+    if (tbs.pos >= tbs.end) {
+        return X509_ERR_MALFORMED_DER;
+    }
+
+    // 2a. Optional version [0] EXPLICIT Version DEFAULT v1(0).
+    u8 version = 1u8;
+    if (src[tbs.pos] == 0xA0u8) {
+        der.DerTlv ver_wrap;
+        if (der.der_expect_tlv(src, tbs, 0xA0u8, ver_wrap) != der.DER_OK) {
+            return X509_ERR_INVALID_VERSION;
+        }
+        der.DerCursor vcur;
+        der.der_cursor_init(vcur, ver_wrap.val_start, ver_wrap.val_start + ver_wrap.val_len);
+        u64 ver_num = 0u64;
+        if (der.der_read_integer_u64(src, vcur, ver_num) != der.DER_OK) {
+            return X509_ERR_INVALID_VERSION;
+        }
+        if (vcur.pos != vcur.end) {
+            return X509_ERR_INVALID_VERSION;
+        }
+        // X.690 §11.5: DEFAULT v1 (0) must be omitted; only v2 (1) and v3 (2) are valid here.
+        if (ver_num == 1u64) {
+            version = 2u8;
+        } else if (ver_num == 2u64) {
+            version = 3u8;
+        } else {
+            return X509_ERR_INVALID_VERSION;
+        }
+    }
+    out_cert.version = version;
+
+    // 2b. serialNumber INTEGER
+    der.DerSpan ser_sp;
+    u8 ser_neg = 0u8;
+    if (der.der_read_integer_span(src, tbs, ser_sp, ser_neg) != der.DER_OK) {
+        return X509_ERR_INVALID_SERIAL;
+    }
+    out_cert.serial_raw.start = ser_sp.start;
+    out_cert.serial_raw.len = ser_sp.len;
+    out_cert.serial_is_negative = ser_neg;
+
+    // 2c. inner signature AlgorithmIdentifier (MUST match outer byte-for-byte!)
+    X509Span inner_alg_raw;
+    X509Span inner_alg_oid;
+    X509Span inner_alg_params;
+    u8 inner_has_params = 0u8;
+    if (parse_alg_id(src, tbs, inner_alg_raw, inner_alg_oid, inner_alg_params, inner_has_params) != X509_OK) {
+        return X509_ERR_INVALID_ALG_ID;
+    }
+    if (!der.der_bytes_eq(src, inner_alg_raw.start, inner_alg_raw.len, src, outer_alg_raw.start, outer_alg_raw.len)) {
+        return X509_ERR_ALG_MISMATCH;
+    }
+    out_cert.sig_alg_raw = inner_alg_raw;
+    out_cert.sig_alg_oid = inner_alg_oid;
+    out_cert.sig_alg_params = inner_alg_params;
+    out_cert.has_sig_alg_params = inner_has_params;
+
+    // 2d. issuer Name (MUST be non-empty per RFC 5280 §4.1.2.4)
+    der.DerTlv issuer_seq;
+    if (der.der_expect_tlv(src, tbs, der.TAG_SEQUENCE, issuer_seq) != der.DER_OK) {
+        return X509_ERR_INVALID_NAME;
+    }
+    if (validate_name_value(src, issuer_seq.val_start, issuer_seq.val_len, 0u8) != X509_OK) {
+        return X509_ERR_INVALID_NAME;
+    }
+    out_cert.issuer_raw.start = issuer_seq.tlv_start;
+    out_cert.issuer_raw.len = issuer_seq.tlv_len;
+
+    // 2e. validity SEQUENCE { notBefore Time, notAfter Time }
+    der.DerTlv val_seq;
+    if (der.der_expect_tlv(src, tbs, der.TAG_SEQUENCE, val_seq) != der.DER_OK) {
+        return X509_ERR_INVALID_VALIDITY;
+    }
+    der.DerCursor val_cur;
+    der.der_cursor_init(val_cur, val_seq.val_start, val_seq.val_start + val_seq.val_len);
+    der.DerTime not_before;
+    der.DerTime not_after;
+    if (der.der_read_time(src, val_cur, 0u8, not_before) != der.DER_OK) {
+        return X509_ERR_INVALID_VALIDITY;
+    }
+    if (der.der_read_time(src, val_cur, 0u8, not_after) != der.DER_OK) {
+        return X509_ERR_INVALID_VALIDITY;
+    }
+    if (val_cur.pos != val_cur.end) {
+        return X509_ERR_INVALID_VALIDITY;
+    }
+    if (not_after.epoch_sec < not_before.epoch_sec) {
+        return X509_ERR_INVALID_VALIDITY;
+    }
+    out_cert.not_before_epoch = not_before.epoch_sec;
+    out_cert.not_after_epoch = not_after.epoch_sec;
+    out_cert.not_before_is_generalized = not_before.is_generalized;
+    out_cert.not_after_is_generalized = not_after.is_generalized;
+
+    // 2f. subject Name (may be empty only if critical SAN is present, checked below)
+    der.DerTlv subject_seq;
+    if (der.der_expect_tlv(src, tbs, der.TAG_SEQUENCE, subject_seq) != der.DER_OK) {
+        return X509_ERR_INVALID_NAME;
+    }
+    const bool subject_is_empty = subject_seq.val_len == 0;
+    if (validate_name_value(src, subject_seq.val_start, subject_seq.val_len, 1u8) != X509_OK) {
+        return X509_ERR_INVALID_NAME;
+    }
+    out_cert.subject_raw.start = subject_seq.tlv_start;
+    out_cert.subject_raw.len = subject_seq.tlv_len;
+
+    // 2g. subjectPublicKeyInfo SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
+    der.DerTlv spki_seq;
+    if (der.der_expect_tlv(src, tbs, der.TAG_SEQUENCE, spki_seq) != der.DER_OK) {
+        return X509_ERR_INVALID_SPKI;
+    }
+    der.DerCursor spki_cur;
+    der.der_cursor_init(spki_cur, spki_seq.val_start, spki_seq.val_start + spki_seq.val_len);
+    X509Span spki_alg_raw;
+    X509Span spki_alg_oid;
+    X509Span spki_alg_params;
+    u8 spki_has_params = 0u8;
+    if (parse_alg_id(src, spki_cur, spki_alg_raw, spki_alg_oid, spki_alg_params, spki_has_params) != X509_OK) {
+        return X509_ERR_INVALID_SPKI;
+    }
+    der.DerSpan spki_key;
+    u8 spki_unused = 0u8;
+    if (der.der_read_bit_string(src, spki_cur, spki_key, spki_unused) != der.DER_OK) {
+        return X509_ERR_INVALID_SPKI;
+    }
+    if (spki_key.len == 0 || spki_cur.pos != spki_cur.end) {
+        return X509_ERR_INVALID_SPKI;
+    }
+    out_cert.spki_raw.start = spki_seq.tlv_start;
+    out_cert.spki_raw.len = spki_seq.tlv_len;
+    out_cert.spki_alg_oid = spki_alg_oid;
+    out_cert.spki_alg_params = spki_alg_params;
+    out_cert.has_spki_alg_params = spki_has_params;
+    out_cert.spki_key_bytes.start = spki_key.start;
+    out_cert.spki_key_bytes.len = spki_key.len;
+    out_cert.spki_key_unused_bits = spki_unused;
+
+    // 2h. Optional issuerUniqueID [1] IMPLICIT BIT STRING (v2 or v3 only)
+    if (tbs.pos < tbs.end && src[tbs.pos] == 0x81u8) {
+        if (version < 2u8) {
+            return X509_ERR_INVALID_VERSION;
+        }
+        der.DerTlv iuid_tlv;
+        if (der.der_expect_tlv(src, tbs, 0x81u8, iuid_tlv) != der.DER_OK) {
+            return X509_ERR_INVALID_FIELD_ORDER;
+        }
+        der.DerSpan uid_bs;
+        u8 uid_unused = 0u8;
+        if (der.der_validate_bit_string_value(src, iuid_tlv.val_start, iuid_tlv.val_len, uid_bs, uid_unused) != der.DER_OK) {
+            return X509_ERR_MALFORMED_DER;
+        }
+        out_cert.has_issuer_uid = 1u8;
+    }
+
+    // 2i. Optional subjectUniqueID [2] IMPLICIT BIT STRING (v2 or v3 only)
+    if (tbs.pos < tbs.end && src[tbs.pos] == 0x82u8) {
+        if (version < 2u8) {
+            return X509_ERR_INVALID_VERSION;
+        }
+        der.DerTlv suid_tlv;
+        if (der.der_expect_tlv(src, tbs, 0x82u8, suid_tlv) != der.DER_OK) {
+            return X509_ERR_INVALID_FIELD_ORDER;
+        }
+        der.DerSpan uid_bs;
+        u8 uid_unused = 0u8;
+        if (der.der_validate_bit_string_value(src, suid_tlv.val_start, suid_tlv.val_len, uid_bs, uid_unused) != der.DER_OK) {
+            return X509_ERR_MALFORMED_DER;
+        }
+        out_cert.has_subject_uid = 1u8;
+    }
+
+    // 2j. Optional extensions [3] EXPLICIT Extensions (v3 only)
+    if (tbs.pos < tbs.end && src[tbs.pos] == 0xA3u8) {
+        if (version != 3u8) {
+            return X509_ERR_INVALID_VERSION;
+        }
+        der.DerTlv ext_wrap;
+        if (der.der_expect_tlv(src, tbs, 0xA3u8, ext_wrap) != der.DER_OK) {
+            return X509_ERR_INVALID_EXTENSION;
+        }
+        const i32 erc = parse_extensions(src, ext_wrap.val_start, ext_wrap.val_len, out_cert, out_sans, out_san_written);
+        if (erc != X509_OK) {
+            reset_cert(out_cert);
+            out_san_written = 0;
+            return erc;
+        }
+    }
+
+    if (tbs.pos != tbs.end) {
+        reset_cert(out_cert);
+        out_san_written = 0;
+        return X509_ERR_INVALID_FIELD_ORDER;
+    }
+
+    // RFC 5280 §4.1.2.6: a CA certificate MUST have a non-empty subject; an end-entity
+    // certificate with an empty subject MUST have a critical SubjectAltName extension.
+    if (subject_is_empty && (out_cert.is_ca != 0u8 || out_cert.has_san == 0u8 || out_cert.san_critical == 0u8)) {
+        reset_cert(out_cert);
+        out_san_written = 0;
+        return X509_ERR_EMPTY_SUBJECT_NO_CRIT_SAN;
+    }
+
+    return X509_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c i32 rhn_x509_parse_cert(
+    noalias const u8[] src,
+    out X509Cert out_cert,
+    noalias X509SanEntry[] out_sans,
+    out usize out_san_written
+)
+modifies out_cert, out_sans, out_san_written
+{
+    reset_cert(out_cert);
+    out_san_written = 0;
+    if (src.len > der.MAX_DER_LEN) {
+        return X509_ERR_INVALID_ARG;
+    }
+    return x509_parse_cert(src, out_cert, out_sans, out_san_written);
+}
+
+export c i32 rhn_x509_next_san(
+    noalias const u8[] src,
+    usize san_seq_start,
+    usize san_seq_len,
+    out usize pos,
+    out X509SanEntry out_entry
+)
+modifies pos, out_entry
+{
+    out_entry.kind = 0u8;
+    out_entry.pad0 = 0u8;
+    out_entry.pad1 = 0u16;
+    out_entry.pad2 = 0u32;
+    out_entry.value.start = 0;
+    out_entry.value.len = 0;
+    if (src.len > der.MAX_DER_LEN || san_seq_start > src.len || san_seq_len > src.len - san_seq_start) {
+        return X509_ERR_INVALID_ARG;
+    }
+    if (pos < san_seq_start || pos > san_seq_start + san_seq_len) {
+        return X509_ERR_INVALID_ARG;
+    }
+    return x509_next_san(src, san_seq_start, san_seq_len, pos, out_entry);
+}

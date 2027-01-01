@@ -1,0 +1,38 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium composition check importing `asn1.der` and `asn1.x509` via `.rhi`.
+module asn1.pos_rhenium_client;
+
+import asn1.der as der;
+import asn1.x509 as x509;
+
+pub i32 inspect_cert_and_first_san(
+    const u8[] der_bytes,
+    out x509.X509Cert cert,
+    noalias x509.X509SanEntry[] sans,
+    out usize san_written,
+    out x509.X509SanEntry first_streamed
+)
+requires der_bytes.len <= der.MAX_DER_LEN
+modifies cert, sans, san_written, first_streamed
+{
+    first_streamed.kind = 0u8;
+    first_streamed.pad0 = 0u8;
+    first_streamed.pad1 = 0u16;
+    first_streamed.pad2 = 0u32;
+    first_streamed.value.start = 0;
+    first_streamed.value.len = 0;
+
+    const i32 rc = x509.x509_parse_cert(der_bytes, cert, sans, san_written);
+    if (rc != x509.X509_OK) {
+        return rc;
+    }
+    if (cert.has_san != 0u8
+        && cert.san_ext_raw.start <= der_bytes.len
+        && cert.san_ext_raw.len <= der_bytes.len - cert.san_ext_raw.start)
+    {
+        usize pos = cert.san_ext_raw.start;
+        _ = x509.x509_next_san(der_bytes, cert.san_ext_raw.start, cert.san_ext_raw.len, pos, first_streamed);
+    }
+    return x509.X509_OK;
+}

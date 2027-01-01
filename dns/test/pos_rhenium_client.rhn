@@ -1,0 +1,54 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium composition check importing `dns.wire` via `.rhi`.
+module dns.pos_rhenium_client;
+
+import dns.wire as dns;
+
+pub i32 build_and_parse_query(
+    const u8[] qname,
+    u16 qid,
+    noalias u8[] wire_buf,
+    noalias u8[] decoded_name,
+    out usize encoded_len,
+    out usize decoded_len
+)
+requires qname.len <= dns.MAX_DNS_MSG_LEN
+requires wire_buf.len <= dns.MAX_DNS_MSG_LEN
+requires decoded_name.len <= dns.MAX_DNS_MSG_LEN
+modifies wire_buf, decoded_name, encoded_len, decoded_len
+{
+    encoded_len = 0;
+    decoded_len = 0;
+    dns.DnsHeader hdr = {
+        .id = qid,
+        .flags = 0x0100u16,
+        .qdcount = 1u16,
+        .ancount = 0u16,
+        .nscount = 0u16,
+        .arcount = 0u16,
+    };
+    usize pos = 0;
+    const i32 rc1 = dns.encode_header(hdr, wire_buf, pos);
+    if (rc1 != dns.DNS_OK) {
+        return rc1;
+    }
+    const i32 rc2 = dns.encode_question(qname, dns.TYPE_A, dns.CLASS_IN, wire_buf, pos);
+    if (rc2 != dns.DNS_OK) {
+        return rc2;
+    }
+    encoded_len = pos;
+    dns.DnsCursor cur;
+    dns.DnsHeader parsed_hdr;
+    const i32 rc3 = dns.cursor_init(wire_buf[0..pos], cur, parsed_hdr);
+    if (rc3 != dns.DNS_OK) {
+        return rc3;
+    }
+    dns.DnsQuestion q;
+    const i32 rc4 = dns.next_question(wire_buf[0..pos], cur, decoded_name, q);
+    if (rc4 != dns.DNS_OK) {
+        return rc4;
+    }
+    decoded_len = q.name_len;
+    return dns.DNS_OK;
+}
