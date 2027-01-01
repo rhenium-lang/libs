@@ -1005,8 +1005,9 @@ modifies dec, rgba_canvas, prev_canvas, frame
                     if (is_netscape_or_animexts(src, app_data)) {
                         const usize sub_off = ext_start + 12;
                         if (src[sub_off] == 3u8 && src[sub_off + 1] == 1u8) {
+                            const u16 lc = u16(src[sub_off + 2]) | (u16(src[sub_off + 3]) << 8u16);
                             dec.has_loop_count = 1u8;
-                            dec.loop_count = load_le16(src, sub_off + 2);
+                            dec.loop_count = lc;
                         }
                     }
                 }
