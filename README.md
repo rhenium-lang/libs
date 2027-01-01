@@ -27,6 +27,7 @@ Statically verified, zero-`unsafe`, `--no-abort-alloc` codec and parsing librari
 | [`image/`](image/README.md) | `image.qoi`, `image.gif`, `image.bmp` | Lossless QOI v1.0 encoder/decoder, GIF87a/89a multi-frame decoder with verified 2..12-bit LZW & disposal 0..3, and CVE-hardened Windows BMP v1/v3/v4/v5 (1/4/8/16/24/32-bit, BITFIELDS, RLE8) | 1,856 (348 + 886 + 622) |
 | [`snappy/`](snappy/README.md) | `snappy.codec` | Clean-room Snappy raw block & Framing Format codec with 16 KiB caller `u16` hash workspace, Castagnoli CRC-32C masked chunk checksums, strict canonical varint & overlapping RLE copy verification, and `--checked-exports` | 1,107 |
 | [`msgpack/`](msgpack/README.md) | `msgpack.codec` | Zero-allocation MessagePack streaming pull decoder, validator, skipper, Timestamp ext `-1` (32/64/96-bit) helpers, and minimal-width canonical writer with optional strict RFC 3629 UTF-8 & canonical validation and `--checked-exports` | 1,259 |
+| [`elf/`](elf/README.md) | `elf.parser` | Hardened zero-allocation ELF32 & ELF64 (LE/BE) binary inspector with System V gABI extended numbering (`SHN_XINDEX`/`PN_XNUM`/`SHT_SYMTAB_SHNDX`), bounds-proved program/section/symbol/dynamic/relocation iterators, and safe `SHT_STRTAB` lookup with `--checked-exports` | 604 |
 
 Looking for DOM-style JSON? The verified RFC 8259 DOM JSON library (`json.string`, `json.number`, `json.codec`, plus `Rhenium::JsonValue`) ships in [`rhenium-lang/rhenium/libs/json`](https://github.com/rhenium-lang/rhenium/tree/main/libs/json).
 
@@ -75,6 +76,7 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 - **Image (`image/`):** QOI, GIF, and BMP enforce strict dimension (`<= 16384 × 16384`) and RGBA pixel-buffer (**64 MiB**) limits. `GifDecoder` houses a caller-owned 4096-entry LZW dictionary with input-bounded code iteration and consecutive-clear spin-bomb rejection; BMP rejects `INT32_MIN` height negation, negative widths, stride overflows, top-down RLE8, OOB palettes, and truncated RLE8 streams lacking EOB.
 - **Snappy (`snappy/`):** Uncompressed block and frame inputs/outputs are capped at **256 MiB** (`268,435,456` B) and compressed slices at **512 MiB** (`536,870,912` B), guaranteeing round-trip closure across the full 256 MiB input range. Raw block decoding strictly rejects overlong/overflowing varints (a deliberate canonical-encoding hardening over upstream `libsnappy`), `offset == 0`, `offset > out_pos`, and trailing data; framing enforces the 64 KiB per-chunk uncompressed limit, masked Castagnoli CRC-32C on every data chunk, skippable/padding chunks (`0x80..0xFE`), and strict rejection of reserved unskippable chunks (`0x02..0x7F`). On any nonzero error return, `*out_written` is `0` and destination buffer contents are unspecified. All `export c` entrypoints ship with `--checked-exports` boundary wrappers and zero external symbols (`nm -u` empty).
 - **MessagePack (`msgpack/`):** Single-buffer inputs are capped at **512 MiB** (`536,870,912` B), nesting depth at 64 levels on a caller-owned non-recursive stack, and every container header enforces cumulative remaining-byte OOM-trap bounds (`2 * count` in 64-bit arithmetic for maps). Reserved `0xC1` is strictly rejected; optional flags enforce RFC 3629 UTF-8, canonical minimal-width tags, trailing-data control, and Timestamp ext `-1` (`nsec <= 999_999_999`). All `export c` entrypoints ship with `--checked-exports` boundary wrappers.
+- **ELF (`elf/`):** Supports arbitrarily sized ELF32 and ELF64 buffers (LE & BE) with zero heap allocation and zero undefined object symbols (`nm -u` empty). Enforces overflow-free `mul_wide_u64` table bounds, strict `p_offset + p_filesz <= file.len` on active segments (ignoring undefined fields on `PT_NULL`), `SHT_NOBITS` file-read rejection, System V gABI `SHT_STRTAB` validation, $O(\text{shnum} \cdot (\text{name.len}+1))$ section lookup, MIPS64/SPARC64 ELF64 relocation layouts, and `--checked-exports` boundary wrappers.
 
 ---
 
@@ -83,10 +85,10 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 Prerequisites: `rheniumc`, `rhenium-verify-cert`, GNU Make, a C compiler (`cc`/`clang`/`gcc`), `ar`, and system `zlib-devel` + `libpng-devel` + OpenSSL (`libssl-dev`/`openssl`) for differential C test suites.
 
 ```bash
-# Build static archives, .rhi interfaces, C headers, and verify all 41 --minimal-tcb .rhcert v5 certificates
+# Build static archives, .rhi interfaces, C headers, and verify all 42 --minimal-tcb .rhcert v5 certificates
 make lib
 
-# Run full differential, round-trip, and adversarial test suites across all 21 libraries
+# Run full differential, round-trip, and adversarial test suites across all 22 libraries
 make check
 ```
 
@@ -107,4 +109,4 @@ Original Rhenium code in this repository is dual-licensed under:
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `image`, `snappy`, `msgpack`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.
+at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `image`, `snappy`, `msgpack`, `elf`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.

@@ -1,0 +1,183 @@
+//! Native Rhenium `.rhi` client composition test for `elf.parser`.
+//! Verifies that header parsing, program/section/symbol/dynamic/relocation iterators,
+//! and statically proved zero-copy byte/string slicing compose cleanly under
+//! `--check --minimal-tcb` via the generated `elf.parser.rhi` interface.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module elf.pos_elf_client;
+
+import elf.parser as elf;
+
+pub struct ElfSummary {
+    u64 phdr_count;
+    u64 shdr_count;
+    u64 sym_count;
+    u64 dyn_count;
+    u64 rel_count;
+    u64 load_bytes;
+    u64 text_bytes;
+}
+
+pub u32 inspect_elf_native(const u8[] file, out ElfSummary summary)
+modifies summary
+{
+    summary = {
+        .phdr_count = 0u64,
+        .shdr_count = 0u64,
+        .sym_count = 0u64,
+        .dyn_count = 0u64,
+        .rel_count = 0u64,
+        .load_bytes = 0u64,
+        .text_bytes = 0u64,
+    };
+
+    elf.ElfHeader hdr;
+    const u32 hrc = elf.parse_header(file, hdr);
+    if (hrc != elf.ERR_OK) {
+        return hrc;
+    }
+
+    // Iterate program headers and inspect PT_LOAD + PT_DYNAMIC.
+    elf.ElfPhdrIter pit;
+    const u32 pinit = elf.phdr_iter_init(file, hdr, pit);
+    if (pinit != elf.ERR_OK) {
+        return pinit;
+    }
+    const usize pmax = pit.count;
+    for (usize i = 0; i < pmax; i++)
+    invariant i <= pmax
+    decreases pmax - i {
+        elf.ElfPhdr ph;
+        const u32 prc = elf.phdr_iter_next(file, pit, ph);
+        if (prc == elf.ERR_EOF) {
+            break;
+        }
+        if (prc != elf.ERR_OK) {
+            return prc;
+        }
+        wrapping {
+            summary.phdr_count += 1u64;
+        }
+        if (ph.p_type == elf.PT_LOAD) {
+            elf.ElfDataSpan pspan;
+            if (elf.phdr_data_span(file, ph, pspan) == elf.ERR_OK) {
+                // Zero-copy sub-slice statically proved by `.rhi` postcondition!
+                const const u8[] seg_bytes = file[pspan.offset..pspan.offset + pspan.len];
+                wrapping {
+                    summary.load_bytes += u64(seg_bytes.len);
+                }
+            }
+        } else if (ph.p_type == elf.PT_DYNAMIC) {
+            elf.ElfDynIter dit;
+            if (elf.dyn_iter_init_phdr(file, hdr, ph, dit) == elf.ERR_OK) {
+                const usize dmax = dit.count;
+                for (usize j = 0; j < dmax; j++)
+                invariant j <= dmax
+                decreases dmax - j {
+                    elf.ElfDyn d;
+                    const u32 drc = elf.dyn_iter_next(file, dit, d);
+                    if (drc == elf.ERR_EOF) {
+                        break;
+                    }
+                    if (drc != elf.ERR_OK) {
+                        return drc;
+                    }
+                    wrapping {
+                        summary.dyn_count += 1u64;
+                    }
+                }
+            }
+        }
+    }
+
+    // Iterate section headers, resolve names, symbols, and relocations.
+    elf.ElfShdrIter sit;
+    const u32 sinit = elf.shdr_iter_init(file, hdr, sit);
+    if (sinit != elf.ERR_OK) {
+        return sinit;
+    }
+    const usize smax = sit.count;
+    for (usize i = 0; i < smax; i++)
+    invariant i <= smax
+    decreases smax - i {
+        elf.ElfShdr sh;
+        const u32 src = elf.shdr_iter_next(file, sit, sh);
+        if (src == elf.ERR_EOF) {
+            break;
+        }
+        if (src != elf.ERR_OK) {
+            return src;
+        }
+        wrapping {
+            summary.shdr_count += 1u64;
+        }
+
+        if (hdr.shstrndx != 0u32) {
+            elf.ElfStrSpan nspan;
+            const u32 nrc = elf.section_name(file, hdr, sh, nspan);
+            if (nrc == elf.ERR_OK) {
+                // Zero-copy string slice statically proved in bounds by `.rhi`!
+                const const u8[] name_bytes = file[nspan.offset..nspan.offset + nspan.len];
+                if (name_bytes.len == 5 &&
+                    name_bytes[0] == b'.' && name_bytes[1] == b't' &&
+                    name_bytes[2] == b'e' && name_bytes[3] == b'x' && name_bytes[4] == b't') {
+                    elf.ElfDataSpan tspan;
+                    if (elf.section_data_span(file, sh, tspan) == elf.ERR_OK) {
+                        wrapping {
+                            summary.text_bytes += u64(tspan.len);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (sh.sh_type == elf.SHT_SYMTAB || sh.sh_type == elf.SHT_DYNSYM) {
+            elf.ElfSymIter sym_it;
+            if (elf.sym_iter_init(file, hdr, sh, sym_it) == elf.ERR_OK) {
+                const usize sym_max = sym_it.count;
+                for (usize k = 0; k < sym_max; k++)
+                invariant k <= sym_max
+                decreases sym_max - k {
+                    elf.ElfSym sym;
+                    const u32 sym_rc = elf.sym_iter_next(file, sym_it, sym);
+                    if (sym_rc == elf.ERR_EOF) {
+                        break;
+                    }
+                    if (sym_rc != elf.ERR_OK) {
+                        return sym_rc;
+                    }
+                    const u8 bind = elf.sym_bind(sym.st_info);
+                    const u8 stype = elf.sym_type(sym.st_info);
+                    const u8 vis = elf.sym_visibility(sym.st_other);
+                    if (bind <= elf.STB_WEAK && stype <= elf.STT_TLS && vis <= elf.STV_PROTECTED) {
+                        wrapping {
+                            summary.sym_count += 1u64;
+                        }
+                    }
+                }
+            }
+        } else if (sh.sh_type == elf.SHT_REL || sh.sh_type == elf.SHT_RELA) {
+            elf.ElfRelIter rel_it;
+            if (elf.rel_iter_init(file, hdr, sh, rel_it) == elf.ERR_OK) {
+                const usize rel_max = rel_it.count;
+                for (usize k = 0; k < rel_max; k++)
+                invariant k <= rel_max
+                decreases rel_max - k {
+                    elf.ElfRel rel;
+                    const u32 rrc = elf.rel_iter_next(file, rel_it, rel);
+                    if (rrc == elf.ERR_EOF) {
+                        break;
+                    }
+                    if (rrc != elf.ERR_OK) {
+                        return rrc;
+                    }
+                    wrapping {
+                        summary.rel_count += 1u64;
+                    }
+                }
+            }
+        }
+    }
+
+    return elf.ERR_OK;
+}

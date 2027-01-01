@@ -1,0 +1,2671 @@
+//! Hardened zero-allocation ELF32 & ELF64 binary inspector (`elf.parser`).
+//!
+//! Supports both little-endian (`ELFDATA2LSB`) and big-endian (`ELFDATA2MSB`)
+//! ELF32 and ELF64 files, including System V gABI extended section and program
+//! header numbering (`e_shnum == 0 -> shdr[0].sh_size`, `PN_XNUM -> shdr[0].sh_info`,
+//! `SHN_XINDEX -> shdr[0].sh_link`, and `SHT_SYMTAB_SHNDX`).
+//!
+//! Security & Verification Properties:
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero libc calls (`nm -u` empty).
+//!   - Certified under `--minimal-tcb` (`domain_step=0`) and `--verify-translation`,
+//!     with `--checked-exports` C-boundary wrappers on every `export c` symbol.
+//!   - All offset/size/stride multiplications and additions use overflow-free `mul_wide_u64`
+//!     and checked subtraction against `file.len` before any memory load.
+//!   - Strict `p_offset + p_filesz <= file.len` validation on program headers,
+//!     strict `sh_offset + sh_size <= file.len` on file-backed sections, and strict
+//!     rejection of file reads against `SHT_NOBITS` / `SHT_NULL` sections.
+//!   - Bounded, NUL-terminated string-table lookup (`SHT_STRTAB`) rejecting OOB
+//!     indices and unterminated tables.
+//!   - Stateful iterators revalidate memory bounds against `file.len` on every step
+//!     and enter a sticky inactive state on malformed entries or out-of-bounds state.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module elf.parser;
+
+// ============================================================================
+// Status / Error Codes
+// ============================================================================
+
+pub const u32 ERR_OK = 0;
+pub const u32 ERR_EOF = 1;
+pub const u32 ERR_TRUNCATED = 2;
+pub const u32 ERR_INVALID_MAGIC = 3;
+pub const u32 ERR_INVALID_CLASS = 4;
+pub const u32 ERR_INVALID_DATA = 5;
+pub const u32 ERR_INVALID_VERSION = 6;
+pub const u32 ERR_INVALID_HEADER = 7;
+pub const u32 ERR_OVERFLOW = 8;
+pub const u32 ERR_OUT_OF_BOUNDS = 9;
+pub const u32 ERR_INVALID_SECTION = 10;
+pub const u32 ERR_INVALID_STRTAB = 11;
+pub const u32 ERR_UNTERMINATED_STRING = 12;
+pub const u32 ERR_INVALID_TABLE = 13;
+pub const u32 ERR_INVALID_STATE = 14;
+
+// ============================================================================
+// ELF Identification & Format Constants (System V gABI)
+// ============================================================================
+
+pub const usize EI_NIDENT = 16;
+
+pub const u8 ELFCLASSNONE = 0;
+pub const u8 ELFCLASS32 = 1;
+pub const u8 ELFCLASS64 = 2;
+
+pub const u8 ELFDATANONE = 0;
+pub const u8 ELFDATA2LSB = 1;
+pub const u8 ELFDATA2MSB = 2;
+
+pub const u8 EV_NONE = 0;
+pub const u8 EV_CURRENT = 1;
+
+pub const u16 ELF32_EHDR_SIZE = 52;
+pub const u16 ELF64_EHDR_SIZE = 64;
+pub const u16 ELF32_PHDR_SIZE = 32;
+pub const u16 ELF64_PHDR_SIZE = 56;
+pub const u16 ELF32_SHDR_SIZE = 40;
+pub const u16 ELF64_SHDR_SIZE = 64;
+pub const u64 ELF32_SYM_SIZE = 16;
+pub const u64 ELF64_SYM_SIZE = 24;
+pub const u64 ELF32_DYN_SIZE = 8;
+pub const u64 ELF64_DYN_SIZE = 16;
+pub const u64 ELF32_REL_SIZE = 8;
+pub const u64 ELF32_RELA_SIZE = 12;
+pub const u64 ELF64_REL_SIZE = 16;
+pub const u64 ELF64_RELA_SIZE = 24;
+
+// Extended numbering & special section indices
+pub const u16 PN_XNUM = 0xffffu16;
+pub const u16 SHN_UNDEF = 0u16;
+pub const u16 SHN_LORESERVE = 0xff00u16;
+pub const u16 SHN_ABS = 0xfff1u16;
+pub const u16 SHN_COMMON = 0xfff2u16;
+pub const u16 SHN_XINDEX = 0xffffu16;
+
+// Extended header resolution flags (`ElfHeader.ext_flags`)
+pub const u8 ELF_HDR_FLAG_EXT_SHNUM = 1;
+pub const u8 ELF_HDR_FLAG_EXT_PHNUM = 2;
+pub const u8 ELF_HDR_FLAG_EXT_SHSTRNDX = 4;
+
+// Machine types with specialized ELF64 relocation `r_info` layouts
+pub const u16 EM_MIPS = 8;
+pub const u16 EM_SPARCV9 = 43;
+
+// Symbol section-index resolution kinds (`sym_resolve_shndx`)
+pub const u8 ELF_SHNDX_UNDEF = 0;
+pub const u8 ELF_SHNDX_SECTION = 1;
+pub const u8 ELF_SHNDX_SPECIAL = 2;
+
+// Object file types (`e_type`)
+pub const u16 ET_NONE = 0;
+pub const u16 ET_REL = 1;
+pub const u16 ET_EXEC = 2;
+pub const u16 ET_DYN = 3;
+pub const u16 ET_CORE = 4;
+
+// Program header types (`p_type`)
+pub const u32 PT_NULL = 0;
+pub const u32 PT_LOAD = 1;
+pub const u32 PT_DYNAMIC = 2;
+pub const u32 PT_INTERP = 3;
+pub const u32 PT_NOTE = 4;
+pub const u32 PT_SHLIB = 5;
+pub const u32 PT_PHDR = 6;
+pub const u32 PT_TLS = 7;
+pub const u32 PT_GNU_EH_FRAME = 0x6474e550u32;
+pub const u32 PT_GNU_STACK = 0x6474e551u32;
+pub const u32 PT_GNU_RELRO = 0x6474e552u32;
+pub const u32 PT_GNU_PROPERTY = 0x6474e553u32;
+
+// Program header flags (`p_flags`)
+pub const u32 PF_X = 1;
+pub const u32 PF_W = 2;
+pub const u32 PF_R = 4;
+
+// Section header types (`sh_type`)
+pub const u32 SHT_NULL = 0;
+pub const u32 SHT_PROGBITS = 1;
+pub const u32 SHT_SYMTAB = 2;
+pub const u32 SHT_STRTAB = 3;
+pub const u32 SHT_RELA = 4;
+pub const u32 SHT_HASH = 5;
+pub const u32 SHT_DYNAMIC = 6;
+pub const u32 SHT_NOTE = 7;
+pub const u32 SHT_NOBITS = 8;
+pub const u32 SHT_REL = 9;
+pub const u32 SHT_SHLIB = 10;
+pub const u32 SHT_DYNSYM = 11;
+pub const u32 SHT_INIT_ARRAY = 14;
+pub const u32 SHT_FINI_ARRAY = 15;
+pub const u32 SHT_PREINIT_ARRAY = 16;
+pub const u32 SHT_GROUP = 17;
+pub const u32 SHT_SYMTAB_SHNDX = 18;
+
+// Section header flags (`sh_flags`)
+pub const u64 SHF_WRITE = 1;
+pub const u64 SHF_ALLOC = 2;
+pub const u64 SHF_EXECINSTR = 4;
+pub const u64 SHF_MERGE = 16;
+pub const u64 SHF_STRINGS = 32;
+pub const u64 SHF_INFO_LINK = 64;
+pub const u64 SHF_LINK_ORDER = 128;
+pub const u64 SHF_GROUP = 512;
+pub const u64 SHF_TLS = 1024;
+pub const u64 SHF_COMPRESSED = 2048;
+
+// Symbol binding (`st_info >> 4`), type (`st_info & 0xf`), visibility (`st_other & 0x3`)
+pub const u8 STB_LOCAL = 0;
+pub const u8 STB_GLOBAL = 1;
+pub const u8 STB_WEAK = 2;
+
+pub const u8 STT_NOTYPE = 0;
+pub const u8 STT_OBJECT = 1;
+pub const u8 STT_FUNC = 2;
+pub const u8 STT_SECTION = 3;
+pub const u8 STT_FILE = 4;
+pub const u8 STT_COMMON = 5;
+pub const u8 STT_TLS = 6;
+
+pub const u8 STV_DEFAULT = 0;
+pub const u8 STV_INTERNAL = 1;
+pub const u8 STV_HIDDEN = 2;
+pub const u8 STV_PROTECTED = 3;
+
+// Dynamic section tags (`d_tag`)
+pub const i64 DT_NULL = 0;
+pub const i64 DT_NEEDED = 1;
+pub const i64 DT_PLTRELSZ = 2;
+pub const i64 DT_PLTGOT = 3;
+pub const i64 DT_HASH = 4;
+pub const i64 DT_STRTAB = 5;
+pub const i64 DT_SYMTAB = 6;
+pub const i64 DT_RELA = 7;
+pub const i64 DT_RELASZ = 8;
+pub const i64 DT_RELAENT = 9;
+pub const i64 DT_STRSZ = 10;
+pub const i64 DT_SYMENT = 11;
+pub const i64 DT_INIT = 12;
+pub const i64 DT_FINI = 13;
+pub const i64 DT_SONAME = 14;
+pub const i64 DT_RPATH = 15;
+pub const i64 DT_SYMBOLIC = 16;
+pub const i64 DT_REL = 17;
+pub const i64 DT_RELSZ = 18;
+pub const i64 DT_RELENT = 19;
+pub const i64 DT_PLTREL = 20;
+pub const i64 DT_DEBUG = 21;
+pub const i64 DT_TEXTREL = 22;
+pub const i64 DT_JMPREL = 23;
+pub const i64 DT_BIND_NOW = 24;
+pub const i64 DT_INIT_ARRAY = 25;
+pub const i64 DT_FINI_ARRAY = 26;
+pub const i64 DT_INIT_ARRAYSZ = 27;
+pub const i64 DT_FINI_ARRAYSZ = 28;
+pub const i64 DT_RUNPATH = 29;
+pub const i64 DT_FLAGS = 30;
+pub const i64 DT_FLAGS_1 = 0x6ffffffbi64;
+
+// ============================================================================
+// Public Data Structures (Zero Implicit Padding, C-ABI Compatible)
+// ============================================================================
+
+/// Normalized ELF32/ELF64 file header with extended numbering resolved.
+pub struct ElfHeader {
+    u64 e_entry;
+    u64 e_phoff;
+    u64 e_shoff;
+    u64 shnum;
+    u32 phnum;
+    u32 shstrndx;
+    u32 e_flags;
+    u32 e_version;
+    u16 e_type;
+    u16 e_machine;
+    u16 e_ehsize;
+    u16 e_phentsize;
+    u16 e_shentsize;
+    u8 ei_class;
+    u8 ei_data;
+    u8 ei_version;
+    u8 ei_osabi;
+    u8 ei_abiversion;
+    u8 ext_flags;
+}
+
+/// Normalized ELF32/ELF64 program header entry.
+pub struct ElfPhdr {
+    u64 p_offset;
+    u64 p_vaddr;
+    u64 p_paddr;
+    u64 p_filesz;
+    u64 p_memsz;
+    u64 p_align;
+    u32 p_type;
+    u32 p_flags;
+}
+
+/// Normalized ELF32/ELF64 section header entry.
+pub struct ElfShdr {
+    u64 sh_flags;
+    u64 sh_addr;
+    u64 sh_offset;
+    u64 sh_size;
+    u64 sh_addralign;
+    u64 sh_entsize;
+    u32 sh_name;
+    u32 sh_type;
+    u32 sh_link;
+    u32 sh_info;
+}
+
+/// Validated byte span `[offset, offset + len)` within the ELF file buffer.
+pub struct ElfDataSpan {
+    usize offset;
+    usize len;
+}
+
+/// Validated string span `[offset, offset + len)` within the ELF buffer.
+/// On `ERR_OK`, `offset <= file.len` and `len <= file.len - offset`.
+/// When backed by a non-empty `SHT_STRTAB`, `offset + len < file.len` and
+/// `file[offset + len] == 0`.
+pub struct ElfStrSpan {
+    usize offset;
+    usize len;
+}
+
+/// Normalized ELF32/ELF64 symbol table entry (`SHT_SYMTAB` / `SHT_DYNSYM`).
+pub struct ElfSym {
+    u64 st_value;
+    u64 st_size;
+    u32 st_name;
+    u16 st_shndx;
+    u8 st_info;
+    u8 st_other;
+}
+
+/// Normalized ELF32/ELF64 dynamic table entry (`PT_DYNAMIC` / `SHT_DYNAMIC`).
+pub struct ElfDyn {
+    i64 d_tag;
+    u64 d_val;
+}
+
+/// Normalized ELF32/ELF64 relocation entry (`SHT_REL` / `SHT_RELA`).
+pub struct ElfRel {
+    u64 r_offset;
+    u64 r_info;
+    i64 r_addend;
+    u32 r_sym;
+    u32 r_type;
+    u8 has_addend;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+/// Zero-allocation bounded iterator over Program Headers.
+pub struct ElfPhdrIter {
+    usize cur_off;
+    usize table_end;
+    usize entsize;
+    usize count;
+    usize index;
+    u8 ei_class;
+    u8 ei_data;
+    u8 active;
+    u8 pad0;
+    u32 pad1;
+}
+
+/// Zero-allocation bounded iterator over Section Headers.
+pub struct ElfShdrIter {
+    usize cur_off;
+    usize table_end;
+    usize entsize;
+    usize count;
+    usize index;
+    u8 ei_class;
+    u8 ei_data;
+    u8 active;
+    u8 pad0;
+    u32 pad1;
+}
+
+/// Zero-allocation bounded iterator over Symbol Table entries (`SHT_SYMTAB` / `SHT_DYNSYM`).
+pub struct ElfSymIter {
+    usize cur_off;
+    usize table_end;
+    usize entsize;
+    usize count;
+    usize index;
+    u32 strtab_shndx;
+    u8 ei_class;
+    u8 ei_data;
+    u8 active;
+    u8 pad0;
+}
+
+/// Zero-allocation bounded iterator over Dynamic entries (`PT_DYNAMIC` / `SHT_DYNAMIC`).
+/// Yields entries up to and including the first `DT_NULL` terminator (or `count` if none).
+pub struct ElfDynIter {
+    usize table_off;
+    usize cur_off;
+    usize table_end;
+    usize entsize;
+    usize count;
+    usize index;
+    u8 ei_class;
+    u8 ei_data;
+    u8 active;
+    u8 done;
+    u32 pad0;
+}
+
+/// Zero-allocation bounded iterator over Relocation entries (`SHT_REL` / `SHT_RELA`).
+pub struct ElfRelIter {
+    usize cur_off;
+    usize table_end;
+    usize entsize;
+    usize count;
+    usize index;
+    u32 symtab_shndx;
+    u32 target_shndx;
+    u16 e_machine;
+    u8 ei_class;
+    u8 ei_data;
+    u8 is_rela;
+    u8 active;
+    u16 pad0;
+}
+
+// ============================================================================
+// Internal Endianness, Sign-Extension, Zero-Init & Checked Bounds Helpers
+// ============================================================================
+
+inline u16 read_u16(const u8[] data, usize off, u8 ei_data)
+requires off <= data.len && data.len - off >= 2
+{
+    return ei_data == ELFDATA2MSB ? load_be16(data, off) : load_le16(data, off);
+}
+
+inline u32 read_u32(const u8[] data, usize off, u8 ei_data)
+requires off <= data.len && data.len - off >= 4
+{
+    return ei_data == ELFDATA2MSB ? load_be32(data, off) : load_le32(data, off);
+}
+
+inline u64 read_u64(const u8[] data, usize off, u8 ei_data)
+requires off <= data.len && data.len - off >= 8
+{
+    return ei_data == ELFDATA2MSB ? load_be64(data, off) : load_le64(data, off);
+}
+
+inline i64 u32_to_i64_sext(u32 v) {
+    i32 s = 0;
+    wrapping {
+        s = i32(v);
+    }
+    return i64(s);
+}
+
+inline i64 u64_to_i64_bits(u64 v) {
+    i64 s = 0;
+    wrapping {
+        s = i64(v);
+    }
+    return s;
+}
+
+inline ElfHeader zero_header() {
+    return {
+        .e_entry = 0u64,
+        .e_phoff = 0u64,
+        .e_shoff = 0u64,
+        .shnum = 0u64,
+        .phnum = 0u32,
+        .shstrndx = 0u32,
+        .e_flags = 0u32,
+        .e_version = 0u32,
+        .e_type = 0u16,
+        .e_machine = 0u16,
+        .e_ehsize = 0u16,
+        .e_phentsize = 0u16,
+        .e_shentsize = 0u16,
+        .ei_class = 0u8,
+        .ei_data = 0u8,
+        .ei_version = 0u8,
+        .ei_osabi = 0u8,
+        .ei_abiversion = 0u8,
+        .ext_flags = 0u8,
+    };
+}
+
+inline ElfPhdr zero_phdr() {
+    return {
+        .p_offset = 0u64,
+        .p_vaddr = 0u64,
+        .p_paddr = 0u64,
+        .p_filesz = 0u64,
+        .p_memsz = 0u64,
+        .p_align = 0u64,
+        .p_type = 0u32,
+        .p_flags = 0u32,
+    };
+}
+
+inline ElfShdr zero_shdr() {
+    return {
+        .sh_flags = 0u64,
+        .sh_addr = 0u64,
+        .sh_offset = 0u64,
+        .sh_size = 0u64,
+        .sh_addralign = 0u64,
+        .sh_entsize = 0u64,
+        .sh_name = 0u32,
+        .sh_type = 0u32,
+        .sh_link = 0u32,
+        .sh_info = 0u32,
+    };
+}
+
+inline ElfSym zero_sym() {
+    return {
+        .st_value = 0u64,
+        .st_size = 0u64,
+        .st_name = 0u32,
+        .st_shndx = 0u16,
+        .st_info = 0u8,
+        .st_other = 0u8,
+    };
+}
+
+inline ElfDyn zero_dyn() {
+    return {
+        .d_tag = 0i64,
+        .d_val = 0u64,
+    };
+}
+
+inline ElfRel zero_rel() {
+    return {
+        .r_offset = 0u64,
+        .r_info = 0u64,
+        .r_addend = 0i64,
+        .r_sym = 0u32,
+        .r_type = 0u32,
+        .has_addend = 0u8,
+        .pad0 = 0u8,
+        .pad1 = 0u16,
+        .pad2 = 0u32,
+    };
+}
+
+inline bool is_valid_class_data(u8 ei_class, u8 ei_data) {
+    const bool ok_class = (ei_class == ELFCLASS32 || ei_class == ELFCLASS64);
+    const bool ok_data = (ei_data == ELFDATA2LSB || ei_data == ELFDATA2MSB);
+    return ok_class && ok_data;
+}
+
+/// Checked `[off, off + size)` within `[0, file_len]`, distinguishing overflow from OOB.
+inline u32 check_file_range(u64 off, u64 size, usize file_len, out usize out_off, out usize out_size)
+modifies out_off, out_size
+ensures out_off <= file_len && out_size <= file_len - out_off
+{
+    out_off = 0;
+    out_size = 0;
+    if (off > u64.max - size) {
+        return ERR_OVERFLOW;
+    }
+    const u64 end = off + size;
+    if (end > u64(file_len)) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    out_off = usize(off);
+    out_size = usize(size);
+    return ERR_OK;
+}
+
+/// Checked `[off, off + count * entsize)` within `[0, file_len]`.
+inline u32 check_table_range(
+    u64 off,
+    u64 count,
+    u64 entsize,
+    usize file_len,
+    out usize out_off,
+    out usize out_total
+)
+modifies out_off, out_total
+ensures out_off <= file_len && out_total <= file_len - out_off
+{
+    out_off = 0;
+    out_total = 0;
+    if (entsize == 0u64) {
+        return ERR_INVALID_TABLE;
+    }
+    u64 prod_hi = 0u64;
+    const u64 prod_lo = mul_wide_u64(count, entsize, prod_hi);
+    if (prod_hi != 0u64) {
+        return ERR_OVERFLOW;
+    }
+    return check_file_range(off, prod_lo, file_len, out_off, out_total);
+}
+
+/// Compute entry byte offset `base_off + index * entsize` bounded inside `[base_off, base_off + total)`.
+inline u32 checked_entry_offset(
+    usize base_off,
+    usize total,
+    u64 index,
+    usize entsize,
+    usize file_len,
+    out usize out_off
+)
+requires base_off <= file_len
+requires total <= file_len - base_off
+requires entsize > 0
+modifies out_off
+ensures out_off <= file_len
+{
+    out_off = 0;
+    u64 hi = 0u64;
+    const u64 lo = mul_wide_u64(index, u64(entsize), hi);
+    if (hi != 0u64) {
+        return ERR_OVERFLOW;
+    }
+    if (lo > u64(total)) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    const u64 rem64 = u64(total) - lo;
+    if (rem64 < u64(entsize)) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    usize entry_sz = 0;
+    return check_file_range(u64(base_off) + lo, u64(entsize), file_len, out_off, entry_sz);
+}
+
+/// Validate header class/data/version/ehsize fields before trusting caller-held `ElfHeader`.
+inline u32 validate_header_meta(ElfHeader hdr) {
+    if ((hdr.ei_class != ELFCLASS32 && hdr.ei_class != ELFCLASS64) ||
+        (hdr.ei_data != ELFDATA2LSB && hdr.ei_data != ELFDATA2MSB)) {
+        return ERR_INVALID_STATE;
+    }
+    if (hdr.ei_version != EV_CURRENT || hdr.e_version != 1u32) {
+        return ERR_INVALID_STATE;
+    }
+    const u16 expected_eh = hdr.ei_class == ELFCLASS64 ? ELF64_EHDR_SIZE : ELF32_EHDR_SIZE;
+    if (hdr.e_ehsize != expected_eh) {
+        return ERR_INVALID_STATE;
+    }
+    return ERR_OK;
+}
+
+/// Decode one ELF32 section header from `file[off..]`.
+inline void decode_shdr_32(const u8[] file, usize off, u8 ei_data, out ElfShdr shdr)
+requires off <= file.len && file.len - off >= 40
+modifies shdr
+{
+    shdr = {
+        .sh_name = read_u32(file, off, ei_data),
+        .sh_type = read_u32(file, off + 4, ei_data),
+        .sh_flags = u64(read_u32(file, off + 8, ei_data)),
+        .sh_addr = u64(read_u32(file, off + 12, ei_data)),
+        .sh_offset = u64(read_u32(file, off + 16, ei_data)),
+        .sh_size = u64(read_u32(file, off + 20, ei_data)),
+        .sh_link = read_u32(file, off + 24, ei_data),
+        .sh_info = read_u32(file, off + 28, ei_data),
+        .sh_addralign = u64(read_u32(file, off + 32, ei_data)),
+        .sh_entsize = u64(read_u32(file, off + 36, ei_data)),
+    };
+}
+
+/// Decode one ELF64 section header from `file[off..]`.
+inline void decode_shdr_64(const u8[] file, usize off, u8 ei_data, out ElfShdr shdr)
+requires off <= file.len && file.len - off >= 64
+modifies shdr
+{
+    shdr = {
+        .sh_name = read_u32(file, off, ei_data),
+        .sh_type = read_u32(file, off + 4, ei_data),
+        .sh_flags = read_u64(file, off + 8, ei_data),
+        .sh_addr = read_u64(file, off + 16, ei_data),
+        .sh_offset = read_u64(file, off + 24, ei_data),
+        .sh_size = read_u64(file, off + 32, ei_data),
+        .sh_link = read_u32(file, off + 40, ei_data),
+        .sh_info = read_u32(file, off + 44, ei_data),
+        .sh_addralign = read_u64(file, off + 48, ei_data),
+        .sh_entsize = read_u64(file, off + 56, ei_data),
+    };
+}
+
+/// Decode and validate one section header entry against `file.len`.
+/// `SHT_NULL` and `SHT_NOBITS` occupy no bytes in the file; all other section types
+/// must satisfy non-overflowing `sh_offset + sh_size <= file.len`.
+u32 decode_shdr_at(
+    const u8[] file,
+    usize off,
+    u8 ei_class,
+    u8 ei_data,
+    out ElfShdr out_shdr
+)
+requires off <= file.len
+modifies out_shdr
+{
+    ElfShdr s = zero_shdr();
+    if (ei_class == ELFCLASS32) {
+        if (file.len - off < 40) {
+            out_shdr = zero_shdr();
+            return ERR_OUT_OF_BOUNDS;
+        }
+        decode_shdr_32(file, off, ei_data, s);
+    } else if (ei_class == ELFCLASS64) {
+        if (file.len - off < 64) {
+            out_shdr = zero_shdr();
+            return ERR_OUT_OF_BOUNDS;
+        }
+        decode_shdr_64(file, off, ei_data, s);
+    } else {
+        out_shdr = zero_shdr();
+        return ERR_INVALID_STATE;
+    }
+    if (s.sh_type != SHT_NULL && s.sh_type != SHT_NOBITS) {
+        usize data_off = 0;
+        usize data_sz = 0;
+        const u32 rc = check_file_range(s.sh_offset, s.sh_size, file.len, data_off, data_sz);
+        if (rc != ERR_OK) {
+            out_shdr = zero_shdr();
+            return rc;
+        }
+    }
+    out_shdr = s;
+    return ERR_OK;
+}
+
+/// Decode one ELF32 program header from `file[off..]`.
+inline void decode_phdr_32(const u8[] file, usize off, u8 ei_data, out ElfPhdr p)
+requires off <= file.len && file.len - off >= 32
+modifies p
+{
+    p = {
+        .p_type = read_u32(file, off, ei_data),
+        .p_offset = u64(read_u32(file, off + 4, ei_data)),
+        .p_vaddr = u64(read_u32(file, off + 8, ei_data)),
+        .p_paddr = u64(read_u32(file, off + 12, ei_data)),
+        .p_filesz = u64(read_u32(file, off + 16, ei_data)),
+        .p_memsz = u64(read_u32(file, off + 20, ei_data)),
+        .p_flags = read_u32(file, off + 24, ei_data),
+        .p_align = u64(read_u32(file, off + 28, ei_data)),
+    };
+}
+
+/// Decode one ELF64 program header from `file[off..]`.
+inline void decode_phdr_64(const u8[] file, usize off, u8 ei_data, out ElfPhdr p)
+requires off <= file.len && file.len - off >= 56
+modifies p
+{
+    p = {
+        .p_type = read_u32(file, off, ei_data),
+        .p_flags = read_u32(file, off + 4, ei_data),
+        .p_offset = read_u64(file, off + 8, ei_data),
+        .p_vaddr = read_u64(file, off + 16, ei_data),
+        .p_paddr = read_u64(file, off + 24, ei_data),
+        .p_filesz = read_u64(file, off + 32, ei_data),
+        .p_memsz = read_u64(file, off + 40, ei_data),
+        .p_align = read_u64(file, off + 48, ei_data),
+    };
+}
+
+/// Decode and validate one program header entry against `file.len`.
+/// Per System V gABI, `PT_NULL` entries are unused and their fields are ignored.
+/// All other entries enforce non-overflowing `p_offset + p_filesz <= file.len`, plus
+/// `p_filesz <= p_memsz` and virtual-address non-wrap on `PT_LOAD` and `PT_TLS`.
+u32 decode_phdr_at(
+    const u8[] file,
+    usize off,
+    u8 ei_class,
+    u8 ei_data,
+    out ElfPhdr out_phdr
+)
+requires off <= file.len
+modifies out_phdr
+{
+    ElfPhdr p = zero_phdr();
+    if (ei_class == ELFCLASS32) {
+        if (file.len - off < 32) {
+            out_phdr = zero_phdr();
+            return ERR_OUT_OF_BOUNDS;
+        }
+        decode_phdr_32(file, off, ei_data, p);
+    } else if (ei_class == ELFCLASS64) {
+        if (file.len - off < 56) {
+            out_phdr = zero_phdr();
+            return ERR_OUT_OF_BOUNDS;
+        }
+        decode_phdr_64(file, off, ei_data, p);
+    } else {
+        out_phdr = zero_phdr();
+        return ERR_INVALID_STATE;
+    }
+
+    if (p.p_type == PT_NULL) {
+        out_phdr = p;
+        return ERR_OK;
+    }
+
+    usize seg_off = 0;
+    usize seg_sz = 0;
+    const u32 rc = check_file_range(p.p_offset, p.p_filesz, file.len, seg_off, seg_sz);
+    if (rc != ERR_OK) {
+        out_phdr = zero_phdr();
+        return rc;
+    }
+
+    if (p.p_type == PT_LOAD || p.p_type == PT_TLS) {
+        if (p.p_filesz > p.p_memsz) {
+            out_phdr = zero_phdr();
+            return ERR_INVALID_HEADER;
+        }
+        if (p.p_memsz > 0u64) {
+            const u64 last_off = p.p_memsz - 1u64;
+            if (p.p_vaddr > u64.max - last_off) {
+                out_phdr = zero_phdr();
+                return ERR_OVERFLOW;
+            }
+            if (ei_class == ELFCLASS32 && p.p_vaddr + last_off > 0xffff_ffffu64) {
+                out_phdr = zero_phdr();
+                return ERR_OVERFLOW;
+            }
+        }
+    }
+
+    out_phdr = p;
+    return ERR_OK;
+}
+
+/// Decode one symbol table entry from `file[off..]`.
+u32 decode_sym_at(
+    const u8[] file,
+    usize off,
+    u8 ei_class,
+    u8 ei_data,
+    out ElfSym out_sym
+)
+requires off <= file.len
+modifies out_sym
+{
+    if (ei_class == ELFCLASS32) {
+        if (file.len - off < 16) {
+            out_sym = zero_sym();
+            return ERR_OUT_OF_BOUNDS;
+        }
+        out_sym = {
+            .st_name = read_u32(file, off, ei_data),
+            .st_value = u64(read_u32(file, off + 4, ei_data)),
+            .st_size = u64(read_u32(file, off + 8, ei_data)),
+            .st_info = file[off + 12],
+            .st_other = file[off + 13],
+            .st_shndx = read_u16(file, off + 14, ei_data),
+        };
+        return ERR_OK;
+    }
+    if (ei_class == ELFCLASS64) {
+        if (file.len - off < 24) {
+            out_sym = zero_sym();
+            return ERR_OUT_OF_BOUNDS;
+        }
+        out_sym = {
+            .st_name = read_u32(file, off, ei_data),
+            .st_info = file[off + 4],
+            .st_other = file[off + 5],
+            .st_shndx = read_u16(file, off + 6, ei_data),
+            .st_value = read_u64(file, off + 8, ei_data),
+            .st_size = read_u64(file, off + 16, ei_data),
+        };
+        return ERR_OK;
+    }
+    out_sym = zero_sym();
+    return ERR_INVALID_STATE;
+}
+
+/// Decode one dynamic section entry from `file[off..]`.
+u32 decode_dyn_at(
+    const u8[] file,
+    usize off,
+    u8 ei_class,
+    u8 ei_data,
+    out ElfDyn out_dyn
+)
+requires off <= file.len
+modifies out_dyn
+{
+    if (ei_class == ELFCLASS32) {
+        if (file.len - off < 8) {
+            out_dyn = zero_dyn();
+            return ERR_OUT_OF_BOUNDS;
+        }
+        const u32 raw_tag = read_u32(file, off, ei_data);
+        const u32 raw_val = read_u32(file, off + 4, ei_data);
+        out_dyn = {
+            .d_tag = u32_to_i64_sext(raw_tag),
+            .d_val = u64(raw_val),
+        };
+        return ERR_OK;
+    }
+    if (ei_class == ELFCLASS64) {
+        if (file.len - off < 16) {
+            out_dyn = zero_dyn();
+            return ERR_OUT_OF_BOUNDS;
+        }
+        const u64 raw_tag = read_u64(file, off, ei_data);
+        const u64 raw_val = read_u64(file, off + 8, ei_data);
+        out_dyn = {
+            .d_tag = u64_to_i64_bits(raw_tag),
+            .d_val = raw_val,
+        };
+        return ERR_OK;
+    }
+    out_dyn = zero_dyn();
+    return ERR_INVALID_STATE;
+}
+
+/// Decode one relocation entry (`SHT_REL` or `SHT_RELA`) from `file[off..]`.
+/// Handles standard ELF32/ELF64 `r_info` as well as ELF64 MIPS (`EM_MIPS`)
+/// 32-bit `r_sym` + byte-split `r_ssym`/`r_type3`/`r_type2`/`r_type` and
+/// ELF64 SPARC (`EM_SPARCV9`) 8-bit `r_type` IDs.
+u32 decode_rel_at(
+    const u8[] file,
+    usize off,
+    u8 ei_class,
+    u8 ei_data,
+    u16 e_machine,
+    bool is_rela,
+    out ElfRel out_rel
+)
+requires off <= file.len
+modifies out_rel
+{
+    if (ei_class == ELFCLASS32) {
+        if (is_rela) {
+            if (file.len - off < 12) {
+                out_rel = zero_rel();
+                return ERR_OUT_OF_BOUNDS;
+            }
+            const u32 r_off = read_u32(file, off, ei_data);
+            const u32 r_inf = read_u32(file, off + 4, ei_data);
+            const i64 addend = u32_to_i64_sext(read_u32(file, off + 8, ei_data));
+            out_rel = {
+                .r_offset = u64(r_off),
+                .r_info = u64(r_inf),
+                .r_addend = addend,
+                .r_sym = r_inf >> 8u32,
+                .r_type = r_inf & 0xffu32,
+                .has_addend = 1u8,
+                .pad0 = 0u8,
+                .pad1 = 0u16,
+                .pad2 = 0u32,
+            };
+            return ERR_OK;
+        }
+        if (file.len - off < 8) {
+            out_rel = zero_rel();
+            return ERR_OUT_OF_BOUNDS;
+        }
+        const u32 r_off = read_u32(file, off, ei_data);
+        const u32 r_inf = read_u32(file, off + 4, ei_data);
+        out_rel = {
+            .r_offset = u64(r_off),
+            .r_info = u64(r_inf),
+            .r_addend = 0i64,
+            .r_sym = r_inf >> 8u32,
+            .r_type = r_inf & 0xffu32,
+            .has_addend = 0u8,
+            .pad0 = 0u8,
+            .pad1 = 0u16,
+            .pad2 = 0u32,
+        };
+        return ERR_OK;
+    }
+    if (ei_class == ELFCLASS64) {
+        if (is_rela) {
+            if (file.len - off < 24) {
+                out_rel = zero_rel();
+                return ERR_OUT_OF_BOUNDS;
+            }
+            const u64 r_off = read_u64(file, off, ei_data);
+            const u64 r_inf = read_u64(file, off + 8, ei_data);
+            const i64 addend = u64_to_i64_bits(read_u64(file, off + 16, ei_data));
+            u32 r_sym = u32(r_inf >> 32u64);
+            u32 r_type = u32(r_inf & 0xffff_ffffu64);
+            if (e_machine == EM_MIPS) {
+                r_sym = read_u32(file, off + 8, ei_data);
+                r_type = u32(file[off + 15]);
+            } else if (e_machine == EM_SPARCV9) {
+                r_type = u32(r_inf & 0xffu64);
+            }
+            out_rel = {
+                .r_offset = r_off,
+                .r_info = r_inf,
+                .r_addend = addend,
+                .r_sym = r_sym,
+                .r_type = r_type,
+                .has_addend = 1u8,
+                .pad0 = 0u8,
+                .pad1 = 0u16,
+                .pad2 = 0u32,
+            };
+            return ERR_OK;
+        }
+        if (file.len - off < 16) {
+            out_rel = zero_rel();
+            return ERR_OUT_OF_BOUNDS;
+        }
+        const u64 r_off = read_u64(file, off, ei_data);
+        const u64 r_inf = read_u64(file, off + 8, ei_data);
+        u32 r_sym = u32(r_inf >> 32u64);
+        u32 r_type = u32(r_inf & 0xffff_ffffu64);
+        if (e_machine == EM_MIPS) {
+            r_sym = read_u32(file, off + 8, ei_data);
+            r_type = u32(file[off + 15]);
+        } else if (e_machine == EM_SPARCV9) {
+            r_type = u32(r_inf & 0xffu64);
+        }
+        out_rel = {
+            .r_offset = r_off,
+            .r_info = r_inf,
+            .r_addend = 0i64,
+            .r_sym = r_sym,
+            .r_type = r_type,
+            .has_addend = 0u8,
+            .pad0 = 0u8,
+            .pad1 = 0u16,
+            .pad2 = 0u32,
+        };
+        return ERR_OK;
+    }
+    out_rel = zero_rel();
+    return ERR_INVALID_STATE;
+}
+
+/// Validate the program header table span recorded in `hdr` against `file.len`.
+u32 validate_phdr_table(
+    const u8[] file,
+    ElfHeader hdr,
+    out usize out_off,
+    out usize out_total,
+    out usize out_entsize
+)
+modifies out_off, out_total, out_entsize
+ensures out_off <= file.len && out_total <= file.len - out_off
+{
+    out_off = 0;
+    out_total = 0;
+    out_entsize = 0;
+    const u32 meta_rc = validate_header_meta(hdr);
+    if (meta_rc != ERR_OK) {
+        return meta_rc;
+    }
+    if (hdr.phnum == 0u32) {
+        if (hdr.e_phoff != 0u64) {
+            return ERR_INVALID_HEADER;
+        }
+        return ERR_OK;
+    }
+    const u16 min_ph = hdr.ei_class == ELFCLASS64 ? ELF64_PHDR_SIZE : ELF32_PHDR_SIZE;
+    if (hdr.e_phoff < u64(hdr.e_ehsize) || hdr.e_phentsize < min_ph) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 rc = check_table_range(
+        hdr.e_phoff,
+        u64(hdr.phnum),
+        u64(hdr.e_phentsize),
+        file.len,
+        out_off,
+        out_total
+    );
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    out_entsize = usize(hdr.e_phentsize);
+    return ERR_OK;
+}
+
+/// Validate the section header table span recorded in `hdr` against `file.len`.
+u32 validate_shdr_table(
+    const u8[] file,
+    ElfHeader hdr,
+    out usize out_off,
+    out usize out_total,
+    out usize out_entsize
+)
+modifies out_off, out_total, out_entsize
+ensures out_off <= file.len && out_total <= file.len - out_off
+{
+    out_off = 0;
+    out_total = 0;
+    out_entsize = 0;
+    const u32 meta_rc = validate_header_meta(hdr);
+    if (meta_rc != ERR_OK) {
+        return meta_rc;
+    }
+    if (hdr.shnum == 0u64) {
+        if (hdr.e_shoff != 0u64) {
+            return ERR_INVALID_HEADER;
+        }
+        return ERR_OK;
+    }
+    const u16 min_sh = hdr.ei_class == ELFCLASS64 ? ELF64_SHDR_SIZE : ELF32_SHDR_SIZE;
+    if (hdr.e_shoff < u64(hdr.e_ehsize) || hdr.e_shentsize < min_sh) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 rc = check_table_range(
+        hdr.e_shoff,
+        hdr.shnum,
+        u64(hdr.e_shentsize),
+        file.len,
+        out_off,
+        out_total
+    );
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    out_entsize = usize(hdr.e_shentsize);
+    return ERR_OK;
+}
+
+// ============================================================================
+// 1. ELF Header Parser (ELF32 & ELF64, LE & BE, Extended Numbering)
+// ============================================================================
+
+/// Parse and validate an ELF32 or ELF64 header (little- or big-endian), resolving
+/// System V gABI extended section/program header numbering (`SHN_XINDEX`, `PN_XNUM`)
+/// and proving both header tables fit inside `file` without arithmetic overflow.
+pub u32 parse_header(const u8[] file, out ElfHeader hdr)
+modifies hdr
+{
+    hdr = zero_header();
+    if (file.len < EI_NIDENT) {
+        return ERR_TRUNCATED;
+    }
+    if (file[0] != 0x7fu8 || file[1] != b'E' || file[2] != b'L' || file[3] != b'F') {
+        return ERR_INVALID_MAGIC;
+    }
+
+    const u8 ei_class = file[4];
+    if (ei_class != ELFCLASS32 && ei_class != ELFCLASS64) {
+        return ERR_INVALID_CLASS;
+    }
+    const u8 ei_data = file[5];
+    if (ei_data != ELFDATA2LSB && ei_data != ELFDATA2MSB) {
+        return ERR_INVALID_DATA;
+    }
+    const u8 ei_version = file[6];
+    if (ei_version != EV_CURRENT) {
+        return ERR_INVALID_VERSION;
+    }
+    const u8 ei_osabi = file[7];
+    const u8 ei_abiversion = file[8];
+
+    const bool is64 = (ei_class == ELFCLASS64);
+    const u16 expected_eh = is64 ? ELF64_EHDR_SIZE : ELF32_EHDR_SIZE;
+    const u16 expected_ph = is64 ? ELF64_PHDR_SIZE : ELF32_PHDR_SIZE;
+    const u16 expected_sh = is64 ? ELF64_SHDR_SIZE : ELF32_SHDR_SIZE;
+
+    if (file.len < 52) {
+        return ERR_TRUNCATED;
+    }
+
+    const u16 e_type = read_u16(file, 16, ei_data);
+    const u16 e_machine = read_u16(file, 18, ei_data);
+    const u32 e_version = read_u32(file, 20, ei_data);
+    if (e_version != 1u32) {
+        return ERR_INVALID_VERSION;
+    }
+
+    u64 e_entry = 0u64;
+    u64 e_phoff = 0u64;
+    u64 e_shoff = 0u64;
+    u32 e_flags = 0u32;
+    u16 e_ehsize = 0u16;
+    u16 e_phentsize = 0u16;
+    u16 e_phnum_raw = 0u16;
+    u16 e_shentsize = 0u16;
+    u16 e_shnum_raw = 0u16;
+    u16 e_shstrndx_raw = 0u16;
+
+    if (!is64) {
+        e_entry = u64(read_u32(file, 24, ei_data));
+        e_phoff = u64(read_u32(file, 28, ei_data));
+        e_shoff = u64(read_u32(file, 32, ei_data));
+        e_flags = read_u32(file, 36, ei_data);
+        e_ehsize = read_u16(file, 40, ei_data);
+        e_phentsize = read_u16(file, 42, ei_data);
+        e_phnum_raw = read_u16(file, 44, ei_data);
+        e_shentsize = read_u16(file, 46, ei_data);
+        e_shnum_raw = read_u16(file, 48, ei_data);
+        e_shstrndx_raw = read_u16(file, 50, ei_data);
+    } else {
+        if (file.len < 64) {
+            return ERR_TRUNCATED;
+        }
+        e_entry = read_u64(file, 24, ei_data);
+        e_phoff = read_u64(file, 32, ei_data);
+        e_shoff = read_u64(file, 40, ei_data);
+        e_flags = read_u32(file, 48, ei_data);
+        e_ehsize = read_u16(file, 52, ei_data);
+        e_phentsize = read_u16(file, 54, ei_data);
+        e_phnum_raw = read_u16(file, 56, ei_data);
+        e_shentsize = read_u16(file, 58, ei_data);
+        e_shnum_raw = read_u16(file, 60, ei_data);
+        e_shstrndx_raw = read_u16(file, 62, ei_data);
+    }
+
+    if (e_ehsize != expected_eh) {
+        return ERR_INVALID_HEADER;
+    }
+
+    u64 shnum = 0u64;
+    u32 shstrndx = 0u32;
+    u32 phnum = u32(e_phnum_raw);
+    u8 ext_flags = 0u8;
+
+    if (e_shoff == 0u64) {
+        if (e_shnum_raw != 0u16 || e_shstrndx_raw != 0u16 || e_phnum_raw == PN_XNUM) {
+            return ERR_INVALID_HEADER;
+        }
+    } else {
+        if (e_shoff < u64(expected_eh) || e_shentsize < expected_sh) {
+            return ERR_INVALID_HEADER;
+        }
+        usize sh0_off = 0;
+        usize sh0_sz = 0;
+        const u32 sh0_rc = check_file_range(e_shoff, u64(e_shentsize), file.len, sh0_off, sh0_sz);
+        if (sh0_rc != ERR_OK) {
+            return sh0_rc;
+        }
+        ElfShdr sh0 = zero_shdr();
+        if (!is64) {
+            if (file.len - sh0_off < 40) {
+                return ERR_OUT_OF_BOUNDS;
+            }
+            decode_shdr_32(file, sh0_off, ei_data, sh0);
+        } else {
+            if (file.len - sh0_off < 64) {
+                return ERR_OUT_OF_BOUNDS;
+            }
+            decode_shdr_64(file, sh0_off, ei_data, sh0);
+        }
+
+        if (e_shnum_raw == 0u16) {
+            if (sh0.sh_type != SHT_NULL || sh0.sh_size == 0u64) {
+                return ERR_INVALID_HEADER;
+            }
+            shnum = sh0.sh_size;
+            ext_flags |= ELF_HDR_FLAG_EXT_SHNUM;
+        } else if (e_shnum_raw >= SHN_LORESERVE) {
+            return ERR_INVALID_HEADER;
+        } else {
+            shnum = u64(e_shnum_raw);
+        }
+
+        // Validate full section header table bounds before resolving section indices.
+        usize sh_tbl_off = 0;
+        usize sh_tbl_tot = 0;
+        const u32 sht_rc = check_table_range(e_shoff, shnum, u64(e_shentsize), file.len, sh_tbl_off, sh_tbl_tot);
+        if (sht_rc != ERR_OK) {
+            return sht_rc;
+        }
+
+        if (e_shstrndx_raw == SHN_UNDEF) {
+            shstrndx = 0u32;
+        } else if (e_shstrndx_raw == SHN_XINDEX) {
+            if (sh0.sh_type != SHT_NULL || sh0.sh_link == 0u32) {
+                return ERR_INVALID_HEADER;
+            }
+            if (u64(sh0.sh_link) >= shnum) {
+                return ERR_OUT_OF_BOUNDS;
+            }
+            shstrndx = sh0.sh_link;
+            ext_flags |= ELF_HDR_FLAG_EXT_SHSTRNDX;
+        } else if (e_shstrndx_raw >= SHN_LORESERVE) {
+            return ERR_INVALID_HEADER;
+        } else {
+            if (u64(e_shstrndx_raw) >= shnum) {
+                return ERR_OUT_OF_BOUNDS;
+            }
+            shstrndx = u32(e_shstrndx_raw);
+        }
+
+        if (e_phnum_raw == PN_XNUM) {
+            if (sh0.sh_type != SHT_NULL || sh0.sh_info < u32(PN_XNUM)) {
+                return ERR_INVALID_HEADER;
+            }
+            phnum = sh0.sh_info;
+            ext_flags |= ELF_HDR_FLAG_EXT_PHNUM;
+        }
+    }
+
+    if (phnum == 0u32) {
+        if (e_phoff != 0u64) {
+            return ERR_INVALID_HEADER;
+        }
+    } else {
+        if (e_phoff < u64(expected_eh) || e_phentsize < expected_ph) {
+            return ERR_INVALID_HEADER;
+        }
+        usize ph_tbl_off = 0;
+        usize ph_tbl_tot = 0;
+        const u32 pht_rc = check_table_range(e_phoff, u64(phnum), u64(e_phentsize), file.len, ph_tbl_off, ph_tbl_tot);
+        if (pht_rc != ERR_OK) {
+            return pht_rc;
+        }
+    }
+
+    hdr = {
+        .e_entry = e_entry,
+        .e_phoff = e_phoff,
+        .e_shoff = e_shoff,
+        .shnum = shnum,
+        .phnum = phnum,
+        .shstrndx = shstrndx,
+        .e_flags = e_flags,
+        .e_version = e_version,
+        .e_type = e_type,
+        .e_machine = e_machine,
+        .e_ehsize = e_ehsize,
+        .e_phentsize = e_phentsize,
+        .e_shentsize = e_shentsize,
+        .ei_class = ei_class,
+        .ei_data = ei_data,
+        .ei_version = ei_version,
+        .ei_osabi = ei_osabi,
+        .ei_abiversion = ei_abiversion,
+        .ext_flags = ext_flags,
+    };
+    return ERR_OK;
+}
+
+// ============================================================================
+// 2. Program Header Inspector & Bounds-Proved Iterator
+// ============================================================================
+
+/// Read and validate program header `index` (`0 <= index < hdr.phnum`).
+pub u32 get_phdr(const u8[] file, ElfHeader hdr, u32 index, out ElfPhdr out_phdr)
+modifies out_phdr
+{
+    out_phdr = zero_phdr();
+    usize base_off = 0;
+    usize total = 0;
+    usize entsize = 0;
+    const u32 tbl_rc = validate_phdr_table(file, hdr, base_off, total, entsize);
+    if (tbl_rc != ERR_OK) {
+        return tbl_rc;
+    }
+    if (index >= hdr.phnum) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    const usize min_ph = hdr.ei_class == ELFCLASS64 ? usize(ELF64_PHDR_SIZE) : usize(ELF32_PHDR_SIZE);
+    if (entsize < min_ph) {
+        return ERR_INVALID_HEADER;
+    }
+    usize entry_off = 0;
+    const u32 off_rc = checked_entry_offset(base_off, total, u64(index), entsize, file.len, entry_off);
+    if (off_rc != ERR_OK) {
+        return off_rc;
+    }
+    return decode_phdr_at(file, entry_off, hdr.ei_class, hdr.ei_data, out_phdr);
+}
+
+/// Initialize a bounded iterator over all program headers in `hdr`.
+pub u32 phdr_iter_init(const u8[] file, ElfHeader hdr, out ElfPhdrIter it)
+modifies it
+{
+    it = {
+        .cur_off = 0,
+        .table_end = 0,
+        .entsize = 0,
+        .count = 0,
+        .index = 0,
+        .ei_class = 0u8,
+        .ei_data = 0u8,
+        .active = 0u8,
+        .pad0 = 0u8,
+        .pad1 = 0u32,
+    };
+    usize base_off = 0;
+    usize total = 0;
+    usize entsize = 0;
+    const u32 tbl_rc = validate_phdr_table(file, hdr, base_off, total, entsize);
+    if (tbl_rc != ERR_OK) {
+        return tbl_rc;
+    }
+    const usize min_ph = hdr.ei_class == ELFCLASS64 ? usize(ELF64_PHDR_SIZE) : usize(ELF32_PHDR_SIZE);
+    it = {
+        .cur_off = base_off,
+        .table_end = base_off + total,
+        .entsize = hdr.phnum == 0u32 ? min_ph : entsize,
+        .count = usize(hdr.phnum),
+        .index = 0,
+        .ei_class = hdr.ei_class,
+        .ei_data = hdr.ei_data,
+        .active = 1u8,
+        .pad0 = 0u8,
+        .pad1 = 0u32,
+    };
+    return ERR_OK;
+}
+
+/// Advance the program header iterator. Returns `ERR_OK` with the next validated entry,
+/// `ERR_EOF` at end, or an error (marking the iterator inactive on malformed data).
+pub u32 phdr_iter_next(const u8[] file, out ElfPhdrIter it, out ElfPhdr out_phdr)
+modifies it, out_phdr
+{
+    out_phdr = zero_phdr();
+    if (it.active != 1u8 || !is_valid_class_data(it.ei_class, it.ei_data)) {
+        return ERR_INVALID_STATE;
+    }
+    const usize min_ph = it.ei_class == ELFCLASS64 ? usize(ELF64_PHDR_SIZE) : usize(ELF32_PHDR_SIZE);
+    if (it.entsize < min_ph || it.table_end > file.len || it.cur_off > it.table_end || it.index > it.count) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.index == it.count) {
+        return ERR_EOF;
+    }
+    if (it.table_end - it.cur_off < it.entsize) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    const u32 rc = decode_phdr_at(file, it.cur_off, it.ei_class, it.ei_data, out_phdr);
+    if (rc != ERR_OK) {
+        it.active = 0u8;
+        return rc;
+    }
+    it.cur_off += it.entsize;
+    it.index += 1;
+    return ERR_OK;
+}
+
+/// Validate and return the file-backed data span `[p_offset, p_offset + p_filesz)` of a segment.
+/// Rejects `PT_NULL` (unused segment header) and `PT_LOAD`/`PT_TLS` with `p_filesz > p_memsz`.
+pub u32 phdr_data_span(const u8[] file, ElfPhdr phdr, out ElfDataSpan out_span)
+modifies out_span
+ensures out_span.offset <= file.len
+ensures out_span.len <= file.len - out_span.offset
+{
+    out_span = { .offset = 0, .len = 0 };
+    if (phdr.p_type == PT_NULL) {
+        return ERR_INVALID_SECTION;
+    }
+    if ((phdr.p_type == PT_LOAD || phdr.p_type == PT_TLS) && phdr.p_filesz > phdr.p_memsz) {
+        return ERR_INVALID_HEADER;
+    }
+    usize off = 0;
+    usize sz = 0;
+    const u32 rc = check_file_range(phdr.p_offset, phdr.p_filesz, file.len, off, sz);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    out_span.offset = off;
+    out_span.len = sz;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 3. Section Header Inspector, Iterator & Safe String Table Lookup
+// ============================================================================
+
+/// Read and validate section header `index` (`0 <= index < hdr.shnum`).
+pub u32 get_shdr(const u8[] file, ElfHeader hdr, u64 index, out ElfShdr out_shdr)
+modifies out_shdr
+{
+    out_shdr = zero_shdr();
+    usize base_off = 0;
+    usize total = 0;
+    usize entsize = 0;
+    const u32 tbl_rc = validate_shdr_table(file, hdr, base_off, total, entsize);
+    if (tbl_rc != ERR_OK) {
+        return tbl_rc;
+    }
+    if (index >= hdr.shnum) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    const usize min_sh = hdr.ei_class == ELFCLASS64 ? usize(ELF64_SHDR_SIZE) : usize(ELF32_SHDR_SIZE);
+    if (entsize < min_sh) {
+        return ERR_INVALID_HEADER;
+    }
+    usize entry_off = 0;
+    const u32 off_rc = checked_entry_offset(base_off, total, index, entsize, file.len, entry_off);
+    if (off_rc != ERR_OK) {
+        return off_rc;
+    }
+    return decode_shdr_at(file, entry_off, hdr.ei_class, hdr.ei_data, out_shdr);
+}
+
+/// Initialize a bounded iterator over all section headers in `hdr`.
+pub u32 shdr_iter_init(const u8[] file, ElfHeader hdr, out ElfShdrIter it)
+modifies it
+{
+    it = {
+        .cur_off = 0,
+        .table_end = 0,
+        .entsize = 0,
+        .count = 0,
+        .index = 0,
+        .ei_class = 0u8,
+        .ei_data = 0u8,
+        .active = 0u8,
+        .pad0 = 0u8,
+        .pad1 = 0u32,
+    };
+    usize base_off = 0;
+    usize total = 0;
+    usize entsize = 0;
+    const u32 tbl_rc = validate_shdr_table(file, hdr, base_off, total, entsize);
+    if (tbl_rc != ERR_OK) {
+        return tbl_rc;
+    }
+    const usize min_sh = hdr.ei_class == ELFCLASS64 ? usize(ELF64_SHDR_SIZE) : usize(ELF32_SHDR_SIZE);
+    if (hdr.shnum > u64(file.len)) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    it = {
+        .cur_off = base_off,
+        .table_end = base_off + total,
+        .entsize = hdr.shnum == 0u64 ? min_sh : entsize,
+        .count = usize(hdr.shnum),
+        .index = 0,
+        .ei_class = hdr.ei_class,
+        .ei_data = hdr.ei_data,
+        .active = 1u8,
+        .pad0 = 0u8,
+        .pad1 = 0u32,
+    };
+    return ERR_OK;
+}
+
+/// Advance the section header iterator. Returns `ERR_OK` with the next validated entry,
+/// `ERR_EOF` at end, or an error (marking the iterator inactive on malformed data).
+pub u32 shdr_iter_next(const u8[] file, out ElfShdrIter it, out ElfShdr out_shdr)
+modifies it, out_shdr
+{
+    out_shdr = zero_shdr();
+    if (it.active != 1u8 || !is_valid_class_data(it.ei_class, it.ei_data)) {
+        return ERR_INVALID_STATE;
+    }
+    const usize min_sh = it.ei_class == ELFCLASS64 ? usize(ELF64_SHDR_SIZE) : usize(ELF32_SHDR_SIZE);
+    if (it.entsize < min_sh || it.table_end > file.len || it.cur_off > it.table_end || it.index > it.count) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.index == it.count) {
+        return ERR_EOF;
+    }
+    if (it.table_end - it.cur_off < it.entsize) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    const u32 rc = decode_shdr_at(file, it.cur_off, it.ei_class, it.ei_data, out_shdr);
+    if (rc != ERR_OK) {
+        it.active = 0u8;
+        return rc;
+    }
+    it.cur_off += it.entsize;
+    it.index += 1;
+    return ERR_OK;
+}
+
+/// Validate and return the file-backed byte span of a section.
+/// Strictly rejects `SHT_NULL` and `SHT_NOBITS` (which occupy zero bytes on disk).
+pub u32 section_data_span(const u8[] file, ElfShdr shdr, out ElfDataSpan out_span)
+modifies out_span
+ensures out_span.offset <= file.len
+ensures out_span.len <= file.len - out_span.offset
+{
+    out_span = { .offset = 0, .len = 0 };
+    if (shdr.sh_type == SHT_NULL || shdr.sh_type == SHT_NOBITS) {
+        return ERR_INVALID_SECTION;
+    }
+    usize off = 0;
+    usize sz = 0;
+    const u32 rc = check_file_range(shdr.sh_offset, shdr.sh_size, file.len, off, sz);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    out_span.offset = off;
+    out_span.len = sz;
+    return ERR_OK;
+}
+
+/// Validate that `strtab_shdr` is a well-formed, file-backed `SHT_STRTAB` section
+/// per System V gABI. Empty (`sh_size == 0`) string tables are permitted by the gABI;
+/// non-empty string tables must begin and end with a NUL byte (`0x00`).
+pub u32 validate_strtab(const u8[] file, ElfShdr strtab_shdr) {
+    if (strtab_shdr.sh_type != SHT_STRTAB) {
+        return ERR_INVALID_STRTAB;
+    }
+    usize off = 0;
+    usize sz = 0;
+    const u32 rc = check_file_range(strtab_shdr.sh_offset, strtab_shdr.sh_size, file.len, off, sz);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (sz == 0) {
+        return ERR_OK;
+    }
+    const usize end = off + sz;
+    if (file[end - 1] != 0u8) {
+        return ERR_UNTERMINATED_STRING;
+    }
+    if (file[off] != 0u8) {
+        return ERR_INVALID_STRTAB;
+    }
+    return ERR_OK;
+}
+
+/// Safe bounded NUL-terminated string lookup inside an `SHT_STRTAB` section.
+/// Rejects non-`SHT_STRTAB` sections, OOB offsets, and unterminated string tables.
+/// For an empty `SHT_STRTAB` (`sh_size == 0`), index `0` returns an empty span per gABI
+/// and any non-zero index returns `ERR_OUT_OF_BOUNDS`.
+pub u32 strtab_lookup(
+    const u8[] file,
+    ElfShdr strtab_shdr,
+    u32 str_idx,
+    out ElfStrSpan out_span
+)
+modifies out_span
+ensures out_span.offset <= file.len
+ensures out_span.len <= file.len - out_span.offset
+{
+    out_span = { .offset = 0, .len = 0 };
+    if (strtab_shdr.sh_type != SHT_STRTAB) {
+        return ERR_INVALID_STRTAB;
+    }
+    usize off = 0;
+    usize sz = 0;
+    const u32 rc = check_file_range(strtab_shdr.sh_offset, strtab_shdr.sh_size, file.len, off, sz);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (sz == 0) {
+        if (str_idx == 0u32) {
+            out_span.offset = off;
+            out_span.len = 0;
+            return ERR_OK;
+        }
+        return ERR_OUT_OF_BOUNDS;
+    }
+    const usize end = off + sz;
+    if (file[end - 1] != 0u8) {
+        return ERR_UNTERMINATED_STRING;
+    }
+    if (file[off] != 0u8) {
+        return ERR_INVALID_STRTAB;
+    }
+    if (u64(str_idx) >= u64(sz)) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    const usize idx = usize(str_idx);
+    if (idx >= sz) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    const usize start = off + idx;
+    usize pos = start;
+    while (pos < end && file[pos] != 0u8)
+    invariant pos >= start && pos <= end
+    decreases end - pos {
+        pos += 1;
+    }
+    if (pos == end) {
+        return ERR_UNTERMINATED_STRING;
+    }
+    out_span.offset = start;
+    out_span.len = pos - start;
+    return ERR_OK;
+}
+
+/// Bounded in-place comparison of a string-table entry against `expected` in
+/// O(expected.len + 1) time (eliminates quadratic DoS when many section headers
+/// alias a single large string).
+/// Returns `ERR_OK` on match, `ERR_EOF` on mismatch, or `ERR_OUT_OF_BOUNDS` if `str_idx` is OOB.
+u32 strtab_entry_matches(
+    const u8[] file,
+    usize strtab_off,
+    usize strtab_sz,
+    u32 str_idx,
+    const u8[] expected
+)
+requires strtab_off <= file.len
+requires strtab_sz <= file.len - strtab_off
+{
+    if (strtab_sz == 0) {
+        if (str_idx != 0u32) {
+            return ERR_OUT_OF_BOUNDS;
+        }
+        return expected.len == 0 ? ERR_OK : ERR_EOF;
+    }
+    if (u64(str_idx) >= u64(strtab_sz)) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    const usize idx = usize(str_idx);
+    if (idx >= strtab_sz) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    const usize start = strtab_off + idx;
+    const usize rem = strtab_sz - idx;
+    // Match requires `expected.len` identical non-NUL bytes followed by a NUL terminator.
+    if (expected.len >= rem) {
+        return ERR_EOF;
+    }
+    for (usize i = 0; i < expected.len; i++)
+    invariant i <= expected.len
+    decreases expected.len - i {
+        assert start + i < file.len;
+        const u8 b = file[start + i];
+        if (b == 0u8 || b != expected[i]) {
+            return ERR_EOF;
+        }
+    }
+    assert start + expected.len < file.len;
+    return file[start + expected.len] == 0u8 ? ERR_OK : ERR_EOF;
+}
+
+/// Compare a validated `ElfStrSpan` against an expected byte slice.
+pub bool str_span_eq(const u8[] file, ElfStrSpan span, const u8[] expected) {
+    if (span.offset > file.len || span.len > file.len - span.offset) {
+        return false;
+    }
+    if (span.len != expected.len) {
+        return false;
+    }
+    for (usize i = 0; i < span.len; i++)
+    invariant i <= span.len
+    decreases span.len - i {
+        assert span.offset + i < file.len;
+        if (file[span.offset + i] != expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Fetch and validate the section header string table (`shdr[hdr.shstrndx]`).
+pub u32 get_shstrtab(const u8[] file, ElfHeader hdr, out ElfShdr out_shdr)
+modifies out_shdr
+{
+    out_shdr = zero_shdr();
+    const u32 meta_rc = validate_header_meta(hdr);
+    if (meta_rc != ERR_OK) {
+        return meta_rc;
+    }
+    if (hdr.shstrndx == 0u32 || hdr.shnum == 0u64) {
+        return ERR_INVALID_STRTAB;
+    }
+    if (u64(hdr.shstrndx) >= hdr.shnum) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    ElfShdr st = zero_shdr();
+    const u32 rc = get_shdr(file, hdr, u64(hdr.shstrndx), st);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const u32 vrc = validate_strtab(file, st);
+    if (vrc != ERR_OK) {
+        return vrc;
+    }
+    out_shdr = st;
+    return ERR_OK;
+}
+
+/// Look up a section's NUL-terminated name in `hdr.shstrndx`.
+pub u32 section_name(const u8[] file, ElfHeader hdr, ElfShdr shdr, out ElfStrSpan out_span)
+modifies out_span
+ensures out_span.offset <= file.len
+ensures out_span.len <= file.len - out_span.offset
+{
+    out_span = { .offset = 0, .len = 0 };
+    ElfShdr shstr = zero_shdr();
+    const u32 rc = get_shstrtab(file, hdr, shstr);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    return strtab_lookup(file, shstr, shdr.sh_name, out_span);
+}
+
+/// Find the first section whose name matches `name` in O(shnum * (name.len + 1)) time.
+/// Returns `ERR_OK` on match, `ERR_EOF` if not found, or an error on malformed headers/strtab.
+pub u32 find_section_by_name(
+    const u8[] file,
+    ElfHeader hdr,
+    const u8[] name,
+    out u64 out_index,
+    out ElfShdr out_shdr
+)
+modifies out_index, out_shdr
+{
+    out_index = 0u64;
+    out_shdr = zero_shdr();
+    ElfShdr shstr = zero_shdr();
+    const u32 str_rc = get_shstrtab(file, hdr, shstr);
+    if (str_rc != ERR_OK) {
+        return str_rc;
+    }
+    usize shstr_off = 0;
+    usize shstr_sz = 0;
+    const u32 rng_rc = check_file_range(shstr.sh_offset, shstr.sh_size, file.len, shstr_off, shstr_sz);
+    if (rng_rc != ERR_OK) {
+        return rng_rc;
+    }
+    ElfShdrIter it;
+    const u32 init_rc = shdr_iter_init(file, hdr, it);
+    if (init_rc != ERR_OK) {
+        return init_rc;
+    }
+    const usize limit = it.count;
+    for (usize i = 0; i < limit; i++)
+    invariant i <= limit
+    decreases limit - i {
+        ElfShdr sec = zero_shdr();
+        const u32 next_rc = shdr_iter_next(file, it, sec);
+        if (next_rc == ERR_EOF) {
+            return ERR_EOF;
+        }
+        if (next_rc != ERR_OK) {
+            return next_rc;
+        }
+        const u32 mrc = strtab_entry_matches(file, shstr_off, shstr_sz, sec.sh_name, name);
+        if (mrc == ERR_OK) {
+            out_index = u64(i);
+            out_shdr = sec;
+            return ERR_OK;
+        }
+        if (mrc != ERR_EOF) {
+            return mrc;
+        }
+    }
+    return ERR_EOF;
+}
+
+// ============================================================================
+// 4. Symbol Table (`SHT_SYMTAB` / `SHT_DYNSYM`) Iterator & Helpers
+// ============================================================================
+
+/// Extract symbol binding (`STB_*`) from `st_info`.
+pub u8 sym_bind(u8 st_info) {
+    return st_info >> 4u8;
+}
+
+/// Extract symbol type (`STT_*`) from `st_info`.
+pub u8 sym_type(u8 st_info) {
+    return st_info & 0x0fu8;
+}
+
+/// Extract symbol visibility (`STV_*`) from `st_other`.
+pub u8 sym_visibility(u8 st_other) {
+    return st_other & 0x03u8;
+}
+
+/// Validate a symbol table section (`SHT_SYMTAB` or `SHT_DYNSYM`) and extract its
+/// file range, entry stride, and entry count.
+u32 validate_symtab_section(
+    const u8[] file,
+    ElfHeader hdr,
+    ElfShdr symtab_shdr,
+    out usize out_off,
+    out usize out_total,
+    out usize out_entsize,
+    out usize out_count
+)
+modifies out_off, out_total, out_entsize, out_count
+ensures out_off <= file.len && out_total <= file.len - out_off
+{
+    out_off = 0;
+    out_total = 0;
+    out_entsize = 0;
+    out_count = 0;
+    const u32 meta_rc = validate_header_meta(hdr);
+    if (meta_rc != ERR_OK) {
+        return meta_rc;
+    }
+    if (symtab_shdr.sh_type != SHT_SYMTAB && symtab_shdr.sh_type != SHT_DYNSYM) {
+        return ERR_INVALID_SECTION;
+    }
+    const u64 min_ent = hdr.ei_class == ELFCLASS64 ? ELF64_SYM_SIZE : ELF32_SYM_SIZE;
+    const u32 rng_rc = check_file_range(symtab_shdr.sh_offset, symtab_shdr.sh_size, file.len, out_off, out_total);
+    if (rng_rc != ERR_OK) {
+        return rng_rc;
+    }
+    if (symtab_shdr.sh_size == 0u64) {
+        if (symtab_shdr.sh_entsize != 0u64 && symtab_shdr.sh_entsize < min_ent) {
+            return ERR_INVALID_TABLE;
+        }
+        out_entsize = usize(min_ent);
+        out_count = 0;
+        return ERR_OK;
+    }
+    if (symtab_shdr.sh_entsize < min_ent) {
+        return ERR_INVALID_TABLE;
+    }
+    if (symtab_shdr.sh_size % symtab_shdr.sh_entsize != 0u64) {
+        return ERR_INVALID_TABLE;
+    }
+    if (symtab_shdr.sh_entsize > u64(out_total)) {
+        return ERR_INVALID_TABLE;
+    }
+    const u64 cnt64 = symtab_shdr.sh_size / symtab_shdr.sh_entsize;
+    if (cnt64 > u64(out_total)) {
+        return ERR_OVERFLOW;
+    }
+    out_entsize = usize(symtab_shdr.sh_entsize);
+    out_count = usize(cnt64);
+    return ERR_OK;
+}
+
+/// Initialize a bounded iterator over a `SHT_SYMTAB` or `SHT_DYNSYM` section.
+pub u32 sym_iter_init(const u8[] file, ElfHeader hdr, ElfShdr symtab_shdr, out ElfSymIter it)
+modifies it
+{
+    it = {
+        .cur_off = 0,
+        .table_end = 0,
+        .entsize = 0,
+        .count = 0,
+        .index = 0,
+        .strtab_shndx = 0u32,
+        .ei_class = 0u8,
+        .ei_data = 0u8,
+        .active = 0u8,
+        .pad0 = 0u8,
+    };
+    usize base_off = 0;
+    usize total = 0;
+    usize entsize = 0;
+    usize count = 0;
+    const u32 rc = validate_symtab_section(file, hdr, symtab_shdr, base_off, total, entsize, count);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = {
+        .cur_off = base_off,
+        .table_end = base_off + total,
+        .entsize = entsize,
+        .count = count,
+        .index = 0,
+        .strtab_shndx = symtab_shdr.sh_link,
+        .ei_class = hdr.ei_class,
+        .ei_data = hdr.ei_data,
+        .active = 1u8,
+        .pad0 = 0u8,
+    };
+    return ERR_OK;
+}
+
+/// Advance the symbol table iterator. Returns `ERR_OK`, `ERR_EOF`, or `ERR_INVALID_STATE`.
+pub u32 sym_iter_next(const u8[] file, out ElfSymIter it, out ElfSym out_sym)
+modifies it, out_sym
+{
+    out_sym = zero_sym();
+    if (it.active != 1u8 || !is_valid_class_data(it.ei_class, it.ei_data)) {
+        return ERR_INVALID_STATE;
+    }
+    const usize min_ent = it.ei_class == ELFCLASS64 ? usize(ELF64_SYM_SIZE) : usize(ELF32_SYM_SIZE);
+    if (it.entsize < min_ent || it.table_end > file.len || it.cur_off > it.table_end || it.index > it.count) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.index == it.count) {
+        return ERR_EOF;
+    }
+    if (it.table_end - it.cur_off < it.entsize) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    const u32 dec_rc = decode_sym_at(file, it.cur_off, it.ei_class, it.ei_data, out_sym);
+    if (dec_rc != ERR_OK) {
+        it.active = 0u8;
+        return dec_rc;
+    }
+    it.cur_off += it.entsize;
+    it.index += 1;
+    return ERR_OK;
+}
+
+/// Read symbol `index` from a validated `SHT_SYMTAB` or `SHT_DYNSYM` section.
+pub u32 get_sym(const u8[] file, ElfHeader hdr, ElfShdr symtab_shdr, usize index, out ElfSym out_sym)
+modifies out_sym
+{
+    out_sym = zero_sym();
+    usize base_off = 0;
+    usize total = 0;
+    usize entsize = 0;
+    usize count = 0;
+    const u32 rc = validate_symtab_section(file, hdr, symtab_shdr, base_off, total, entsize, count);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (index >= count) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    const usize min_ent = hdr.ei_class == ELFCLASS64 ? usize(ELF64_SYM_SIZE) : usize(ELF32_SYM_SIZE);
+    if (entsize < min_ent) {
+        return ERR_INVALID_TABLE;
+    }
+    usize entry_off = 0;
+    const u32 off_rc = checked_entry_offset(base_off, total, u64(index), entsize, file.len, entry_off);
+    if (off_rc != ERR_OK) {
+        return off_rc;
+    }
+    return decode_sym_at(file, entry_off, hdr.ei_class, hdr.ei_data, out_sym);
+}
+
+/// Resolve a symbol's name via `symtab_shdr.sh_link` (`SHT_STRTAB`).
+pub u32 sym_name(
+    const u8[] file,
+    ElfHeader hdr,
+    ElfShdr symtab_shdr,
+    ElfSym sym,
+    out ElfStrSpan out_span
+)
+modifies out_span
+ensures out_span.offset <= file.len
+ensures out_span.len <= file.len - out_span.offset
+{
+    out_span = { .offset = 0, .len = 0 };
+    const u32 meta_rc = validate_header_meta(hdr);
+    if (meta_rc != ERR_OK) {
+        return meta_rc;
+    }
+    if (symtab_shdr.sh_type != SHT_SYMTAB && symtab_shdr.sh_type != SHT_DYNSYM) {
+        return ERR_INVALID_SECTION;
+    }
+    if (symtab_shdr.sh_link == 0u32 || u64(symtab_shdr.sh_link) >= hdr.shnum) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    ElfShdr strtab = zero_shdr();
+    const u32 rc = get_shdr(file, hdr, u64(symtab_shdr.sh_link), strtab);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    return strtab_lookup(file, strtab, sym.st_name, out_span);
+}
+
+/// Resolve a symbol's section index, disambiguating `SHN_UNDEF` (`ELF_SHNDX_UNDEF`),
+/// ordinary/extended real sections (`ELF_SHNDX_SECTION`, proved `< hdr.shnum`), and
+/// reserved special indices such as `SHN_ABS`/`SHN_COMMON` (`ELF_SHNDX_SPECIAL`).
+pub u32 sym_resolve_shndx(
+    const u8[] file,
+    ElfHeader hdr,
+    ElfShdr shndx_shdr,
+    usize sym_index,
+    ElfSym sym,
+    out u32 out_shndx,
+    out u8 out_kind
+)
+modifies out_shndx, out_kind
+{
+    out_shndx = 0u32;
+    out_kind = ELF_SHNDX_UNDEF;
+    const u32 meta_rc = validate_header_meta(hdr);
+    if (meta_rc != ERR_OK) {
+        return meta_rc;
+    }
+    if (sym.st_shndx == SHN_UNDEF) {
+        out_shndx = 0u32;
+        out_kind = ELF_SHNDX_UNDEF;
+        return ERR_OK;
+    }
+    if (sym.st_shndx == SHN_XINDEX) {
+        if (shndx_shdr.sh_type != SHT_SYMTAB_SHNDX) {
+            return ERR_INVALID_SECTION;
+        }
+        if (shndx_shdr.sh_entsize != 4u64 || shndx_shdr.sh_size % 4u64 != 0u64) {
+            return ERR_INVALID_TABLE;
+        }
+        usize base_off = 0;
+        usize total = 0;
+        const u32 rng_rc = check_file_range(shndx_shdr.sh_offset, shndx_shdr.sh_size, file.len, base_off, total);
+        if (rng_rc != ERR_OK) {
+            return rng_rc;
+        }
+        usize entry_off = 0;
+        const u32 off_rc = checked_entry_offset(base_off, total, u64(sym_index), 4, file.len, entry_off);
+        if (off_rc != ERR_OK) {
+            return off_rc;
+        }
+        if (file.len - entry_off < 4) {
+            return ERR_OUT_OF_BOUNDS;
+        }
+        const u32 resolved = read_u32(file, entry_off, hdr.ei_data);
+        if (resolved == 0u32) {
+            return ERR_INVALID_TABLE;
+        }
+        if (u64(resolved) >= hdr.shnum) {
+            return ERR_OUT_OF_BOUNDS;
+        }
+        out_shndx = resolved;
+        out_kind = ELF_SHNDX_SECTION;
+        return ERR_OK;
+    }
+    if (sym.st_shndx >= SHN_LORESERVE) {
+        out_shndx = u32(sym.st_shndx);
+        out_kind = ELF_SHNDX_SPECIAL;
+        return ERR_OK;
+    }
+    if (u64(sym.st_shndx) >= hdr.shnum) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    out_shndx = u32(sym.st_shndx);
+    out_kind = ELF_SHNDX_SECTION;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 5. Dynamic Section (`PT_DYNAMIC` / `SHT_DYNAMIC`) Iterator
+// ============================================================================
+
+/// Initialize a bounded iterator over an `SHT_DYNAMIC` section.
+pub u32 dyn_iter_init_shdr(const u8[] file, ElfHeader hdr, ElfShdr dyn_shdr, out ElfDynIter it)
+modifies it
+{
+    it = {
+        .table_off = 0,
+        .cur_off = 0,
+        .table_end = 0,
+        .entsize = 0,
+        .count = 0,
+        .index = 0,
+        .ei_class = 0u8,
+        .ei_data = 0u8,
+        .active = 0u8,
+        .done = 0u8,
+        .pad0 = 0u32,
+    };
+    const u32 meta_rc = validate_header_meta(hdr);
+    if (meta_rc != ERR_OK) {
+        return meta_rc;
+    }
+    if (dyn_shdr.sh_type != SHT_DYNAMIC) {
+        return ERR_INVALID_SECTION;
+    }
+    const u64 min_ent = hdr.ei_class == ELFCLASS64 ? ELF64_DYN_SIZE : ELF32_DYN_SIZE;
+    usize base_off = 0;
+    usize total = 0;
+    const u32 rng_rc = check_file_range(dyn_shdr.sh_offset, dyn_shdr.sh_size, file.len, base_off, total);
+    if (rng_rc != ERR_OK) {
+        return rng_rc;
+    }
+    if (dyn_shdr.sh_size == 0u64) {
+        if (dyn_shdr.sh_entsize != 0u64 && dyn_shdr.sh_entsize < min_ent) {
+            return ERR_INVALID_TABLE;
+        }
+        it = {
+            .table_off = base_off,
+            .cur_off = base_off,
+            .table_end = base_off,
+            .entsize = usize(min_ent),
+            .count = 0,
+            .index = 0,
+            .ei_class = hdr.ei_class,
+            .ei_data = hdr.ei_data,
+            .active = 1u8,
+            .done = 0u8,
+            .pad0 = 0u32,
+        };
+        return ERR_OK;
+    }
+    if (dyn_shdr.sh_entsize < min_ent) {
+        return ERR_INVALID_TABLE;
+    }
+    if (dyn_shdr.sh_size % dyn_shdr.sh_entsize != 0u64) {
+        return ERR_INVALID_TABLE;
+    }
+    if (dyn_shdr.sh_entsize > u64(total)) {
+        return ERR_INVALID_TABLE;
+    }
+    const u64 cnt64 = dyn_shdr.sh_size / dyn_shdr.sh_entsize;
+    if (cnt64 > u64(total)) {
+        return ERR_OVERFLOW;
+    }
+    const usize entsize = usize(dyn_shdr.sh_entsize);
+    it = {
+        .table_off = base_off,
+        .cur_off = base_off,
+        .table_end = base_off + total,
+        .entsize = entsize,
+        .count = usize(cnt64),
+        .index = 0,
+        .ei_class = hdr.ei_class,
+        .ei_data = hdr.ei_data,
+        .active = 1u8,
+        .done = 0u8,
+        .pad0 = 0u32,
+    };
+    return ERR_OK;
+}
+
+/// Initialize a bounded iterator over a `PT_DYNAMIC` program header segment.
+pub u32 dyn_iter_init_phdr(const u8[] file, ElfHeader hdr, ElfPhdr dyn_phdr, out ElfDynIter it)
+modifies it
+{
+    it = {
+        .table_off = 0,
+        .cur_off = 0,
+        .table_end = 0,
+        .entsize = 0,
+        .count = 0,
+        .index = 0,
+        .ei_class = 0u8,
+        .ei_data = 0u8,
+        .active = 0u8,
+        .done = 0u8,
+        .pad0 = 0u32,
+    };
+    const u32 meta_rc = validate_header_meta(hdr);
+    if (meta_rc != ERR_OK) {
+        return meta_rc;
+    }
+    if (dyn_phdr.p_type != PT_DYNAMIC) {
+        return ERR_INVALID_SECTION;
+    }
+    const u64 ent = hdr.ei_class == ELFCLASS64 ? ELF64_DYN_SIZE : ELF32_DYN_SIZE;
+    usize base_off = 0;
+    usize total = 0;
+    const u32 rng_rc = check_file_range(dyn_phdr.p_offset, dyn_phdr.p_filesz, file.len, base_off, total);
+    if (rng_rc != ERR_OK) {
+        return rng_rc;
+    }
+    if (dyn_phdr.p_filesz % ent != 0u64) {
+        return ERR_INVALID_TABLE;
+    }
+    const u64 cnt64 = dyn_phdr.p_filesz / ent;
+    if (cnt64 > u64(total)) {
+        return ERR_OVERFLOW;
+    }
+    it = {
+        .table_off = base_off,
+        .cur_off = base_off,
+        .table_end = base_off + total,
+        .entsize = usize(ent),
+        .count = usize(cnt64),
+        .index = 0,
+        .ei_class = hdr.ei_class,
+        .ei_data = hdr.ei_data,
+        .active = 1u8,
+        .done = 0u8,
+        .pad0 = 0u32,
+    };
+    return ERR_OK;
+}
+
+/// Advance the dynamic section iterator.
+/// Yields entries up to and including the first `DT_NULL` terminator (matching `readelf -d`);
+/// subsequent calls return `ERR_EOF`. If no `DT_NULL` appears, stops safely at `count`.
+pub u32 dyn_iter_next(const u8[] file, out ElfDynIter it, out ElfDyn out_dyn)
+modifies it, out_dyn
+{
+    out_dyn = zero_dyn();
+    if (it.active != 1u8 || !is_valid_class_data(it.ei_class, it.ei_data)) {
+        return ERR_INVALID_STATE;
+    }
+    const usize min_ent = it.ei_class == ELFCLASS64 ? usize(ELF64_DYN_SIZE) : usize(ELF32_DYN_SIZE);
+    if (it.entsize < min_ent || it.table_end > file.len || it.table_off > it.cur_off ||
+        it.cur_off > it.table_end || it.index > it.count) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.done != 0u8 || it.index == it.count) {
+        return ERR_EOF;
+    }
+    if (it.table_end - it.cur_off < it.entsize) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    const u32 dec_rc = decode_dyn_at(file, it.cur_off, it.ei_class, it.ei_data, out_dyn);
+    if (dec_rc != ERR_OK) {
+        it.active = 0u8;
+        return dec_rc;
+    }
+    it.cur_off += it.entsize;
+    it.index += 1;
+    if (out_dyn.d_tag == DT_NULL) {
+        it.done = 1u8;
+    }
+    return ERR_OK;
+}
+
+/// Read raw dynamic slot `index` (`0 <= index < it.count`) from an initialized `ElfDynIter`.
+pub u32 get_dyn_at(const u8[] file, ElfDynIter it, usize index, out ElfDyn out_dyn)
+modifies out_dyn
+{
+    out_dyn = zero_dyn();
+    if (it.active != 1u8 || !is_valid_class_data(it.ei_class, it.ei_data)) {
+        return ERR_INVALID_STATE;
+    }
+    const usize min_ent = it.ei_class == ELFCLASS64 ? usize(ELF64_DYN_SIZE) : usize(ELF32_DYN_SIZE);
+    if (it.entsize < min_ent || it.table_end > file.len || it.table_off > it.table_end) {
+        return ERR_INVALID_STATE;
+    }
+    if (index >= it.count) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    const usize total = it.table_end - it.table_off;
+    usize entry_off = 0;
+    const u32 off_rc = checked_entry_offset(it.table_off, total, u64(index), it.entsize, file.len, entry_off);
+    if (off_rc != ERR_OK) {
+        return off_rc;
+    }
+    return decode_dyn_at(file, entry_off, it.ei_class, it.ei_data, out_dyn);
+}
+
+// ============================================================================
+// 6. Relocation Section (`SHT_REL` / `SHT_RELA`) Iterator
+// ============================================================================
+
+/// Validate a relocation section (`SHT_REL` or `SHT_RELA`) and extract bounds & stride.
+u32 validate_rel_section(
+    const u8[] file,
+    ElfHeader hdr,
+    ElfShdr rel_shdr,
+    out usize out_off,
+    out usize out_total,
+    out usize out_entsize,
+    out usize out_count,
+    out bool out_is_rela
+)
+modifies out_off, out_total, out_entsize, out_count, out_is_rela
+ensures out_off <= file.len && out_total <= file.len - out_off
+{
+    out_off = 0;
+    out_total = 0;
+    out_entsize = 0;
+    out_count = 0;
+    out_is_rela = false;
+    const u32 meta_rc = validate_header_meta(hdr);
+    if (meta_rc != ERR_OK) {
+        return meta_rc;
+    }
+    if (rel_shdr.sh_type != SHT_REL && rel_shdr.sh_type != SHT_RELA) {
+        return ERR_INVALID_SECTION;
+    }
+    const bool is_rela = (rel_shdr.sh_type == SHT_RELA);
+    const u64 min_ent = hdr.ei_class == ELFCLASS64
+        ? (is_rela ? ELF64_RELA_SIZE : ELF64_REL_SIZE)
+        : (is_rela ? ELF32_RELA_SIZE : ELF32_REL_SIZE);
+    const u32 rng_rc = check_file_range(rel_shdr.sh_offset, rel_shdr.sh_size, file.len, out_off, out_total);
+    if (rng_rc != ERR_OK) {
+        return rng_rc;
+    }
+    if (rel_shdr.sh_size == 0u64) {
+        if (rel_shdr.sh_entsize != 0u64 && rel_shdr.sh_entsize < min_ent) {
+            return ERR_INVALID_TABLE;
+        }
+        out_entsize = usize(min_ent);
+        out_count = 0;
+        out_is_rela = is_rela;
+        return ERR_OK;
+    }
+    if (rel_shdr.sh_entsize < min_ent) {
+        return ERR_INVALID_TABLE;
+    }
+    if (rel_shdr.sh_size % rel_shdr.sh_entsize != 0u64) {
+        return ERR_INVALID_TABLE;
+    }
+    if (rel_shdr.sh_entsize > u64(out_total)) {
+        return ERR_INVALID_TABLE;
+    }
+    const u64 cnt64 = rel_shdr.sh_size / rel_shdr.sh_entsize;
+    if (cnt64 > u64(out_total)) {
+        return ERR_OVERFLOW;
+    }
+    out_entsize = usize(rel_shdr.sh_entsize);
+    out_count = usize(cnt64);
+    out_is_rela = is_rela;
+    return ERR_OK;
+}
+
+/// Initialize a bounded iterator over an `SHT_REL` or `SHT_RELA` section.
+pub u32 rel_iter_init(const u8[] file, ElfHeader hdr, ElfShdr rel_shdr, out ElfRelIter it)
+modifies it
+{
+    it = {
+        .cur_off = 0,
+        .table_end = 0,
+        .entsize = 0,
+        .count = 0,
+        .index = 0,
+        .symtab_shndx = 0u32,
+        .target_shndx = 0u32,
+        .e_machine = 0u16,
+        .ei_class = 0u8,
+        .ei_data = 0u8,
+        .is_rela = 0u8,
+        .active = 0u8,
+        .pad0 = 0u16,
+    };
+    usize base_off = 0;
+    usize total = 0;
+    usize entsize = 0;
+    usize count = 0;
+    bool is_rela = false;
+    const u32 rc = validate_rel_section(file, hdr, rel_shdr, base_off, total, entsize, count, is_rela);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = {
+        .cur_off = base_off,
+        .table_end = base_off + total,
+        .entsize = entsize,
+        .count = count,
+        .index = 0,
+        .symtab_shndx = rel_shdr.sh_link,
+        .target_shndx = rel_shdr.sh_info,
+        .e_machine = hdr.e_machine,
+        .ei_class = hdr.ei_class,
+        .ei_data = hdr.ei_data,
+        .is_rela = is_rela ? 1u8 : 0u8,
+        .active = 1u8,
+        .pad0 = 0u16,
+    };
+    return ERR_OK;
+}
+
+/// Advance the relocation iterator. Returns `ERR_OK`, `ERR_EOF`, or `ERR_INVALID_STATE`.
+pub u32 rel_iter_next(const u8[] file, out ElfRelIter it, out ElfRel out_rel)
+modifies it, out_rel
+{
+    out_rel = zero_rel();
+    if (it.active != 1u8 || !is_valid_class_data(it.ei_class, it.ei_data) || it.is_rela > 1u8) {
+        return ERR_INVALID_STATE;
+    }
+    const bool is_rela = (it.is_rela == 1u8);
+    const usize min_ent = it.ei_class == ELFCLASS64
+        ? (is_rela ? usize(ELF64_RELA_SIZE) : usize(ELF64_REL_SIZE))
+        : (is_rela ? usize(ELF32_RELA_SIZE) : usize(ELF32_REL_SIZE));
+    if (it.entsize < min_ent || it.table_end > file.len || it.cur_off > it.table_end || it.index > it.count) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.index == it.count) {
+        return ERR_EOF;
+    }
+    if (it.table_end - it.cur_off < it.entsize) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    const u32 dec_rc = decode_rel_at(file, it.cur_off, it.ei_class, it.ei_data, it.e_machine, is_rela, out_rel);
+    if (dec_rc != ERR_OK) {
+        it.active = 0u8;
+        return dec_rc;
+    }
+    it.cur_off += it.entsize;
+    it.index += 1;
+    return ERR_OK;
+}
+
+/// Read relocation `index` from a validated `SHT_REL` or `SHT_RELA` section.
+pub u32 get_rel(const u8[] file, ElfHeader hdr, ElfShdr rel_shdr, usize index, out ElfRel out_rel)
+modifies out_rel
+{
+    out_rel = zero_rel();
+    usize base_off = 0;
+    usize total = 0;
+    usize entsize = 0;
+    usize count = 0;
+    bool is_rela = false;
+    const u32 rc = validate_rel_section(file, hdr, rel_shdr, base_off, total, entsize, count, is_rela);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (index >= count) {
+        return ERR_OUT_OF_BOUNDS;
+    }
+    const usize min_ent = hdr.ei_class == ELFCLASS64
+        ? (is_rela ? usize(ELF64_RELA_SIZE) : usize(ELF64_REL_SIZE))
+        : (is_rela ? usize(ELF32_RELA_SIZE) : usize(ELF32_REL_SIZE));
+    if (entsize < min_ent) {
+        return ERR_INVALID_TABLE;
+    }
+    usize entry_off = 0;
+    const u32 off_rc = checked_entry_offset(base_off, total, u64(index), entsize, file.len, entry_off);
+    if (off_rc != ERR_OK) {
+        return off_rc;
+    }
+    return decode_rel_at(file, entry_off, hdr.ei_class, hdr.ei_data, hdr.e_machine, is_rela, out_rel);
+}
+
+// ============================================================================
+// Drop-in C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c u32 rhn_elf_parse_header(noalias const u8[] file, out ElfHeader hdr)
+modifies hdr
+{
+    return parse_header(file, hdr);
+}
+
+export c u32 rhn_elf_get_phdr(noalias const u8[] file, out ElfHeader hdr, u32 index, out ElfPhdr out_phdr)
+modifies out_phdr
+{
+    return get_phdr(file, hdr, index, out_phdr);
+}
+
+export c u32 rhn_elf_phdr_iter_init(noalias const u8[] file, out ElfHeader hdr, out ElfPhdrIter it)
+modifies it
+{
+    return phdr_iter_init(file, hdr, it);
+}
+
+export c u32 rhn_elf_phdr_iter_next(noalias const u8[] file, out ElfPhdrIter it, out ElfPhdr out_phdr)
+modifies it, out_phdr
+{
+    return phdr_iter_next(file, it, out_phdr);
+}
+
+export c u32 rhn_elf_phdr_data_span(noalias const u8[] file, out ElfPhdr phdr, out ElfDataSpan out_span)
+modifies out_span
+{
+    return phdr_data_span(file, phdr, out_span);
+}
+
+export c u32 rhn_elf_get_shdr(noalias const u8[] file, out ElfHeader hdr, u64 index, out ElfShdr out_shdr)
+modifies out_shdr
+{
+    return get_shdr(file, hdr, index, out_shdr);
+}
+
+export c u32 rhn_elf_shdr_iter_init(noalias const u8[] file, out ElfHeader hdr, out ElfShdrIter it)
+modifies it
+{
+    return shdr_iter_init(file, hdr, it);
+}
+
+export c u32 rhn_elf_shdr_iter_next(noalias const u8[] file, out ElfShdrIter it, out ElfShdr out_shdr)
+modifies it, out_shdr
+{
+    return shdr_iter_next(file, it, out_shdr);
+}
+
+export c u32 rhn_elf_section_data_span(noalias const u8[] file, out ElfShdr shdr, out ElfDataSpan out_span)
+modifies out_span
+{
+    return section_data_span(file, shdr, out_span);
+}
+
+export c u32 rhn_elf_validate_strtab(noalias const u8[] file, out ElfShdr strtab_shdr) {
+    return validate_strtab(file, strtab_shdr);
+}
+
+export c u32 rhn_elf_strtab_lookup(
+    noalias const u8[] file,
+    out ElfShdr strtab_shdr,
+    u32 str_idx,
+    out ElfStrSpan out_span
+)
+modifies out_span
+{
+    return strtab_lookup(file, strtab_shdr, str_idx, out_span);
+}
+
+export c bool rhn_elf_str_span_eq(const u8[] file, out ElfStrSpan span, const u8[] expected) {
+    return str_span_eq(file, span, expected);
+}
+
+export c u32 rhn_elf_get_shstrtab(noalias const u8[] file, out ElfHeader hdr, out ElfShdr out_shdr)
+modifies out_shdr
+{
+    return get_shstrtab(file, hdr, out_shdr);
+}
+
+export c u32 rhn_elf_section_name(
+    noalias const u8[] file,
+    out ElfHeader hdr,
+    out ElfShdr shdr,
+    out ElfStrSpan out_span
+)
+modifies out_span
+{
+    return section_name(file, hdr, shdr, out_span);
+}
+
+export c u32 rhn_elf_find_section_by_name(
+    const u8[] file,
+    out ElfHeader hdr,
+    const u8[] name,
+    out u64 out_index,
+    out ElfShdr out_shdr
+)
+modifies out_index, out_shdr
+{
+    return find_section_by_name(file, hdr, name, out_index, out_shdr);
+}
+
+export c u8 rhn_elf_sym_bind(u8 st_info) {
+    return sym_bind(st_info);
+}
+
+export c u8 rhn_elf_sym_type(u8 st_info) {
+    return sym_type(st_info);
+}
+
+export c u8 rhn_elf_sym_visibility(u8 st_other) {
+    return sym_visibility(st_other);
+}
+
+export c u32 rhn_elf_sym_iter_init(
+    noalias const u8[] file,
+    out ElfHeader hdr,
+    out ElfShdr symtab_shdr,
+    out ElfSymIter it
+)
+modifies it
+{
+    return sym_iter_init(file, hdr, symtab_shdr, it);
+}
+
+export c u32 rhn_elf_sym_iter_next(noalias const u8[] file, out ElfSymIter it, out ElfSym out_sym)
+modifies it, out_sym
+{
+    return sym_iter_next(file, it, out_sym);
+}
+
+export c u32 rhn_elf_get_sym(
+    noalias const u8[] file,
+    out ElfHeader hdr,
+    out ElfShdr symtab_shdr,
+    usize index,
+    out ElfSym out_sym
+)
+modifies out_sym
+{
+    return get_sym(file, hdr, symtab_shdr, index, out_sym);
+}
+
+export c u32 rhn_elf_sym_name(
+    noalias const u8[] file,
+    out ElfHeader hdr,
+    out ElfShdr symtab_shdr,
+    out ElfSym sym,
+    out ElfStrSpan out_span
+)
+modifies out_span
+{
+    return sym_name(file, hdr, symtab_shdr, sym, out_span);
+}
+
+export c u32 rhn_elf_sym_resolve_shndx(
+    noalias const u8[] file,
+    out ElfHeader hdr,
+    out ElfShdr shndx_shdr,
+    usize sym_index,
+    out ElfSym sym,
+    out u32 out_shndx,
+    out u8 out_kind
+)
+modifies out_shndx, out_kind
+{
+    return sym_resolve_shndx(file, hdr, shndx_shdr, sym_index, sym, out_shndx, out_kind);
+}
+
+export c u32 rhn_elf_dyn_iter_init_shdr(
+    noalias const u8[] file,
+    out ElfHeader hdr,
+    out ElfShdr dyn_shdr,
+    out ElfDynIter it
+)
+modifies it
+{
+    return dyn_iter_init_shdr(file, hdr, dyn_shdr, it);
+}
+
+export c u32 rhn_elf_dyn_iter_init_phdr(
+    noalias const u8[] file,
+    out ElfHeader hdr,
+    out ElfPhdr dyn_phdr,
+    out ElfDynIter it
+)
+modifies it
+{
+    return dyn_iter_init_phdr(file, hdr, dyn_phdr, it);
+}
+
+export c u32 rhn_elf_dyn_iter_next(noalias const u8[] file, out ElfDynIter it, out ElfDyn out_dyn)
+modifies it, out_dyn
+{
+    return dyn_iter_next(file, it, out_dyn);
+}
+
+export c u32 rhn_elf_get_dyn_at(
+    noalias const u8[] file,
+    out ElfDynIter it,
+    usize index,
+    out ElfDyn out_dyn
+)
+modifies out_dyn
+{
+    return get_dyn_at(file, it, index, out_dyn);
+}
+
+export c u32 rhn_elf_rel_iter_init(
+    noalias const u8[] file,
+    out ElfHeader hdr,
+    out ElfShdr rel_shdr,
+    out ElfRelIter it
+)
+modifies it
+{
+    return rel_iter_init(file, hdr, rel_shdr, it);
+}
+
+export c u32 rhn_elf_rel_iter_next(noalias const u8[] file, out ElfRelIter it, out ElfRel out_rel)
+modifies it, out_rel
+{
+    return rel_iter_next(file, it, out_rel);
+}
+
+export c u32 rhn_elf_get_rel(
+    noalias const u8[] file,
+    out ElfHeader hdr,
+    out ElfShdr rel_shdr,
+    usize index,
+    out ElfRel out_rel
+)
+modifies out_rel
+{
+    return get_rel(file, hdr, rel_shdr, index, out_rel);
+}
