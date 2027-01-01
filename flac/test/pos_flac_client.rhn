@@ -1,9 +1,14 @@
-//! Native Rhenium client composition test across `flac.meta` and `flac.decoder`.
+//! Native Rhenium client composition test across `flac.meta`, `flac.decoder`, and `flac.encoder`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
+//
+// Attribution (RFC 9639 & Xiph.Org Foundation libFLAC):
+//   Copyright (C) 2000-2009 Josh Coalson
+//   Copyright (C) 2011-2025 Xiph.Org Foundation
 module flac.pos_flac_client;
 import flac.meta as fm;
 import flac.decoder as fd;
+import flac.encoder as fe;
 pub i32 compose_flac_stream_decode(
     noalias const u8[] src,
     noalias i32[] out_pcm,
@@ -63,4 +68,87 @@ modifies out_pcm, out_samples
     out_samples = 0;
     fd.FlacDecoder dec;
     return fd.flac_decode_all_i16(src, dec, out_pcm, out_samples);
+}
+
+pub i32 compose_flac_roundtrip_i32(
+    noalias const i32[] in_pcm,
+    noalias u8[] flac_buf,
+    noalias u8[] staging_buf,
+    noalias i32[] out_pcm,
+    out usize out_encoded,
+    out usize out_decoded
+)
+modifies flac_buf, staging_buf, out_pcm, out_encoded, out_decoded
+{
+    out_encoded = 0;
+    out_decoded = 0;
+    fe.FlacEncodeConfig cfg = {
+        .sample_rate = 44100u32,
+        .block_size = 1152u32,
+        .channels = 2u8,
+        .bits_per_sample = 16u8,
+        .level = 5u8,
+        .reserved = 0u8,
+    };
+    fe.FlacStreamEncoder estats;
+    const i32 erc = fe.flac_encode_all_i32(cfg, in_pcm, flac_buf, out_encoded, estats);
+    if (erc != fe.ERR_OK || out_encoded > flac_buf.len) {
+        return erc;
+    }
+
+    fd.FlacStreamDecoder sdec;
+    const i32 irc = fd.flac_stream_decoder_init(sdec, staging_buf.len);
+    if (irc != fd.ERR_OK) {
+        return irc;
+    }
+    usize fed = 0;
+    const i32 prc = fd.flac_stream_decoder_push(sdec, staging_buf, flac_buf[0..out_encoded], fed);
+    if (prc != fd.ERR_OK) {
+        return prc;
+    }
+    fd.FlacDecodedFrame f;
+    const i32 drc = fd.flac_stream_decoder_decode_frame_i32(sdec, staging_buf, fed == out_encoded, out_pcm, f);
+    if (drc == fd.ERR_OK) {
+        out_decoded = usize(f.block_size) * usize(f.channels);
+    }
+    return drc;
+}
+
+pub i32 compose_flac_stream_encode_step(
+    noalias i32[] pcm_buf,
+    noalias const i32[] in_pcm,
+    noalias u8[] out_flac,
+    noalias u8[] hdr_buf,
+    out usize out_bytes
+)
+modifies pcm_buf, out_flac, hdr_buf, out_bytes
+{
+    out_bytes = 0;
+    fe.FlacEncodeConfig cfg = {
+        .sample_rate = 48000u32,
+        .block_size = 1024u32,
+        .channels = 2u8,
+        .bits_per_sample = 24u8,
+        .level = 5u8,
+        .reserved = 0u8,
+    };
+    fe.FlacStreamEncoder senc;
+    usize hdr_len = 0;
+    const i32 irc = fe.flac_stream_encoder_init(senc, cfg, hdr_buf, hdr_len);
+    if (irc != fe.ERR_OK) {
+        return irc;
+    }
+    usize consumed = 0;
+    usize written1 = 0;
+    const i32 prc = fe.flac_stream_encoder_push_i32(senc, pcm_buf, in_pcm, consumed, out_flac, written1);
+    if (prc != fe.ERR_OK || written1 > out_flac.len) {
+        return prc;
+    }
+    usize written2 = 0;
+    const i32 frc = fe.flac_stream_encoder_finish(senc, pcm_buf, out_flac[written1..out_flac.len], written2, hdr_buf);
+    if (frc != fe.ERR_OK || written2 > out_flac.len - written1) {
+        return frc;
+    }
+    out_bytes = written1 + written2;
+    return 0;
 }

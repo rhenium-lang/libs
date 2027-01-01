@@ -12,7 +12,7 @@ IFACE_DIR ?= ifaces
 
 RHN_FLAGS ?= -O2 --mcpu=generic --no-abort-alloc --minimal-tcb --verify-translation --checked-exports
 CFLAGS    ?= -O2 -Wall -Wextra -Werror
-LDLIBS    ?= -ldl
+LDLIBS    ?= -ldl -lm
 
 RUN_DIR := $(if $(filter /%,$(BUILD_DIR)),$(BUILD_DIR),./$(BUILD_DIR))
 

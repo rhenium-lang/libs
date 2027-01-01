@@ -1,10 +1,15 @@
 /*
  * Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
- * SPDX-License-Identifier: Apache-2.0 OR MIT
+ * SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
  *
- * Comprehensive C ABI unit, RFC 9639 conformance, real-ffmpeg bit-exact differential,
- * 30+ adversarial FLAC CVE, PROT_NONE guard-page truncation, and --checked-exports
- * test suite for `flac.meta` and `flac.decoder`.
+ * Attribution (RFC 9639 & Xiph.Org Foundation libFLAC):
+ *   Copyright (C) 2000-2009 Josh Coalson
+ *   Copyright (C) 2011-2025 Xiph.Org Foundation
+ *
+ * Comprehensive C ABI unit, RFC 9639 conformance, real-ffmpeg bit-exact decoder & encoder
+ * differential (levels 0..8, 8/16/24-bit, 1/2/6ch, MD5 & CRC-8/16), O(1)-RAM streaming
+ * pull decoder & push encoder, 37 malformed-stream payloads, PROT_NONE guard-page truncation,
+ * and --checked-exports test suite for `flac.meta`, `flac.decoder`, and `flac.encoder`.
  */
 
 #define _GNU_SOURCE
@@ -17,8 +22,10 @@
 #include <unistd.h>
 
 #include "flac_decoder.h"
+#include "flac_encoder.h"
 #include "flac_meta.h"
 
+#define FLAC_DEC_NEED_MORE_INPUT 2
 #define FLAC_DEC_EOF 1
 #define FLAC_DEC_OK 0
 #define FLAC_DEC_ERR_INVALID_ARG (-1)
@@ -573,10 +580,10 @@ static void run_ffmpeg_flac_case(
 }
 
 static void test_ffmpeg_flac_differential(void) {
-    /* F10: Fail hard if ffmpeg is unavailable rather than silently skipping */
+    /* Fail hard if ffmpeg is unavailable rather than silently skipping */
     CHECK(system("command -v ffmpeg >/dev/null 2>&1") == 0);
 
-    /* F12: Use private mkdtemp directory instead of predictable PID /tmp paths */
+    /* Use private mkdtemp directory instead of predictable PID /tmp paths */
     char tmpdir[] = "/tmp/rhn_flac_diff_XXXXXX";
     CHECK(mkdtemp(tmpdir) != NULL);
 
@@ -656,7 +663,7 @@ static void test_ffmpeg_flac_differential(void) {
 }
 
 /* =========================================================================
- * 3. 30+ Adversarial FLAC Decoder CVE Payloads
+ * 3. 37 Malformed-Stream FLAC Decoder Payloads
  * ========================================================================= */
 
 static size_t build_valid_minimal_flac(uint8_t* out, size_t cap) {
@@ -670,7 +677,7 @@ static size_t build_valid_minimal_flac(uint8_t* out, size_t cap) {
     return bw.byte_pos;
 }
 
-static void test_adversarial_cves(void) {
+static void test_malformed_streams(void) {
     uint8_t buf[2048];
     memset(buf, 0, sizeof(buf));
     int32_t pcm[256];
@@ -861,7 +868,7 @@ static void test_adversarial_cves(void) {
         CHECK(rhn_flac_decode_next_frame_i32(&dec, buf, bw.byte_pos, pcm, 16, &f) == FLAC_DEC_ERR_NONZERO_PADDING);
     }
 
-    /* 28. Huge Rice quotient overflow (F11: RICE2 param=30 -> max_q = 3, 4 zeros + 1 triggers cap before EOF!) */
+    /* 28. Huge Rice quotient overflow (RICE2 param=30 -> max_q = 3, 4 zeros + 1 triggers cap before EOF) */
     {
         BitWriter bw;
         bw_init(&bw, buf, sizeof(buf));
@@ -878,7 +885,7 @@ static void test_adversarial_cves(void) {
         CHECK(rhn_flac_decode_next_frame_i32(&dec, buf, bw.byte_pos, pcm, 16, &f) == FLAC_DEC_ERR_INVALID_RESIDUAL);
     }
 
-    /* 28b. F5: Forbidden residual -2^31 (folded = 0xFFFFFFFF) rejected per RFC 9639 §9.2.7.3 */
+    /* 28b. Forbidden residual -2^31 (folded = 0xFFFFFFFF) rejected per RFC 9639 §9.2.7.3 */
     {
         BitWriter bw;
         bw_init(&bw, buf, sizeof(buf));
@@ -895,7 +902,7 @@ static void test_adversarial_cves(void) {
         CHECK(rhn_flac_decode_next_frame_i32(&dec, buf, bw.byte_pos, pcm, 16, &f) == FLAC_DEC_ERR_INVALID_RESIDUAL);
     }
 
-    /* 28c. F4: Partition size == predictor order rejected per RFC 9639 §9.2.7 */
+    /* 28c. Partition size == predictor order rejected per RFC 9639 §9.2.7 */
     {
         BitWriter bw;
         bw_init(&bw, buf, sizeof(buf));
@@ -914,7 +921,7 @@ static void test_adversarial_cves(void) {
         CHECK(rhn_flac_decode_next_frame_i32(&dec, buf, bw.byte_pos, pcm, 16, &f) == FLAC_DEC_ERR_INVALID_RESIDUAL);
     }
 
-    /* 28d. F1: Truncated stream at frame boundary (total_samples=32, only 1 frame of 16) -> ERR_TRUNCATED */
+    /* 28d. Truncated stream at frame boundary (total_samples=32, only 1 frame of 16) -> ERR_TRUNCATED */
     {
         BitWriter bw;
         bw_init(&bw, buf, sizeof(buf));
@@ -926,7 +933,7 @@ static void test_adversarial_cves(void) {
         CHECK(rhn_flac_decode_all_i32(buf, bw.byte_pos, &dec, pcm, 64, &n_out) == FLAC_DEC_ERR_TRUNCATED);
     }
 
-    /* 28e. F1: Spliced/reordered frame number (frame 0 then frame 2) -> ERR_INVALID_HEADER */
+    /* 28e. Spliced/reordered frame number (frame 0 then frame 2) -> ERR_INVALID_HEADER */
     {
         BitWriter bw;
         bw_init(&bw, buf, sizeof(buf));
@@ -941,7 +948,7 @@ static void test_adversarial_cves(void) {
         CHECK(rhn_flac_decode_all_i32(buf, bw.byte_pos, &dec, pcm, 64, &n_out) == FLAC_DEC_ERR_INVALID_HEADER);
     }
 
-    /* 28f. F1: Mid-stream blocking strategy flip (frame 0 fixed=0, frame 1 variable=1) -> ERR_INVALID_HEADER */
+    /* 28f. Mid-stream blocking strategy flip (frame 0 fixed=0, frame 1 variable=1) -> ERR_INVALID_HEADER */
     {
         BitWriter bw;
         bw_init(&bw, buf, sizeof(buf));
@@ -1019,11 +1026,11 @@ static void test_adversarial_cves(void) {
         CHECK(rhn_flac_decode_next_frame_i32(&dec, buf, bw.byte_pos, pcm, 32, &f) == FLAC_DEC_ERR_SAMPLE_OVERFLOW);
     }
 
-    printf("PASS: 37 adversarial FLAC decoder CVE payloads\n");
+    printf("PASS: 37 malformed-stream FLAC decoder payloads\n");
 }
 
 /* =========================================================================
- * 3b. F3: Direct Metadata Validators, Variable Blocksize, 7-byte UTF-8, & 32-bit FIXED/LPC
+ * 3b. Direct Metadata Validators, Variable Blocksize, 7-byte UTF-8, & 32-bit FIXED/LPC
  * ========================================================================= */
 
 static void test_metadata_varblock_and_32bit_predictors(void) {
@@ -1254,15 +1261,665 @@ static void test_prot_none_and_checked_exports(void) {
     CHECK(rhn_flac_decode_all_i32_checked(fixture, flen, &dec, pcm, 64, &total_out, &rc)
           == RHENIUM_CHECKED_OK && rc == FLAC_DEC_OK && total_out == 32);
 
-    printf("PASS: FLAC --checked-exports C ABI boundary suite\n");
+    /* Checked exports for FlacStreamDecoder & flac.encoder */
+    FlacStreamDecoder sdec;
+    uint8_t staging[256];
+    size_t consumed = 0;
+    CHECK(rhn_flac_stream_decoder_init_checked(NULL, sizeof(staging), &rc) == RHENIUM_CHECKED_ERR_NULL_POINTER);
+    CHECK(rhn_flac_stream_decoder_init_checked(&sdec, sizeof(staging), &rc) == RHENIUM_CHECKED_OK && rc == FLAC_DEC_OK);
+    CHECK(rhn_flac_stream_decoder_push_checked(&sdec, staging, sizeof(staging), staging, 16, &consumed, &rc)
+          == RHENIUM_CHECKED_ERR_OVERLAP);
+    CHECK(rhn_flac_stream_decoder_push_checked(&sdec, staging, sizeof(staging), fixture, flen, &consumed, &rc)
+          == RHENIUM_CHECKED_OK && rc == FLAC_DEC_OK && consumed == flen);
+    CHECK(rhn_flac_stream_decoder_decode_frame_i32_checked(&sdec, staging, sizeof(staging), true,
+          (int32_t*)(raw_unaligned + 1), 64, &frame, &rc) == RHENIUM_CHECKED_ERR_MISALIGNED);
+    CHECK(rhn_flac_stream_decoder_decode_frame_i32_checked(&sdec, staging, sizeof(staging), true,
+          pcm, 64, &frame, &rc) == RHENIUM_CHECKED_OK && rc == FLAC_DEC_OK && frame.block_size == 16);
+
+    FlacEncodeConfig ecfg = { 44100u, 16u, 2u, 16u, 5u, 0u };
+    FlacStreamEncoder estats;
+    uint8_t enc_out[1024];
+    size_t enc_len = 0;
+    CHECK(rhn_flac_encode_all_i32_checked(NULL, pcm, 32, enc_out, sizeof(enc_out), &enc_len, &estats, &rc)
+          == RHENIUM_CHECKED_ERR_NULL_POINTER);
+    CHECK(rhn_flac_encode_all_i32_checked(&ecfg, pcm, 32, (uint8_t*)pcm, 128, &enc_len, &estats, &rc)
+          == RHENIUM_CHECKED_ERR_OVERLAP);
+    CHECK(rhn_flac_encode_all_i32_checked(&ecfg, (const int32_t*)(raw_unaligned + 1), 32, enc_out, sizeof(enc_out), &enc_len, &estats, &rc)
+          == RHENIUM_CHECKED_ERR_MISALIGNED);
+    CHECK(rhn_flac_encode_all_i32_checked(&ecfg, pcm, 32, enc_out, sizeof(enc_out), &enc_len, &estats, &rc)
+          == RHENIUM_CHECKED_OK && rc == RHN_FLAC_ENCODER_ERR_OK && enc_len > 42);
+
+    FlacStreamEncoder senc;
+    uint8_t hdr42[42];
+    size_t hdr_len = 0, pushed = 0, written = 0;
+    int32_t spcm_buf[32];
+    CHECK(rhn_flac_stream_encoder_init_checked(NULL, &ecfg, hdr42, 42, &hdr_len, &rc)
+          == RHENIUM_CHECKED_ERR_NULL_POINTER);
+    CHECK(rhn_flac_stream_encoder_init_checked(&senc, &ecfg, hdr42, 42, &hdr_len, &rc)
+          == RHENIUM_CHECKED_OK && rc == RHN_FLAC_ENCODER_ERR_OK && hdr_len == 42);
+    CHECK(rhn_flac_stream_encoder_push_i32_checked(&senc, spcm_buf, 32, spcm_buf, 32, &pushed, enc_out, sizeof(enc_out), &written, &rc)
+          == RHENIUM_CHECKED_ERR_OVERLAP);
+    CHECK(rhn_flac_stream_encoder_push_i32_checked(&senc, spcm_buf, 32, pcm, 32, &pushed, enc_out, sizeof(enc_out), &written, &rc)
+          == RHENIUM_CHECKED_OK && rc == RHN_FLAC_ENCODER_ERR_OK && pushed == 32 && written > 0);
+    CHECK(rhn_flac_stream_encoder_finish_checked(&senc, spcm_buf, 32, enc_out, sizeof(enc_out), &written, enc_out, 42, &rc)
+          == RHENIUM_CHECKED_ERR_OVERLAP);
+    CHECK(rhn_flac_stream_encoder_finish_checked(&senc, spcm_buf, 32, enc_out, sizeof(enc_out), &written, hdr42, 42, &rc)
+          == RHENIUM_CHECKED_OK && rc == RHN_FLAC_ENCODER_ERR_OK);
+
+    printf("PASS: FLAC --checked-exports C ABI boundary suite (meta + decoder + stream + encoder)\n");
+}
+
+/* =========================================================================
+ * 5. Complete Verified Encoder Differential Suite (ffmpeg -err_detect explode + MD5)
+ * ========================================================================= */
+
+static void write_raw_pcm_file(const char* path, const int32_t* pcm, size_t n_samples, uint8_t bps) {
+    FILE* f = fopen(path, "wb");
+    CHECK(f != NULL);
+    for (size_t i = 0; i < n_samples; i++) {
+        uint32_t u = (uint32_t)pcm[i];
+        if (bps == 8) {
+            uint8_t b = (uint8_t)(u & 0xffu);
+            CHECK(fwrite(&b, 1, 1, f) == 1);
+        } else if (bps == 16) {
+            uint8_t b[2] = { (uint8_t)(u & 0xffu), (uint8_t)((u >> 8) & 0xffu) };
+            CHECK(fwrite(b, 1, 2, f) == 2);
+        } else {
+            uint8_t b[3] = { (uint8_t)(u & 0xffu), (uint8_t)((u >> 8) & 0xffu), (uint8_t)((u >> 16) & 0xffu) };
+            CHECK(fwrite(b, 1, 3, f) == 3);
+        }
+    }
+    CHECK(fclose(f) == 0);
+}
+
+static void verify_encoded_flac_with_ffmpeg_and_self(
+    const uint8_t* flac_data,
+    size_t flac_len,
+    const int32_t* orig_pcm,
+    size_t n_frames,
+    uint32_t sample_rate,
+    uint8_t channels,
+    uint8_t bps,
+    bool check_ffmpeg_md5
+) {
+    const size_t n_samples = n_frames * (size_t)channels;
+    /* 1. Validate container via flac.meta */
+    FlacStreamInfo si;
+    size_t first_frame = 0;
+    uint32_t nblocks = 0;
+    CHECK(rhn_flac_validate_container(flac_data, flac_len, &si, &first_frame, &nblocks) == 0);
+    CHECK(si.sample_rate == sample_rate);
+    CHECK(si.channels == channels);
+    CHECK(si.bits_per_sample == bps);
+    CHECK(si.total_samples == (uint64_t)n_frames);
+
+    /* 2. Decode with our own one-shot decoder (i32, plus i16 for 8/16-bit) */
+    int32_t* dec32 = (int32_t*)calloc(n_samples + 16, sizeof(int32_t));
+    CHECK(dec32 != NULL);
+    FlacDecoder dec;
+    size_t got32 = 0;
+    CHECK(rhn_flac_decode_all_i32(flac_data, flac_len, &dec, dec32, n_samples + 16, &got32) == FLAC_DEC_OK);
+    CHECK(got32 == n_samples);
+    for (size_t i = 0; i < n_samples; i++) {
+        CHECK(dec32[i] == orig_pcm[i]);
+    }
+    free(dec32);
+
+    if (bps <= 16) {
+        int16_t* dec16 = (int16_t*)calloc(n_samples + 16, sizeof(int16_t));
+        CHECK(dec16 != NULL);
+        size_t got16 = 0;
+        CHECK(rhn_flac_decode_all_i16(flac_data, flac_len, &dec, dec16, n_samples + 16, &got16) == FLAC_DEC_OK);
+        CHECK(got16 == n_samples);
+        for (size_t i = 0; i < n_samples; i++) {
+            CHECK((int32_t)dec16[i] == orig_pcm[i]);
+        }
+        free(dec16);
+    }
+
+    /* 3. Decode with real ffmpeg -v error -err_detect explode -i out.flac -f s32le - */
+    char tmpdir[] = "/tmp/rhn_flac_enc_XXXXXX";
+    CHECK(mkdtemp(tmpdir) != NULL);
+    char flac_path[256], raw_out_path[256], ref_in_path[256], ref_flac_path[256];
+    snprintf(flac_path, sizeof(flac_path), "%s/enc.flac", tmpdir);
+    snprintf(raw_out_path, sizeof(raw_out_path), "%s/out.s32", tmpdir);
+    snprintf(ref_in_path, sizeof(ref_in_path), "%s/ref.pcm", tmpdir);
+    snprintf(ref_flac_path, sizeof(ref_flac_path), "%s/ref.flac", tmpdir);
+
+    FILE* ff = fopen(flac_path, "wb");
+    CHECK(ff != NULL);
+    CHECK(fwrite(flac_data, 1, flac_len, ff) == flac_len);
+    CHECK(fclose(ff) == 0);
+
+    char cmd[1024];
+    if (n_frames > 0) {
+        snprintf(cmd, sizeof(cmd),
+                 "ffmpeg -y -v error -err_detect explode -i %s -f s32le %s",
+                 flac_path, raw_out_path);
+        CHECK(system(cmd) == 0);
+
+        FILE* rf = fopen(raw_out_path, "rb");
+        CHECK(rf != NULL);
+        int32_t* ff_pcm = (int32_t*)calloc(n_samples + 16, sizeof(int32_t));
+        CHECK(ff_pcm != NULL);
+        size_t nread = fread(ff_pcm, sizeof(int32_t), n_samples + 16, rf);
+        CHECK(fclose(rf) == 0);
+        CHECK(nread == n_samples);
+        const int shift = 32 - (int)bps;
+        for (size_t i = 0; i < n_samples; i++) {
+            /* ffmpeg -f s32le left-justifies samples in 32-bit signed integers */
+            int32_t got = ff_pcm[i] >> shift;
+            CHECK(got == orig_pcm[i]);
+        }
+        free(ff_pcm);
+        unlink(raw_out_path);
+    }
+
+    /* 4. Cross-check STREAMINFO MD5 bytes (26..42) against ground-truth `md5sum` of raw LE PCM
+     *    (all 8/16/24-bit + 0-sample streams) AND against `ffmpeg -c:a flac` for 16/24-bit. */
+    if (check_ffmpeg_md5) {
+        write_raw_pcm_file(ref_in_path, orig_pcm, n_samples, bps);
+        snprintf(cmd, sizeof(cmd), "md5sum %s", ref_in_path);
+        FILE* mp = popen(cmd, "r");
+        CHECK(mp != NULL);
+        char hex[64];
+        CHECK(fscanf(mp, "%32s", hex) == 1);
+        CHECK(pclose(mp) == 0);
+        uint8_t want_md5[16];
+        for (int i = 0; i < 16; i++) {
+            unsigned int byte_val = 0;
+            CHECK(sscanf(hex + i * 2, "%2x", &byte_val) == 1);
+            want_md5[i] = (uint8_t)byte_val;
+        }
+        CHECK(memcmp(flac_data + 26, want_md5, 16) == 0);
+
+        if (n_frames > 0 && (bps == 16 || bps == 24)) {
+            const char* fmt = (bps == 16) ? "s16le" : "s24le";
+            snprintf(cmd, sizeof(cmd),
+                     "ffmpeg -y -v error -f %s -ar %u -ac %u -i %s -c:a flac -compression_level 0 %s",
+                     fmt, sample_rate, (unsigned)channels, ref_in_path, ref_flac_path);
+            CHECK(system(cmd) == 0);
+
+            FILE* mf = fopen(ref_flac_path, "rb");
+            CHECK(mf != NULL);
+            uint8_t ref_hdr[42];
+            CHECK(fread(ref_hdr, 1, 42, mf) == 42);
+            CHECK(fclose(mf) == 0);
+            CHECK(memcmp(flac_data + 26, ref_hdr + 26, 16) == 0);
+            unlink(ref_flac_path);
+        }
+        unlink(ref_in_path);
+    }
+
+    unlink(flac_path);
+    rmdir(tmpdir);
+}
+
+static void generate_signal(int32_t* pcm, size_t n_frames, uint8_t ch, uint8_t bps, int pattern) {
+    const int32_t maxv = (bps == 8) ? 127 : ((bps == 16) ? 32767 : 8388607);
+    const int32_t minv = -maxv - 1;
+    uint32_t lfsr = 0x12345678u + (uint32_t)pattern * 0x9e3779b9u;
+    for (size_t i = 0; i < n_frames; i++) {
+        for (uint8_t c = 0; c < ch; c++) {
+            double t = (double)i / 44100.0;
+            int32_t v = 0;
+            if (pattern == 0) {
+                /* Multi-harmonic musical stereo/multichannel */
+                double f1 = 220.0 + 35.0 * (double)c;
+                double f2 = 660.0 + 110.0 * (double)c;
+                double s = 0.45 * sin(2.0 * 3.141592653589793 * f1 * t)
+                         + 0.25 * sin(2.0 * 3.141592653589793 * f2 * t + 0.4 * (double)c)
+                         + 0.15 * cos(2.0 * 3.141592653589793 * 1320.0 * t);
+                if (ch == 2 && c == 1) {
+                    /* Strong stereo correlation so MID_SIDE / LEFT_SIDE shine */
+                    s = 0.92 * (0.45 * sin(2.0 * 3.141592653589793 * 220.0 * t)
+                              + 0.25 * sin(2.0 * 3.141592653589793 * 660.0 * t))
+                      + 0.08 * sin(2.0 * 3.141592653589793 * 990.0 * t);
+                }
+                v = (int32_t)llround(s * (double)maxv);
+            } else if (pattern == 1) {
+                /* Frequency chirp */
+                double phase = 2.0 * 3.141592653589793 * (100.0 * t + 4000.0 * t * t);
+                v = (int32_t)llround(0.8 * sin(phase + 0.3 * (double)c) * (double)maxv);
+            } else if (pattern == 2) {
+                /* Pseudo-random white noise */
+                lfsr ^= lfsr << 13;
+                lfsr ^= lfsr >> 17;
+                lfsr ^= lfsr << 5;
+                v = (int32_t)((int32_t)lfsr >> (32 - (int)bps));
+            } else if (pattern == 3) {
+                /* Silence + constant DC per channel */
+                v = (c == 0) ? 0 : ((c & 1) ? (maxv / 3) : (minv / 4));
+            } else if (pattern == 4) {
+                /* Sharp transients / impulses */
+                if ((i % 257) == 0) {
+                    v = (c & 1) ? maxv : minv;
+                } else if ((i % 257) == 1) {
+                    v = (c & 1) ? minv : maxv;
+                } else {
+                    v = (int32_t)(((int64_t)(i % 19) - 9) * (maxv / 64));
+                }
+            } else if (pattern == 5) {
+                /* Full-scale min/max alternating extremes (exercises 25-bit side & escape/Rice2) */
+                v = (((i + c) & 1) == 0) ? maxv : minv;
+            } else {
+                /* Wasted trailing zero bits (8-bit left-shifted by 8 in 16-bit, or 16-bit << 8 in 24-bit) */
+                double s = 0.7 * sin(2.0 * 3.141592653589793 * 440.0 * t + 0.2 * (double)c);
+                int32_t raw = (int32_t)llround(s * (double)(maxv >> 4));
+                v = raw * 16;
+            }
+            if (v > maxv) v = maxv;
+            if (v < minv) v = minv;
+            pcm[i * (size_t)ch + c] = v;
+        }
+    }
+}
+
+static void test_encoder_ffmpeg_differential(void) {
+    struct EncCase {
+        uint32_t sr;
+        uint32_t bs;
+        uint8_t ch;
+        uint8_t bps;
+        uint8_t level;
+        size_t frames;
+        int pattern;
+    };
+    const struct EncCase cases[] = {
+        /* Musical stereo across levels 0, 2, 5, 8 and 8/16/24-bit + rates 8..192 kHz */
+        { 44100,    0, 2, 16, 0,  9000, 0 },
+        { 44100,    0, 2, 16, 2,  9000, 0 },
+        { 48000,    0, 2, 16, 5, 10000, 0 },
+        { 48000,    0, 2, 16, 8, 10000, 0 },
+        { 96000,    0, 2, 24, 0,  8500, 0 },
+        { 96000,    0, 2, 24, 5,  8500, 0 },
+        { 192000,   0, 2, 24, 8,  8500, 0 },
+        { 8000,     0, 1,  8, 5,  5000, 0 },
+        { 22050,    0, 2,  8, 8,  5000, 0 },
+        /* 5.1 (6-channel) 16-bit & 24-bit */
+        { 48000, 4096, 6, 16, 5,  6000, 0 },
+        { 96000, 4096, 6, 24, 5,  5000, 1 },
+        /* Chirp, white noise, silence/DC, sharp transients, full-scale extremes, wasted bits */
+        { 44100, 4096, 2, 16, 5,  8192, 1 },
+        { 44100, 4096, 2, 16, 5,  6000, 2 },
+        { 48000, 4096, 2, 24, 5,  6000, 2 },
+        { 44100, 1152, 2, 16, 5,  4608, 3 },
+        { 44100, 4096, 2, 24, 5,  4500, 4 },
+        { 48000, 1024, 2, 16, 5,  2048, 5 },
+        { 48000, 1024, 2, 24, 5,  2048, 5 },
+        { 44100, 1024, 2,  8, 5,  2048, 5 },
+        { 48000, 4096, 2, 24, 5,  4096, 6 },
+        /* Odd tail lengths, uncommon rate (11025 Hz), single-sample & 0-sample streams */
+        { 11025, 1152, 2, 16, 5,  1152 + 13, 0 },
+        { 44100, 4096, 2, 16, 5,  4096 + 1, 1 },
+        { 44100, 4096, 1, 24, 5,  1, 4 },
+        { 44100, 4096, 2, 16, 5,  0, 0 },
+    };
+
+    const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
+    for (size_t c = 0; c < n_cases; c++) {
+        const size_t n_samps = cases[c].frames * (size_t)cases[c].ch;
+        int32_t* pcm = (int32_t*)calloc(n_samps + 16, sizeof(int32_t));
+        size_t out_cap = n_samps * 6 + 65536;
+        uint8_t* out_buf = (uint8_t*)malloc(out_cap);
+        CHECK(pcm != NULL && out_buf != NULL);
+
+        generate_signal(pcm, cases[c].frames, cases[c].ch, cases[c].bps, cases[c].pattern);
+
+        FlacEncodeConfig cfg = {
+            cases[c].sr, cases[c].bs, cases[c].ch, cases[c].bps, cases[c].level, 0u
+        };
+        FlacStreamEncoder stats;
+        size_t out_len = 0;
+        CHECK(rhn_flac_encode_all_i32(&cfg, pcm, n_samps, out_buf, out_cap, &out_len, &stats) == RHN_FLAC_ENCODER_ERR_OK);
+        CHECK(out_len >= RHN_FLAC_ENCODER_FLAC_HEADER_SIZE);
+        CHECK(stats.total_samples == (uint64_t)cases[c].frames);
+        CHECK(stats.finished == 1u);
+
+        verify_encoded_flac_with_ffmpeg_and_self(
+            out_buf, out_len, pcm, cases[c].frames, cases[c].sr, cases[c].ch, cases[c].bps, true
+        );
+
+        /* Also verify rhn_flac_encode_all_i16 produces byte-for-byte identical FLAC for 8/16-bit */
+        if (cases[c].bps <= 16) {
+            int16_t* pcm16 = (int16_t*)calloc(n_samps + 16, sizeof(int16_t));
+            uint8_t* out16 = (uint8_t*)malloc(out_cap);
+            CHECK(pcm16 != NULL && out16 != NULL);
+            for (size_t i = 0; i < n_samps; i++) pcm16[i] = (int16_t)pcm[i];
+            FlacStreamEncoder stats16;
+            size_t len16 = 0;
+            CHECK(rhn_flac_encode_all_i16(&cfg, pcm16, n_samps, out16, out_cap, &len16, &stats16) == RHN_FLAC_ENCODER_ERR_OK);
+            CHECK(len16 == out_len);
+            CHECK(memcmp(out16, out_buf, out_len) == 0);
+            free(pcm16);
+            free(out16);
+        }
+
+        free(pcm);
+        free(out_buf);
+    }
+
+    /* Negative encoder API tests */
+    {
+        FlacEncodeConfig bad_cfg = { 44100, 0, 2, 16, 5, 0 };
+        FlacStreamEncoder st;
+        int32_t samp[4] = { 0, 0, 0, 0 };
+        uint8_t out[256];
+        size_t olen = 0;
+
+        bad_cfg.bits_per_sample = 12; /* unsupported encode depth */
+        CHECK(rhn_flac_encode_all_i32(&bad_cfg, samp, 4, out, sizeof(out), &olen, &st) == RHN_FLAC_ENCODER_ERR_INVALID_ARG);
+        bad_cfg.bits_per_sample = 16;
+        bad_cfg.level = 9;
+        CHECK(rhn_flac_encode_all_i32(&bad_cfg, samp, 4, out, sizeof(out), &olen, &st) == RHN_FLAC_ENCODER_ERR_INVALID_ARG);
+        bad_cfg.level = 5;
+        /* Out-of-range sample for 16-bit */
+        samp[2] = 40000;
+        CHECK(rhn_flac_encode_all_i32(&bad_cfg, samp, 4, out, sizeof(out), &olen, &st) == RHN_FLAC_ENCODER_ERR_SAMPLE_OUT_OF_RANGE);
+        /* Output too small */
+        samp[2] = 100;
+        CHECK(rhn_flac_encode_all_i32(&bad_cfg, samp, 4, out, 30, &olen, &st) == RHN_FLAC_ENCODER_ERR_OUTPUT_TOO_SMALL);
+    }
+
+    printf("PASS: verified FLAC encoder differential suite (%zu cases: L0/2/5/8, 8/16/24-bit, 1/2/6ch, MD5 + ffmpeg -err_detect explode 100%% BIT-EXACT)\n", n_cases);
+}
+
+/* =========================================================================
+ * 6. O(1)-RAM Streaming Pull Decoder & Push Encoder Integration Suite
+ * ========================================================================= */
+
+static void run_stream_pull_decode(
+    const uint8_t* flac_bytes,
+    size_t flac_len,
+    size_t staging_cap,
+    size_t chunk_sz,
+    bool use_i16,
+    const int32_t* expected_pcm,
+    size_t expected_samples
+) {
+    uint8_t* staging = (uint8_t*)malloc(staging_cap);
+    int32_t* frame_i32 = (int32_t*)malloc(65536 * sizeof(int32_t));
+    int16_t* frame_i16 = (int16_t*)malloc(65536 * sizeof(int16_t));
+    CHECK(staging != NULL && frame_i32 != NULL && frame_i16 != NULL);
+
+    FlacStreamDecoder sdec;
+    CHECK(rhn_flac_stream_decoder_init(&sdec, staging_cap) == FLAC_DEC_OK);
+
+    size_t in_pos = 0;
+    size_t pcm_pos = 0;
+    for (;;) {
+        if (in_pos < flac_len) {
+            size_t take = flac_len - in_pos;
+            if (take > chunk_sz) take = chunk_sz;
+            size_t consumed = 0;
+            CHECK(rhn_flac_stream_decoder_push(&sdec, staging, staging_cap, flac_bytes + in_pos, take, &consumed) == FLAC_DEC_OK);
+            in_pos += consumed;
+        }
+        bool at_eof = (in_pos == flac_len);
+        for (;;) {
+            FlacDecodedFrame f;
+            int32_t rc = use_i16
+                ? rhn_flac_stream_decoder_decode_frame_i16(&sdec, staging, staging_cap, at_eof, frame_i16, 65536, &f)
+                : rhn_flac_stream_decoder_decode_frame_i32(&sdec, staging, staging_cap, at_eof, frame_i32, 65536, &f);
+            if (rc == FLAC_DEC_OK) {
+                size_t ns = (size_t)f.block_size * (size_t)f.channels;
+                CHECK(pcm_pos + ns <= expected_samples);
+                for (size_t i = 0; i < ns; i++) {
+                    int32_t got = use_i16 ? (int32_t)frame_i16[i] : frame_i32[i];
+                    CHECK(got == expected_pcm[pcm_pos + i]);
+                }
+                pcm_pos += ns;
+                continue;
+            }
+            if (rc == FLAC_DEC_NEED_MORE_INPUT) {
+                CHECK(!at_eof);
+                break;
+            }
+            CHECK(rc == FLAC_DEC_EOF);
+            CHECK(at_eof);
+            CHECK(pcm_pos == expected_samples);
+            free(staging);
+            free(frame_i32);
+            free(frame_i16);
+            return;
+        }
+    }
+}
+
+static void test_streaming_pull_and_push_apis(void) {
+    /* Generate a realistic 24-bit and 16-bit multi-frame stereo PCM stream (11,500 frames) */
+    const size_t n_frames = 11500;
+    const size_t n_samps = n_frames * 2;
+    int32_t* pcm16_as32 = (int32_t*)calloc(n_samps, sizeof(int32_t));
+    int16_t* pcm16 = (int16_t*)calloc(n_samps, sizeof(int16_t));
+    int32_t* pcm24 = (int32_t*)calloc(n_samps, sizeof(int32_t));
+    CHECK(pcm16_as32 && pcm16 && pcm24);
+    generate_signal(pcm16_as32, n_frames, 2, 16, 0);
+    for (size_t i = 0; i < n_samps; i++) pcm16[i] = (int16_t)pcm16_as32[i];
+    generate_signal(pcm24, n_frames, 2, 24, 1);
+
+    /* 1. Streaming push encoder (_i32 & _i16) with small uneven PCM chunks AND tight output backpressure */
+    const size_t max_out = n_samps * 6 + 65536;
+    uint8_t* oneshot_buf = (uint8_t*)malloc(max_out);
+    uint8_t* stream_buf = (uint8_t*)malloc(max_out);
+    CHECK(oneshot_buf && stream_buf);
+
+    for (int mode = 0; mode < 2; mode++) {
+        const uint8_t bps = (mode == 0) ? 16 : 24;
+        const int32_t* src32 = (mode == 0) ? pcm16_as32 : pcm24;
+        FlacEncodeConfig cfg = { 48000, 4096, 2, bps, 5, 0 };
+
+        FlacStreamEncoder stats_one;
+        size_t one_len = 0;
+        CHECK(rhn_flac_encode_all_i32(&cfg, src32, n_samps, oneshot_buf, max_out, &one_len, &stats_one)
+              == RHN_FLAC_ENCODER_ERR_OK);
+
+        /* Streaming push with 137-frame chunks and tiny 24 KiB frame output window */
+        FlacStreamEncoder senc;
+        int32_t* pcm_stage = (int32_t*)malloc(4096 * 2 * sizeof(int32_t));
+        uint8_t frame_out[24576];
+        CHECK(pcm_stage != NULL);
+
+        size_t hdr_len = 0;
+        CHECK(rhn_flac_stream_encoder_init(&senc, &cfg, stream_buf, max_out, &hdr_len) == RHN_FLAC_ENCODER_ERR_OK);
+        CHECK(hdr_len == 42);
+        size_t stream_len = 42;
+
+        /* Deliberately force a non-sticky ERR_OUTPUT_TOO_SMALL retry on a 10-byte output buffer once */
+        bool tested_backpressure = false;
+        size_t pos = 0;
+        while (pos < n_samps) {
+            size_t take = n_samps - pos;
+            if (take > 137 * 2) take = 137 * 2;
+            size_t consumed = 0, written = 0;
+            size_t out_window = sizeof(frame_out);
+            if (!tested_backpressure && senc.buffered_frames + (take / 2) >= 4096) {
+                /* Force output too small on first full block! */
+                out_window = 10;
+            }
+            int32_t rc = (mode == 0)
+                ? rhn_flac_stream_encoder_push_i16(&senc, pcm_stage, 4096 * 2, pcm16 + pos, take, &consumed, frame_out, out_window, &written)
+                : rhn_flac_stream_encoder_push_i32(&senc, pcm_stage, 4096 * 2, src32 + pos, take, &consumed, frame_out, out_window, &written);
+            if (rc == RHN_FLAC_ENCODER_ERR_OUTPUT_TOO_SMALL) {
+                CHECK(!tested_backpressure && out_window == 10 && written == 0);
+                tested_backpressure = true;
+                pos += consumed;
+                /* Retry with full window and empty input to drain pending full block */
+                size_t c2 = 0, w2 = 0;
+                int32_t rc2 = (mode == 0)
+                    ? rhn_flac_stream_encoder_push_i16(&senc, pcm_stage, 4096 * 2, pcm16 + pos, 0, &c2, frame_out, sizeof(frame_out), &w2)
+                    : rhn_flac_stream_encoder_push_i32(&senc, pcm_stage, 4096 * 2, src32 + pos, 0, &c2, frame_out, sizeof(frame_out), &w2);
+                CHECK(rc2 == RHN_FLAC_ENCODER_ERR_OK && c2 == 0 && w2 > 0);
+                memcpy(stream_buf + stream_len, frame_out, w2);
+                stream_len += w2;
+                continue;
+            }
+            CHECK(rc == RHN_FLAC_ENCODER_ERR_OK);
+            pos += consumed;
+            if (written > 0) {
+                memcpy(stream_buf + stream_len, frame_out, written);
+                stream_len += written;
+            }
+        }
+        CHECK(tested_backpressure);
+
+        /* Also test non-sticky ERR_OUTPUT_TOO_SMALL during finish, then succeed */
+        uint8_t final_hdr[42];
+        size_t tail_written = 0;
+        CHECK(rhn_flac_stream_encoder_finish(&senc, pcm_stage, 4096 * 2, frame_out, 8, &tail_written, final_hdr, 42)
+              == RHN_FLAC_ENCODER_ERR_OUTPUT_TOO_SMALL);
+        CHECK(rhn_flac_stream_encoder_finish(&senc, pcm_stage, 4096 * 2, frame_out, sizeof(frame_out), &tail_written, final_hdr, 42)
+              == RHN_FLAC_ENCODER_ERR_OK);
+        CHECK(tail_written > 0);
+        memcpy(stream_buf + stream_len, frame_out, tail_written);
+        stream_len += tail_written;
+        /* Patch finalized 42-byte STREAMINFO at offset 0 */
+        memcpy(stream_buf, final_hdr, 42);
+        /* Subsequent finish must return ERR_ALREADY_FINISHED */
+        CHECK(rhn_flac_stream_encoder_finish(&senc, pcm_stage, 4096 * 2, frame_out, sizeof(frame_out), &tail_written, final_hdr, 42)
+              == RHN_FLAC_ENCODER_ERR_ALREADY_FINISHED);
+        free(pcm_stage);
+
+        /* Byte-for-byte identical to one-shot encoder! */
+        CHECK(stream_len == one_len);
+        CHECK(memcmp(stream_buf, oneshot_buf, one_len) == 0);
+
+        /* End-to-end streaming pull decode at 1 B, 37 B, 256 B, 4096 B chunks! */
+        run_stream_pull_decode(stream_buf, stream_len, 65536, 1, false, src32, n_samps);
+        run_stream_pull_decode(stream_buf, stream_len, 32768, 37, false, src32, n_samps);
+        run_stream_pull_decode(stream_buf, stream_len, 32768, 256, false, src32, n_samps);
+        run_stream_pull_decode(stream_buf, stream_len, 65536, 4096, false, src32, n_samps);
+        if (bps <= 16) {
+            run_stream_pull_decode(stream_buf, stream_len, 32768, 256, true, src32, n_samps);
+        }
+        verify_encoded_flac_with_ffmpeg_and_self(stream_buf, stream_len, src32, n_frames, 48000, 2, bps, true);
+    }
+
+    /* 2. O(1)-RAM huge metadata bypass: 200 KiB PADDING + 150 KiB APPLICATION decoded in 16 KiB staging! */
+    {
+        FlacEncodeConfig cfg = { 44100, 1024, 2, 16, 5, 0 };
+        FlacStreamEncoder st;
+        size_t base_len = 0;
+        CHECK(rhn_flac_encode_all_i32(&cfg, pcm16_as32, 2048 * 2, oneshot_buf, max_out, &base_len, &st)
+              == RHN_FLAC_ENCODER_ERR_OK);
+
+        const size_t pad_sz = 200000;
+        const size_t app_sz = 150000;
+        size_t big_len = 42 + 4 + pad_sz + 4 + app_sz + (base_len - 42);
+        uint8_t* big_flac = (uint8_t*)calloc(big_len, 1);
+        CHECK(big_flac != NULL);
+        /* Copy STREAMINFO with is_last cleared */
+        memcpy(big_flac, oneshot_buf, 42);
+        big_flac[4] &= 0x7fu;
+        size_t p = 42;
+        /* PADDING block (type 1, is_last = 0, len = pad_sz, all zeros) */
+        big_flac[p++] = 1u;
+        big_flac[p++] = (uint8_t)((pad_sz >> 16) & 0xffu);
+        big_flac[p++] = (uint8_t)((pad_sz >> 8) & 0xffu);
+        big_flac[p++] = (uint8_t)(pad_sz & 0xffu);
+        p += pad_sz;
+        /* APPLICATION block (type 2, is_last = 1, len = app_sz, arbitrary non-zero payload) */
+        big_flac[p++] = 0x80u | 2u;
+        big_flac[p++] = (uint8_t)((app_sz >> 16) & 0xffu);
+        big_flac[p++] = (uint8_t)((app_sz >> 8) & 0xffu);
+        big_flac[p++] = (uint8_t)(app_sz & 0xffu);
+        memset(big_flac + p, 0x5a, app_sz);
+        p += app_sz;
+        /* Audio frames */
+        memcpy(big_flac + p, oneshot_buf + 42, base_len - 42);
+
+        /* Decode with ONLY a 16 KiB staging buffer (20x smaller than the 350 KiB metadata!) */
+        run_stream_pull_decode(big_flac, big_len, 16384, 513, false, pcm16_as32, 2048 * 2);
+
+        /* Corrupt 1 byte deep inside the 200 KiB PADDING block -> MUST reject! */
+        big_flac[42 + 4 + 123456] = 0x01u;
+        FlacStreamDecoder sdec;
+        uint8_t small_stage[4096];
+        CHECK(rhn_flac_stream_decoder_init(&sdec, sizeof(small_stage)) == FLAC_DEC_OK);
+        size_t pos = 0;
+        int32_t bad_rc = FLAC_DEC_OK;
+        while (pos < big_len && bad_rc == FLAC_DEC_OK) {
+            size_t take = big_len - pos;
+            if (take > 4096) take = 4096;
+            size_t cons = 0;
+            bad_rc = rhn_flac_stream_decoder_push(&sdec, small_stage, sizeof(small_stage), big_flac + pos, take, &cons);
+            pos += cons;
+        }
+        CHECK(bad_rc == FLAC_DEC_ERR_INVALID_HEADER);
+        free(big_flac);
+    }
+
+    /* 3. Metadata-block limit boundary tests: STREAMINFO + 200 / 4095 (=4096 total)
+     *    1-byte PADDING blocks must decode cleanly in one push + at_eof=true, while
+     *    4096 PADDING blocks (=4097 total) must be rejected with ERR_INVALID_HEADER. */
+    {
+        FlacEncodeConfig cfg = { 44100, 128, 2, 16, 5, 0 };
+        FlacStreamEncoder st;
+        size_t base_len = 0;
+        CHECK(rhn_flac_encode_all_i32(&cfg, pcm16_as32, 128 * 2, oneshot_buf, max_out, &base_len, &st)
+              == RHN_FLAC_ENCODER_ERR_OK);
+
+        const size_t pad_counts[3] = { 200, 4095, 4096 };
+        for (size_t c = 0; c < 3; c++) {
+            const size_t n_pad_blocks = pad_counts[c];
+            const size_t many_len = 42 + n_pad_blocks * 5 + (base_len - 42);
+            uint8_t* many_flac = (uint8_t*)calloc(many_len, 1);
+            CHECK(many_flac != NULL);
+            memcpy(many_flac, oneshot_buf, 42);
+            many_flac[4] &= 0x7fu; /* clear is_last on STREAMINFO */
+            size_t p = 42;
+            for (size_t b = 0; b < n_pad_blocks; b++) {
+                uint8_t hdr0 = (uint8_t)(1u | ((b + 1 == n_pad_blocks) ? 0x80u : 0u));
+                many_flac[p++] = hdr0;
+                many_flac[p++] = 0u;
+                many_flac[p++] = 0u;
+                many_flac[p++] = 1u; /* 1-byte zero PADDING payload */
+                many_flac[p++] = 0u;
+            }
+            memcpy(many_flac + p, oneshot_buf + 42, base_len - 42);
+
+            FlacStreamDecoder sdec;
+            const size_t stage_cap = many_len + 256;
+            uint8_t* stage = (uint8_t*)calloc(stage_cap, 1);
+            CHECK(stage != NULL);
+            CHECK(rhn_flac_stream_decoder_init(&sdec, stage_cap) == FLAC_DEC_OK);
+            size_t fed = 0;
+            int32_t prc = rhn_flac_stream_decoder_push(&sdec, stage, stage_cap, many_flac, many_len, &fed);
+            if (n_pad_blocks == 4096) {
+                /* Total blocks = 1 STREAMINFO + 4096 PADDING = 4097 > MAX_META_BLOCKS (4096) */
+                CHECK(prc == FLAC_DEC_ERR_INVALID_HEADER);
+            } else {
+                CHECK(prc == FLAC_DEC_OK && fed == many_len);
+                int32_t dec_out[512];
+                FlacDecodedFrame f;
+                CHECK(rhn_flac_stream_decoder_decode_frame_i32(&sdec, stage, stage_cap, true, dec_out, 512, &f) == FLAC_DEC_OK);
+                CHECK(f.block_size == 128 && f.channels == 2);
+                for (size_t i = 0; i < 256; i++) {
+                    CHECK(dec_out[i] == pcm16_as32[i]);
+                }
+                CHECK(rhn_flac_stream_decoder_decode_frame_i32(&sdec, stage, stage_cap, true, dec_out, 512, &f) == FLAC_DEC_EOF);
+            }
+            free(stage);
+            free(many_flac);
+        }
+    }
+
+    free(oneshot_buf);
+    free(stream_buf);
+    free(pcm16_as32);
+    free(pcm16);
+    free(pcm24);
+    printf("PASS: O(1)-RAM FlacStreamEncoder & FlacStreamDecoder streaming push/pull suite (1B..4KiB chunks, backpressure, 350KiB metadata bypass)\n");
 }
 
 int main(void) {
     test_synthetic_all_features();
     test_ffmpeg_flac_differential();
-    test_adversarial_cves();
+    test_malformed_streams();
     test_metadata_varblock_and_32bit_predictors();
     test_prot_none_and_checked_exports();
+    test_encoder_ffmpeg_differential();
+    test_streaming_pull_and_push_apis();
     printf("ALL FLAC TESTS PASSED (%llu assertions)\n", (unsigned long long)g_checks);
     return 0;
 }

@@ -31,10 +31,10 @@ CONFIG_STAMP := $(BUILD_DIR)/.build-config
 IFACE_STAMP  := $(IFACE_DIR)/.iface-config
 CONFIG_SIG   := RHENIUMC=$(RHENIUMC)|RHENIUMC_ID=$(RHENIUMC_ID)|RHN_FLAGS=$(RHN_FLAGS)|CC=$(CC)|CFLAGS=$(CFLAGS)
 
-OBJS    := $(BUILD_DIR)/flac_meta.o $(BUILD_DIR)/flac_decoder.o
-CERTS   := $(BUILD_DIR)/flac_meta.rhcert $(BUILD_DIR)/flac_decoder.rhcert
-IFACES  := $(IFACE_DIR)/flac.meta.rhi $(IFACE_DIR)/flac.decoder.rhi
-HEADERS := $(BUILD_DIR)/flac_meta.h $(BUILD_DIR)/flac_decoder.h
+OBJS    := $(BUILD_DIR)/flac_meta.o $(BUILD_DIR)/flac_decoder.o $(BUILD_DIR)/flac_encoder.o
+CERTS   := $(BUILD_DIR)/flac_meta.rhcert $(BUILD_DIR)/flac_decoder.rhcert $(BUILD_DIR)/flac_encoder.rhcert
+IFACES  := $(IFACE_DIR)/flac.meta.rhi $(IFACE_DIR)/flac.decoder.rhi $(IFACE_DIR)/flac.encoder.rhi
+HEADERS := $(BUILD_DIR)/flac_meta.h $(BUILD_DIR)/flac_decoder.h $(BUILD_DIR)/flac_encoder.h
 LIB     := $(BUILD_DIR)/librhenium_flac.a
 
 all: lib
@@ -66,6 +66,14 @@ $(BUILD_DIR)/flac_decoder.o $(BUILD_DIR)/flac_decoder.h $(BUILD_DIR)/flac_decode
 		--emit-certificate="$(BUILD_DIR)/flac_decoder.rhcert" \
 		--emit-header="$(BUILD_DIR)/flac_decoder.h" \
 		--emit-obj="$(BUILD_DIR)/flac_decoder.o"
+
+$(BUILD_DIR)/flac_encoder.o $(BUILD_DIR)/flac_encoder.h $(BUILD_DIR)/flac_encoder.rhcert $(IFACE_DIR)/flac.encoder.rhi &: flac_encoder.rhn $(IFACE_DIR)/flac.meta.rhi $(CONFIG_STAMP)
+	@mkdir -p "$(BUILD_DIR)" "$(IFACE_DIR)"
+	"$(RHENIUMC)" $< $(RHN_FLAGS) $(_CACHE_FLAG) -I "$(IFACE_DIR)" \
+		--emit-interface="$(IFACE_DIR)/flac.encoder.rhi" \
+		--emit-certificate="$(BUILD_DIR)/flac_encoder.rhcert" \
+		--emit-header="$(BUILD_DIR)/flac_encoder.h" \
+		--emit-obj="$(BUILD_DIR)/flac_encoder.o"
 
 $(LIB): $(OBJS)
 	rm -f "$@"
@@ -99,16 +107,16 @@ check-traps: $(OBJS)
 			exit 1; \
 		fi; \
 	done
-	@echo "PASS: all 2 flac object files have zero trap instructions (ud2/int3/brk/udf)"
+	@echo "PASS: all 3 flac object files have zero trap instructions (ud2/int3/brk/udf)"
 
 check-stack: $(IFACES)
-	@for m in flac_meta flac_decoder; do \
+	@for m in flac_meta flac_decoder flac_encoder; do \
 		"$(RHENIUMC)" "$${m}.rhn" --check --minimal-tcb --max-stack-bytes=4096 $(_CACHE_FLAG) -I "$(IFACE_DIR)" || exit 1; \
 	done
-	@echo "PASS: all 2 flac modules fit within <= 4096 B call-graph stack budget"
+	@echo "PASS: all 3 flac modules fit within <= 4096 B call-graph stack budget"
 
 check-cxx-headers: $(HEADERS)
-	@printf '#include "flac_meta.h"\n#include "flac_decoder.h"\nint main() { return 0; }\n' | \
+	@printf '#include "flac_meta.h"\n#include "flac_decoder.h"\n#include "flac_encoder.h"\nint main() { return 0; }\n' | \
 		"$(CXX)" -std=c++20 -x c++ -fsyntax-only -Wall -Wextra -Werror -I"$(BUILD_DIR)" - || exit 1
 	@echo "PASS: generated C headers compile cleanly under C++20 (-Wall -Wextra -Werror)"
 

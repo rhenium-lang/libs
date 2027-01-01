@@ -8,6 +8,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <dlfcn.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +39,7 @@ enum {
     FMT_UNKNOWN = 0,
     FMT_VP8L    = 1,
     FMT_VP8     = 2,
+    FMT_ANIM    = 3,
 };
 
 static int g_pass = 0;
@@ -72,12 +74,44 @@ typedef size_t (*fn_WebPEncodeLosslessRGBA)(const uint8_t* rgba, int w, int h, i
 typedef size_t (*fn_WebPEncodeRGBA)(const uint8_t* rgba, int w, int h, int stride, float quality, uint8_t** out);
 typedef int (*fn_WebPGetDecoderVersion)(void);
 
+typedef struct OracleWebPData {
+    const uint8_t* bytes;
+    size_t size;
+} OracleWebPData;
+
+typedef struct OracleAnimDecoderOptions {
+    int color_mode;
+    int use_threads;
+    uint32_t padding[7];
+} OracleAnimDecoderOptions;
+
+typedef struct OracleAnimInfo {
+    uint32_t canvas_width;
+    uint32_t canvas_height;
+    uint32_t loop_count;
+    uint32_t bgcolor;
+    uint32_t frame_count;
+    uint32_t pad[4];
+} OracleAnimInfo;
+
+typedef int (*fn_WebPAnimDecoderOptionsInitInternal)(OracleAnimDecoderOptions*, int);
+typedef void* (*fn_WebPAnimDecoderNewInternal)(const OracleWebPData*, const OracleAnimDecoderOptions*, int);
+typedef int (*fn_WebPAnimDecoderGetInfo)(const void*, OracleAnimInfo*);
+typedef int (*fn_WebPAnimDecoderGetNext)(void*, uint8_t**, int*);
+typedef void (*fn_WebPAnimDecoderDelete)(void*);
+
 static fn_WebPDecodeRGBA        g_webp_decode_rgba = NULL;
 static fn_WebPFree              g_webp_free = NULL;
 static fn_WebPGetInfo           g_webp_get_info = NULL;
 static fn_WebPEncodeLosslessRGBA g_webp_enc_lossless = NULL;
 static fn_WebPEncodeRGBA        g_webp_enc_lossy = NULL;
+static fn_WebPAnimDecoderOptionsInitInternal g_anim_opts_init = NULL;
+static fn_WebPAnimDecoderNewInternal         g_anim_new = NULL;
+static fn_WebPAnimDecoderGetInfo             g_anim_get_info = NULL;
+static fn_WebPAnimDecoderGetNext             g_anim_get_next = NULL;
+static fn_WebPAnimDecoderDelete              g_anim_delete = NULL;
 static int                      g_has_libwebp = 0;
+static int                      g_has_libwebpdemux = 0;
 static int                      g_has_ffmpeg = 0;
 
 static void init_external_oracles(void) {
@@ -94,6 +128,19 @@ static void init_external_oracles(void) {
             g_has_libwebp = 1;
             int v = ver_fn ? ver_fn() : 0;
             printf("[oracle] loaded libwebp (version 0x%x) — used ONLY for valid differential images\n", v);
+        }
+    }
+    void* hd = dlopen("libwebpdemux.so.2", RTLD_NOW);
+    if (!hd) hd = dlopen("libwebpdemux.so", RTLD_NOW);
+    if (hd) {
+        g_anim_opts_init = (fn_WebPAnimDecoderOptionsInitInternal)dlsym(hd, "WebPAnimDecoderOptionsInitInternal");
+        g_anim_new = (fn_WebPAnimDecoderNewInternal)dlsym(hd, "WebPAnimDecoderNewInternal");
+        g_anim_get_info = (fn_WebPAnimDecoderGetInfo)dlsym(hd, "WebPAnimDecoderGetInfo");
+        g_anim_get_next = (fn_WebPAnimDecoderGetNext)dlsym(hd, "WebPAnimDecoderGetNext");
+        g_anim_delete = (fn_WebPAnimDecoderDelete)dlsym(hd, "WebPAnimDecoderDelete");
+        if (g_anim_opts_init && g_anim_new && g_anim_get_info && g_anim_get_next && g_anim_delete) {
+            g_has_libwebpdemux = 1;
+            printf("[oracle] loaded libwebpdemux.so.2 for animated WebP differential testing\n");
         }
     }
     if (system("command -v ffmpeg >/dev/null 2>&1") == 0) {
@@ -966,6 +1013,43 @@ static void test_lossless_vp8l_differential_and_roundtrip(void) {
         tbw_put(&bw, 1u, 1u); tbw_put(&bw, 0u, 1u); tbw_put(&bw, 0u, 1u); tbw_put(&bw, 1u, 1u);
         wn = wrap_simple_riff(webp, "VP8L", vp8l, 5 + tbw_finish(&bw));
         verify_webp_vs_libwebp("h1_simple2_dup", webp, wn, 2, 1, FMT_VP8L, 0, 1);
+
+        // Regression: VP8L Predictor Modes 8 (Avg(TL, T)) and 9 (Avg(T, TR)) on 32x8 image
+        // with odd-sum channels (0+1=1 -> floor(1/2)=0, never ceil=1) exercising AVX2/SSE2 vavg!
+        {
+            uint8_t pv[512], pw[600];
+            memset(pv, 0, sizeof(pv));
+            pv[0] = 0x2Fu; put_le32(pv + 1, 31u | (7u << 14u)); // 32x8
+            tbw_init(&bw, pv + 5, sizeof(pv) - 5);
+            // Transform 0: Predictor, size_bits = 2 (000) -> 8x2 predictor sub-image (16 tiles)
+            tbw_put(&bw, 1u, 1u); tbw_put(&bw, 0u, 2u); tbw_put(&bw, 0u, 3u);
+            tbw_put(&bw, 0u, 1u); // sub-image: no color cache
+            // G tree: 2-symbol simple {8, 9}; R, B, A, D: 1-symbol simple {0}
+            tbw_put(&bw, 1u, 1u); tbw_put(&bw, 1u, 1u); tbw_put(&bw, 1u, 1u);
+            tbw_put(&bw, 8u, 8u); tbw_put(&bw, 9u, 8u);
+            for (int t = 0; t < 4; t++) {
+                tbw_put(&bw, 1u, 1u); tbw_put(&bw, 0u, 1u); tbw_put(&bw, 0u, 1u); tbw_put(&bw, 0u, 1u);
+            }
+            for (int i = 0; i < 8; i++) tbw_put(&bw, 0u, 1u); // tile row 0: mode 8
+            for (int i = 0; i < 8; i++) tbw_put(&bw, 1u, 1u); // tile row 1: mode 9
+            tbw_put(&bw, 0u, 1u); // end transforms
+            tbw_put(&bw, 0u, 1u); // no color cache
+            tbw_put(&bw, 0u, 1u); // no meta-Huffman
+            // Main image trees: G/R/B = 2-symbol {0, 1}, A = 1-symbol {255}, D = 1-symbol {0}
+            for (int t = 0; t < 3; t++) {
+                tbw_put(&bw, 1u, 1u); tbw_put(&bw, 1u, 1u); tbw_put(&bw, 0u, 1u);
+                tbw_put(&bw, 0u, 1u); tbw_put(&bw, 1u, 8u);
+            }
+            tbw_put(&bw, 1u, 1u); tbw_put(&bw, 0u, 1u); tbw_put(&bw, 1u, 1u); tbw_put(&bw, 255u, 8u);
+            tbw_put(&bw, 1u, 1u); tbw_put(&bw, 0u, 1u); tbw_put(&bw, 0u, 1u); tbw_put(&bw, 0u, 1u);
+            for (int i = 0; i < 32 * 8; i++) {
+                tbw_put(&bw, (uint32_t)(i & 1), 1u);         // G: 0, 1, 0, 1...
+                tbw_put(&bw, (uint32_t)((i + 1) & 1), 1u);   // R: 1, 0, 1, 0...
+                tbw_put(&bw, (uint32_t)((i ^ (i >> 3)) & 1), 1u); // B: alternating
+            }
+            size_t pwn = wrap_simple_riff(pw, "VP8L", pv, 5 + tbw_finish(&bw));
+            verify_webp_vs_libwebp("vp8l_pred_modes_8_9_floor_avg", pw, pwn, 32, 8, FMT_VP8L, 0, 1);
+        }
     }
 
     // Regression L4: 4096x4096 (exact 16,777,216 pixel cap) must return valid non-zero max encoded size!
@@ -1229,6 +1313,76 @@ static void test_lossy_vp8_and_alph_differential(void) {
             free(vrgba);
         }
 
+        // Regression: valid VP8 keyframe whose Y1(0,0) block codes 15 explicit ZERO tokens
+        // through position 15 with no EOB, setting neighbor context = 1 for Y1(1,0) & Y1(0,1)!
+        {
+            uint8_t flat[16 * 16 * 4];
+            for (size_t i = 0; i < 16u * 16u; i++) {
+                flat[i * 4 + 0] = 128u; flat[i * 4 + 1] = 128u;
+                flat[i * 4 + 2] = 128u; flat[i * 4 + 3] = 255u;
+            }
+            uint8_t raw_vp8[1024];
+            uint32_t enc_sc[4096];
+            size_t raw_len = 0;
+            CHECK(rhn_vp8_encode_rgba(flat, sizeof(flat), 16, 16, 75, raw_vp8, sizeof(raw_vp8), enc_sc, 4096, &raw_len) == E_OK,
+                  "zero_tok template vp8 encode");
+            uint32_t ptag = (uint32_t)raw_vp8[0] | ((uint32_t)raw_vp8[1] << 8u) | ((uint32_t)raw_vp8[2] << 16u);
+            size_t p1_off = 10u + (size_t)(ptag >> 5u);
+            CHECK(p1_off < raw_len && p1_off + 64u < sizeof(raw_vp8), "zero_tok p1_off");
+
+            // Minimal RFC 6386 Section 7.3 boolean encoder for Partition 1 replacement.
+            uint32_t rng = 255u, low = 0u;
+            int cnt = -24;
+            size_t out_p = p1_off;
+            #define TB_PUT(bit, prob) do {                                                \
+                uint32_t _sp = 1u + (((rng - 1u) * (uint32_t)(prob)) >> 8u);              \
+                if (bit) { low += _sp; rng -= _sp; } else { rng = _sp; }                  \
+                while (rng < 128u) {                                                      \
+                    rng <<= 1u;                                                           \
+                    if (low & 0x80000000u) {                                              \
+                        size_t _k = out_p;                                                \
+                        while (_k > p1_off && raw_vp8[_k - 1u] == 0xFFu) { raw_vp8[--_k] = 0; } \
+                        if (_k > p1_off) raw_vp8[_k - 1u]++;                              \
+                    }                                                                     \
+                    low <<= 1u;                                                           \
+                    if (++cnt == 0) {                                                     \
+                        raw_vp8[out_p++] = (uint8_t)(low >> 24u);                         \
+                        low &= 0x00FFFFFFu;                                               \
+                        cnt = -8;                                                         \
+                    }                                                                     \
+                }                                                                         \
+            } while (0)
+
+            // Y2 block (plane=1, band=0, ctx=0, p0=198): immediate EOB
+            TB_PUT(0, 198);
+            // Y1(0,0) (plane=0, first=1, ctx=0): non-EOB(p0=253), then 15 explicit ZEROs (no EOB!)
+            TB_PUT(1, 253);
+            static const uint8_t z_p1[15] = {
+                136, 98, 185, 152, 101, 204, 152, 152, 152, 152, 152, 152, 152, 152, 1
+            };
+            for (int zi = 0; zi < 15; zi++) TB_PUT(0, z_p1[zi]);
+            // Y1(1,0) (plane=0, first=1, ct=0, cl=1 -> ctx=1! p0=189, p1=129, p2=242): coeff +1 then EOB(band=2,ctx=1,p0=181)
+            TB_PUT(1, 189); TB_PUT(1, 129); TB_PUT(0, 242); TB_PUT(0, 128);
+            TB_PUT(0, 181);
+            // Y1(2,0) (ct=0, cl=1 -> ctx=1, p0=189): EOB
+            TB_PUT(0, 189);
+            // Y1(3,0) (ct=0, cl=0 -> ctx=0, p0=253): EOB
+            TB_PUT(0, 253);
+            // Y1(0,1) & Y1(1,1) (ct=1, cl=0 -> ctx=1, p0=189): EOB
+            TB_PUT(0, 189); TB_PUT(0, 189);
+            // Remaining 10 Y1 blocks (ctx=0, p0=253): EOB
+            for (int bi = 0; bi < 10; bi++) TB_PUT(0, 253);
+            // Chroma U (4) + V (4) (plane=2, band=0, ctx=0, p0=253): EOB
+            for (int bi = 0; bi < 8; bi++) TB_PUT(0, 253);
+            // Flush 32 trailing bits
+            for (int fi = 0; fi < 32; fi++) TB_PUT(0, 128);
+            #undef TB_PUT
+
+            uint8_t webp_z[1088];
+            size_t wz_len = wrap_simple_riff(webp_z, "VP8 ", raw_vp8, out_p);
+            verify_webp_vs_libwebp("vp8_all_zero_tokens_ctx1", webp_z, wz_len, 16, 16, FMT_VP8, 1, 1);
+        }
+
         // Also test VP8X + ICCP + VP8L + EXIF + XMP!
         {
             size_t enc_cap = rhn_vp8l_max_encoded_size(w, h);
@@ -1474,7 +1628,7 @@ static void test_adversarial_and_guard_page_truncation(void) {
 
         // Invalid predictor mode 14 in predictor transform sub-image
         vp8l[0] = 0x2Fu; put_le32(vp8l + 1, 3u | (3u << 14u)); // 4x4 image
-        tbw_init(&bw, vp8l + 5, 128);
+        tbw_init(&bw, vp8l + 5, sizeof(vp8l) - 5);
         tbw_put(&bw, 1u, 1u); tbw_put(&bw, 0u, 2u); // Predictor transform
         tbw_put(&bw, 0u, 3u); // size_bits = 2 -> 1x1 predictor sub-image
         // Predictor sub-image: no color cache (0), 5 simple 1-sym trees with G=14 (INVALID > 13!)
@@ -1722,6 +1876,654 @@ static void test_adversarial_and_guard_page_truncation(void) {
     printf("[PASS] 50+ adversarial/CVE cases, PROT_NONE guard-page truncation, & --checked-exports tests!\n");
 }
 
+// ============================================================================
+// 5. Lossy VP8 Keyframe Encoder Differential Tests (PSNR + libwebp.so.7 Interop)
+// ============================================================================
+
+static double compute_rgb_psnr(const uint8_t* orig, const uint8_t* dec, size_t n_px) {
+    double sse = 0.0;
+    for (size_t i = 0; i < n_px; i++) {
+        for (int c = 0; c < 3; c++) {
+            double d = (double)orig[i * 4 + c] - (double)dec[i * 4 + c];
+            sse += d * d;
+        }
+    }
+    if (sse <= 0.0) return 99.0;
+    double mse = sse / (double)(n_px * 3u);
+    return 10.0 * log10((255.0 * 255.0) / mse);
+}
+
+static void gen_natural_photo(uint8_t* rgba, uint32_t w, uint32_t h, int with_alpha) {
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            size_t o = ((size_t)y * w + x) * 4u;
+            double dx = (double)x - (double)w * 0.45;
+            double dy = (double)y - (double)h * 0.45;
+            double rad = sqrt(dx * dx + dy * dy);
+            int r = (int)(128.0 + 55.0 * sin((double)x * 0.07) + 35.0 * cos((double)y * 0.05) + 25.0 * cos(rad * 0.08));
+            int g = (int)(124.0 + 48.0 * cos((double)(x + y) * 0.045) + 32.0 * sin(rad * 0.06));
+            int b = (int)(132.0 + 50.0 * sin((double)((int)x - (int)y) * 0.055) + 30.0 * cos((double)y * 0.08));
+            if (r < 0) r = 0; else if (r > 255) r = 255;
+            if (g < 0) g = 0; else if (g > 255) g = 255;
+            if (b < 0) b = 0; else if (b > 255) b = 255;
+            rgba[o]     = (uint8_t)r;
+            rgba[o + 1] = (uint8_t)g;
+            rgba[o + 2] = (uint8_t)b;
+            rgba[o + 3] = with_alpha ? (uint8_t)(40u + ((x * 3u + y * 2u) % 210u)) : 255u;
+        }
+    }
+}
+
+static void verify_lossy_encode_case(
+    const char* label,
+    uint32_t w,
+    uint32_t h,
+    int pattern_kind,
+    uint32_t quality,
+    int has_alpha,
+    double min_psnr_db
+) {
+    size_t px_n = (size_t)w * (size_t)h;
+    size_t rgba_n = px_n * 4u;
+    uint8_t* src = (uint8_t*)malloc(rgba_n);
+    CHECK(src != NULL, "%s: malloc src", label);
+    if (pattern_kind == 99) {
+        gen_natural_photo(src, w, h, has_alpha);
+    } else {
+        gen_pattern(src, w, h, pattern_kind);
+        if (!has_alpha) {
+            for (size_t i = 0; i < px_n; i++) src[i * 4 + 3] = 255u;
+        } else {
+            src[3] = 120u;
+        }
+    }
+
+    size_t enc_cap = rhn_webp_max_lossy_encoded_size(w, h);
+    size_t sc_len = rhn_webp_lossy_scratch_u32_len(w, h);
+    size_t dec_sc_len = rhn_webp_scratch_u32_len(w, h);
+    if (dec_sc_len > sc_len) sc_len = dec_sc_len;
+    CHECK(enc_cap > 0 && sc_len > 0, "%s: size queries invalid", label);
+
+    GuardBuf src_g = guard_alloc_end(src, rgba_n);
+    GuardBuf enc_g = guard_alloc_end(NULL, enc_cap);
+    GuardBuf sc_g = guard_alloc_end(NULL, sc_len * sizeof(uint32_t));
+    size_t enc_len = 0;
+    int32_t erc = rhn_webp_encode_lossy_rgba(
+        src_g.ptr, rgba_n, w, h, quality, enc_g.ptr, enc_cap, (uint32_t*)sc_g.ptr, sc_len, &enc_len
+    );
+    CHECK(erc == E_OK && enc_len >= 30 && enc_len <= enc_cap,
+          "%s: encode failed rc=%d len=%zu", label, erc, enc_len);
+
+    // Verify probe + decode with our own decoder.
+    WebpInfo pinfo;
+    CHECK(rhn_webp_probe(enc_g.ptr, enc_len, &pinfo) == E_OK, "%s: probe failed", label);
+    CHECK(pinfo.width == w && pinfo.height == h && pinfo.format == FMT_VP8,
+          "%s: probe mismatch %ux%u fmt=%u", label, pinfo.width, pinfo.height, pinfo.format);
+    CHECK(pinfo.has_alpha == (has_alpha ? 1u : 0u), "%s: probe has_alpha=%u", label, pinfo.has_alpha);
+
+    uint8_t* dec_ours = (uint8_t*)malloc(rgba_n);
+    WebpInfo dinfo;
+    size_t wr = 0;
+    int32_t drc = rhn_webp_decode_rgba(
+        enc_g.ptr, enc_len, dec_ours, rgba_n, (uint32_t*)sc_g.ptr, sc_len, &dinfo, &wr
+    );
+    CHECK(drc == E_OK && wr == rgba_n, "%s: self-decode failed rc=%d wr=%zu", label, drc, wr);
+
+    // Verify alpha bit-exactness on VP8X+ALPH.
+    int max_a_orig = 0;
+    for (size_t i = 0; i < px_n; i++) {
+        int da = abs((int)src[i * 4 + 3] - (int)dec_ours[i * 4 + 3]);
+        if (da > max_a_orig) max_a_orig = da;
+    }
+    CHECK(max_a_orig == 0, "%s: alpha mismatch vs orig max_da=%d", label, max_a_orig);
+
+    double psnr_ours = compute_rgb_psnr(src, dec_ours, px_n);
+    double psnr_lib = psnr_ours;
+    int max_rgb_diff = 0;
+    int max_a_diff = 0;
+
+    // Decode with /lib64/libwebp.so.7 to prove 100% standards interop!
+    if (g_has_libwebp) {
+        int lw = 0, lh = 0;
+        uint8_t* dec_lib = g_webp_decode_rgba(enc_g.ptr, enc_len, &lw, &lh);
+        CHECK(dec_lib != NULL && (uint32_t)lw == w && (uint32_t)lh == h,
+              "%s: libwebp.so.7 failed to decode our encoded VP8 stream!", label);
+        psnr_lib = compute_rgb_psnr(src, dec_lib, px_n);
+        for (size_t i = 0; i < px_n; i++) {
+            for (int c = 0; c < 3; c++) {
+                int d = abs((int)dec_ours[i * 4 + c] - (int)dec_lib[i * 4 + c]);
+                if (d > max_rgb_diff) max_rgb_diff = d;
+            }
+            int da = abs((int)dec_ours[i * 4 + 3] - (int)dec_lib[i * 4 + 3]);
+            if (da > max_a_diff) max_a_diff = da;
+        }
+        g_webp_free(dec_lib);
+        CHECK(max_rgb_diff <= 1 && max_a_diff == 0,
+              "%s: ours vs libwebp diff dRGB=%d dA=%d", label, max_rgb_diff, max_a_diff);
+    }
+
+    double ratio = (double)rgba_n / (double)enc_len;
+    printf("  [enc-vp8] %-26s %3ux%-3u Q%-3u %6zu B (%5.1fx) | PSNR=%.2f dB (libwebp=%.2f dB) | dRGB=%d dA=%d\n",
+           label, w, h, quality, enc_len, ratio, psnr_ours, psnr_lib, max_rgb_diff, max_a_diff);
+    CHECK(psnr_ours >= min_psnr_db && psnr_lib >= min_psnr_db,
+          "%s: PSNR %.2f / %.2f dB < target %.2f dB", label, psnr_ours, psnr_lib, min_psnr_db);
+
+    free(dec_ours);
+    guard_free(&sc_g);
+    guard_free(&enc_g);
+    guard_free(&src_g);
+    free(src);
+}
+
+static void test_lossy_vp8_encoder_differential(void) {
+    printf("[test] running lossy VP8 keyframe encoder differential tests (PSNR + libwebp.so.7 interop)...\n");
+    verify_lossy_encode_case("vp8_enc_1x1_q75",          1,   1,   0,  75, 0, 35.0);
+    verify_lossy_encode_case("vp8_enc_17x13_q75",        17,  13,  5,  75, 0, 32.0);
+    verify_lossy_encode_case("vp8_enc_31x29_q90",        31,  29,  99, 90, 0, 38.0);
+    verify_lossy_encode_case("vp8_enc_128x96_grad_q75",  128, 96,  5,  75, 0, 36.0);
+    verify_lossy_encode_case("vp8_enc_128x96_photo_q50", 128, 96,  99, 50, 0, 33.0);
+    verify_lossy_encode_case("vp8_enc_128x96_photo_q75", 128, 96,  99, 75, 0, 36.0);
+    verify_lossy_encode_case("vp8_enc_128x96_photo_q90", 128, 96,  99, 90, 0, 40.0);
+    verify_lossy_encode_case("vp8_enc_256x192_photo_q75",256, 192, 99, 75, 0, 37.0);
+    verify_lossy_encode_case("vp8_enc_512x384_photo_q75",512, 384, 99, 75, 0, 38.0);
+    verify_lossy_encode_case("vp8_enc_128x96_edges_q75", 128, 96,  6,  75, 0, 24.0);
+    verify_lossy_encode_case("vp8_enc_64x64_photo_q0",    64, 64,  99,  0, 0, 24.0);
+    verify_lossy_encode_case("vp8_enc_64x64_photo_q100",  64, 64,  99, 100, 0, 44.0);
+    verify_lossy_encode_case("vp8_enc_64x64_noise_q75",   64, 64,  1,  75, 0, 15.0);
+    verify_lossy_encode_case("vp8_enc_128x96_grad_q100", 128, 96,  5, 100, 0, 44.0);
+    verify_lossy_encode_case("vp8x_enc_128x96_alph_q75", 128, 96,  99, 75, 1, 36.0);
+    verify_lossy_encode_case("vp8x_enc_63x49_alph_q90",  63,  49,  99, 90, 1, 40.0);
+
+    // Checked-export overlap check on lossy encoder.
+    uint8_t buf[256];
+    uint32_t scr[2048];
+    memset(buf, 0, sizeof(buf));
+    size_t wr = 0;
+    int32_t inner = 0;
+    CHECK(rhn_webp_encode_lossy_rgba_checked(buf, 64, 4, 4, 75, buf, 256, scr, 2048, &wr, &inner)
+          == RHENIUM_CHECKED_ERR_OVERLAP, "encode_lossy_rgba_checked overlap");
+    printf("[PASS] lossy VP8 keyframe encoder differential & PSNR tests!\n");
+}
+
+// ============================================================================
+// 6. Animated WebP (`ANIM` + `ANMF`) Differential Tests vs libwebpdemux.so.2 & ffmpeg
+// ============================================================================
+
+static void verify_anim_vs_libwebpdemux(
+    const char* label,
+    const uint8_t* webp,
+    size_t webp_len,
+    int max_rgb_delta,
+    int max_alpha_delta,
+    uint32_t expect_frames,
+    uint16_t expect_loops,
+    uint32_t expect_bg
+) {
+    // 1. Streaming 30-byte prefix probe + full probe.
+    WebpInfo pinfo;
+    CHECK(rhn_webp_probe(webp, webp_len, &pinfo) == E_OK, "%s: full probe failed", label);
+    CHECK(pinfo.has_animation == 1u && pinfo.is_extended == 1u, "%s: probe anim flags mismatch", label);
+
+    // 2. Initialize zero-alloc Rhenium animated decoder (flush against PROT_NONE guard page!).
+    GuardBuf in_g = guard_alloc_end(webp, webp_len);
+    WebpAnimDecoder dec;
+    CHECK(rhn_webp_anim_init(in_g.ptr, in_g.len, &dec) == E_OK, "%s: anim_init failed", label);
+    uint32_t cw = dec.info.canvas_width;
+    uint32_t ch = dec.info.canvas_height;
+    CHECK(cw == pinfo.width && ch == pinfo.height && dec.info.is_animated == 1u,
+          "%s: anim_init dims/flag mismatch", label);
+    if (expect_loops != 0xFFFFu) {
+        CHECK(dec.info.loop_count == expect_loops, "%s: loop_count %u != %u", label, dec.info.loop_count, expect_loops);
+    }
+    if (expect_bg != 0xFFFFFFFFu) {
+        CHECK(dec.info.bg_color_bgra == expect_bg, "%s: bgcolor 0x%08x != 0x%08x", label, dec.info.bg_color_bgra, expect_bg);
+    }
+
+    size_t canvas_bytes = (size_t)cw * (size_t)ch * 4u;
+    size_t sc_len = rhn_webp_anim_scratch_u32_len(cw, ch);
+    CHECK(sc_len > 0, "%s: anim_scratch_u32_len == 0", label);
+    GuardBuf canvas_g = guard_alloc_end(NULL, canvas_bytes);
+    GuardBuf sc_g = guard_alloc_end(NULL, sc_len * sizeof(uint32_t));
+
+    // Optional libwebpdemux oracle.
+    void* odec = NULL;
+    OracleAnimInfo oinfo;
+    memset(&oinfo, 0, sizeof(oinfo));
+    if (g_has_libwebpdemux) {
+        OracleAnimDecoderOptions opts;
+        g_anim_opts_init(&opts, 0x0107);
+        opts.color_mode = 1; // MODE_RGBA
+        OracleWebPData wd = { webp, webp_len };
+        odec = g_anim_new(&wd, &opts, 0x0107);
+        CHECK(odec != NULL, "%s: libwebpdemux WebPAnimDecoderNew failed", label);
+        CHECK(g_anim_get_info(odec, &oinfo) != 0, "%s: libwebpdemux GetInfo failed", label);
+        CHECK(oinfo.canvas_width == cw && oinfo.canvas_height == ch, "%s: oracle dims mismatch", label);
+        CHECK(oinfo.loop_count == dec.info.loop_count, "%s: oracle loop_count mismatch", label);
+    }
+
+    uint32_t frames = 0;
+    uint32_t cum_ts = 0;
+    int worst_rgb = 0;
+    int worst_a = 0;
+    uint8_t* first_f0 = (uint8_t*)malloc(canvas_bytes);
+    for (;;) {
+        WebpFrameInfo fi;
+        bool has_frame = false;
+        int32_t rc = rhn_webp_anim_next_frame(
+            in_g.ptr, in_g.len, &dec, canvas_g.ptr, canvas_bytes, (uint32_t*)sc_g.ptr, sc_len, &fi, &has_frame
+        );
+        CHECK(rc == E_OK, "%s: frame %u decode failed rc=%d", label, frames, rc);
+        if (!has_frame) break;
+        if (frames == 0u) {
+            memcpy(first_f0, canvas_g.ptr, canvas_bytes);
+        }
+        cum_ts += fi.duration_ms;
+
+        if (odec) {
+            uint8_t* opx = NULL;
+            int ots = 0;
+            CHECK(g_anim_get_next(odec, &opx, &ots) != 0 && opx != NULL,
+                  "%s: libwebpdemux GetNext failed at frame %u", label, frames);
+            CHECK((uint32_t)ots == cum_ts, "%s: frame %u ts %u != oracle %d", label, frames, cum_ts, ots);
+            for (size_t i = 0; i < (size_t)cw * (size_t)ch; i++) {
+                for (int c = 0; c < 3; c++) {
+                    int d = abs((int)canvas_g.ptr[i * 4 + c] - (int)opx[i * 4 + c]);
+                    if (d > worst_rgb) worst_rgb = d;
+                }
+                int da = abs((int)canvas_g.ptr[i * 4 + 3] - (int)opx[i * 4 + 3]);
+                if (da > worst_a) worst_a = da;
+            }
+        }
+        frames++;
+    }
+    if (odec) g_anim_delete(odec);
+
+    CHECK(frames == expect_frames, "%s: frame_count %u != %u", label, frames, expect_frames);
+    CHECK(worst_rgb <= max_rgb_delta && worst_a <= max_alpha_delta,
+          "%s: anim diff dRGB=%d (max %d) dA=%d (max %d)",
+          label, worst_rgb, max_rgb_delta, worst_a, max_alpha_delta);
+
+    // Test webp_anim_reset rewinds cleanly and reproduces frame 0 bit-identically!
+    uint8_t* last_f0 = (uint8_t*)malloc(canvas_bytes);
+    rhn_webp_anim_reset(&dec);
+    {
+        WebpFrameInfo fi0;
+        bool hf = false;
+        CHECK(rhn_webp_anim_next_frame(in_g.ptr, in_g.len, &dec, last_f0, canvas_bytes, (uint32_t*)sc_g.ptr, sc_len, &fi0, &hf) == E_OK && hf,
+              "%s: reset + frame 0 failed", label);
+        CHECK(memcmp(first_f0, last_f0, canvas_bytes) == 0,
+              "%s: reset frame 0 pixels differ from initial frame 0", label);
+    }
+    free(first_f0);
+    free(last_f0);
+
+    printf("  [anim]    %-28s %3ux%-3u frames=%-2u loops=%u ts=%ums | max_dRGB=%d max_dA=%d\n",
+           label, cw, ch, frames, dec.info.loop_count, cum_ts, worst_rgb, worst_a);
+
+    guard_free(&sc_g);
+    guard_free(&canvas_g);
+    guard_free(&in_g);
+}
+
+static size_t append_anmf_chunk(
+    uint8_t* dst,
+    size_t pos,
+    uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+    uint32_t dur_ms, uint8_t dispose, uint8_t blend_ow,
+    const uint8_t* inner, size_t inner_len
+) {
+    size_t pay_len = 16u + inner_len;
+    size_t pad = pay_len & 1u;
+    memcpy(dst + pos, "ANMF", 4);
+    put_le32(dst + pos + 4, (uint32_t)pay_len);
+    put_le24(dst + pos + 8, x / 2u);
+    put_le24(dst + pos + 11, y / 2u);
+    put_le24(dst + pos + 14, w - 1u);
+    put_le24(dst + pos + 17, h - 1u);
+    put_le24(dst + pos + 20, dur_ms);
+    dst[pos + 23] = (uint8_t)((dispose & 1u) | ((blend_ow & 1u) << 1u));
+    memcpy(dst + pos + 24, inner, inner_len);
+    if (pad) dst[pos + 24 + inner_len] = 0u;
+    return pos + 8u + pay_len + pad;
+}
+
+static void test_animated_webp_differential(void) {
+    printf("[test] running animated WebP (ANIM/ANMF) differential tests vs libwebpdemux.so.2 & ffmpeg...\n");
+
+    // 1. Hand-crafted 5-frame mixed animated WebP (VP8L + VP8 + VP8/ALPH, sub-rects, SrcOver blend, dispose=1, loop=3)!
+    {
+        const uint32_t cw = 64, ch = 48;
+        uint8_t* file = (uint8_t*)malloc(262144);
+        CHECK(file != NULL, "anim malloc");
+        size_t pos = 12;
+        memcpy(file + pos, "VP8X", 4); put_le32(file + pos + 4, 10u);
+        file[pos + 8] = 0x12u; file[pos + 9] = 0; file[pos + 10] = 0; file[pos + 11] = 0;
+        put_le24(file + pos + 12, cw - 1u); put_le24(file + pos + 15, ch - 1u);
+        pos += 18;
+
+        memcpy(file + pos, "ANIM", 4); put_le32(file + pos + 4, 6u);
+        put_le32(file + pos + 8, 0xFF334455u);
+        file[pos + 12] = 3u; file[pos + 13] = 0u; // loop_count = 3
+        pos += 14;
+
+        uint32_t* enc_sc = (uint32_t*)malloc(65536 * sizeof(uint32_t));
+        uint8_t* tmp_rgba = (uint8_t*)malloc(cw * ch * 4u);
+        uint8_t* tmp_enc = (uint8_t*)malloc(131072);
+
+        // Frame 0: 64x48 VP8L full canvas, dispose=1, blend=1 (overwrite)
+        gen_pattern(tmp_rgba, cw, ch, 5);
+        size_t f0_len = 0;
+        CHECK(rhn_webp_encode_lossless_rgba(tmp_rgba, cw * ch * 4u, cw, ch, tmp_enc, 131072, &f0_len) == E_OK, "f0 enc");
+        pos = append_anmf_chunk(file, pos, 0, 0, cw, ch, 50, 1, 1, tmp_enc + 12, f0_len - 12);
+
+        // Frame 1: 32x24 VP8L sub-rect at (16, 12), dispose=0, blend=0 (alpha blend over disposed transparent canvas)
+        gen_pattern(tmp_rgba, 32, 24, 3);
+        size_t f1_len = 0;
+        CHECK(rhn_webp_encode_lossless_rgba(tmp_rgba, 32 * 24 * 4u, 32, 24, tmp_enc, 131072, &f1_len) == E_OK, "f1 enc");
+        pos = append_anmf_chunk(file, pos, 16, 12, 32, 24, 60, 0, 0, tmp_enc + 12, f1_len - 12);
+
+        // Frame 2: 32x24 VP8L sub-rect at (8, 8) semi-transparent, dispose=0, blend=0 (SrcOver blend over Frame 1!)
+        gen_pattern(tmp_rgba, 32, 24, 5);
+        for (size_t i = 0; i < 32u * 24u; i++) tmp_rgba[i * 4 + 3] = (uint8_t)(40u + (i * 19u) % 180u);
+        size_t f2_len = 0;
+        CHECK(rhn_webp_encode_lossless_rgba(tmp_rgba, 32 * 24 * 4u, 32, 24, tmp_enc, 131072, &f2_len) == E_OK, "f2 enc");
+        pos = append_anmf_chunk(file, pos, 8, 8, 32, 24, 70, 0, 0, tmp_enc + 12, f2_len - 12);
+
+        // Frame 3: 32x24 lossy VP8 + ALPH (generated by our own lossy encoder!) at (20, 10), dispose=1, blend=0
+        gen_pattern(tmp_rgba, 32, 24, 6);
+        for (size_t i = 0; i < 32u * 24u; i++) tmp_rgba[i * 4 + 3] = (uint8_t)((i & 1u) ? 200u : 110u);
+        size_t f3_len = 0;
+        CHECK(rhn_webp_encode_lossy_rgba(tmp_rgba, 32 * 24 * 4u, 32, 24, 80, tmp_enc, 131072, enc_sc, 65536, &f3_len) == E_OK, "f3 enc");
+        // Skip RIFF(12)+VP8X(18) = 30 bytes to get inner ALPH+VP8 subchunks!
+        pos = append_anmf_chunk(file, pos, 20, 10, 32, 24, 80, 1, 0, tmp_enc + 30, f3_len - 30);
+
+        // Frame 4: 40x30 opaque lossy VP8 at (12, 6), dispose=0, blend=1 (overwrite)
+        gen_pattern(tmp_rgba, 40, 30, 6);
+        size_t f4_len = 0;
+        CHECK(rhn_webp_encode_lossy_rgba(tmp_rgba, 40 * 30 * 4u, 40, 30, 75, tmp_enc, 131072, enc_sc, 65536, &f4_len) == E_OK, "f4 enc");
+        pos = append_anmf_chunk(file, pos, 12, 6, 40, 30, 90, 0, 1, tmp_enc + 12, f4_len - 12);
+
+        memcpy(file, "RIFF", 4);
+        put_le32(file + 4, (uint32_t)(pos - 8u));
+        memcpy(file + 8, "WEBP", 4);
+
+        verify_anim_vs_libwebpdemux("anim_mixed_5f_vp8l_vp8_alph", file, pos, 1, 0, 5, 3, 0xFF334455u);
+
+        // Also test pure-VP8L 3-frame exact 0-delta (sub-rect + dispose=1 + SrcOver blend)!
+        size_t pos2 = 12;
+        memcpy(file + pos2, "VP8X", 4); put_le32(file + pos2 + 4, 10u);
+        file[pos2 + 8] = 0x12u; file[pos2 + 9] = 0; file[pos2 + 10] = 0; file[pos2 + 11] = 0;
+        put_le24(file + pos2 + 12, cw - 1u); put_le24(file + pos2 + 15, ch - 1u);
+        pos2 += 18;
+        memcpy(file + pos2, "ANIM", 4); put_le32(file + pos2 + 4, 6u);
+        put_le32(file + pos2 + 8, 0u); file[pos2 + 12] = 0u; file[pos2 + 13] = 0u;
+        pos2 += 14;
+        gen_pattern(tmp_rgba, cw, ch, 5);
+        CHECK(rhn_webp_encode_lossless_rgba(tmp_rgba, cw * ch * 4u, cw, ch, tmp_enc, 131072, &f0_len) == E_OK, "p0 enc");
+        pos2 = append_anmf_chunk(file, pos2, 0, 0, cw, ch, 40, 1, 1, tmp_enc + 12, f0_len - 12);
+        gen_pattern(tmp_rgba, 32, 24, 3);
+        CHECK(rhn_webp_encode_lossless_rgba(tmp_rgba, 32 * 24 * 4u, 32, 24, tmp_enc, 131072, &f1_len) == E_OK, "p1 enc");
+        pos2 = append_anmf_chunk(file, pos2, 16, 12, 32, 24, 50, 0, 0, tmp_enc + 12, f1_len - 12);
+        gen_pattern(tmp_rgba, 32, 24, 5);
+        CHECK(rhn_webp_encode_lossless_rgba(tmp_rgba, 32 * 24 * 4u, 32, 24, tmp_enc, 131072, &f2_len) == E_OK, "p2 enc");
+        pos2 = append_anmf_chunk(file, pos2, 8, 8, 32, 24, 60, 0, 0, tmp_enc + 12, f2_len - 12);
+        memcpy(file, "RIFF", 4); put_le32(file + 4, (uint32_t)(pos2 - 8u)); memcpy(file + 8, "WEBP", 4);
+        verify_anim_vs_libwebpdemux("anim_vp8l_3f_bitexact", file, pos2, 0, 0, 3, 0, 0u);
+
+        // Regression: blending translucent pixels (sa=100) over a disposed sub-rectangle
+        // AND after a disposed sub-rect keyframe must match libwebpdemux bit-for-bit (dRGB=0, dA=0)!
+        uint8_t op64[64 * 48 * 4], sub16[16 * 16 * 4], tr32[32 * 32 * 4], zero64[64 * 48 * 4];
+        for (size_t i = 0; i < 64u * 48u; i++) {
+            op64[i*4+0] = 50; op64[i*4+1] = 60; op64[i*4+2] = 70; op64[i*4+3] = 255;
+            zero64[i*4+0] = 0; zero64[i*4+1] = 0; zero64[i*4+2] = 0; zero64[i*4+3] = 0;
+        }
+        zero64[0] = 10; zero64[3] = 255;
+        for (size_t i = 0; i < 16u * 16u; i++) {
+            sub16[i*4+0] = 50; sub16[i*4+1] = 60; sub16[i*4+2] = 70; sub16[i*4+3] = 255;
+        }
+        for (size_t i = 0; i < 32u * 32u; i++) {
+            tr32[i*4+0] = 200; tr32[i*4+1] = 150; tr32[i*4+2] = 100; tr32[i*4+3] = 100;
+        }
+        uint8_t e_op[32768], e_s16[16384], e_tr[32768], e_z[32768];
+        size_t l_op = 0, l_s16 = 0, l_tr = 0, l_z = 0;
+        CHECK(rhn_webp_encode_lossless_rgba(op64, sizeof(op64), 64, 48, e_op, sizeof(e_op), &l_op) == E_OK, "op64");
+        CHECK(rhn_webp_encode_lossless_rgba(sub16, sizeof(sub16), 16, 16, e_s16, sizeof(e_s16), &l_s16) == E_OK, "sub16");
+        CHECK(rhn_webp_encode_lossless_rgba(tr32, sizeof(tr32), 32, 32, e_tr, sizeof(e_tr), &l_tr) == E_OK, "tr32");
+        CHECK(rhn_webp_encode_lossless_rgba(zero64, sizeof(zero64), 64, 48, e_z, sizeof(e_z), &l_z) == E_OK, "zero64");
+
+        // Case A: F0 sub-rect dispose=1 (disposed keyframe) -> F1 sub-rect blend=0 (translucent)
+        pos2 = 12;
+        memcpy(file + pos2, "VP8X", 4); put_le32(file + pos2 + 4, 10u);
+        file[pos2 + 8] = 0x12u; file[pos2 + 9] = 0; file[pos2 + 10] = 0; file[pos2 + 11] = 0;
+        put_le24(file + pos2 + 12, cw - 1u); put_le24(file + pos2 + 15, ch - 1u); pos2 += 18;
+        memcpy(file + pos2, "ANIM", 4); put_le32(file + pos2 + 4, 6u);
+        memset(file + pos2 + 8, 0, 6); pos2 += 14;
+        pos2 = append_anmf_chunk(file, pos2, 8, 8, 16, 16, 50, 1, 0, e_s16 + 12, l_s16 - 12);
+        pos2 = append_anmf_chunk(file, pos2, 8, 8, 32, 32, 50, 0, 0, e_tr + 12, l_tr - 12);
+        memcpy(file, "RIFF", 4); put_le32(file + 4, (uint32_t)(pos2 - 8u)); memcpy(file + 8, "WEBP", 4);
+        verify_anim_vs_libwebpdemux("anim_disposed_kf_blend", file, pos2, 0, 0, 2, 0, 0u);
+
+        // Case B: F0 opaque -> F1 sub-rect [16..32] dispose=1 -> F2 [8..40] blend=0 (spans inside+outside disposed rect!)
+        pos2 = 44;
+        pos2 = append_anmf_chunk(file, pos2, 0, 0, 64, 48, 50, 0, 0, e_op + 12, l_op - 12);
+        pos2 = append_anmf_chunk(file, pos2, 16, 16, 16, 16, 50, 1, 0, e_s16 + 12, l_s16 - 12);
+        pos2 = append_anmf_chunk(file, pos2, 8, 8, 32, 32, 50, 0, 0, e_tr + 12, l_tr - 12);
+        memcpy(file, "RIFF", 4); put_le32(file + 4, (uint32_t)(pos2 - 8u)); memcpy(file + 8, "WEBP", 4);
+        verify_anim_vs_libwebpdemux("anim_disposed_subrect_blend", file, pos2, 0, 0, 3, 0, 0u);
+
+        // Case C: F0 transparent non-disposed -> F1 [8..40] blend=0 (translucent over alpha=0)
+        pos2 = 44;
+        pos2 = append_anmf_chunk(file, pos2, 0, 0, 64, 48, 50, 0, 0, e_z + 12, l_z - 12);
+        pos2 = append_anmf_chunk(file, pos2, 8, 8, 32, 32, 50, 0, 0, e_tr + 12, l_tr - 12);
+        memcpy(file, "RIFF", 4); put_le32(file + 4, (uint32_t)(pos2 - 8u)); memcpy(file + 8, "WEBP", 4);
+        verify_anim_vs_libwebpdemux("anim_nondisp_trans_blend", file, pos2, 0, 0, 2, 0, 0u);
+
+        free(tmp_enc); free(tmp_rgba); free(enc_sc); free(file);
+    }
+
+    // 2. Real multi-frame animated WebPs generated by `ffmpeg -c:v libwebp_anim`!
+    if (g_has_ffmpeg) {
+        const uint32_t w = 64, h = 48;
+        char raw_path[256], out_ll[256], out_ly[256], cmd[1024];
+        snprintf(raw_path, sizeof(raw_path), "%s/anim4.rgba", g_tmpdir);
+        snprintf(out_ll, sizeof(out_ll), "%s/anim_ll.webp", g_tmpdir);
+        snprintf(out_ly, sizeof(out_ly), "%s/anim_ly.webp", g_tmpdir);
+
+        FILE* f = fopen(raw_path, "wb");
+        CHECK(f != NULL, "fopen anim4.rgba");
+        uint8_t* frame = (uint8_t*)malloc(w * h * 4u);
+        for (uint32_t fi = 0; fi < 4u; fi++) {
+            memset(frame, 0, w * h * 4u);
+            // Draw moving translucent + opaque rectangles to force sub-rect optimization, disposal & blending!
+            for (uint32_t y = 4u + fi * 4u; y < 28u + fi * 4u; y++) {
+                for (uint32_t x = 6u + fi * 8u; x < 34u + fi * 8u; x++) {
+                    size_t o = ((size_t)y * w + x) * 4u;
+                    frame[o]     = (uint8_t)((x * 5u + fi * 60u) & 255u);
+                    frame[o + 1] = (uint8_t)((y * 6u + 40u) & 255u);
+                    frame[o + 2] = (uint8_t)(220u - fi * 40u);
+                    frame[o + 3] = (uint8_t)((x + y) % 3u == 0u ? 140u : 255u);
+                }
+            }
+            CHECK(fwrite(frame, 1, w * h * 4u, f) == w * h * 4u, "fwrite anim frame");
+        }
+        fclose(f);
+        free(frame);
+
+        // Lossless animated WebP via ffmpeg libwebp_anim
+        snprintf(cmd, sizeof(cmd),
+            "ffmpeg -v error -y -f rawvideo -pix_fmt rgba -s %ux%u -r 10 -i %s "
+            "-c:v libwebp_anim -lossless 1 -loop 2 %s", w, h, raw_path, out_ll);
+        if (system(cmd) == 0) {
+            size_t len = 0;
+            uint8_t* buf = read_file_bytes(out_ll, &len);
+            if (buf) {
+                verify_anim_vs_libwebpdemux("ffmpeg_libwebp_anim_lossless", buf, len, 0, 0, 4, 2, 0xFFFFFFFFu);
+                free(buf);
+            }
+        }
+        unlink(out_ll);
+
+        // Lossy + alpha animated WebP via ffmpeg libwebp_anim
+        snprintf(cmd, sizeof(cmd),
+            "ffmpeg -v error -y -f rawvideo -pix_fmt rgba -s %ux%u -r 10 -i %s "
+            "-c:v libwebp_anim -lossless 0 -quality 75 -loop 0 %s", w, h, raw_path, out_ly);
+        if (system(cmd) == 0) {
+            size_t len = 0;
+            uint8_t* buf = read_file_bytes(out_ly, &len);
+            if (buf) {
+                verify_anim_vs_libwebpdemux("ffmpeg_libwebp_anim_lossy_alph", buf, len, 1, 0, 4, 0, 0xFFFFFFFFu);
+                free(buf);
+            }
+        }
+        unlink(out_ly);
+        unlink(raw_path);
+    }
+
+    // 3. Single-frame fallback + adversarial malformed ANMF bounds checks!
+    {
+        uint8_t px[16 * 16 * 4];
+        gen_pattern(px, 16, 16, 2);
+        uint8_t enc[4096];
+        size_t enc_len = 0;
+        CHECK(rhn_webp_encode_lossless_rgba(px, sizeof(px), 16, 16, enc, sizeof(enc), &enc_len) == E_OK, "single enc");
+        WebpAnimDecoder dec;
+        CHECK(rhn_webp_anim_init(enc, enc_len, &dec) == E_OK && dec.info.is_animated == 0u, "single anim_init");
+        uint8_t out[16 * 16 * 4];
+        uint32_t sc[65536];
+        WebpFrameInfo fi;
+        bool hf = false;
+        CHECK(rhn_webp_anim_next_frame(enc, enc_len, &dec, out, sizeof(out), sc, 65536, &fi, &hf) == E_OK && hf, "single f0");
+        CHECK(memcmp(px, out, sizeof(px)) == 0, "single f0 bit-exact");
+        CHECK(rhn_webp_anim_next_frame(enc, enc_len, &dec, out, sizeof(out), sc, 65536, &fi, &hf) == E_OK && !hf, "single eof");
+
+        // Adversarial: ANMF sub-rect extending past canvas (x=10, w=10 > canvas_w=16) MUST fail cleanly!
+        uint8_t bad[256];
+        size_t pos = 12;
+        memcpy(bad + pos, "VP8X", 4); put_le32(bad + pos + 4, 10u);
+        bad[pos + 8] = 0x02u; bad[pos + 9] = 0; bad[pos + 10] = 0; bad[pos + 11] = 0;
+        put_le24(bad + pos + 12, 15u); put_le24(bad + pos + 15, 15u); pos += 18;
+        memcpy(bad + pos, "ANIM", 4); put_le32(bad + pos + 4, 6u);
+        memset(bad + pos + 8, 0, 6); pos += 14;
+        uint8_t dummy[8] = {0};
+        pos = append_anmf_chunk(bad, pos, 10, 0, 10, 8, 40, 0, 1, dummy, 8);
+        memcpy(bad, "RIFF", 4); put_le32(bad + 4, (uint32_t)(pos - 8u)); memcpy(bad + 8, "WEBP", 4);
+        CHECK(rhn_webp_anim_init(bad, pos, &dec) == E_OK, "bad_rect init");
+        CHECK(rhn_webp_anim_next_frame(bad, pos, &dec, out, sizeof(out), sc, 65536, &fi, &hf) == E_INVALID_HEADER,
+              "bad_rect rejected cleanly");
+
+        // Regression: large valid animated canvas scratch sizing (4000x3000 & 4096x4096) MUST be nonzero and <= cap!
+        {
+            size_t s_12mp = rhn_webp_anim_scratch_u32_len(4000u, 3000u);
+            size_t s_16mp = rhn_webp_anim_scratch_u32_len(4096u, 4096u);
+            CHECK(s_12mp > 0u && s_12mp <= RHN_WEBP_CODEC_MAX_SCRATCH_U32, "anim_scratch 4000x3000 valid");
+            CHECK(s_16mp > 0u && s_16mp <= RHN_WEBP_CODEC_MAX_SCRATCH_U32, "anim_scratch 4096x4096 valid");
+        }
+
+        // Regression: ANMF appearing before ANIM MUST be rejected by webp_anim_init and webp_probe!
+        {
+            uint8_t bad_ord[8192];
+            size_t p = 12;
+            memcpy(bad_ord + p, "VP8X", 4); put_le32(bad_ord + p + 4, 10u);
+            bad_ord[p + 8] = 0x02u; bad_ord[p + 9] = 0; bad_ord[p + 10] = 0; bad_ord[p + 11] = 0;
+            put_le24(bad_ord + p + 12, 15u); put_le24(bad_ord + p + 15, 15u); p += 18;
+            p = append_anmf_chunk(bad_ord, p, 0, 0, 16, 16, 40, 0, 1, enc + 12, enc_len - 12);
+            memcpy(bad_ord + p, "ANIM", 4); put_le32(bad_ord + p + 4, 6u);
+            memset(bad_ord + p + 8, 0, 6); p += 14;
+            memcpy(bad_ord, "RIFF", 4); put_le32(bad_ord + 4, (uint32_t)(p - 8u)); memcpy(bad_ord + 8, "WEBP", 4);
+            WebpInfo pi;
+            CHECK(rhn_webp_anim_init(bad_ord, p, &dec) == E_INVALID_HEADER, "anmf_before_anim init rejected");
+            CHECK(rhn_webp_probe(bad_ord, p, &pi) == E_INVALID_HEADER, "anmf_before_anim probe rejected");
+        }
+
+        // Regression: failed frame decode MUST leave caller's canvas_rgba untouched!
+        {
+            uint8_t bad_f[256];
+            size_t p = 12;
+            memcpy(bad_f + p, "VP8X", 4); put_le32(bad_f + p + 4, 10u);
+            bad_f[p + 8] = 0x02u; bad_f[p + 9] = 0; bad_f[p + 10] = 0; bad_f[p + 11] = 0;
+            put_le24(bad_f + p + 12, 15u); put_le24(bad_f + p + 15, 15u); p += 18;
+            memcpy(bad_f + p, "ANIM", 4); put_le32(bad_f + p + 4, 6u);
+            memset(bad_f + p + 8, 0, 6); p += 14;
+            uint8_t corrupt_vp8l[16] = { 'V','P','8','L', 6,0,0,0, 0x2Eu,0,0,0,0,0, 0,0 };
+            p = append_anmf_chunk(bad_f, p, 0, 0, 16, 16, 40, 0, 1, corrupt_vp8l, 14);
+            memcpy(bad_f, "RIFF", 4); put_le32(bad_f + 4, (uint32_t)(p - 8u)); memcpy(bad_f + 8, "WEBP", 4);
+            uint8_t sentinel[16 * 16 * 4];
+            memset(sentinel, 0xA5, sizeof(sentinel));
+            memcpy(out, sentinel, sizeof(out));
+            CHECK(rhn_webp_anim_init(bad_f, p, &dec) == E_OK, "corrupt_frame init");
+            CHECK(rhn_webp_anim_next_frame(bad_f, p, &dec, out, sizeof(out), sc, 65536, &fi, &hf) != E_OK,
+                  "corrupt_frame decode rejected");
+            CHECK(memcmp(out, sentinel, sizeof(out)) == 0, "corrupt_frame leaves canvas untouched");
+        }
+    }
+
+    printf("[PASS] animated WebP (ANIM/ANMF) differential, disposal, alpha-blending, & bounds tests!\n");
+}
+
+// ============================================================================
+// 7. Streaming Prefix-Only `webp_probe` Tests (Flush Against PROT_NONE Guard Page!)
+// ============================================================================
+
+static void test_streaming_prefix_probe(void) {
+    printf("[test] running streaming prefix-only webp_probe tests (25-30B prefixes on PROT_NONE guard pages)...\n");
+
+    uint8_t px[64 * 48 * 4];
+    gen_pattern(px, 64, 48, 5);
+    uint8_t enc_ll[32768], enc_ly[65536];
+    uint32_t sc[65536];
+    size_t len_ll = 0, len_ly = 0;
+
+    // 1. VP8L 25-byte prefix probe (24 bytes -> E_TRUNCATED, 25 bytes -> E_OK!)
+    CHECK(rhn_webp_encode_lossless_rgba(px, sizeof(px), 64, 48, enc_ll, sizeof(enc_ll), &len_ll) == E_OK, "ll enc");
+    {
+        GuardBuf g24 = guard_alloc_end(enc_ll, 24);
+        GuardBuf g25 = guard_alloc_end(enc_ll, 25);
+        WebpInfo info;
+        CHECK(rhn_webp_probe(g24.ptr, 24, &info) == E_TRUNCATED, "vp8l 24B prefix truncated");
+        CHECK(rhn_webp_probe(g25.ptr, 25, &info) == E_OK, "vp8l 25B prefix ok");
+        CHECK(info.width == 64 && info.height == 48 && info.format == FMT_VP8L && info.has_alpha == 1u,
+              "vp8l 25B prefix metadata");
+        guard_free(&g24);
+        guard_free(&g25);
+    }
+
+    // 2. VP8 30-byte prefix probe (29 bytes -> E_TRUNCATED, 30 bytes -> E_OK!)
+    for (size_t i = 0; i < 64u * 48u; i++) px[i * 4 + 3] = 255u;
+    CHECK(rhn_webp_encode_lossy_rgba(px, sizeof(px), 64, 48, 75, enc_ly, sizeof(enc_ly), sc, 65536, &len_ly) == E_OK, "ly enc");
+    {
+        GuardBuf g29 = guard_alloc_end(enc_ly, 29);
+        GuardBuf g30 = guard_alloc_end(enc_ly, 30);
+        WebpInfo info;
+        CHECK(rhn_webp_probe(g29.ptr, 29, &info) == E_TRUNCATED, "vp8 29B prefix truncated");
+        CHECK(rhn_webp_probe(g30.ptr, 30, &info) == E_OK, "vp8 30B prefix ok");
+        CHECK(info.width == 64 && info.height == 48 && info.format == FMT_VP8 && info.has_alpha == 0u,
+              "vp8 30B prefix metadata");
+        guard_free(&g29);
+        guard_free(&g30);
+    }
+
+    // 3. VP8X animated 30-byte prefix probe (with larger declared RIFF size!)
+    {
+        uint8_t vp8x[30];
+        memcpy(vp8x, "RIFF", 4); put_le32(vp8x + 4, 4096u);
+        memcpy(vp8x + 8, "WEBP", 4); memcpy(vp8x + 12, "VP8X", 4); put_le32(vp8x + 16, 10u);
+        vp8x[20] = 0x12u; vp8x[21] = 0; vp8x[22] = 0; vp8x[23] = 0;
+        put_le24(vp8x + 24, 319u); put_le24(vp8x + 27, 239u);
+        GuardBuf g29 = guard_alloc_end(vp8x, 29);
+        GuardBuf g30 = guard_alloc_end(vp8x, 30);
+        WebpInfo info;
+        CHECK(rhn_webp_probe(g29.ptr, 29, &info) == E_TRUNCATED, "vp8x 29B prefix truncated");
+        CHECK(rhn_webp_probe(g30.ptr, 30, &info) == E_OK, "vp8x 30B prefix ok");
+        CHECK(info.width == 320 && info.height == 240 && info.is_extended == 1u &&
+              info.has_animation == 1u && info.has_alpha == 1u && info.format == FMT_ANIM,
+              "vp8x 30B prefix metadata");
+        guard_free(&g29);
+        guard_free(&g30);
+    }
+
+    printf("[PASS] streaming prefix-only webp_probe tests (PROT_NONE guard pages clean)!\n");
+}
+
 int main(void) {
     init_tmpdir();
     init_external_oracles();
@@ -1729,9 +2531,12 @@ int main(void) {
     test_lossless_vp8l_differential_and_roundtrip();
     test_lossy_vp8_and_alph_differential();
     test_adversarial_and_guard_page_truncation();
+    test_lossy_vp8_encoder_differential();
+    test_animated_webp_differential();
+    test_streaming_prefix_probe();
     cleanup_tmpdir();
 
-    printf("\nSUMMARY: %d checks passed, %d checks failed (oracles: libwebp=%s ffmpeg=%s)\n",
-           g_pass, g_fail, g_has_libwebp ? "yes" : "no", g_has_ffmpeg ? "yes" : "no");
+    printf("\nSUMMARY: %d checks passed, %d checks failed (oracles: libwebp=%s libwebpdemux=%s ffmpeg=%s)\n",
+           g_pass, g_fail, g_has_libwebp ? "yes" : "no", g_has_libwebpdemux ? "yes" : "no", g_has_ffmpeg ? "yes" : "no");
     return g_fail == 0 ? 0 : 1;
 }

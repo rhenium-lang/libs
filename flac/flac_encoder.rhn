@@ -1,0 +1,3566 @@
+//! Standalone pure-Rhenium zero-allocation RFC 9639 FLAC lossless audio encoder
+//! with verified RFC 1321 MD5 audio signature, adaptive FIXED/LPC(1..12) prediction,
+//! adaptive stereo decorrelation, optimal partitioned Rice/Rice2 coding, and O(1)-RAM
+//! streaming push encoding (`flac.encoder`).
+//!
+//! Implements the public RFC 9639 FLAC container, metadata, frame, subframe, residual,
+//! and RFC 1321 MD5 specifications.
+//!
+//! Features:
+//!   - Emits spec-compliant `"fLaC"` + 34-byte `STREAMINFO` with exact `min/max_block_size`,
+//!     `min/max_frame_size`, `sample_rate`, `channels`, `bits_per_sample`, `total_samples`,
+//!     and verified RFC 1321 MD5 signature over raw interleaved signed little-endian PCM.
+//!   - Adaptive subframe coding across compression levels `0..8`:
+//!       * `CONSTANT`, `VERBATIM`, `FIXED` (orders `0..4`), and full `LPC` (orders `1..12`
+//!         via pure-Rhenium Tukey(0.5) / Hann windowing, ring-buffered autocorrelation,
+//!         Levinson-Durbin recursion, and error-feedback quantization with zero `libm`).
+//!       * Automatic wasted-bits-per-sample detection and shifting.
+//!       * Adaptive stereo decorrelation evaluating `INDEPENDENT`, `LEFT_SIDE`, `RIGHT_SIDE`,
+//!         and `MID_SIDE` at levels `1, 2, 4..8` (levels `0` and `3` use independent stereo),
+//!         selecting the exact smallest bitstream per frame.
+//!       * Partitioned `RICE` (4-bit, `0..14`) and `RICE2` (5-bit, `0..30`) coding across
+//!         partition orders `0..6` with exact unencoded escape fallback and CRC-8 / CRC-16.
+//!   - Supports 8-bit, 16-bit, and 24-bit PCM across `1..8` channels and `1..655350 Hz`
+//!     (including all standard `8..192 kHz` rates).
+//!   - Both one-shot (`flac_encode_all_i32`, `flac_encode_all_i16`) and true O(1)-RAM
+//!     incremental streaming push (`FlacStreamEncoder`: `flac_stream_encoder_init`,
+//!     `flac_stream_encoder_push_i32`, `flac_stream_encoder_push_i16`,
+//!     `flac_stream_encoder_finish`) APIs with C ABI `export c` + `--checked-exports`.
+//!   - Memory-, bounds-, arithmetic-, and termination-safety verified under zero `unsafe`,
+//!     `--no-abort-alloc`, kernel-only proof certification (`domain_step=0`),
+//!     `--verify-translation`, `--checked-exports`, empty `nm -u`, zero trap instructions,
+//!     and `<= 4096 B` stack.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
+//
+// Attribution (RFC 9639 & Xiph.Org Foundation `libFLAC`):
+//   Copyright (C) 2000-2009 Josh Coalson
+//   Copyright (C) 2011-2025 Xiph.Org Foundation
+//   Redistribution and use in source and binary forms, with or without modification,
+//   are permitted under the BSD-3-Clause license (see `flac/README.md` and
+//   `../THIRD_PARTY_NOTICES.md` for full text).
+module flac.encoder;
+import flac.meta as fm;
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_INVALID_STATE = -2;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -3;
+pub const i32 ERR_INPUT_TOO_LARGE = -4;
+pub const i32 ERR_SAMPLE_OUT_OF_RANGE = -5;
+pub const i32 ERR_ALREADY_FINISHED = -6;
+pub const usize FLAC_HEADER_SIZE = 42;
+pub const u8 MAX_FLAC_CHANNELS = 8u8;
+pub const u32 MIN_FLAC_BLOCK_SIZE = 16u32;
+pub const u32 MAX_FLAC_BLOCK_SIZE = 16384u32;
+pub const u32 MAX_FLAC_ENC_SAMPLE_RATE = 655_350u32;
+pub const usize MAX_FLAC_OUT_SIZE = 268_435_456; // 256 MiB
+pub const u8 MAX_COMPRESSION_LEVEL = 8u8;
+const u32 FLAC_SENC_MAGIC = 0x464c454eu32; // "FLEN"
+const u32 MAX_LPC_ORDER = 12u32;
+const u32 MAX_PART_ORDER = 6u32;
+const u8 SUBFRAME_KIND_CONST = 0u8;
+const u8 SUBFRAME_KIND_VERBATIM = 1u8;
+const u8 SUBFRAME_KIND_FIXED = 2u8;
+const u8 SUBFRAME_KIND_LPC = 3u8;
+const u8 CH_SRC_DIRECT = 0u8;
+const u8 CH_SRC_MID = 1u8;
+const u8 CH_SRC_SIDE = 2u8;
+const u8 WIN_TUKEY50 = 0u8;
+const u8 WIN_HANN = 1u8;
+/// Encoder configuration parameters.
+pub struct FlacEncodeConfig {
+    u32 sample_rate; // 1..655350 Hz (e.g. 8000..192000)
+    u32 block_size; // 0 = auto by level (1152 for L0..2, 4096 for L3..8); else 16..16384
+    u8 channels; // 1..8
+    u8 bits_per_sample; // 8, 16, or 24
+    u8 level; // 0..8
+    u8 reserved; // must be 0
+}
+
+/// Caller-owned O(1)-RAM streaming FLAC push encoder state (also populated with final
+/// stream statistics and MD5 digest by one-shot `flac_encode_all_*`).
+pub struct FlacStreamEncoder {
+    u64 total_samples;
+    u64 frame_number;
+    u64 total_bytes_written;
+    u64 md5_byte_len;
+    u64 md5_hi;
+    u64 md5_lo;
+    u32 md5_a;
+    u32 md5_b;
+    u32 md5_c;
+    u32 md5_d;
+    u32 md5_buf_len;
+    u32 sample_rate;
+    u32 block_size;
+    u32 buffered_frames;
+    u32 min_frame_size;
+    u32 max_frame_size;
+    u32 magic;
+    i32 sticky_err;
+    u16 min_block_size;
+    u16 max_block_size;
+    u8 channels;
+    u8 bits_per_sample;
+    u8 level;
+    u8 finished;
+    u8[64] md5_buf;
+}
+
+struct MsbBitWriter {
+    usize pos;
+    u64 buf;
+    u32 bits;
+    u8 overflow;
+}
+
+struct SubframePlan {
+    u64 total_bits;
+    i32 const_val;
+    u8 kind;
+    u8 order;
+    u8 wasted_bits;
+    u8 qlp_prec;
+    u8 qlp_shift;
+    u8 rice_method;
+    u8 part_order;
+    u8 valid;
+    i16[12] qlp;
+    u8[64] part_code; // < 128 => Rice/Rice2 param k (0..30); >= 128 => escape with raw_bps = code - 128
+}
+
+// ============================================================================
+// Low-Level Opaque Helpers (Preventing Implicit libc memset / memcpy Calls)
+// ============================================================================
+inline u8 opaque_zero_u8() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u8, 0u8));
+}
+
+inline i16 opaque_zero_i16() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1i16, 0i16));
+}
+
+inline i32 opaque_zero_i32() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1i32, 0i32));
+}
+
+void store_be16(u8[] dst, usize off, u16 v)
+requires off <= dst.len && dst.len - off >= 2
+modifies dst
+{
+    dst[off] = u8((v >> 8u16) & 0xffu16);
+    dst[off + 1] = u8(v & 0xffu16);
+}
+
+void store_be32(u8[] dst, usize off, u32 v)
+requires off <= dst.len && dst.len - off >= 4
+modifies dst
+{
+    dst[off] = u8((v >> 24u32) & 0xffu32);
+    dst[off + 1] = u8((v >> 16u32) & 0xffu32);
+    dst[off + 2] = u8((v >> 8u32) & 0xffu32);
+    dst[off + 3] = u8(v & 0xffu32);
+}
+
+void store_be64(u8[] dst, usize off, u64 v)
+requires off <= dst.len && dst.len - off >= 8
+modifies dst
+{
+    store_be32(dst, off, u32((v >> 32u64) & 0xffff_ffffu64));
+    store_be32(dst, off + 4, u32(v & 0xffff_ffffu64));
+}
+
+u32 bswap32(u32 x) {
+    return ((x & 0x0000_00ffu32) << 24u32) | ((x & 0x0000_ff00u32) << 8u32) | ((x & 0x00ff_0000u32) >> 8u32) | (
+        (x & 0xff00_0000u32) >> 24u32
+    );
+}
+
+usize min_usize(usize a, usize b)
+ensures result <= a
+ensures result <= b
+{
+    if (a <= b) {
+        return a;
+    }
+    return b;
+}
+
+usize min_pos_usize(usize a, usize b)
+requires a >= 1 && b >= 1
+ensures result >= 1
+ensures result <= a
+ensures result <= b
+{
+    if (a <= b) {
+        return a;
+    }
+    return b;
+}
+
+u32 rotl32(u32 x, u32 s)
+requires s >= 1u32 && s <= 31u32
+{
+    u32 res = 0u32;
+    wrapping {
+        res = (x << s) | (x >> (32u32 - s));
+    }
+    return res;
+}
+
+u32 bit_len_u32(u32 v)
+ensures result <= 32u32
+{
+    if (v == 0u32) {
+        return 0u32;
+    }
+    const u32 lz = clz64(u64(v));
+    const u32 bl = 64u32 - lz;
+    if (bl > 32u32) {
+        return 32u32;
+    }
+    return bl;
+}
+
+u32 ctz_u32(u32 v)
+ensures result <= 32u32
+{
+    if (v == 0u32) {
+        return 32u32;
+    }
+    u32 lsb = 0u32;
+    wrapping {
+        lsb = v & (0u32 - v);
+    }
+    const u32 lz = clz64(u64(lsb));
+    if (lz >= 64u32) {
+        return 32u32;
+    }
+    const u32 tz = 63u32 - lz;
+    if (tz > 32u32) {
+        return 32u32;
+    }
+    return tz;
+}
+
+void init_subframe_plan(out SubframePlan p)
+ensures p.total_bits <= 0x0fff_ffff_ffff_ffffu64
+modifies p
+{
+    const u8 z8 = opaque_zero_u8();
+    const i16 z16 = opaque_zero_i16();
+    p.total_bits = 0x0fff_ffff_ffff_ffffu64;
+    p.const_val = 0i32;
+    p.kind = SUBFRAME_KIND_VERBATIM;
+    p.order = 0u8;
+    p.wasted_bits = 0u8;
+    p.qlp_prec = 0u8;
+    p.qlp_shift = 0u8;
+    p.rice_method = 0u8;
+    p.part_order = 0u8;
+    p.valid = 0u8;
+    for (usize i = 0; i < 12; i++)
+    invariant i <= 12
+    decreases 12 - i {
+        p.qlp[i] = z16;
+    }
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        p.part_code[i] = z8;
+    }
+}
+
+void copy_subframe_plan(out SubframePlan dst, const SubframePlan src)
+requires src.total_bits <= 0x0fff_ffff_ffff_ffffu64
+ensures dst.total_bits <= 0x0fff_ffff_ffff_ffffu64
+modifies dst
+{
+    const u8 z8 = opaque_zero_u8();
+    const i16 z16 = opaque_zero_i16();
+    dst.total_bits = src.total_bits;
+    dst.const_val = src.const_val;
+    dst.kind = src.kind;
+    dst.order = src.order;
+    dst.wasted_bits = src.wasted_bits;
+    dst.qlp_prec = src.qlp_prec;
+    dst.qlp_shift = src.qlp_shift;
+    dst.rice_method = src.rice_method;
+    dst.part_order = src.part_order;
+    dst.valid = src.valid;
+    for (usize i = 0; i < 12; i++)
+    invariant i <= 12
+    decreases 12 - i {
+        dst.qlp[i] = src.qlp[i] ^ z16;
+    }
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        dst.part_code[i] = src.part_code[i] ^ z8;
+    }
+}
+
+void zero_stream_encoder(out FlacStreamEncoder senc)
+ensures senc.md5_buf_len == 0u32
+modifies senc
+{
+    const u8 z8 = opaque_zero_u8();
+    senc.total_samples = 0u64;
+    senc.frame_number = 0u64;
+    senc.total_bytes_written = 0u64;
+    senc.md5_byte_len = 0u64;
+    senc.md5_hi = 0u64;
+    senc.md5_lo = 0u64;
+    senc.md5_a = 0x67452301u32;
+    senc.md5_b = 0xefcdab89u32;
+    senc.md5_c = 0x98badcfeu32;
+    senc.md5_d = 0x10325476u32;
+    senc.md5_buf_len = 0u32;
+    senc.sample_rate = 0u32;
+    senc.block_size = 0u32;
+    senc.buffered_frames = 0u32;
+    senc.min_frame_size = 0u32;
+    senc.max_frame_size = 0u32;
+    senc.magic = 0u32;
+    senc.sticky_err = ERR_INVALID_STATE;
+    senc.min_block_size = 0u16;
+    senc.max_block_size = 0u16;
+    senc.channels = 0u8;
+    senc.bits_per_sample = 0u8;
+    senc.level = 0u8;
+    senc.finished = 0u8;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        senc.md5_buf[i] = z8;
+    }
+}
+
+// ============================================================================
+// Pure-Rhenium RFC 1321 MD5 (Zero Unsafe, Zero libc)
+// ============================================================================
+const u32[64] kMd5T = {
+    0xd76aa478u32,
+    0xe8c7b756u32,
+    0x242070dbu32,
+    0xc1bdceeeu32,
+    0xf57c0fafu32,
+    0x4787c62au32,
+    0xa8304613u32,
+    0xfd469501u32,
+    0x698098d8u32,
+    0x8b44f7afu32,
+    0xffff5bb1u32,
+    0x895cd7beu32,
+    0x6b901122u32,
+    0xfd987193u32,
+    0xa679438eu32,
+    0x49b40821u32,
+    0xf61e2562u32,
+    0xc040b340u32,
+    0x265e5a51u32,
+    0xe9b6c7aau32,
+    0xd62f105du32,
+    0x02441453u32,
+    0xd8a1e681u32,
+    0xe7d3fbc8u32,
+    0x21e1cde6u32,
+    0xc33707d6u32,
+    0xf4d50d87u32,
+    0x455a14edu32,
+    0xa9e3e905u32,
+    0xfcefa3f8u32,
+    0x676f02d9u32,
+    0x8d2a4c8au32,
+    0xfffa3942u32,
+    0x8771f681u32,
+    0x6d9d6122u32,
+    0xfde5380cu32,
+    0xa4beea44u32,
+    0x4bdecfa9u32,
+    0xf6bb4b60u32,
+    0xbebfbc70u32,
+    0x289b7ec6u32,
+    0xeaa127fau32,
+    0xd4ef3085u32,
+    0x04881d05u32,
+    0xd9d4d039u32,
+    0xe6db99e5u32,
+    0x1fa27cf8u32,
+    0xc4ac5665u32,
+    0xf4292244u32,
+    0x432aff97u32,
+    0xab9423a7u32,
+    0xfc93a039u32,
+    0x655b59c3u32,
+    0x8f0ccc92u32,
+    0xffeff47du32,
+    0x85845dd1u32,
+    0x6fa87e4fu32,
+    0xfe2ce6e0u32,
+    0xa3014314u32,
+    0x4e0811a1u32,
+    0xf7537e82u32,
+    0xbd3af235u32,
+    0x2ad7d2bbu32,
+    0xeb86d391u32
+};
+const u8[64] kMd5S = {
+    7u8,
+    12u8,
+    17u8,
+    22u8,
+    7u8,
+    12u8,
+    17u8,
+    22u8,
+    7u8,
+    12u8,
+    17u8,
+    22u8,
+    7u8,
+    12u8,
+    17u8,
+    22u8,
+    5u8,
+    9u8,
+    14u8,
+    20u8,
+    5u8,
+    9u8,
+    14u8,
+    20u8,
+    5u8,
+    9u8,
+    14u8,
+    20u8,
+    5u8,
+    9u8,
+    14u8,
+    20u8,
+    4u8,
+    11u8,
+    16u8,
+    23u8,
+    4u8,
+    11u8,
+    16u8,
+    23u8,
+    4u8,
+    11u8,
+    16u8,
+    23u8,
+    4u8,
+    11u8,
+    16u8,
+    23u8,
+    6u8,
+    10u8,
+    15u8,
+    21u8,
+    6u8,
+    10u8,
+    15u8,
+    21u8,
+    6u8,
+    10u8,
+    15u8,
+    21u8,
+    6u8,
+    10u8,
+    15u8,
+    21u8
+};
+void md5_compress_block(out FlacStreamEncoder senc)
+modifies senc
+{
+    u32[16] m;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        const usize o = i * 4;
+        m[i] = u32(senc.md5_buf[o]) | (u32(senc.md5_buf[o + 1]) << 8u32) | (u32(senc.md5_buf[o + 2]) << 16u32) | (
+            u32(senc.md5_buf[o + 3]) << 24u32
+        );
+    }
+    u32 a = senc.md5_a;
+    u32 b = senc.md5_b;
+    u32 c = senc.md5_c;
+    u32 d = senc.md5_d;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        u32 f = 0u32;
+        usize g = 0;
+        if (i < 16) {
+            f = (b & c) | ((~b) & d);
+            g = i;
+        } else if (i < 32) {
+            f = (d & b) | ((~d) & c);
+            g = (5 * i + 1) & 15;
+        } else if (i < 48) {
+            f = b ^ c ^ d;
+            g = (3 * i + 5) & 15;
+        } else {
+            f = c ^ (b | (~d));
+            g = (7 * i) & 15;
+        }
+        const u32 tmp = d;
+        d = c;
+        c = b;
+        const u32 sh = u32(kMd5S[i]);
+        const u32 sh_safe = (sh >= 1u32 && sh <= 31u32) ? sh : 7u32;
+        u32 sum = 0u32;
+        wrapping {
+            sum = a + f + kMd5T[i] + m[g];
+        }
+        const u32 rot = rotl32(sum, sh_safe);
+        wrapping {
+            b = b + rot;
+        }
+        a = tmp;
+    }
+    wrapping {
+        senc.md5_a = senc.md5_a + a;
+        senc.md5_b = senc.md5_b + b;
+        senc.md5_c = senc.md5_c + c;
+        senc.md5_d = senc.md5_d + d;
+    }
+}
+
+void md5_push_byte(out FlacStreamEncoder senc, u8 b)
+requires senc.md5_buf_len < 64u32
+ensures senc.md5_buf_len < 64u32
+modifies senc
+{
+    const usize idx = usize(senc.md5_buf_len);
+    senc.md5_buf[idx] = b;
+    const u32 next_len = senc.md5_buf_len + 1u32;
+    if (senc.md5_byte_len < 0xffff_ffff_ffff_ffffu64) {
+        senc.md5_byte_len += 1u64;
+    }
+    if (next_len == 64u32) {
+        md5_compress_block(senc);
+        senc.md5_buf_len = 0u32;
+    } else {
+        senc.md5_buf_len = next_len;
+    }
+}
+
+void md5_feed_sample(out FlacStreamEncoder senc, i32 sample, u8 bps)
+requires senc.md5_buf_len < 64u32
+ensures senc.md5_buf_len < 64u32
+modifies senc
+{
+    u32 u = 0u32;
+    wrapping {
+        u = u32(sample);
+    }
+    if (bps == 8u8) {
+        md5_push_byte(senc, u8(u & 0xffu32));
+    } else if (bps == 16u8) {
+        md5_push_byte(senc, u8(u & 0xffu32));
+        md5_push_byte(senc, u8((u >> 8u32) & 0xffu32));
+    } else {
+        md5_push_byte(senc, u8(u & 0xffu32));
+        md5_push_byte(senc, u8((u >> 8u32) & 0xffu32));
+        md5_push_byte(senc, u8((u >> 16u32) & 0xffu32));
+    }
+}
+
+void md5_finalize(out FlacStreamEncoder senc)
+requires senc.md5_buf_len < 64u32
+ensures senc.md5_buf_len == 0u32
+modifies senc
+{
+    u64 bit_len = 0u64;
+    wrapping {
+        bit_len = senc.md5_byte_len * 8u64;
+    }
+    md5_push_byte(senc, 0x80u8);
+    for (u32 step = 0u32; step < 64u32; step++)
+    invariant step <= 64u32
+    invariant senc.md5_buf_len < 64u32
+    decreases 64u32 - step {
+        if (senc.md5_buf_len == 56u32) {
+            break;
+        }
+        md5_push_byte(senc, 0u8);
+    }
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    invariant senc.md5_buf_len < 64u32
+    decreases 8 - i {
+        md5_push_byte(senc, u8((bit_len >> u64(i * 8)) & 0xffu64));
+    }
+    senc.md5_buf_len = 0u32;
+    senc.md5_hi = (u64(bswap32(senc.md5_a)) << 32u64) | u64(bswap32(senc.md5_b));
+    senc.md5_lo = (u64(bswap32(senc.md5_c)) << 32u64) | u64(bswap32(senc.md5_d));
+}
+
+// ============================================================================
+// MSB-First Bit-Writer
+// ============================================================================
+void bw_put_bits(out MsbBitWriter bw, u8[] dst, u64 val, u32 n)
+requires bw.pos <= dst.len
+requires bw.bits <= 31u32
+requires n >= 1u32 && n <= 32u32
+ensures bw.pos <= dst.len
+ensures bw.bits <= 31u32
+modifies bw, dst
+{
+    if (bw.overflow != 0u8) {
+        return;
+    }
+    const u64 mask = (n == 32u32) ? 0xffff_ffffu64 : ((1u64 << u64(n)) - 1u64);
+    u64 cur_buf = 0u64;
+    wrapping {
+        cur_buf = (bw.buf << u64(n)) | (val & mask);
+    }
+    const u32 cur_bits = bw.bits + n;
+    if (cur_bits >= 32u32) {
+        const u32 rem = cur_bits - 32u32;
+        if (dst.len - bw.pos < 4) {
+            bw.overflow = 1u8;
+            bw.bits = 0u32;
+            bw.buf = 0u64;
+            return;
+        }
+        const u32 word = u32((cur_buf >> u64(rem)) & 0xffff_ffffu64);
+        store_be32(dst, bw.pos, word);
+        bw.pos += 4;
+        bw.bits = rem;
+        bw.buf = (rem == 0u32) ? 0u64 : (cur_buf & ((1u64 << u64(rem)) - 1u64));
+    } else {
+        bw.buf = cur_buf;
+        bw.bits = cur_bits;
+    }
+}
+
+void bw_put_signed(out MsbBitWriter bw, u8[] dst, i64 val, u32 n)
+requires bw.pos <= dst.len
+requires bw.bits <= 31u32
+requires n >= 1u32 && n <= 33u32
+ensures bw.pos <= dst.len
+ensures bw.bits <= 31u32
+modifies bw, dst
+{
+    u64 u = 0u64;
+    wrapping {
+        u = u64(val);
+    }
+    if (n <= 32u32) {
+        bw_put_bits(bw, dst, u, n);
+    } else {
+        bw_put_bits(bw, dst, (u >> 32u64) & 1u64, 1u32);
+        bw_put_bits(bw, dst, u, 32u32);
+    }
+}
+
+void bw_put_unary(out MsbBitWriter bw, u8[] dst, u32 zeros)
+requires bw.pos <= dst.len
+requires bw.bits <= 31u32
+ensures bw.pos <= dst.len
+ensures bw.bits <= 31u32
+modifies bw, dst
+{
+    u32 rem = zeros;
+    while (rem >= 31u32)
+    invariant bw.pos <= dst.len
+    invariant bw.bits <= 31u32
+    decreases rem {
+        if (bw.overflow != 0u8) {
+            return;
+        }
+        bw_put_bits(bw, dst, 0u64, 31u32);
+        rem -= 31u32;
+    }
+    if (bw.overflow == 0u8) {
+        bw_put_bits(bw, dst, 1u64, rem + 1u32);
+    }
+}
+
+void bw_align_zero(out MsbBitWriter bw, u8[] dst)
+requires bw.pos <= dst.len
+requires bw.bits <= 31u32
+ensures bw.pos <= dst.len
+ensures bw.bits == 0u32
+modifies bw, dst
+{
+    if (bw.overflow != 0u8) {
+        bw.bits = 0u32;
+        bw.buf = 0u64;
+        return;
+    }
+    while (bw.bits >= 8u32)
+    invariant bw.pos <= dst.len
+    invariant bw.bits <= 31u32
+    decreases bw.bits {
+        if (bw.pos == dst.len) {
+            bw.overflow = 1u8;
+            bw.bits = 0u32;
+            bw.buf = 0u64;
+            return;
+        }
+        const u32 rem = bw.bits - 8u32;
+        const u8 b = u8((bw.buf >> u64(rem)) & 0xffu64);
+        dst[bw.pos] = b;
+        bw.pos += 1;
+        bw.bits = rem;
+        bw.buf = (rem == 0u32) ? 0u64 : (bw.buf & ((1u64 << u64(rem)) - 1u64));
+    }
+    if (bw.bits > 0u32) {
+        if (bw.pos == dst.len) {
+            bw.overflow = 1u8;
+            bw.bits = 0u32;
+            bw.buf = 0u64;
+            return;
+        }
+        const u32 pad = 8u32 - bw.bits;
+        u64 sh_buf = 0u64;
+        wrapping {
+            sh_buf = bw.buf << u64(pad);
+        }
+        dst[bw.pos] = u8(sh_buf & 0xffu64);
+        bw.pos += 1;
+        bw.bits = 0u32;
+        bw.buf = 0u64;
+    }
+}
+
+void bw_put_utf8_u31(out MsbBitWriter bw, u8[] dst, u64 val)
+requires bw.pos <= dst.len
+requires bw.bits <= 31u32
+requires val <= 0x7fff_ffffu64
+ensures bw.pos <= dst.len
+ensures bw.bits <= 31u32
+modifies bw, dst
+{
+    if (val < 0x80u64) {
+        bw_put_bits(bw, dst, val, 8u32);
+    } else if (val < 0x800u64) {
+        bw_put_bits(bw, dst, 0xc0u64 | (val >> 6u64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | (val & 0x3fu64), 8u32);
+    } else if (val < 0x1_0000u64) {
+        bw_put_bits(bw, dst, 0xe0u64 | (val >> 12u64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | ((val >> 6u64) & 0x3fu64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | (val & 0x3fu64), 8u32);
+    } else if (val < 0x20_0000u64) {
+        bw_put_bits(bw, dst, 0xf0u64 | (val >> 18u64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | ((val >> 12u64) & 0x3fu64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | ((val >> 6u64) & 0x3fu64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | (val & 0x3fu64), 8u32);
+    } else if (val < 0x400_0000u64) {
+        bw_put_bits(bw, dst, 0xf8u64 | (val >> 24u64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | ((val >> 18u64) & 0x3fu64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | ((val >> 12u64) & 0x3fu64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | ((val >> 6u64) & 0x3fu64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | (val & 0x3fu64), 8u32);
+    } else {
+        bw_put_bits(bw, dst, 0xfcu64 | (val >> 30u64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | ((val >> 24u64) & 0x3fu64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | ((val >> 18u64) & 0x3fu64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | ((val >> 12u64) & 0x3fu64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | ((val >> 6u64) & 0x3fu64), 8u32);
+        bw_put_bits(bw, dst, 0x80u64 | (val & 0x3fu64), 8u32);
+    }
+}
+
+// ============================================================================
+// Pure-Rhenium Float64 Windowing & Quantization (Zero libm)
+// ============================================================================
+/// Computes `cos(2 * pi * t)` for `t` in `[0.0, 1.0]` using quadrant symmetry and
+/// a degree-10 Taylor polynomial (max error < 5e-7, zero `libm`).
+float64 cos_unit_turn(float64 t) {
+    if (!finite(t) || t <= 0.0 || t >= 1.0) {
+        return 1.0;
+    }
+    float64 u = t;
+    float64 sgn = 1.0;
+    if (t <= 0.25) {
+        u = t;
+        sgn = 1.0;
+    } else if (t <= 0.5) {
+        u = 0.5 - t;
+        sgn = -1.0;
+    } else if (t <= 0.75) {
+        u = t - 0.5;
+        sgn = -1.0;
+    } else {
+        u = 1.0 - t;
+        sgn = 1.0;
+    }
+    const float64 x = 6.283185307179586476925 * u;
+    const float64 x2 = x * x;
+    const float64 poly = 1.0 + x2 * (
+        -0.5 + x2 * (
+            0.0416666666666666643537 + x2 * (
+                -0.0013888888888888889419 + x2 * (0.000024801587301587301587 - x2 * 0.0000002755731922398589065)
+            )
+        )
+    );
+    return sgn * poly;
+}
+
+/// Evaluates Tukey(0.5) or Hann window weight at sample `i` of `bs` (zero `libm`).
+float64 eval_window(usize i, usize bs, u8 win_kind)
+requires bs >= 2
+requires bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires i < bs
+{
+    if (win_kind == WIN_HANN) {
+        const float64 t = float64(u32(i)) / float64(u32(bs - 1));
+        return 0.5 - 0.5 * cos_unit_turn(t);
+    }
+    // Tukey(alpha = 0.5): raised-cosine tapers on first & last 25%, flat 1.0 in middle 50%.
+    const usize p = bs >> 2;
+    if (p == 0) {
+        return 1.0;
+    }
+    if (i < p) {
+        const float64 t = 0.5 * (float64(u32(i)) / float64(u32(p)));
+        return 0.5 - 0.5 * cos_unit_turn(t);
+    }
+    const usize tail_start = bs - p;
+    if (i >= tail_start) {
+        const usize d = (bs - 1) - i;
+        const float64 t = 0.5 * (float64(u32(d)) / float64(u32(p)));
+        return 0.5 - 0.5 * cos_unit_turn(t);
+    }
+    return 1.0;
+}
+
+/// Rounds a finite `float64` to nearest integer clamped to `[lo_bound, hi_bound]`,
+/// using zero `libm` calls (no `trunc`/`round`).
+i32 round_f64_clamped(float64 x, i32 lo_bound, i32 hi_bound)
+requires lo_bound >= -32768i32 && hi_bound <= 32767i32 && lo_bound <= hi_bound
+ensures result >= lo_bound && result <= hi_bound
+{
+    if (!finite(x)) {
+        if (0i32 < lo_bound) {
+            return lo_bound;
+        }
+        if (0i32 > hi_bound) {
+            return hi_bound;
+        }
+        return 0i32;
+    }
+    if (x <= float64(lo_bound)) {
+        return lo_bound;
+    }
+    if (x >= float64(hi_bound)) {
+        return hi_bound;
+    }
+    const float64 y = x + 32768.5;
+    u32 acc = 0u32;
+    for (u32 step = 0u32; step < 16u32; step++)
+    invariant step <= 16u32
+    invariant acc <= 65535u32
+    decreases 16u32 - step {
+        const u32 bit = 1u32 << (15u32 - step);
+        const u32 cand = acc | bit;
+        if (float64(cand) <= y) {
+            acc = cand;
+        }
+    }
+    const i32 v = i32(acc) - 32768i32;
+    if (v < lo_bound) {
+        return lo_bound;
+    }
+    if (v > hi_bound) {
+        return hi_bound;
+    }
+    return v;
+}
+
+// ============================================================================
+// Sample Reading & Validation Helpers (Zero Auxiliary Channel Buffers)
+// ============================================================================
+inline bool sample_in_range(i32 s, u8 bps) {
+    if (bps == 8u8) {
+        return s >= -128i32 && s <= 127i32;
+    }
+    if (bps == 16u8) {
+        return s >= -32768i32 && s <= 32767i32;
+    }
+    return s >= -8388608i32 && s <= 8388607i32;
+}
+
+/// Reads sample `i` of a logical channel (`DIRECT`, stereo `MID`, or stereo `SIDE`)
+/// with optional `wasted_bits` right shift, directly from caller PCM (`i32[]` or `i16[]`).
+i32 fetch_sample(
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    usize i,
+    usize ch_cnt,
+    usize ch,
+    u8 src_kind,
+    u8 wasted_bits
+)
+requires bs >= 1 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires i < bs
+requires ch_cnt >= 1 && ch_cnt <= 8
+requires ch < ch_cnt
+requires wasted_bits <= 24u8
+requires base_off <= MAX_FLAC_OUT_SIZE
+{
+    i32 s = 0i32;
+    if (src_kind == CH_SRC_DIRECT) {
+        const usize idx = base_off + i * ch_cnt + ch;
+        if (use_i16) {
+            if (idx < pcm16.len) {
+                s = i32(pcm16[idx]);
+            }
+        } else {
+            if (idx < pcm32.len) {
+                s = pcm32[idx];
+            }
+        }
+    } else {
+        const usize idx = base_off + i * 2;
+        i32 l = 0i32;
+        i32 r = 0i32;
+        if (use_i16) {
+            if (idx + 1 < pcm16.len) {
+                l = i32(pcm16[idx]);
+                r = i32(pcm16[idx + 1]);
+            }
+        } else {
+            if (idx + 1 < pcm32.len) {
+                l = pcm32[idx];
+                r = pcm32[idx + 1];
+            }
+        }
+        if (src_kind == CH_SRC_MID) {
+            // Safe in i64 before arithmetic right shift by 1 (exact floor((l + r) / 2)).
+            wrapping {
+                s = i32((i64(l) + i64(r)) >> 1u64);
+            }
+        } else {
+            // l, r in [-2^23, 2^23-1] => l - r in [-2^24+1, 2^24-1].
+            wrapping {
+                s = l - r;
+            }
+        }
+    }
+    if (wasted_bits == 0u8) {
+        return s;
+    }
+    return s >> u32(wasted_bits);
+}
+
+// ============================================================================
+// Predictor Evaluation & Optimal Partitioned Rice / Rice2 Coding
+// ============================================================================
+/// Computes the maximum valid partition order `<= max_p` dividing `bs` with `(bs >> p) > order`.
+u8 compute_max_valid_part_order(usize bs, u32 order, u8 max_p)
+requires bs >= 1 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires max_p <= u8(MAX_PART_ORDER)
+ensures result <= max_p
+{
+    u8 best = 0u8;
+    for (u8 p = 1u8; p <= max_p; p++)
+    invariant p >= 1u8 && p <= max_p + 1u8
+    invariant best <= max_p
+    decreases (max_p + 1u8) - p {
+        const usize nparts = 1 << usize(p);
+        if ((bs & (nparts - 1)) == 0) {
+            const usize part_sz = bs >> usize(p);
+            if (part_sz > usize(order)) {
+                best = p;
+            }
+        }
+    }
+    return best;
+}
+
+/// Computes the exact header bit overhead for a subframe before residual partition data.
+u64 subframe_header_bits(u8 kind, u8 order, u8 wasted_bits, u8 eff_bps, u8 qlp_prec)
+requires order <= u8(MAX_LPC_ORDER)
+requires wasted_bits <= 24u8
+requires eff_bps <= 25u8
+requires qlp_prec <= 15u8
+ensures result <= 1024u64
+{
+    u64 bits = 8u64; // 1 zero pad + 6 type + 1 wasted flag
+    if (wasted_bits > 0u8) {
+        bits += u64(wasted_bits); // unary (wasted - 1) zeros + 1
+    }
+    if (kind == SUBFRAME_KIND_CONST) {
+        bits += u64(eff_bps);
+        return bits;
+    }
+    if (kind == SUBFRAME_KIND_VERBATIM) {
+        return bits;
+    }
+    bits += u64(order) * u64(eff_bps);
+    if (kind == SUBFRAME_KIND_LPC) {
+        bits += 4u64 + 5u64 + u64(order) * u64(qlp_prec);
+    }
+    bits += 2u64 + 4u64; // 2-bit residual coding method + 4-bit partition order
+    return bits;
+}
+
+/// Evaluates optimal Rice / Rice2 / escape code for one partition from its folded sum & max.
+/// `out_code < 128` => Rice/Rice2 param `k`; `out_code >= 128` => escape with `raw_bps = out_code - 128`.
+void pick_partition_param(
+    u64 sum_folded,
+    u32 max_folded,
+    usize n_samples,
+    u8 rice_method,
+    out u8 out_code,
+    out u64 out_est_bits
+)
+requires n_samples >= 1 && n_samples <= usize(MAX_FLAC_BLOCK_SIZE)
+requires rice_method <= 1u8
+ensures out_est_bits <= 0x00ff_ffff_ffff_ffffu64
+modifies out_code, out_est_bits
+{
+    const u8 max_k = (rice_method == 0u8) ? 14u8 : 30u8;
+    const u64 hdr_bits = (rice_method == 0u8) ? 4u64 : 5u64;
+    const u32 raw_bps = bit_len_u32(max_folded); // 0..32; exact signed width for [-2^(b-1), 2^(b-1)-1]
+    const bool esc_ok = raw_bps <= 31u32;
+    const u8 raw_bps_u8 = (raw_bps <= 31u32) ? u8(raw_bps) : 31u8;
+    const u64 esc_bits = esc_ok ? (hdr_bits + 5u64 + u64(n_samples) * u64(raw_bps_u8)) : 0x00ff_ffff_ffff_ffffu64;
+
+    if (max_folded == 0u32) {
+        const u64 k0_bits = hdr_bits + u64(n_samples);
+        if (esc_bits < k0_bits) {
+            out_code = 128u8;
+            out_est_bits = esc_bits;
+        } else {
+            out_code = 0u8;
+            out_est_bits = k0_bits;
+        }
+        return;
+    }
+
+    // Exact optimal Rice parameter for folded geometric residuals:
+    // k+1 beats k iff mean(folded) > 2^(k+1) - 0.5 => k = floor(log2((sum + n/2) / n)).
+    const u64 n64 = u64(n_samples);
+    u8 k = 0u8;
+    const u64 num = (sum_folded <= 0x0fff_ffff_ffff_ffffu64 - (n64 >> 1u64)) ? (sum_folded + (n64 >> 1u64)) : sum_folded;
+    if (num >= n64) {
+        const u64 q = num / n64;
+        const u32 lz = clz64(q);
+        const u32 bl = (lz < 64u32) ? (63u32 - lz) : 0u32;
+        if (bl > u32(max_k)) {
+            k = max_k;
+        } else {
+            k = u8(bl);
+        }
+    }
+    // Guard against outlier residuals causing enormous unary quotients (> 256 zeros).
+    while (k < max_k && (max_folded >> u32(k)) > 256u32)
+    invariant k <= max_k
+    decreases max_k - k {
+        k += 1u8;
+    }
+    const u32 max_quot = max_folded >> u32(k);
+    const bool rice_ok = max_quot <= 4096u32;
+    const u64 q_est_raw = sum_folded >> u64(k);
+    const u64 q_est = (q_est_raw > 0x000f_ffff_ffff_ffffu64) ? 0x000f_ffff_ffff_ffffu64 : q_est_raw;
+    const u64 rice_bits = rice_ok ? (hdr_bits + u64(n_samples) * (1u64 + u64(k)) + q_est) : 0x00ff_ffff_ffff_ffffu64;
+
+    if (esc_ok && esc_bits <= rice_bits) {
+        out_code = 128u8 + raw_bps_u8;
+        out_est_bits = esc_bits;
+    } else if (rice_ok) {
+        out_code = k;
+        out_est_bits = rice_bits;
+    } else if (esc_ok) {
+        out_code = 128u8 + raw_bps_u8;
+        out_est_bits = esc_bits;
+    } else {
+        const u64 q_max = sum_folded >> u64(max_k);
+        out_code = max_k;
+        out_est_bits = hdr_bits + u64(n_samples) * (1u64 + u64(max_k)) + q_max;
+    }
+}
+
+/// Computes exact residual `i64` for sample `s` given history ring `hist[0..15]` (`hist[i & 15] = s[i]`),
+/// predictor kind (`FIXED` or `LPC`), `order`, `qlp`, and `qlp_shift`.
+i64 compute_residual(
+    i32 cur_s,
+    const i32[] hist,
+    usize i,
+    u8 kind,
+    u8 order,
+    const i16[] qlp,
+    u8 qlp_shift
+)
+requires hist.len >= 16 && qlp.len >= 12
+requires kind <= SUBFRAME_KIND_LPC
+requires order <= u8(MAX_LPC_ORDER)
+requires qlp_shift <= 15u8
+{
+    if (kind == SUBFRAME_KIND_FIXED) {
+        if (order == 0u8) {
+            return i64(cur_s);
+        }
+        usize idx1 = 0;
+        wrapping {
+            idx1 = (i - 1) & 15;
+        }
+        const i64 s1 = i64(hist[idx1]);
+        if (order == 1u8) {
+            return i64(cur_s) - s1;
+        }
+        usize idx2 = 0;
+        wrapping {
+            idx2 = (i - 2) & 15;
+        }
+        const i64 s2 = i64(hist[idx2]);
+        if (order == 2u8) {
+            return i64(cur_s) - 2i64 * s1 + s2;
+        }
+        usize idx3 = 0;
+        wrapping {
+            idx3 = (i - 3) & 15;
+        }
+        const i64 s3 = i64(hist[idx3]);
+        if (order == 3u8) {
+            return i64(cur_s) - 3i64 * s1 + 3i64 * s2 - s3;
+        }
+        usize idx4 = 0;
+        wrapping {
+            idx4 = (i - 4) & 15;
+        }
+        const i64 s4 = i64(hist[idx4]);
+        return i64(cur_s) - 4i64 * s1 + 6i64 * s2 - 4i64 * s3 + s4;
+    }
+    i64 acc = 0i64;
+    const usize ord = usize(order);
+    for (usize j = 0; j < ord; j++)
+    invariant j <= ord
+    decreases ord - j {
+        usize idx = 0;
+        wrapping {
+            idx = (i - 1 - j) & 15;
+        }
+        const i64 prod = i64(qlp[j]) * i64(hist[idx]);
+        // |qlp[j]| <= 32768, |hist[idx]| <= 2^31, ord <= 12 => |acc| <= 12 * 2^46 << 2^63.
+        wrapping {
+            acc = acc + prod;
+        }
+    }
+    i64 diff = 0i64;
+    wrapping {
+        diff = i64(cur_s) - (acc >> u64(qlp_shift));
+    }
+    return diff;
+}
+
+/// Pass 2 helper: measures 100% exact bit count of an already-planned partition layout.
+bool measure_exact_plan_bits(
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    usize ch_cnt,
+    usize ch,
+    u8 src_kind,
+    u8 wasted_bits,
+    u8 kind,
+    u8 order,
+    const i16[] qlp,
+    u8 qlp_shift,
+    u64 hdr_bits,
+    u8 best_method,
+    u8 best_p,
+    const u8[] part_code,
+    out u64 out_exact_bits
+)
+requires qlp.len >= 12 && part_code.len >= 64
+requires bs >= 1 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires ch_cnt >= 1 && ch_cnt <= 8 && ch < ch_cnt
+requires wasted_bits <= 24u8
+requires kind <= SUBFRAME_KIND_LPC
+requires order <= u8(MAX_LPC_ORDER)
+requires qlp_shift <= 15u8
+requires hdr_bits <= 1024u64
+requires best_method <= 1u8 && best_p <= u8(MAX_PART_ORDER)
+requires base_off <= MAX_FLAC_OUT_SIZE
+ensures out_exact_bits <= 0x0fff_ffff_ffff_ffffu64
+modifies out_exact_bits
+{
+    out_exact_bits = 0x0fff_ffff_ffff_ffffu64;
+    const usize ord = usize(order);
+    const usize win_nparts = 1 << usize(best_p);
+    const usize win_part_sz = bs >> usize(best_p);
+    if (win_part_sz <= ord) {
+        return false;
+    }
+    const u64 p_hdr_bits = (best_method == 0u8) ? 4u64 : 5u64;
+    u64 exact_bits = hdr_bits;
+    for (usize q = 0; q < win_nparts; q++)
+    invariant q <= win_nparts
+    invariant exact_bits <= 0x0fff_ffff_ffff_ffffu64
+    decreases win_nparts - q {
+        u64 add_b = p_hdr_bits;
+        const u8 pc = part_code[q];
+        if (pc >= 128u8) {
+            const usize ns = (q == 0) ? (win_part_sz - ord) : win_part_sz;
+            add_b += 5u64 + u64(ns) * u64(pc - 128u8);
+        }
+        if (exact_bits <= 0x0fff_ffff_ffff_ffffu64 - add_b) {
+            exact_bits += add_b;
+        } else {
+            return false;
+        }
+    }
+    i32[16] hist;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        hist[i] = 0i32;
+    }
+    usize wp = 0;
+    usize wrem = win_part_sz;
+    for (usize i = 0; i < bs; i++)
+    invariant i <= bs
+    invariant wp < win_nparts
+    invariant wrem >= 1
+    invariant wrem <= win_part_sz
+    invariant exact_bits <= 0x0fff_ffff_ffff_ffffu64
+    decreases bs - i {
+        const i32 s = fetch_sample(pcm32, pcm16, use_i16, base_off, bs, i, ch_cnt, ch, src_kind, wasted_bits);
+        if (i >= ord) {
+            const u8 pc = part_code[wp];
+            if (pc < 128u8) {
+                const i64 res = compute_residual(s, hist, i, kind, order, qlp, qlp_shift);
+                if (res < -2147483647i64 || res > 2147483647i64) {
+                    return false;
+                }
+                const u32 folded = (res >= 0i64) ? u32(u64(res) << 1u64) : u32((u64(-res) << 1u64) - 1u64);
+                const u32 sh = (pc <= 30u8) ? u32(pc) : 30u32;
+                const u64 qbits = u64(folded >> sh) + 1u64 + u64(sh);
+                const u64 next_ex = exact_bits + qbits;
+                if (next_ex <= 0x0fff_ffff_ffff_ffffu64) {
+                    exact_bits = next_ex;
+                } else {
+                    return false;
+                }
+            }
+        }
+        hist[i & 15] = s;
+        wrem -= 1;
+        if (wrem == 0) {
+            if (wp + 1 < win_nparts) {
+                wp += 1;
+            }
+            wrem = win_part_sz;
+        }
+    }
+    out_exact_bits = exact_bits;
+    return true;
+}
+
+/// Evaluates a candidate FIXED or LPC predictor across partition orders `0..p_lim` and
+/// populates `out_plan` with the winning partition layout (caller follows up with sibling
+/// `measure_exact_plan_bits` so Pass 1 and Pass 2 stack frames never overlap).
+bool select_predictor_partitions(
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    usize ch_cnt,
+    usize ch,
+    u8 src_kind,
+    u8 eff_bps,
+    u8 wasted_bits,
+    u8 kind,
+    u8 order,
+    const i16[] qlp,
+    u8 qlp_prec,
+    u8 qlp_shift,
+    u8 max_p,
+    out u64 out_hdr_bits,
+    out u8 out_best_method,
+    out u8 out_best_p,
+    out SubframePlan out_plan
+)
+requires qlp.len >= 12
+requires bs >= 1 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires ch_cnt >= 1 && ch_cnt <= 8 && ch < ch_cnt
+requires eff_bps >= 1u8 && eff_bps <= 25u8 && wasted_bits <= 24u8
+requires kind <= SUBFRAME_KIND_LPC
+requires order <= u8(MAX_LPC_ORDER)
+requires qlp_prec <= 15u8 && qlp_shift <= 15u8 && max_p <= u8(MAX_PART_ORDER)
+requires base_off <= MAX_FLAC_OUT_SIZE
+ensures out_hdr_bits <= 1024u64
+ensures out_best_method <= 1u8
+ensures out_best_p <= u8(MAX_PART_ORDER)
+ensures out_plan.total_bits <= 0x0fff_ffff_ffff_ffffu64
+modifies out_hdr_bits, out_best_method, out_best_p, out_plan
+{
+    out_hdr_bits = 0u64;
+    out_best_method = 0u8;
+    out_best_p = 0u8;
+    init_subframe_plan(out_plan);
+    if (bs <= usize(order)) {
+        return false;
+    }
+    const u8 p_lim = compute_max_valid_part_order(bs, u32(order), max_p);
+    const usize n_leaves = 1 << usize(p_lim);
+    const usize leaf_sz = bs >> usize(p_lim);
+    if (leaf_sz == 0) {
+        return false;
+    }
+
+    u64[32] sum_lo;
+    u64[32] sum_hi;
+    u32[64] max_f;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        sum_lo[i] = 0u64;
+        sum_hi[i] = 0u64;
+    }
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        max_f[i] = 0u32;
+    }
+
+    i32[16] hist;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        hist[i] = 0i32;
+    }
+    usize cur_part = 0;
+    usize rem_in_part = leaf_sz;
+    u32 global_max = 0u32;
+    const usize ord = usize(order);
+    for (usize i = 0; i < bs; i++)
+    invariant i <= bs
+    invariant cur_part < n_leaves
+    invariant rem_in_part >= 1
+    invariant rem_in_part <= leaf_sz
+    decreases bs - i {
+        const i32 s = fetch_sample(pcm32, pcm16, use_i16, base_off, bs, i, ch_cnt, ch, src_kind, wasted_bits);
+        if (i >= ord) {
+            const i64 res = compute_residual(s, hist, i, kind, order, qlp, qlp_shift);
+            if (res < -2147483647i64 || res > 2147483647i64) {
+                return false;
+            }
+            const u32 folded = (res >= 0i64) ? u32(u64(res) << 1u64) : u32((u64(-res) << 1u64) - 1u64);
+            if (cur_part < 32) {
+                if (sum_lo[cur_part] <= 0x0fff_ffff_ffff_ffffu64 - u64(folded)) {
+                    sum_lo[cur_part] += u64(folded);
+                }
+            } else {
+                const usize hi_idx = cur_part - 32;
+                if (sum_hi[hi_idx] <= 0x0fff_ffff_ffff_ffffu64 - u64(folded)) {
+                    sum_hi[hi_idx] += u64(folded);
+                }
+            }
+            if (folded > max_f[cur_part]) {
+                max_f[cur_part] = folded;
+            }
+            if (folded > global_max) {
+                global_max = folded;
+            }
+        }
+        hist[i & 15] = s;
+        rem_in_part -= 1;
+        if (rem_in_part == 0) {
+            if (cur_part + 1 < n_leaves) {
+                cur_part += 1;
+            }
+            rem_in_part = leaf_sz;
+        }
+    }
+
+    u64 best_est = 0xffff_ffff_ffff_ffffu64;
+    u8 best_p = 0u8;
+    u8 best_method = 0u8;
+    const u8 z8 = opaque_zero_u8();
+    u8[64] cand_code;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        cand_code[i] = z8;
+    }
+
+    const u8 n_methods = (global_max > 65535u32) ? 2u8 : 1u8;
+    const u64 hdr_bits = subframe_header_bits(kind, order, wasted_bits, eff_bps, qlp_prec);
+    for (u8 step = 0u8; step <= p_lim; step++)
+    invariant step <= p_lim + 1u8
+    invariant best_p <= p_lim
+    invariant best_method <= 1u8
+    decreases (p_lim + 1u8) - step {
+        const u8 cur_p = p_lim - step;
+        const usize nparts = 1 << usize(cur_p);
+        const usize part_sz = bs >> usize(cur_p);
+        if (part_sz > ord) {
+            for (u8 method = 0u8; method < n_methods; method++)
+            invariant method <= n_methods
+            invariant best_p <= p_lim
+            invariant best_method <= 1u8
+            decreases n_methods - method {
+                u64 total_est = hdr_bits;
+                for (usize q = 0; q < nparts; q++)
+                invariant q <= nparts
+                invariant total_est <= 0x0fff_ffff_ffff_ffffu64
+                decreases nparts - q {
+                    const usize ns = (q == 0) ? (part_sz - ord) : part_sz;
+                    u64 sf = 0u64;
+                    if (q < 32) {
+                        sf = sum_lo[q];
+                    } else {
+                        sf = sum_hi[q - 32];
+                    }
+                    const u32 mf = max_f[q];
+                    u8 code = 0u8;
+                    u64 pbits = 0u64;
+                    pick_partition_param(sf, mf, ns, method, code, pbits);
+                    cand_code[q] = code;
+                    const u64 next_est = total_est + pbits;
+                    if (next_est > 0x0fff_ffff_ffff_ffffu64) {
+                        total_est = 0x0fff_ffff_ffff_ffffu64;
+                    } else {
+                        total_est = next_est;
+                    }
+                }
+                if (total_est < best_est) {
+                    best_est = total_est;
+                    best_p = cur_p;
+                    best_method = method;
+                    for (usize q = 0; q < nparts; q++)
+                    invariant q <= nparts
+                    decreases nparts - q {
+                        out_plan.part_code[q] = cand_code[q] ^ z8;
+                    }
+                }
+            }
+        }
+        if (cur_p > 0u8) {
+            const usize half = nparts >> 1;
+            for (usize q = 0; q < half; q++)
+            invariant q <= half
+            decreases half - q {
+                const usize q0 = q * 2;
+                const usize q1 = q0 + 1;
+                u64 s0 = 0u64;
+                if (q0 < 32) {
+                    s0 = sum_lo[q0];
+                } else {
+                    s0 = sum_hi[q0 - 32];
+                }
+                u64 s1 = 0u64;
+                if (q1 < 32) {
+                    s1 = sum_lo[q1];
+                } else {
+                    s1 = sum_hi[q1 - 32];
+                }
+                u64 sm = 0x0fff_ffff_ffff_ffffu64;
+                if (s0 <= 0x0fff_ffff_ffff_ffffu64 && s1 <= 0x0fff_ffff_ffff_ffffu64) {
+                    const u64 room_s = 0x0fff_ffff_ffff_ffffu64 - s0;
+                    if (s1 <= room_s) {
+                        sm = s0 + s1;
+                    }
+                }
+                if (q < 32) {
+                    sum_lo[q] = sm;
+                } else {
+                    sum_hi[q - 32] = sm;
+                }
+                const u32 m0 = max_f[q0];
+                const u32 m1 = max_f[q1];
+                max_f[q] = (m0 >= m1) ? m0 : m1;
+            }
+        }
+    }
+
+    if (best_est >= 0x0fff_ffff_ffff_ffffu64) {
+        return false;
+    }
+    out_hdr_bits = hdr_bits;
+    out_best_method = best_method;
+    out_best_p = best_p;
+    return true;
+}
+
+void finalize_candidate_plan(
+    out SubframePlan cand,
+    u64 exact_bits,
+    u8 kind,
+    u8 order,
+    u8 wasted_bits,
+    u8 qlp_prec,
+    u8 qlp_shift,
+    u8 best_method,
+    u8 best_p,
+    const i16[] qlp
+)
+requires qlp.len >= 12
+requires exact_bits <= 0x0fff_ffff_ffff_ffffu64
+ensures cand.total_bits <= 0x0fff_ffff_ffff_ffffu64
+modifies cand
+{
+    cand.total_bits = exact_bits;
+    cand.kind = kind;
+    cand.order = order;
+    cand.wasted_bits = wasted_bits;
+    cand.qlp_prec = qlp_prec;
+    cand.qlp_shift = qlp_shift;
+    cand.rice_method = best_method;
+    cand.part_order = best_p;
+    cand.valid = 1u8;
+    const i16 z16 = opaque_zero_i16();
+    for (usize i = 0; i < 12; i++)
+    invariant i <= 12
+    decreases 12 - i {
+        cand.qlp[i] = qlp[i] ^ z16;
+    }
+}
+
+// ============================================================================
+// Pure-Rhenium Windowed Autocorrelation + Levinson-Durbin LPC Solver
+// ============================================================================
+/// Computes windowed autocorrelation `R[0..max_order]` in O(1) stack (ring buffer of 16 `float64`).
+void compute_autocorr(
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    usize ch_cnt,
+    usize ch,
+    u8 src_kind,
+    u8 wasted_bits,
+    u8 win_kind,
+    u32 max_order,
+    float64[] out_r
+)
+requires out_r.len >= 16
+requires bs >= 2 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires ch_cnt >= 1 && ch_cnt <= 8 && ch < ch_cnt
+requires wasted_bits <= 24u8
+requires max_order >= 1u32 && max_order <= MAX_LPC_ORDER
+requires base_off <= MAX_FLAC_OUT_SIZE
+modifies out_r
+{
+    for (usize k = 0; k < 16; k++)
+    invariant k <= 16
+    decreases 16 - k {
+        out_r[k] = 0.0;
+    }
+    float64[16] ring;
+    for (usize k = 0; k < 16; k++)
+    invariant k <= 16
+    decreases 16 - k {
+        ring[k] = 0.0;
+    }
+    const usize mord = usize(max_order);
+    const usize p_taper = min_usize(bs >> 2, bs);
+    const usize tail_start = bs - p_taper;
+    const usize warmup = min_usize(bs, mord);
+    for (usize i = 0; i < warmup; i++)
+    invariant i <= warmup
+    invariant i <= bs
+    decreases warmup - i {
+        const i32 s = fetch_sample(pcm32, pcm16, use_i16, base_off, bs, i, ch_cnt, ch, src_kind, wasted_bits);
+        const float64 w = (win_kind == WIN_TUKEY50 && i >= p_taper && i < tail_start) ? 1.0 : eval_window(i, bs, win_kind);
+        const float64 wx = float64(s) * w;
+        ring[i & 15] = wx;
+        for (usize lag = 0; lag <= i; lag++)
+        invariant lag <= i + 1
+        decreases (i + 1) - lag {
+            out_r[lag] += wx * ring[(i - lag) & 15];
+        }
+    }
+    if (bs <= mord) {
+        return;
+    }
+    const usize tail_n = bs - mord;
+    for (usize step = 0; step < tail_n; step++)
+    invariant step <= tail_n
+    decreases tail_n - step {
+        const usize idx_m = mord + step;
+        const i32 s = fetch_sample(pcm32, pcm16, use_i16, base_off, bs, idx_m, ch_cnt, ch, src_kind, wasted_bits);
+        const float64 w = (win_kind == WIN_TUKEY50 && idx_m >= p_taper && idx_m < tail_start) ? 1.0 : eval_window(idx_m, bs, win_kind);
+        const float64 wx = float64(s) * w;
+        ring[idx_m & 15] = wx;
+        for (usize lag = 0; lag <= mord; lag++)
+        invariant lag <= mord + 1
+        decreases (mord + 1) - lag {
+            out_r[lag] += wx * ring[(idx_m - lag) & 15];
+        }
+    }
+}
+
+/// Quantizes `float64` LPC coefficients `lp[0..order-1]` to `qlp_prec`-bit signed integers
+/// with non-negative `qlp_shift` (`0..15`) and error feedback (zero `libm`).
+bool quantize_lpc_coeffs(
+    const float64[] lp,
+    u32 order,
+    u8 qlp_prec,
+    i16[] out_qlp,
+    out u8 out_shift
+)
+requires lp.len >= 16 && out_qlp.len >= 12
+requires order >= 1u32 && order <= MAX_LPC_ORDER
+requires qlp_prec >= 2u8 && qlp_prec <= 15u8
+ensures out_shift <= 15u8
+modifies out_qlp, out_shift
+{
+    const i16 z16 = opaque_zero_i16();
+    for (usize i = 0; i < 12; i++)
+    invariant i <= 12
+    decreases 12 - i {
+        out_qlp[i] = z16;
+    }
+    out_shift = 0u8;
+
+    float64 max_abs = 0.0;
+    const usize ord = usize(order);
+    for (usize j = 0; j < ord; j++)
+    invariant j <= ord
+    decreases ord - j {
+        const float64 v = lp[j];
+        if (!finite(v)) {
+            return false;
+        }
+        const float64 av = (v < 0.0) ? -v : v;
+        if (av > max_abs) {
+            max_abs = av;
+        }
+    }
+    if (max_abs <= 1e-12) {
+        return false;
+    }
+    const i32 hi_lim = (1i32 << u32(qlp_prec - 1u8)) - 1i32;
+    const i32 lo_lim = -(1i32 << u32(qlp_prec - 1u8));
+    const float64 flim = float64(hi_lim);
+    if (max_abs > flim) {
+        return false;
+    }
+
+    // Choose largest shift in 0..15 such that max_abs * 2^shift <= flim.
+    u8 shift = 0u8;
+    float64 scale = 1.0;
+    for (u8 s = 1u8; s <= 15u8; s++)
+    invariant s >= 1u8 && s <= 16u8
+    invariant shift <= 15u8
+    decreases 16u8 - s {
+        const float64 next_scale = scale * 2.0;
+        if (max_abs * next_scale <= flim) {
+            shift = s;
+            scale = next_scale;
+        } else {
+            break;
+        }
+    }
+
+    float64 err = 0.0;
+    bool any_nonzero = false;
+    for (usize j = 0; j < ord; j++)
+    invariant j <= ord
+    decreases ord - j {
+        const float64 target = lp[j] * scale + err;
+        const i32 q = round_f64_clamped(target, lo_lim, hi_lim);
+        out_qlp[j] = i16(q);
+        if (q != 0i32) {
+            any_nonzero = true;
+        }
+        err = target - float64(q);
+    }
+    if (!any_nonzero) {
+        return false;
+    }
+    out_shift = shift;
+    return true;
+}
+
+/// Sibling helper: runs autocorrelation + Levinson-Durbin + quantization into compact
+/// candidate arrays (`<= 3` candidates, 36 `i16`s = 72 B), popping all `float64[16]`
+/// arrays off the stack before `evaluate_predictor_candidate` runs.
+usize solve_lpc_candidates(
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    usize ch_cnt,
+    usize ch,
+    u8 src_kind,
+    u8 wasted_bits,
+    u8 win_kind,
+    u32 max_order,
+    u8 qlp_prec,
+    bool exhaustive_orders,
+    i16[] out_qlp_flat,
+    u8[] out_orders,
+    u8[] out_shifts
+)
+requires out_qlp_flat.len >= 36 && out_orders.len >= 3 && out_shifts.len >= 3
+requires bs >= 2 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires ch_cnt >= 1 && ch_cnt <= 8 && ch < ch_cnt
+requires wasted_bits <= 24u8
+requires max_order >= 1u32 && max_order <= MAX_LPC_ORDER
+requires qlp_prec >= 2u8 && qlp_prec <= 15u8
+requires base_off <= MAX_FLAC_OUT_SIZE
+ensures result <= 3
+modifies out_qlp_flat, out_orders, out_shifts
+{
+    if (bs <= usize(max_order) + 2) {
+        return 0;
+    }
+    float64[16] r;
+    compute_autocorr(pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, src_kind, wasted_bits, win_kind, max_order, r);
+    if (!finite(r[0]) || r[0] <= 1.0) {
+        return 0;
+    }
+    r[0] = r[0] * 1.000001;
+
+    float64[16] lp_prev;
+    float64[16] lp_cur;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        lp_prev[i] = 0.0;
+        lp_cur[i] = 0.0;
+    }
+
+    float64 pred_err = r[0];
+    float64 last_tested_err = r[0];
+    const usize mord = usize(max_order);
+    usize n_cands = 0;
+    const i16 z16 = opaque_zero_i16();
+
+    for (usize ord = 1; ord <= mord; ord++)
+    invariant ord >= 1 && ord <= mord + 1
+    invariant n_cands <= 3
+    decreases (mord + 1) - ord {
+        // Positive-predictor Levinson-Durbin for s[i] ~= +sum_{j=0}^{ord-1} a[j] * s[i-1-j]:
+        //   r_num = R[ord] - sum_{j=0}^{ord-2} lp_prev[j] * R[ord - 1 - j]
+        //   k     = r_num / pred_err
+        //   a[ord-1] = k;  a[j] = lp_prev[j] - k * lp_prev[ord - 2 - j]
+        float64 r_num = r[ord];
+        for (usize j = 0; j + 1 < ord; j++)
+        invariant j < ord
+        decreases ord - j {
+            r_num -= lp_prev[j] * r[ord - 1 - j];
+        }
+        if (!finite(pred_err) || pred_err <= 1e-12 || !finite(r_num)) {
+            break;
+        }
+        const float64 ref_k = r_num / pred_err;
+        if (!finite(ref_k) || ref_k <= -0.999999 || ref_k >= 0.999999) {
+            break;
+        }
+        lp_cur[ord - 1] = ref_k;
+        for (usize j = 0; j + 1 < ord; j++)
+        invariant j < ord
+        decreases ord - j {
+            lp_cur[j] = lp_prev[j] - ref_k * lp_prev[ord - 2 - j];
+        }
+        pred_err = pred_err * (1.0 - ref_k * ref_k);
+        const float64 zf = float64(opaque_zero_i32());
+        for (usize j = 0; j < ord; j++)
+        invariant j <= ord
+        decreases ord - j {
+            lp_prev[j] = lp_cur[j] + zf;
+        }
+
+        bool should_eval = (ord == mord);
+        if (!should_eval && exhaustive_orders && (ord == 4 || ord == 8)) {
+            should_eval = true;
+        }
+        if (!should_eval && pred_err < last_tested_err * 0.85) {
+            should_eval = true;
+        }
+        if (should_eval) {
+            last_tested_err = pred_err;
+            i16[12] qlp;
+            u8 qshift = 0u8;
+            if (quantize_lpc_coeffs(lp_cur, u32(ord), qlp_prec, qlp, qshift)) {
+                const usize slot = (n_cands < 3) ? n_cands : 2;
+                out_orders[slot] = u8(ord);
+                out_shifts[slot] = qshift;
+                const usize base = slot * 12;
+                for (usize j = 0; j < 12; j++)
+                invariant j <= 12
+                decreases 12 - j {
+                    out_qlp_flat[base + j] = qlp[j] ^ z16;
+                }
+                if (n_cands < 3) {
+                    n_cands += 1;
+                }
+            }
+        }
+    }
+    return n_cands;
+}
+
+/// Runs Levinson-Durbin recursion for `order = 1..max_order` and tests promising quantized
+/// LPC orders against `best_plan`, updating `best_plan` whenever a strictly smaller exact
+/// bitstream is found.
+void search_lpc_window(
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    usize ch_cnt,
+    usize ch,
+    u8 src_kind,
+    u8 eff_bps,
+    u8 wasted_bits,
+    u8 win_kind,
+    u32 max_order,
+    u8 qlp_prec,
+    u8 max_p,
+    bool exhaustive_orders,
+    out SubframePlan best_plan
+)
+requires bs >= 2 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires ch_cnt >= 1 && ch_cnt <= 8 && ch < ch_cnt
+requires eff_bps >= 1u8 && eff_bps <= 25u8 && wasted_bits <= 24u8
+requires max_order >= 1u32 && max_order <= MAX_LPC_ORDER
+requires qlp_prec >= 2u8 && qlp_prec <= 15u8 && max_p <= u8(MAX_PART_ORDER)
+requires base_off <= MAX_FLAC_OUT_SIZE
+requires best_plan.total_bits <= 0x0fff_ffff_ffff_ffffu64
+ensures best_plan.total_bits <= 0x0fff_ffff_ffff_ffffu64
+modifies best_plan
+{
+    i16[36] qlp_flat;
+    u8[3] cand_orders;
+    u8[3] cand_shifts;
+    const i16 z16 = opaque_zero_i16();
+    const u8 z8 = opaque_zero_u8();
+    for (usize i = 0; i < 36; i++)
+    invariant i <= 36
+    decreases 36 - i {
+        qlp_flat[i] = z16;
+    }
+    for (usize i = 0; i < 3; i++)
+    invariant i <= 3
+    decreases 3 - i {
+        cand_orders[i] = z8;
+        cand_shifts[i] = z8;
+    }
+    const usize n_cands = solve_lpc_candidates(
+        pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, src_kind, wasted_bits, win_kind, max_order, qlp_prec, exhaustive_orders, qlp_flat, cand_orders, cand_shifts
+    );
+    for (usize c = 0; c < n_cands; c++)
+    invariant c <= n_cands
+    invariant best_plan.total_bits <= 0x0fff_ffff_ffff_ffffu64
+    decreases n_cands - c {
+        const u8 ord_u8 = cand_orders[c];
+        const u8 qsh = cand_shifts[c];
+        if (ord_u8 >= 1u8 && ord_u8 <= u8(MAX_LPC_ORDER) && qsh <= 15u8) {
+            const usize base = c * 12;
+            SubframePlan cand;
+            u64 hdr_b = 0u64;
+            u8 bmeth = 0u8;
+            u8 bp = 0u8;
+            if (
+                select_predictor_partitions(
+                    pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, src_kind, eff_bps, wasted_bits, SUBFRAME_KIND_LPC, ord_u8, qlp_flat[base..base + 12], qlp_prec, qsh, max_p, hdr_b, bmeth, bp, cand
+                )
+            ) {
+                u64 ex_b = 0x0fff_ffff_ffff_ffffu64;
+                if (
+                    measure_exact_plan_bits(
+                        pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, src_kind, wasted_bits, SUBFRAME_KIND_LPC, ord_u8, qlp_flat[base..base + 12], qsh, hdr_b, bmeth, bp, cand.part_code[0..64], ex_b
+                    )
+                ) {
+                    finalize_candidate_plan(cand, ex_b, SUBFRAME_KIND_LPC, ord_u8, wasted_bits, qlp_prec, qsh, bmeth, bp, qlp_flat[base..base + 12]);
+                    if (cand.total_bits < best_plan.total_bits) {
+                        copy_subframe_plan(best_plan, cand);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Single-pass selector for the best FIXED predictor order (`0..4`) by L1 residual energy,
+/// matching `libFLAC`'s fast `FLAC__fixed_compute_best_predictor` approach (5x faster than
+/// running partitioned Rice search on all 5 FIXED orders individually).
+u64 clamped_abs_i64(i64 v)
+ensures result <= 0x00ff_ffff_ffff_ffffu64
+{
+    u64 mag = 0u64;
+    if (v >= 0i64) {
+        mag = u64(v);
+    } else if (v > -9223372036854775807i64) {
+        mag = u64(-v);
+    } else {
+        return 0x00ff_ffff_ffff_ffffu64;
+    }
+    if (mag > 0x00ff_ffff_ffff_ffffu64) {
+        return 0x00ff_ffff_ffff_ffffu64;
+    }
+    return mag;
+}
+
+u8 pick_best_fixed_order(
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    usize ch_cnt,
+    usize ch,
+    u8 src_kind,
+    u8 wasted
+)
+requires bs >= 1 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires ch_cnt >= 1 && ch_cnt <= 8 && ch < ch_cnt
+requires wasted <= 24u8
+requires base_off <= MAX_FLAC_OUT_SIZE
+ensures result <= 4u8
+{
+    if (bs <= 4) {
+        return 0u8;
+    }
+    u64 e0 = 0u64;
+    u64 e1 = 0u64;
+    u64 e2 = 0u64;
+    u64 e3 = 0u64;
+    u64 e4 = 0u64;
+    i64 s1 = i64(fetch_sample(pcm32, pcm16, use_i16, base_off, bs, 3, ch_cnt, ch, src_kind, wasted));
+    i64 s2 = i64(fetch_sample(pcm32, pcm16, use_i16, base_off, bs, 2, ch_cnt, ch, src_kind, wasted));
+    i64 s3 = i64(fetch_sample(pcm32, pcm16, use_i16, base_off, bs, 1, ch_cnt, ch, src_kind, wasted));
+    i64 s4 = i64(fetch_sample(pcm32, pcm16, use_i16, base_off, bs, 0, ch_cnt, ch, src_kind, wasted));
+    i64 d1_prev = s1 - s2;
+    i64 d2_prev = d1_prev - (s2 - s3);
+    i64 d3_prev = d2_prev - ((s2 - s3) - (s3 - s4));
+    const usize tail = bs - 4;
+    for (usize step = 0; step < tail; step++)
+    invariant step <= tail
+    invariant e0 <= 0x0fff_ffff_ffff_ffffu64
+    invariant e1 <= 0x0fff_ffff_ffff_ffffu64
+    invariant e2 <= 0x0fff_ffff_ffff_ffffu64
+    invariant e3 <= 0x0fff_ffff_ffff_ffffu64
+    invariant e4 <= 0x0fff_ffff_ffff_ffffu64
+    decreases tail - step {
+        const i64 cur = i64(fetch_sample(pcm32, pcm16, use_i16, base_off, bs, 4 + step, ch_cnt, ch, src_kind, wasted));
+        i64 d1 = 0i64;
+        i64 d2 = 0i64;
+        i64 d3 = 0i64;
+        i64 d4 = 0i64;
+        wrapping {
+            d1 = cur - s1;
+            d2 = d1 - d1_prev;
+            d3 = d2 - d2_prev;
+            d4 = d3 - d3_prev;
+        }
+        const u64 n0 = e0 + clamped_abs_i64(cur);
+        e0 = (n0 > 0x0fff_ffff_ffff_ffffu64) ? 0x0fff_ffff_ffff_ffffu64 : n0;
+        const u64 n1 = e1 + clamped_abs_i64(d1);
+        e1 = (n1 > 0x0fff_ffff_ffff_ffffu64) ? 0x0fff_ffff_ffff_ffffu64 : n1;
+        const u64 n2 = e2 + clamped_abs_i64(d2);
+        e2 = (n2 > 0x0fff_ffff_ffff_ffffu64) ? 0x0fff_ffff_ffff_ffffu64 : n2;
+        const u64 n3 = e3 + clamped_abs_i64(d3);
+        e3 = (n3 > 0x0fff_ffff_ffff_ffffu64) ? 0x0fff_ffff_ffff_ffffu64 : n3;
+        const u64 n4 = e4 + clamped_abs_i64(d4);
+        e4 = (n4 > 0x0fff_ffff_ffff_ffffu64) ? 0x0fff_ffff_ffff_ffffu64 : n4;
+        s1 = cur;
+        d1_prev = d1;
+        d2_prev = d2;
+        d3_prev = d3;
+    }
+    u8 best_ord = 0u8;
+    u64 best_e = e0;
+    if (e1 < best_e) {
+        best_e = e1;
+        best_ord = 1u8;
+    }
+    if (e2 < best_e) {
+        best_e = e2;
+        best_ord = 2u8;
+    }
+    if (e3 < best_e) {
+        best_e = e3;
+        best_ord = 3u8;
+    }
+    if (e4 < best_e) {
+        best_ord = 4u8;
+    }
+    return best_ord;
+}
+
+void search_fixed_predictors(
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    usize ch_cnt,
+    usize ch,
+    u8 src_kind,
+    u8 eff_bps,
+    u8 wasted,
+    u8 max_fixed,
+    u8 max_p,
+    out SubframePlan best_plan
+)
+requires bs >= 1 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires ch_cnt >= 1 && ch_cnt <= 8 && ch < ch_cnt
+requires eff_bps >= 1u8 && eff_bps <= 25u8 && wasted <= 24u8
+requires max_fixed <= 4u8 && max_p <= u8(MAX_PART_ORDER)
+requires base_off <= MAX_FLAC_OUT_SIZE
+requires best_plan.total_bits <= 0x0fff_ffff_ffff_ffffu64
+ensures best_plan.total_bits <= 0x0fff_ffff_ffff_ffffu64
+modifies best_plan
+{
+    i16[12] zero_qlp;
+    const i16 z16 = opaque_zero_i16();
+    for (usize i = 0; i < 12; i++)
+    invariant i <= 12
+    decreases 12 - i {
+        zero_qlp[i] = z16;
+    }
+    const u8 ord = pick_best_fixed_order(pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, src_kind, wasted);
+    if (ord <= max_fixed && bs > usize(ord)) {
+        SubframePlan cand;
+        u64 hdr_b = 0u64;
+        u8 bmeth = 0u8;
+        u8 bp = 0u8;
+        if (
+            select_predictor_partitions(
+                pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, src_kind, eff_bps, wasted, SUBFRAME_KIND_FIXED, ord, zero_qlp, 0u8, 0u8, max_p, hdr_b, bmeth, bp, cand
+            )
+        ) {
+            u64 ex_b = 0x0fff_ffff_ffff_ffffu64;
+            if (
+                measure_exact_plan_bits(
+                    pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, src_kind, wasted, SUBFRAME_KIND_FIXED, ord, zero_qlp, 0u8, hdr_b, bmeth, bp, cand.part_code[0..64], ex_b
+                )
+            ) {
+                finalize_candidate_plan(cand, ex_b, SUBFRAME_KIND_FIXED, ord, wasted, 0u8, 0u8, bmeth, bp, zero_qlp);
+                if (cand.total_bits < best_plan.total_bits) {
+                    copy_subframe_plan(best_plan, cand);
+                }
+            }
+        }
+    }
+}
+
+/// Analyzes one logical channel and selects the globally smallest valid subframe plan
+/// among `CONSTANT`, `VERBATIM`, `FIXED(0..4)`, and `LPC(1..max_lpc_order)`.
+void analyze_channel(
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    usize ch_cnt,
+    usize ch,
+    u8 src_kind,
+    u8 sub_bps,
+    u8 level,
+    out SubframePlan best_plan
+)
+requires bs >= 1 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires ch_cnt >= 1 && ch_cnt <= 8 && ch < ch_cnt
+requires sub_bps >= 8u8 && sub_bps <= 25u8
+requires level <= MAX_COMPRESSION_LEVEL
+requires base_off <= MAX_FLAC_OUT_SIZE
+ensures best_plan.total_bits <= 0x0fff_ffff_ffff_ffffu64
+modifies best_plan
+{
+    init_subframe_plan(best_plan);
+
+    // Scan once for CONSTANT and wasted trailing zero bits.
+    const i32 first = fetch_sample(pcm32, pcm16, use_i16, base_off, bs, 0, ch_cnt, ch, src_kind, 0u8);
+    bool is_const = true;
+    u32 or_all = 0u32;
+    wrapping {
+        or_all = u32(first);
+    }
+    for (usize i = 1; i < bs; i++)
+    invariant i >= 1 && i <= bs
+    decreases bs - i {
+        const i32 s = fetch_sample(pcm32, pcm16, use_i16, base_off, bs, i, ch_cnt, ch, src_kind, 0u8);
+        if (s != first) {
+            is_const = false;
+        }
+        u32 su = 0u32;
+        wrapping {
+            su = u32(s);
+        }
+        or_all |= su;
+    }
+
+    if (is_const) {
+        best_plan.kind = SUBFRAME_KIND_CONST;
+        best_plan.const_val = first;
+        best_plan.wasted_bits = 0u8;
+        best_plan.total_bits = 8u64 + u64(sub_bps);
+        best_plan.valid = 1u8;
+        return;
+    }
+
+    u8 wasted = 0u8;
+    u8 eff_bps = sub_bps;
+    if (or_all != 0u32) {
+        const u32 tz = ctz_u32(or_all);
+        if (tz > 0u32 && tz < u32(sub_bps)) {
+            const u8 w = u8(tz);
+            if (w < sub_bps) {
+                wasted = w;
+                eff_bps = sub_bps - w;
+            }
+        }
+    }
+
+    // Baseline guaranteed fallback: VERBATIM.
+    best_plan.kind = SUBFRAME_KIND_VERBATIM;
+    best_plan.wasted_bits = wasted;
+    best_plan.total_bits = subframe_header_bits(SUBFRAME_KIND_VERBATIM, 0u8, wasted, eff_bps, 0u8) + u64(bs) * u64(eff_bps);
+    best_plan.valid = 1u8;
+
+    u8 max_p = 6u8;
+    if (level <= 2u8) {
+        max_p = 3u8;
+    } else if (level <= 4u8) {
+        max_p = 4u8;
+    } else if (level == 5u8) {
+        max_p = 5u8;
+    }
+    u32 max_lpc = 12u32;
+    if (level <= 2u8) {
+        max_lpc = 0u32;
+    } else if (level == 3u8) {
+        max_lpc = 6u32;
+    } else if (level <= 6u8) {
+        max_lpc = 8u32;
+    }
+    u8 qlp_prec = 12u8;
+    if (eff_bps > 16u8 && level >= 5u8) {
+        qlp_prec = 14u8;
+    }
+
+    // Evaluate FIXED orders 0..4 (single-pass L1 energy selection -> fast at all levels including L0).
+    search_fixed_predictors(
+        pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, src_kind, eff_bps, wasted, 4u8, max_p, best_plan
+    );
+
+    // Evaluate LPC (levels >= 3) via Tukey(0.5), plus Hann at levels 7..8.
+    if (max_lpc > 0u32 && bs > usize(max_lpc) + 2) {
+        search_lpc_window(
+            pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, src_kind, eff_bps, wasted, WIN_TUKEY50, max_lpc, qlp_prec, max_p, level >= 7u8, best_plan
+        );
+        if (level >= 7u8) {
+            search_lpc_window(
+                pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, src_kind, eff_bps, wasted, WIN_HANN, max_lpc, qlp_prec, max_p, true, best_plan
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Subframe & Frame Bitstream Emitters (RFC 9639 §9)
+// ============================================================================
+void write_subframe(
+    out MsbBitWriter bw,
+    u8[] dst,
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    usize ch_cnt,
+    usize ch,
+    u8 src_kind,
+    u8 sub_bps,
+    const SubframePlan plan
+)
+requires bw.pos <= dst.len && bw.bits <= 31u32
+requires bs >= 1 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires ch_cnt >= 1 && ch_cnt <= 8 && ch < ch_cnt
+requires sub_bps >= 8u8 && sub_bps <= 25u8
+requires base_off <= MAX_FLAC_OUT_SIZE
+ensures bw.pos <= dst.len && bw.bits <= 31u32
+modifies bw, dst
+{
+    u8 wasted = 0u8;
+    u8 eff_bps = sub_bps;
+    if (plan.wasted_bits < sub_bps) {
+        wasted = plan.wasted_bits;
+        eff_bps = sub_bps - plan.wasted_bits;
+    }
+    const u32 ord = (plan.order <= u8(MAX_LPC_ORDER)) ? u32(plan.order) : 0u32;
+
+    // 1. Subframe header byte: 0 (pad) | 6-bit type | 1-bit wasted_flag
+    u8 stype = 1u8; // VERBATIM
+    if (plan.kind == SUBFRAME_KIND_CONST) {
+        stype = 0u8;
+    } else if (plan.kind == SUBFRAME_KIND_FIXED && ord <= 4u32) {
+        stype = 8u8 + u8(ord);
+    } else if (plan.kind == SUBFRAME_KIND_LPC && ord >= 1u32 && ord <= MAX_LPC_ORDER) {
+        stype = 32u8 + u8(ord - 1u32);
+    }
+    const u8 wflag = (wasted > 0u8) ? 1u8 : 0u8;
+    bw_put_bits(bw, dst, u64((u32(stype) << 1u32) | u32(wflag)), 8u32);
+    if (wasted > 0u8) {
+        bw_put_unary(bw, dst, u32(wasted - 1u8));
+    }
+
+    // 2. CONSTANT subframe
+    if (plan.kind == SUBFRAME_KIND_CONST) {
+        bw_put_signed(bw, dst, i64(plan.const_val), u32(eff_bps));
+        return;
+    }
+
+    // 3. VERBATIM subframe
+    if (plan.kind == SUBFRAME_KIND_VERBATIM || bs <= usize(ord) || (plan.kind == SUBFRAME_KIND_LPC && ord == 0u32)) {
+        for (usize i = 0; i < bs; i++)
+        invariant i <= bs
+        invariant bw.pos <= dst.len && bw.bits <= 31u32
+        decreases bs - i {
+            const i32 s = fetch_sample(pcm32, pcm16, use_i16, base_off, bs, i, ch_cnt, ch, src_kind, wasted);
+            bw_put_signed(bw, dst, i64(s), u32(eff_bps));
+        }
+        return;
+    }
+
+    // 4. Warm-up samples (`0..ord-1`) + LPC header if LPC
+    i32[16] hist;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        hist[i] = 0i32;
+    }
+    for (usize i = 0; i < usize(ord); i++)
+    invariant i <= usize(ord)
+    invariant bw.pos <= dst.len && bw.bits <= 31u32
+    decreases usize(ord) - i {
+        const i32 s = fetch_sample(pcm32, pcm16, use_i16, base_off, bs, i, ch_cnt, ch, src_kind, wasted);
+        hist[i & 15] = s;
+        bw_put_signed(bw, dst, i64(s), u32(eff_bps));
+    }
+
+    const u8 qshift = (plan.qlp_shift <= 15u8) ? plan.qlp_shift : 0u8;
+    if (plan.kind == SUBFRAME_KIND_LPC) {
+        const u8 qprec = (plan.qlp_prec >= 2u8 && plan.qlp_prec <= 15u8) ? plan.qlp_prec : 12u8;
+        bw_put_bits(bw, dst, u64(qprec - 1u8), 4u32);
+        bw_put_signed(bw, dst, i64(qshift), 5u32);
+        for (usize j = 0; j < usize(ord); j++)
+        invariant j <= usize(ord)
+        invariant bw.pos <= dst.len && bw.bits <= 31u32
+        decreases usize(ord) - j {
+            bw_put_signed(bw, dst, i64(plan.qlp[j]), u32(qprec));
+        }
+    }
+
+    // 5. Partitioned RICE / RICE2 residuals
+    const u8 method = (plan.rice_method <= 1u8) ? plan.rice_method : 0u8;
+    const u8 p_ord = (plan.part_order <= u8(MAX_PART_ORDER)) ? plan.part_order : 0u8;
+    const usize nparts = 1 << usize(p_ord);
+    const usize part_sz = bs >> usize(p_ord);
+    if (part_sz <= usize(ord)) {
+        bw.overflow = 1u8;
+        return;
+    }
+    bw_put_bits(bw, dst, u64(method), 2u32);
+    bw_put_bits(bw, dst, u64(p_ord), 4u32);
+
+    const u8 esc_code = (method == 0u8) ? 15u8 : 31u8;
+    const u32 p_bits = (method == 0u8) ? 4u32 : 5u32;
+    const u8 rkind = (plan.kind == SUBFRAME_KIND_LPC) ? SUBFRAME_KIND_LPC : SUBFRAME_KIND_FIXED;
+
+    for (usize q = 0; q < nparts; q++)
+    invariant q <= nparts
+    invariant bw.pos <= dst.len && bw.bits <= 31u32
+    decreases nparts - q {
+        const u8 pc = plan.part_code[q];
+        const usize start_i = (q == 0) ? usize(ord) : (q * part_sz);
+        const usize end_i = (q + 1) * part_sz;
+        const usize part_end = min_usize(end_i, bs);
+        usize idx = min_usize(start_i, part_end);
+        if (pc >= 128u8) {
+            const u8 rb = pc - 128u8;
+            const u8 raw_bps = (rb <= 31u8) ? rb : 31u8;
+            bw_put_bits(bw, dst, u64(esc_code), p_bits);
+            bw_put_bits(bw, dst, u64(raw_bps), 5u32);
+            while (idx < part_end)
+            invariant idx <= part_end
+            invariant bw.pos <= dst.len && bw.bits <= 31u32
+            decreases part_end - idx {
+                const i32 s = fetch_sample(pcm32, pcm16, use_i16, base_off, bs, idx, ch_cnt, ch, src_kind, wasted);
+                const i64 res = compute_residual(s, hist, idx, rkind, u8(ord), plan.qlp, qshift);
+                if (raw_bps > 0u8) {
+                    bw_put_signed(bw, dst, res, u32(raw_bps));
+                }
+                hist[idx & 15] = s;
+                idx += 1;
+            }
+        } else {
+            const u8 k = (pc < esc_code) ? pc : 0u8;
+            bw_put_bits(bw, dst, u64(k), p_bits);
+            const u32 sh = u32(k);
+            const u32 rem_mask = (sh == 0u32) ? 0u32 : ((1u32 << sh) - 1u32);
+            while (idx < part_end)
+            invariant idx <= part_end
+            invariant bw.pos <= dst.len && bw.bits <= 31u32
+            decreases part_end - idx {
+                const i32 s = fetch_sample(pcm32, pcm16, use_i16, base_off, bs, idx, ch_cnt, ch, src_kind, wasted);
+                const i64 res = compute_residual(s, hist, idx, rkind, u8(ord), plan.qlp, qshift);
+                const i64 clamped = (res < -2147483647i64) ? -2147483647i64 : (
+                    (res > 2147483647i64) ? 2147483647i64 : res
+                );
+                const u32 folded = (clamped >= 0i64) ? u32(u64(clamped) << 1u64) : u32(
+                    (u64(-clamped) << 1u64) - 1u64
+                );
+                const u32 quot = folded >> sh;
+                bw_put_unary(bw, dst, quot);
+                if (sh > 0u32) {
+                    bw_put_bits(bw, dst, u64(folded & rem_mask), sh);
+                }
+                hist[idx & 15] = s;
+                idx += 1;
+            }
+        }
+    }
+}
+
+/// Encodes RFC 9639 §9.1 block-size 4-bit code (returns 6 or 7 for uncommon 8/16-bit sizes).
+u8 encode_block_size_code(usize bs) {
+    if (bs == 192) {
+        return 1u8;
+    }
+    if (bs == 576) {
+        return 2u8;
+    }
+    if (bs == 1152) {
+        return 3u8;
+    }
+    if (bs == 2304) {
+        return 4u8;
+    }
+    if (bs == 4608) {
+        return 5u8;
+    }
+    if (bs == 256) {
+        return 8u8;
+    }
+    if (bs == 512) {
+        return 9u8;
+    }
+    if (bs == 1024) {
+        return 10u8;
+    }
+    if (bs == 2048) {
+        return 11u8;
+    }
+    if (bs == 4096) {
+        return 12u8;
+    }
+    if (bs == 8192) {
+        return 13u8;
+    }
+    if (bs == 16384) {
+        return 14u8;
+    }
+    if (bs <= 256) {
+        return 6u8;
+    }
+    return 7u8;
+}
+
+/// Encodes RFC 9639 §9.1.2 sample-rate 4-bit code.
+u8 encode_sample_rate_code(u32 sr) {
+    if (sr == 88200u32) {
+        return 1u8;
+    }
+    if (sr == 176400u32) {
+        return 2u8;
+    }
+    if (sr == 192000u32) {
+        return 3u8;
+    }
+    if (sr == 8000u32) {
+        return 4u8;
+    }
+    if (sr == 16000u32) {
+        return 5u8;
+    }
+    if (sr == 22050u32) {
+        return 6u8;
+    }
+    if (sr == 24000u32) {
+        return 7u8;
+    }
+    if (sr == 32000u32) {
+        return 8u8;
+    }
+    if (sr == 44100u32) {
+        return 9u8;
+    }
+    if (sr == 48000u32) {
+        return 10u8;
+    }
+    if (sr == 96000u32) {
+        return 11u8;
+    }
+    if (sr % 1000u32 == 0u32 && sr / 1000u32 <= 255u32) {
+        return 12u8;
+    }
+    if (sr <= 65535u32) {
+        return 13u8;
+    }
+    if (sr % 10u32 == 0u32 && sr / 10u32 <= 65535u32) {
+        return 14u8;
+    }
+    return 0u8;
+}
+
+u8 encode_bps_code(u8 bps) {
+    if (bps == 8u8) {
+        return 1u8;
+    }
+    if (bps == 16u8) {
+        return 4u8;
+    }
+    if (bps == 24u8) {
+        return 6u8;
+    }
+    return 0u8;
+}
+
+/// Writes the RFC 9639 §9.1 frame header + CRC-8 into `dst` starting at `bw.pos`.
+void write_frame_header(
+    out MsbBitWriter bw,
+    u8[] dst,
+    usize frame_start,
+    usize bs,
+    u32 sample_rate,
+    u8 ch_assign,
+    u8 bps,
+    u64 frame_number
+)
+requires frame_start <= dst.len
+requires bw.pos == frame_start && bw.bits == 0u32
+requires bs >= 1 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires frame_number <= 0x7fff_ffffu64
+ensures bw.pos <= dst.len && bw.bits == 0u32
+modifies bw, dst
+{
+    const u8 bs_code = encode_block_size_code(bs);
+    const u8 sr_code = encode_sample_rate_code(sample_rate);
+    const u8 bps_code = encode_bps_code(bps);
+
+    // 14-bit sync (0x3FFE) + 1-bit reserved (0) + 1-bit fixed blocking strategy (0) = 0xFFF8
+    bw_put_bits(bw, dst, 0xfff8u64, 16u32);
+    bw_put_bits(bw, dst, u64(bs_code), 4u32);
+    bw_put_bits(bw, dst, u64(sr_code), 4u32);
+    bw_put_bits(bw, dst, u64(ch_assign & 0x0fu8), 4u32);
+    bw_put_bits(bw, dst, u64(bps_code), 3u32);
+    bw_put_bits(bw, dst, 0u64, 1u32); // reserved 0
+    bw_put_utf8_u31(bw, dst, frame_number);
+
+    if (bs_code == 6u8) {
+        bw_put_bits(bw, dst, u64(bs - 1), 8u32);
+    } else if (bs_code == 7u8) {
+        bw_put_bits(bw, dst, u64(bs - 1), 16u32);
+    }
+    if (sr_code == 12u8) {
+        bw_put_bits(bw, dst, u64(sample_rate / 1000u32), 8u32);
+    } else if (sr_code == 13u8) {
+        bw_put_bits(bw, dst, u64(sample_rate), 16u32);
+    } else if (sr_code == 14u8) {
+        bw_put_bits(bw, dst, u64(sample_rate / 10u32), 16u32);
+    }
+    bw_align_zero(bw, dst);
+    if (bw.overflow != 0u8) {
+        return;
+    }
+    if (bw.pos < frame_start || bw.pos == dst.len) {
+        bw.overflow = 1u8;
+        return;
+    }
+    const u8 crc8 = fm.flac_crc8(dst[frame_start..bw.pos]);
+    dst[bw.pos] = crc8;
+    bw.pos += 1;
+}
+
+/// Encodes one stereo frame (`channels == 2`), adaptively selecting the smallest mode among
+/// `INDEPENDENT`, `LEFT_SIDE`, `RIGHT_SIDE`, and `MID_SIDE` for `level` in `{1, 2, 4, 5, 6, 7, 8}`
+/// (`levels 0` and `3` encode independent stereo, matching standard libFLAC level presets).
+i32 encode_stereo_frame(
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    u32 sample_rate,
+    u8 bps,
+    u8 level,
+    u64 frame_number,
+    u8[] dst,
+    usize dst_off,
+    out usize out_frame_bytes
+)
+requires bs >= 1 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires bps >= 8u8 && bps <= 24u8
+requires level <= MAX_COMPRESSION_LEVEL
+requires frame_number <= 0x7fff_ffffu64
+requires dst_off <= dst.len
+requires base_off <= MAX_FLAC_OUT_SIZE
+ensures out_frame_bytes <= dst.len - dst_off
+modifies dst, out_frame_bytes
+{
+    out_frame_bytes = 0;
+    SubframePlan plan_l;
+    SubframePlan plan_r;
+    analyze_channel(pcm32, pcm16, use_i16, base_off, bs, 2, 0, CH_SRC_DIRECT, bps, level, plan_l);
+    analyze_channel(pcm32, pcm16, use_i16, base_off, bs, 2, 1, CH_SRC_DIRECT, bps, level, plan_r);
+
+    u8 ch_assign = fm.FLAC_CH_INDEPENDENT_2;
+    u64 best_bits = plan_l.total_bits + plan_r.total_bits;
+
+    SubframePlan plan_m;
+    SubframePlan plan_s;
+    init_subframe_plan(plan_m);
+    init_subframe_plan(plan_s);
+    if (level >= 1u8 && level != 3u8) {
+        analyze_channel(pcm32, pcm16, use_i16, base_off, bs, 2, 0, CH_SRC_MID, bps, level, plan_m);
+        analyze_channel(pcm32, pcm16, use_i16, base_off, bs, 2, 1, CH_SRC_SIDE, bps + 1u8, level, plan_s);
+
+        const u64 ls_bits = plan_l.total_bits + plan_s.total_bits;
+        if (ls_bits < best_bits) {
+            best_bits = ls_bits;
+            ch_assign = fm.FLAC_CH_LEFT_SIDE;
+        }
+        const u64 rs_bits = plan_s.total_bits + plan_r.total_bits;
+        if (rs_bits < best_bits) {
+            best_bits = rs_bits;
+            ch_assign = fm.FLAC_CH_RIGHT_SIDE;
+        }
+        const u64 ms_bits = plan_m.total_bits + plan_s.total_bits;
+        if (ms_bits < best_bits) {
+            best_bits = ms_bits;
+            ch_assign = fm.FLAC_CH_MID_SIDE;
+        }
+    }
+
+    MsbBitWriter bw = { .pos = dst_off, .buf = 0u64, .bits = 0u32, .overflow = 0u8, };
+    write_frame_header(bw, dst, dst_off, bs, sample_rate, ch_assign, bps, frame_number);
+    if (ch_assign == fm.FLAC_CH_LEFT_SIDE) {
+        write_subframe(bw, dst, pcm32, pcm16, use_i16, base_off, bs, 2, 0, CH_SRC_DIRECT, bps, plan_l);
+        write_subframe(bw, dst, pcm32, pcm16, use_i16, base_off, bs, 2, 1, CH_SRC_SIDE, bps + 1u8, plan_s);
+    } else if (ch_assign == fm.FLAC_CH_RIGHT_SIDE) {
+        write_subframe(bw, dst, pcm32, pcm16, use_i16, base_off, bs, 2, 0, CH_SRC_SIDE, bps + 1u8, plan_s);
+        write_subframe(bw, dst, pcm32, pcm16, use_i16, base_off, bs, 2, 1, CH_SRC_DIRECT, bps, plan_r);
+    } else if (ch_assign == fm.FLAC_CH_MID_SIDE) {
+        write_subframe(bw, dst, pcm32, pcm16, use_i16, base_off, bs, 2, 0, CH_SRC_MID, bps, plan_m);
+        write_subframe(bw, dst, pcm32, pcm16, use_i16, base_off, bs, 2, 1, CH_SRC_SIDE, bps + 1u8, plan_s);
+    } else {
+        write_subframe(bw, dst, pcm32, pcm16, use_i16, base_off, bs, 2, 0, CH_SRC_DIRECT, bps, plan_l);
+        write_subframe(bw, dst, pcm32, pcm16, use_i16, base_off, bs, 2, 1, CH_SRC_DIRECT, bps, plan_r);
+    }
+    bw_align_zero(bw, dst);
+    if (bw.overflow != 0u8 || bw.pos < dst_off || dst.len - bw.pos < 2) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    const u16 crc16 = fm.flac_crc16(dst[dst_off..bw.pos]);
+    store_be16(dst, bw.pos, crc16);
+    bw.pos += 2;
+    out_frame_bytes = bw.pos - dst_off;
+    return ERR_OK;
+}
+
+/// Encodes one multi-channel (`1..8` channels, independent assignment) FLAC frame.
+i32 encode_independent_frame(
+    const i32[] pcm32,
+    const i16[] pcm16,
+    bool use_i16,
+    usize base_off,
+    usize bs,
+    usize ch_cnt,
+    u32 sample_rate,
+    u8 bps,
+    u8 level,
+    u64 frame_number,
+    u8[] dst,
+    usize dst_off,
+    out usize out_frame_bytes
+)
+requires bs >= 1 && bs <= usize(MAX_FLAC_BLOCK_SIZE)
+requires ch_cnt >= 1 && ch_cnt <= 8
+requires bps >= 8u8 && bps <= 24u8
+requires level <= MAX_COMPRESSION_LEVEL
+requires frame_number <= 0x7fff_ffffu64
+requires dst_off <= dst.len
+requires base_off <= MAX_FLAC_OUT_SIZE
+ensures out_frame_bytes <= dst.len - dst_off
+modifies dst, out_frame_bytes
+{
+    out_frame_bytes = 0;
+    MsbBitWriter bw = { .pos = dst_off, .buf = 0u64, .bits = 0u32, .overflow = 0u8, };
+    write_frame_header(bw, dst, dst_off, bs, sample_rate, u8(ch_cnt - 1), bps, frame_number);
+    for (usize ch = 0; ch < ch_cnt; ch++)
+    invariant ch <= ch_cnt
+    invariant bw.pos <= dst.len && bw.bits <= 31u32
+    decreases ch_cnt - ch {
+        SubframePlan plan;
+        analyze_channel(pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, CH_SRC_DIRECT, bps, level, plan);
+        write_subframe(bw, dst, pcm32, pcm16, use_i16, base_off, bs, ch_cnt, ch, CH_SRC_DIRECT, bps, plan);
+        if (bw.overflow != 0u8) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+    }
+    bw_align_zero(bw, dst);
+    if (bw.overflow != 0u8 || bw.pos < dst_off || dst.len - bw.pos < 2) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    const u16 crc16 = fm.flac_crc16(dst[dst_off..bw.pos]);
+    store_be16(dst, bw.pos, crc16);
+    bw.pos += 2;
+    out_frame_bytes = bw.pos - dst_off;
+    return ERR_OK;
+}
+
+/// Emits the 42-byte RFC 9639 `"fLaC"` magic + `is_last=1` 34-byte `STREAMINFO` block.
+void write_streaminfo_header(
+    u16 min_block_size,
+    u16 max_block_size,
+    u32 min_frame_size,
+    u32 max_frame_size,
+    u32 sample_rate,
+    u8 channels,
+    u8 bits_per_sample,
+    u64 total_samples,
+    u64 md5_hi,
+    u64 md5_lo,
+    u8[] out_hdr
+)
+requires out_hdr.len >= FLAC_HEADER_SIZE
+requires channels >= 1u8 && channels <= MAX_FLAC_CHANNELS
+requires bits_per_sample >= 8u8 && bits_per_sample <= 24u8
+modifies out_hdr
+{
+    // "fLaC"
+    out_hdr[0] = 0x66u8;
+    out_hdr[1] = 0x4cu8;
+    out_hdr[2] = 0x61u8;
+    out_hdr[3] = 0x43u8;
+    // Metadata block header: is_last=1 (0x80) | type=0 (STREAMINFO), length = 34 (0x000022)
+    out_hdr[4] = 0x80u8;
+    out_hdr[5] = 0x00u8;
+    out_hdr[6] = 0x00u8;
+    out_hdr[7] = 34u8;
+
+    // STREAMINFO payload starts at byte 8 (34 bytes: 8..42)
+    store_be16(out_hdr, 8, min_block_size);
+    store_be16(out_hdr, 10, max_block_size);
+
+    const u32 min_fs = (min_frame_size <= 0x00ff_ffffu32) ? min_frame_size : 0u32;
+    const u32 max_fs = (max_frame_size <= 0x00ff_ffffu32) ? max_frame_size : 0u32;
+    out_hdr[12] = u8((min_fs >> 16u32) & 0xffu32);
+    out_hdr[13] = u8((min_fs >> 8u32) & 0xffu32);
+    out_hdr[14] = u8(min_fs & 0xffu32);
+    out_hdr[15] = u8((max_fs >> 16u32) & 0xffu32);
+    out_hdr[16] = u8((max_fs >> 8u32) & 0xffu32);
+    out_hdr[17] = u8(max_fs & 0xffu32);
+
+    // 20-bit sample_rate | 3-bit (channels - 1) | 5-bit (bps - 1) | 36-bit total_samples = 64 bits
+    // If total_samples overflowed 36 bits (> 0x000f_ffff_ffff), encode 0 ("unknown") per RFC 9639 §8.2.
+    const u64 sr20 = u64(sample_rate & 0x000f_ffffu32);
+    const u64 ch3 = u64((channels - 1u8) & 0x07u8);
+    const u64 bps5 = u64((bits_per_sample - 1u8) & 0x1fu8);
+    const u64 ts36 = (total_samples <= 0x000f_ffff_ffffu64) ? total_samples : 0u64;
+    const u64 packed = (sr20 << 44u64) | (ch3 << 41u64) | (bps5 << 36u64) | ts36;
+    store_be64(out_hdr, 18, packed);
+
+    store_be64(out_hdr, 26, md5_hi);
+    store_be64(out_hdr, 34, md5_lo);
+}
+
+u32 resolve_block_size(const FlacEncodeConfig cfg) {
+    if (cfg.block_size == 0u32) {
+        return (cfg.level <= 2u8) ? 1152u32 : 4096u32;
+    }
+    return cfg.block_size;
+}
+
+void record_frame_stats(
+    out u64 frame_number,
+    out u64 total_samples,
+    out u64 total_bytes_written,
+    out u32 min_frame_size,
+    out u32 max_frame_size,
+    usize bs,
+    usize frame_bytes
+)
+modifies frame_number, total_samples, total_bytes_written, min_frame_size, max_frame_size
+{
+    if (frame_number < 0x8000_0000u64) {
+        frame_number += 1u64;
+    }
+    if (u64(bs) <= 0x000f_ffff_ffffu64 && total_samples <= 0x000f_ffff_ffffu64 - u64(bs)) {
+        total_samples += u64(bs);
+    } else {
+        // Sentinel > 36-bit max signals `write_streaminfo_header` to write 0 ("unknown").
+        total_samples = 0x0010_0000_0000u64;
+    }
+    if (total_bytes_written <= 0xffff_ffff_ffff_ffffu64 - u64(frame_bytes)) {
+        total_bytes_written += u64(frame_bytes);
+    }
+    if (frame_bytes > 0 && frame_bytes <= 0x00ff_ffff) {
+        const u32 fs = u32(frame_bytes);
+        if (min_frame_size == 0u32 || fs < min_frame_size) {
+            min_frame_size = fs;
+        }
+        if (fs > max_frame_size) {
+            max_frame_size = fs;
+        }
+    }
+}
+
+// ============================================================================
+// Public O(1)-RAM Streaming Push Encoder API
+// ============================================================================
+/// Initializes a zero-allocation O(1)-RAM streaming FLAC encoder and writes the initial
+/// 42-byte `"fLaC"` + `STREAMINFO` placeholder header into `out_header[0..42]`.
+pub i32 flac_stream_encoder_init(
+    out FlacStreamEncoder senc,
+    const FlacEncodeConfig cfg,
+    noalias u8[] out_header,
+    out usize out_header_len
+)
+modifies senc, out_header, out_header_len
+{
+    out_header_len = 0;
+    zero_stream_encoder(senc);
+    if (
+        cfg.reserved != 0u8 || cfg.sample_rate == 0u32 || cfg.sample_rate > MAX_FLAC_ENC_SAMPLE_RATE || cfg.channels == 0u8 || cfg.channels > MAX_FLAC_CHANNELS || cfg.bits_per_sample < 8u8 || cfg.bits_per_sample > 24u8 || (
+            cfg.bits_per_sample != 8u8 && cfg.bits_per_sample != 16u8 && cfg.bits_per_sample != 24u8
+        ) || cfg.level > MAX_COMPRESSION_LEVEL
+    ) {
+        return ERR_INVALID_ARG;
+    }
+    const u32 bs = resolve_block_size(cfg);
+    if (bs < MIN_FLAC_BLOCK_SIZE || bs > MAX_FLAC_BLOCK_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    if (out_header.len < FLAC_HEADER_SIZE) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    senc.sample_rate = cfg.sample_rate;
+    senc.block_size = bs;
+    senc.min_block_size = u16(bs);
+    senc.max_block_size = u16(bs);
+    senc.channels = cfg.channels;
+    senc.bits_per_sample = cfg.bits_per_sample;
+    senc.level = cfg.level;
+    senc.magic = FLAC_SENC_MAGIC;
+    senc.sticky_err = ERR_OK;
+    senc.total_bytes_written = u64(FLAC_HEADER_SIZE);
+    write_streaminfo_header(
+        u16(bs), u16(bs), 0u32, 0u32, cfg.sample_rate, cfg.channels, cfg.bits_per_sample, 0u64, 0u64, 0u64, out_header
+    );
+    out_header_len = FLAC_HEADER_SIZE;
+    return ERR_OK;
+}
+
+/// Pushes an arbitrary chunk of interleaved `i32` PCM samples into the streaming encoder.
+/// Caller retains `pcm_buf` (`len >= block_size * channels`) across calls. Completed FLAC
+/// frames are emitted into `out_flac`. Returns `ERR_OUTPUT_TOO_SMALL` (non-sticky) if
+/// `out_flac` cannot fit a pending completed frame.
+/// IMPORTANT: Callers MUST always advance their input slice by `in_consumed` even when
+/// `ERR_OUTPUT_TOO_SMALL` is returned (the completed block remains staged in `pcm_buf`
+/// and has already been absorbed into the running MD5).
+pub i32 flac_stream_encoder_push_i32(
+    out FlacStreamEncoder senc,
+    noalias i32[] pcm_buf,
+    noalias const i32[] in_pcm,
+    out usize in_consumed,
+    noalias u8[] out_flac,
+    out usize out_written
+)
+modifies senc, pcm_buf, out_flac, in_consumed, out_written
+{
+    in_consumed = 0;
+    out_written = 0;
+    if (
+        senc.magic != FLAC_SENC_MAGIC || senc.sample_rate == 0u32 || senc.sample_rate > MAX_FLAC_ENC_SAMPLE_RATE || senc.block_size < MIN_FLAC_BLOCK_SIZE || senc.block_size > MAX_FLAC_BLOCK_SIZE || senc.channels == 0u8 || senc.channels > MAX_FLAC_CHANNELS || senc.bits_per_sample < 8u8 || senc.bits_per_sample > 24u8 || (
+            senc.bits_per_sample != 8u8 && senc.bits_per_sample != 16u8 && senc.bits_per_sample != 24u8
+        ) || senc.level > MAX_COMPRESSION_LEVEL || senc.finished > 1u8 || senc.md5_buf_len >= 64u32 || senc.buffered_frames > senc.block_size
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (senc.sticky_err != ERR_OK) {
+        return senc.sticky_err;
+    }
+    if (senc.finished != 0u8) {
+        return ERR_ALREADY_FINISHED;
+    }
+    const u32 sr = senc.sample_rate;
+    const u8 bps = senc.bits_per_sample;
+    const u8 level = senc.level;
+    const usize ch_cnt = usize(senc.channels);
+    const usize bs = usize(senc.block_size);
+    if (pcm_buf.len < bs * ch_cnt) {
+        return ERR_INVALID_ARG;
+    }
+    if (in_pcm.len > MAX_FLAC_OUT_SIZE || out_flac.len > MAX_FLAC_OUT_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (in_pcm.len % ch_cnt != 0) {
+        return ERR_INVALID_ARG;
+    }
+
+    const i16[1] dummy16 = { 0i16 };
+    usize in_pos = 0;
+    usize out_pos = 0;
+    usize buf_frames = usize(senc.buffered_frames);
+    u64 fnum = senc.frame_number;
+    u64 tsamp = senc.total_samples;
+    u64 tbytes = senc.total_bytes_written;
+    u32 min_fs = senc.min_frame_size;
+    u32 max_fs = senc.max_frame_size;
+
+    // If a full block was already buffered (e.g., retry after ERR_OUTPUT_TOO_SMALL), emit it first.
+    if (buf_frames >= bs) {
+        if (fnum > 0x7fff_ffffu64) {
+            senc.sticky_err = ERR_INPUT_TOO_LARGE;
+            return ERR_INPUT_TOO_LARGE;
+        }
+        usize fbytes = 0;
+        i32 frc = ERR_OK;
+        if (ch_cnt == 2 && pcm_buf.len >= bs * 2) {
+            frc = encode_stereo_frame(
+                pcm_buf, dummy16[0..0], false, 0, bs, sr, bps, level, fnum, out_flac, 0, fbytes
+            );
+        } else {
+            frc = encode_independent_frame(
+                pcm_buf, dummy16[0..0], false, 0, bs, ch_cnt, sr, bps, level, fnum, out_flac, 0, fbytes
+            );
+        }
+        if (frc != ERR_OK || fbytes > out_flac.len) {
+            return (frc != ERR_OK) ? frc : ERR_OUTPUT_TOO_SMALL;
+        }
+        out_pos = fbytes;
+        record_frame_stats(fnum, tsamp, tbytes, min_fs, max_fs, bs, fbytes);
+        buf_frames = 0;
+    }
+
+    const usize total_in_frames = in_pcm.len / ch_cnt;
+    usize frames_done = 0;
+    while (frames_done < total_in_frames)
+    invariant frames_done <= total_in_frames
+    invariant frames_done <= MAX_FLAC_OUT_SIZE
+    invariant in_pos <= in_pcm.len
+    invariant out_pos <= out_flac.len
+    invariant buf_frames <= bs
+    invariant senc.md5_buf_len < 64u32
+    decreases total_in_frames - frames_done {
+        if (buf_frames >= bs) {
+            break;
+        }
+        const usize rem_frames = total_in_frames - frames_done;
+        const usize need = bs - buf_frames;
+        const usize take = min_pos_usize(rem_frames, need);
+        const usize dst_base = buf_frames * ch_cnt;
+        const usize n_samps = take * ch_cnt;
+        if (n_samps > in_pcm.len - in_pos || dst_base > pcm_buf.len || n_samps > pcm_buf.len - dst_base) {
+            break;
+        }
+        // Validate sample range BEFORE mutating MD5 / staging state.
+        for (usize k = 0; k < n_samps; k++)
+        invariant k <= n_samps
+        decreases n_samps - k {
+            if (!sample_in_range(in_pcm[in_pos + k], bps)) {
+                senc.buffered_frames = u32(buf_frames);
+                senc.frame_number = fnum;
+                senc.total_samples = tsamp;
+                senc.total_bytes_written = tbytes;
+                senc.min_frame_size = min_fs;
+                senc.max_frame_size = max_fs;
+                senc.sticky_err = ERR_SAMPLE_OUT_OF_RANGE;
+                in_consumed = in_pos;
+                out_written = out_pos;
+                return ERR_SAMPLE_OUT_OF_RANGE;
+            }
+        }
+        const i32 z32 = opaque_zero_i32();
+        for (usize k = 0; k < n_samps; k++)
+        invariant k <= n_samps
+        invariant senc.md5_buf_len < 64u32
+        decreases n_samps - k {
+            const i32 sv = in_pcm[in_pos + k];
+            pcm_buf[dst_base + k] = sv ^ z32;
+            md5_feed_sample(senc, sv, bps);
+        }
+        in_pos += n_samps;
+        frames_done += take;
+        const usize next_buf = buf_frames + take;
+
+        if (next_buf >= bs) {
+            if (fnum > 0x7fff_ffffu64) {
+                senc.buffered_frames = u32(next_buf);
+                senc.frame_number = fnum;
+                senc.total_samples = tsamp;
+                senc.total_bytes_written = tbytes;
+                senc.min_frame_size = min_fs;
+                senc.max_frame_size = max_fs;
+                senc.sticky_err = ERR_INPUT_TOO_LARGE;
+                in_consumed = in_pos;
+                out_written = out_pos;
+                return ERR_INPUT_TOO_LARGE;
+            }
+            usize fbytes = 0;
+            i32 frc = ERR_OK;
+            if (ch_cnt == 2 && pcm_buf.len >= bs * 2) {
+                frc = encode_stereo_frame(
+                    pcm_buf, dummy16[0..0], false, 0, bs, sr, bps, level, fnum, out_flac, out_pos, fbytes
+                );
+            } else {
+                frc = encode_independent_frame(
+                    pcm_buf, dummy16[0..0], false, 0, bs, ch_cnt, sr, bps, level, fnum, out_flac, out_pos, fbytes
+                );
+            }
+            if (frc != ERR_OK || fbytes > out_flac.len - out_pos) {
+                // Non-sticky: block stays staged in pcm_buf; caller flushes out_flac and retries!
+                senc.buffered_frames = u32(next_buf);
+                senc.frame_number = fnum;
+                senc.total_samples = tsamp;
+                senc.total_bytes_written = tbytes;
+                senc.min_frame_size = min_fs;
+                senc.max_frame_size = max_fs;
+                in_consumed = in_pos;
+                out_written = out_pos;
+                const i32 err_ret = (frc != ERR_OK) ? frc : ERR_OUTPUT_TOO_SMALL;
+                return (out_pos > 0) ? ERR_OK : err_ret;
+            }
+            out_pos += fbytes;
+            record_frame_stats(fnum, tsamp, tbytes, min_fs, max_fs, bs, fbytes);
+            buf_frames = 0;
+        } else {
+            buf_frames = next_buf;
+        }
+    }
+
+    senc.buffered_frames = u32(buf_frames);
+    senc.frame_number = fnum;
+    senc.total_samples = tsamp;
+    senc.total_bytes_written = tbytes;
+    senc.min_frame_size = min_fs;
+    senc.max_frame_size = max_fs;
+    in_consumed = in_pos;
+    out_written = out_pos;
+    return ERR_OK;
+}
+
+/// Pushes an arbitrary chunk of interleaved `i16` PCM samples into the streaming encoder
+/// (supported for 8-bit and 16-bit streams).
+pub i32 flac_stream_encoder_push_i16(
+    out FlacStreamEncoder senc,
+    noalias i32[] pcm_buf,
+    noalias const i16[] in_pcm,
+    out usize in_consumed,
+    noalias u8[] out_flac,
+    out usize out_written
+)
+modifies senc, pcm_buf, out_flac, in_consumed, out_written
+{
+    in_consumed = 0;
+    out_written = 0;
+    if (
+        senc.magic != FLAC_SENC_MAGIC || senc.sample_rate == 0u32 || senc.sample_rate > MAX_FLAC_ENC_SAMPLE_RATE || senc.block_size < MIN_FLAC_BLOCK_SIZE || senc.block_size > MAX_FLAC_BLOCK_SIZE || senc.channels == 0u8 || senc.channels > MAX_FLAC_CHANNELS || senc.bits_per_sample < 8u8 || senc.bits_per_sample > 24u8 || (
+            senc.bits_per_sample != 8u8 && senc.bits_per_sample != 16u8 && senc.bits_per_sample != 24u8
+        ) || senc.level > MAX_COMPRESSION_LEVEL || senc.finished > 1u8 || senc.md5_buf_len >= 64u32 || senc.buffered_frames > senc.block_size
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (senc.sticky_err != ERR_OK) {
+        return senc.sticky_err;
+    }
+    if (senc.finished != 0u8) {
+        return ERR_ALREADY_FINISHED;
+    }
+    const u32 sr = senc.sample_rate;
+    const u8 bps = senc.bits_per_sample;
+    if (bps == 24u8) {
+        return ERR_INVALID_ARG;
+    }
+    const u8 level = senc.level;
+    const usize ch_cnt = usize(senc.channels);
+    const usize bs = usize(senc.block_size);
+    if (pcm_buf.len < bs * ch_cnt) {
+        return ERR_INVALID_ARG;
+    }
+    if (in_pcm.len > MAX_FLAC_OUT_SIZE || out_flac.len > MAX_FLAC_OUT_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (in_pcm.len % ch_cnt != 0) {
+        return ERR_INVALID_ARG;
+    }
+
+    const i16[1] dummy16 = { 0i16 };
+    usize in_pos = 0;
+    usize out_pos = 0;
+    usize buf_frames = usize(senc.buffered_frames);
+    u64 fnum = senc.frame_number;
+    u64 tsamp = senc.total_samples;
+    u64 tbytes = senc.total_bytes_written;
+    u32 min_fs = senc.min_frame_size;
+    u32 max_fs = senc.max_frame_size;
+
+    if (buf_frames >= bs) {
+        if (fnum > 0x7fff_ffffu64) {
+            senc.sticky_err = ERR_INPUT_TOO_LARGE;
+            return ERR_INPUT_TOO_LARGE;
+        }
+        usize fbytes = 0;
+        i32 frc = ERR_OK;
+        if (ch_cnt == 2 && pcm_buf.len >= bs * 2) {
+            frc = encode_stereo_frame(
+                pcm_buf, dummy16[0..0], false, 0, bs, sr, bps, level, fnum, out_flac, 0, fbytes
+            );
+        } else {
+            frc = encode_independent_frame(
+                pcm_buf, dummy16[0..0], false, 0, bs, ch_cnt, sr, bps, level, fnum, out_flac, 0, fbytes
+            );
+        }
+        if (frc != ERR_OK || fbytes > out_flac.len) {
+            return (frc != ERR_OK) ? frc : ERR_OUTPUT_TOO_SMALL;
+        }
+        out_pos = fbytes;
+        record_frame_stats(fnum, tsamp, tbytes, min_fs, max_fs, bs, fbytes);
+        buf_frames = 0;
+    }
+
+    const usize total_in_frames = in_pcm.len / ch_cnt;
+    usize frames_done = 0;
+    while (frames_done < total_in_frames)
+    invariant frames_done <= total_in_frames
+    invariant frames_done <= MAX_FLAC_OUT_SIZE
+    invariant in_pos <= in_pcm.len
+    invariant out_pos <= out_flac.len
+    invariant buf_frames <= bs
+    invariant senc.md5_buf_len < 64u32
+    decreases total_in_frames - frames_done {
+        if (buf_frames >= bs) {
+            break;
+        }
+        const usize rem_frames = total_in_frames - frames_done;
+        const usize need = bs - buf_frames;
+        const usize take = min_pos_usize(rem_frames, need);
+        const usize dst_base = buf_frames * ch_cnt;
+        const usize n_samps = take * ch_cnt;
+        if (n_samps > in_pcm.len - in_pos || dst_base > pcm_buf.len || n_samps > pcm_buf.len - dst_base) {
+            break;
+        }
+        for (usize k = 0; k < n_samps; k++)
+        invariant k <= n_samps
+        decreases n_samps - k {
+            if (!sample_in_range(i32(in_pcm[in_pos + k]), bps)) {
+                senc.buffered_frames = u32(buf_frames);
+                senc.frame_number = fnum;
+                senc.total_samples = tsamp;
+                senc.total_bytes_written = tbytes;
+                senc.min_frame_size = min_fs;
+                senc.max_frame_size = max_fs;
+                senc.sticky_err = ERR_SAMPLE_OUT_OF_RANGE;
+                in_consumed = in_pos;
+                out_written = out_pos;
+                return ERR_SAMPLE_OUT_OF_RANGE;
+            }
+        }
+        const i32 z32 = opaque_zero_i32();
+        for (usize k = 0; k < n_samps; k++)
+        invariant k <= n_samps
+        invariant senc.md5_buf_len < 64u32
+        decreases n_samps - k {
+            const i32 sv = i32(in_pcm[in_pos + k]);
+            pcm_buf[dst_base + k] = sv ^ z32;
+            md5_feed_sample(senc, sv, bps);
+        }
+        in_pos += n_samps;
+        frames_done += take;
+        const usize next_buf = buf_frames + take;
+
+        if (next_buf >= bs) {
+            if (fnum > 0x7fff_ffffu64) {
+                senc.buffered_frames = u32(next_buf);
+                senc.frame_number = fnum;
+                senc.total_samples = tsamp;
+                senc.total_bytes_written = tbytes;
+                senc.min_frame_size = min_fs;
+                senc.max_frame_size = max_fs;
+                senc.sticky_err = ERR_INPUT_TOO_LARGE;
+                in_consumed = in_pos;
+                out_written = out_pos;
+                return ERR_INPUT_TOO_LARGE;
+            }
+            usize fbytes = 0;
+            i32 frc = ERR_OK;
+            if (ch_cnt == 2 && pcm_buf.len >= bs * 2) {
+                frc = encode_stereo_frame(
+                    pcm_buf, dummy16[0..0], false, 0, bs, sr, bps, level, fnum, out_flac, out_pos, fbytes
+                );
+            } else {
+                frc = encode_independent_frame(
+                    pcm_buf, dummy16[0..0], false, 0, bs, ch_cnt, sr, bps, level, fnum, out_flac, out_pos, fbytes
+                );
+            }
+            if (frc != ERR_OK || fbytes > out_flac.len - out_pos) {
+                senc.buffered_frames = u32(next_buf);
+                senc.frame_number = fnum;
+                senc.total_samples = tsamp;
+                senc.total_bytes_written = tbytes;
+                senc.min_frame_size = min_fs;
+                senc.max_frame_size = max_fs;
+                in_consumed = in_pos;
+                out_written = out_pos;
+                const i32 err_ret = (frc != ERR_OK) ? frc : ERR_OUTPUT_TOO_SMALL;
+                return (out_pos > 0) ? ERR_OK : err_ret;
+            }
+            out_pos += fbytes;
+            record_frame_stats(fnum, tsamp, tbytes, min_fs, max_fs, bs, fbytes);
+            buf_frames = 0;
+        } else {
+            buf_frames = next_buf;
+        }
+    }
+
+    senc.buffered_frames = u32(buf_frames);
+    senc.frame_number = fnum;
+    senc.total_samples = tsamp;
+    senc.total_bytes_written = tbytes;
+    senc.min_frame_size = min_fs;
+    senc.max_frame_size = max_fs;
+    in_consumed = in_pos;
+    out_written = out_pos;
+    return ERR_OK;
+}
+
+/// Flushes any trailing partial block in `pcm_buf`, finalizes the RFC 1321 MD5 audio
+/// signature, and emits the finalized 42-byte `"fLaC"` + `STREAMINFO` header into
+/// `out_header_42[0..42]` (to overwrite offset 0 of the stream).
+pub i32 flac_stream_encoder_finish(
+    out FlacStreamEncoder senc,
+    noalias const i32[] pcm_buf,
+    noalias u8[] out_flac,
+    out usize out_written,
+    noalias u8[] out_header_42
+)
+modifies senc, out_flac, out_written, out_header_42
+{
+    out_written = 0;
+    if (
+        senc.magic != FLAC_SENC_MAGIC || senc.sample_rate == 0u32 || senc.sample_rate > MAX_FLAC_ENC_SAMPLE_RATE || senc.block_size < MIN_FLAC_BLOCK_SIZE || senc.block_size > MAX_FLAC_BLOCK_SIZE || senc.channels == 0u8 || senc.channels > MAX_FLAC_CHANNELS || senc.bits_per_sample < 8u8 || senc.bits_per_sample > 24u8 || (
+            senc.bits_per_sample != 8u8 && senc.bits_per_sample != 16u8 && senc.bits_per_sample != 24u8
+        ) || senc.level > MAX_COMPRESSION_LEVEL || senc.finished > 1u8 || senc.md5_buf_len >= 64u32 || senc.buffered_frames > senc.block_size
+    ) {
+        return ERR_INVALID_STATE;
+    }
+    if (senc.sticky_err != ERR_OK) {
+        return senc.sticky_err;
+    }
+    if (senc.finished != 0u8) {
+        return ERR_ALREADY_FINISHED;
+    }
+    if (out_header_42.len < FLAC_HEADER_SIZE) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    const u16 min_bs = senc.min_block_size;
+    const u16 max_bs = senc.max_block_size;
+    const u32 sr = senc.sample_rate;
+    const u8 ch_u8 = senc.channels;
+    const u8 bps = senc.bits_per_sample;
+    const u8 level = senc.level;
+    const usize ch_cnt = usize(ch_u8);
+    const usize bs_cap = usize(senc.block_size);
+    if (pcm_buf.len < bs_cap * ch_cnt) {
+        return ERR_INVALID_ARG;
+    }
+    if (out_flac.len > MAX_FLAC_OUT_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+
+    u64 fnum = senc.frame_number;
+    u64 tsamp = senc.total_samples;
+    u64 tbytes = senc.total_bytes_written;
+    u32 min_fs = senc.min_frame_size;
+    u32 max_fs = senc.max_frame_size;
+
+    if (senc.buffered_frames > 0u32) {
+        if (fnum > 0x7fff_ffffu64) {
+            senc.sticky_err = ERR_INPUT_TOO_LARGE;
+            return ERR_INPUT_TOO_LARGE;
+        }
+        const usize rem_bs = usize(senc.buffered_frames);
+        if (pcm_buf.len < rem_bs * ch_cnt) {
+            return ERR_INVALID_ARG;
+        }
+        const i16[1] dummy16 = { 0i16 };
+        usize fbytes = 0;
+        i32 frc = ERR_OK;
+        if (ch_cnt == 2 && pcm_buf.len >= rem_bs * 2) {
+            frc = encode_stereo_frame(
+                pcm_buf, dummy16[0..0], false, 0, rem_bs, sr, bps, level, fnum, out_flac, 0, fbytes
+            );
+        } else {
+            frc = encode_independent_frame(
+                pcm_buf, dummy16[0..0], false, 0, rem_bs, ch_cnt, sr, bps, level, fnum, out_flac, 0, fbytes
+            );
+        }
+        if (frc != ERR_OK) {
+            // Non-sticky: caller may pass a larger out_flac and retry finish!
+            return frc;
+        }
+        out_written = fbytes;
+        record_frame_stats(fnum, tsamp, tbytes, min_fs, max_fs, rem_bs, fbytes);
+        senc.buffered_frames = 0u32;
+        senc.frame_number = fnum;
+        senc.total_samples = tsamp;
+        senc.total_bytes_written = tbytes;
+        senc.min_frame_size = min_fs;
+        senc.max_frame_size = max_fs;
+    }
+
+    md5_finalize(senc);
+    write_streaminfo_header(min_bs, max_bs, min_fs, max_fs, sr, ch_u8, bps, tsamp, senc.md5_hi, senc.md5_lo, out_header_42);
+    senc.finished = 1u8;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Public One-Shot Convenience Encoder APIs (Zero Caller Scratch Buffer)
+// ============================================================================
+/// Encodes a complete interleaved `i32` PCM buffer into a self-contained RFC 9639 FLAC
+/// stream (with finalized `STREAMINFO` + RFC 1321 MD5 patched in-place at `out_flac[0..42]`).
+pub i32 flac_encode_all_i32(
+    const FlacEncodeConfig cfg,
+    noalias const i32[] pcm,
+    noalias u8[] out_flac,
+    out usize out_len,
+    out FlacStreamEncoder out_stats
+)
+modifies out_flac, out_len, out_stats
+{
+    out_len = 0;
+    zero_stream_encoder(out_stats);
+    if (
+        cfg.reserved != 0u8 || cfg.sample_rate == 0u32 || cfg.sample_rate > MAX_FLAC_ENC_SAMPLE_RATE || cfg.channels == 0u8 || cfg.channels > MAX_FLAC_CHANNELS || cfg.bits_per_sample < 8u8 || cfg.bits_per_sample > 24u8 || (
+            cfg.bits_per_sample != 8u8 && cfg.bits_per_sample != 16u8 && cfg.bits_per_sample != 24u8
+        ) || cfg.level > MAX_COMPRESSION_LEVEL
+    ) {
+        return ERR_INVALID_ARG;
+    }
+    const u32 bs_cfg = resolve_block_size(cfg);
+    if (bs_cfg < MIN_FLAC_BLOCK_SIZE || bs_cfg > MAX_FLAC_BLOCK_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    if (out_flac.len < FLAC_HEADER_SIZE) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (pcm.len > MAX_FLAC_OUT_SIZE || out_flac.len > MAX_FLAC_OUT_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    const u32 sr = cfg.sample_rate;
+    const u8 ch_u8 = cfg.channels;
+    const u8 bps = cfg.bits_per_sample;
+    const u8 level = cfg.level;
+    const usize ch_cnt = usize(ch_u8);
+    if (pcm.len % ch_cnt != 0) {
+        return ERR_INVALID_ARG;
+    }
+
+    out_stats.sample_rate = sr;
+    out_stats.block_size = bs_cfg;
+    out_stats.min_block_size = u16(bs_cfg);
+    out_stats.max_block_size = u16(bs_cfg);
+    out_stats.channels = ch_u8;
+    out_stats.bits_per_sample = bps;
+    out_stats.level = level;
+    out_stats.magic = FLAC_SENC_MAGIC;
+    out_stats.sticky_err = ERR_OK;
+    out_stats.total_bytes_written = u64(FLAC_HEADER_SIZE);
+
+    // Validate full input sample range and compute exact RFC 1321 MD5.
+    for (usize i = 0; i < pcm.len; i++)
+    invariant i <= pcm.len
+    invariant out_stats.md5_buf_len < 64u32
+    decreases pcm.len - i {
+        const i32 sv = pcm[i];
+        if (!sample_in_range(sv, bps)) {
+            out_stats.sticky_err = ERR_SAMPLE_OUT_OF_RANGE;
+            return ERR_SAMPLE_OUT_OF_RANGE;
+        }
+        md5_feed_sample(out_stats, sv, bps);
+    }
+
+    const i16[1] dummy16 = { 0i16 };
+    const usize bs_nom = usize(bs_cfg);
+    const usize total_frames = pcm.len / ch_cnt;
+    usize frames_done = 0;
+    usize base_off = 0;
+    usize out_pos = FLAC_HEADER_SIZE;
+    u64 fnum = 0u64;
+    u64 tsamp = 0u64;
+    u64 tbytes = u64(FLAC_HEADER_SIZE);
+    u32 min_fs = 0u32;
+    u32 max_fs = 0u32;
+
+    while (frames_done < total_frames)
+    invariant frames_done <= total_frames
+    invariant frames_done <= MAX_FLAC_OUT_SIZE
+    invariant base_off <= pcm.len
+    invariant out_pos >= FLAC_HEADER_SIZE
+    invariant out_pos <= out_flac.len
+    decreases total_frames - frames_done {
+        if (fnum > 0x7fff_ffffu64) {
+            out_stats.sticky_err = ERR_INPUT_TOO_LARGE;
+            return ERR_INPUT_TOO_LARGE;
+        }
+        const usize rem_frames = total_frames - frames_done;
+        const usize cur_bs = min_pos_usize(rem_frames, bs_nom);
+        const usize step_samps = cur_bs * ch_cnt;
+        if (step_samps > pcm.len - base_off) {
+            break;
+        }
+        usize fbytes = 0;
+        i32 frc = ERR_OK;
+        if (ch_cnt == 2 && pcm.len - base_off >= cur_bs * 2) {
+            frc = encode_stereo_frame(
+                pcm, dummy16[0..0], false, base_off, cur_bs, sr, bps, level, fnum, out_flac, out_pos, fbytes
+            );
+        } else {
+            frc = encode_independent_frame(
+                pcm, dummy16[0..0], false, base_off, cur_bs, ch_cnt, sr, bps, level, fnum, out_flac, out_pos, fbytes
+            );
+        }
+        if (frc != ERR_OK) {
+            out_stats.sticky_err = frc;
+            return frc;
+        }
+        out_pos += fbytes;
+        record_frame_stats(fnum, tsamp, tbytes, min_fs, max_fs, cur_bs, fbytes);
+        frames_done += cur_bs;
+        base_off += step_samps;
+    }
+
+    out_stats.frame_number = fnum;
+    out_stats.total_samples = tsamp;
+    out_stats.total_bytes_written = tbytes;
+    out_stats.min_frame_size = min_fs;
+    out_stats.max_frame_size = max_fs;
+    md5_finalize(out_stats);
+    write_streaminfo_header(u16(bs_cfg), u16(bs_cfg), min_fs, max_fs, sr, ch_u8, bps, tsamp, out_stats.md5_hi, out_stats.md5_lo, out_flac);
+    out_stats.finished = 1u8;
+    out_len = out_pos;
+    return ERR_OK;
+}
+
+/// Encodes a complete interleaved `i16` PCM buffer (8-bit or 16-bit) into a self-contained
+/// RFC 9639 FLAC stream with finalized `STREAMINFO` + RFC 1321 MD5 patched in-place.
+pub i32 flac_encode_all_i16(
+    const FlacEncodeConfig cfg,
+    noalias const i16[] pcm,
+    noalias u8[] out_flac,
+    out usize out_len,
+    out FlacStreamEncoder out_stats
+)
+modifies out_flac, out_len, out_stats
+{
+    out_len = 0;
+    zero_stream_encoder(out_stats);
+    if (
+        cfg.reserved != 0u8 || cfg.sample_rate == 0u32 || cfg.sample_rate > MAX_FLAC_ENC_SAMPLE_RATE || cfg.channels == 0u8 || cfg.channels > MAX_FLAC_CHANNELS || cfg.bits_per_sample < 8u8 || cfg.bits_per_sample > 24u8 || (
+            cfg.bits_per_sample != 8u8 && cfg.bits_per_sample != 16u8 && cfg.bits_per_sample != 24u8
+        ) || cfg.level > MAX_COMPRESSION_LEVEL
+    ) {
+        return ERR_INVALID_ARG;
+    }
+    const u32 bs_cfg = resolve_block_size(cfg);
+    if (bs_cfg < MIN_FLAC_BLOCK_SIZE || bs_cfg > MAX_FLAC_BLOCK_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    if (cfg.bits_per_sample == 24u8) {
+        return ERR_INVALID_ARG;
+    }
+    if (out_flac.len < FLAC_HEADER_SIZE) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (pcm.len > MAX_FLAC_OUT_SIZE || out_flac.len > MAX_FLAC_OUT_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    const u32 sr = cfg.sample_rate;
+    const u8 ch_u8 = cfg.channels;
+    const u8 bps = cfg.bits_per_sample;
+    const u8 level = cfg.level;
+    const usize ch_cnt = usize(ch_u8);
+    if (pcm.len % ch_cnt != 0) {
+        return ERR_INVALID_ARG;
+    }
+
+    out_stats.sample_rate = sr;
+    out_stats.block_size = bs_cfg;
+    out_stats.min_block_size = u16(bs_cfg);
+    out_stats.max_block_size = u16(bs_cfg);
+    out_stats.channels = ch_u8;
+    out_stats.bits_per_sample = bps;
+    out_stats.level = level;
+    out_stats.magic = FLAC_SENC_MAGIC;
+    out_stats.sticky_err = ERR_OK;
+    out_stats.total_bytes_written = u64(FLAC_HEADER_SIZE);
+
+    for (usize i = 0; i < pcm.len; i++)
+    invariant i <= pcm.len
+    invariant out_stats.md5_buf_len < 64u32
+    decreases pcm.len - i {
+        const i32 sv = i32(pcm[i]);
+        if (!sample_in_range(sv, bps)) {
+            out_stats.sticky_err = ERR_SAMPLE_OUT_OF_RANGE;
+            return ERR_SAMPLE_OUT_OF_RANGE;
+        }
+        md5_feed_sample(out_stats, sv, bps);
+    }
+
+    const i32[1] dummy32 = { 0i32 };
+    const usize bs_nom = usize(bs_cfg);
+    const usize total_frames = pcm.len / ch_cnt;
+    usize frames_done = 0;
+    usize base_off = 0;
+    usize out_pos = FLAC_HEADER_SIZE;
+    u64 fnum = 0u64;
+    u64 tsamp = 0u64;
+    u64 tbytes = u64(FLAC_HEADER_SIZE);
+    u32 min_fs = 0u32;
+    u32 max_fs = 0u32;
+
+    while (frames_done < total_frames)
+    invariant frames_done <= total_frames
+    invariant frames_done <= MAX_FLAC_OUT_SIZE
+    invariant base_off <= pcm.len
+    invariant out_pos >= FLAC_HEADER_SIZE
+    invariant out_pos <= out_flac.len
+    decreases total_frames - frames_done {
+        if (fnum > 0x7fff_ffffu64) {
+            out_stats.sticky_err = ERR_INPUT_TOO_LARGE;
+            return ERR_INPUT_TOO_LARGE;
+        }
+        const usize rem_frames = total_frames - frames_done;
+        const usize cur_bs = min_pos_usize(rem_frames, bs_nom);
+        const usize step_samps = cur_bs * ch_cnt;
+        if (step_samps > pcm.len - base_off) {
+            break;
+        }
+        usize fbytes = 0;
+        i32 frc = ERR_OK;
+        if (ch_cnt == 2 && pcm.len - base_off >= cur_bs * 2) {
+            frc = encode_stereo_frame(
+                dummy32[0..0], pcm, true, base_off, cur_bs, sr, bps, level, fnum, out_flac, out_pos, fbytes
+            );
+        } else {
+            frc = encode_independent_frame(
+                dummy32[0..0], pcm, true, base_off, cur_bs, ch_cnt, sr, bps, level, fnum, out_flac, out_pos, fbytes
+            );
+        }
+        if (frc != ERR_OK) {
+            out_stats.sticky_err = frc;
+            return frc;
+        }
+        out_pos += fbytes;
+        record_frame_stats(fnum, tsamp, tbytes, min_fs, max_fs, cur_bs, fbytes);
+        frames_done += cur_bs;
+        base_off += step_samps;
+    }
+
+    out_stats.frame_number = fnum;
+    out_stats.total_samples = tsamp;
+    out_stats.total_bytes_written = tbytes;
+    out_stats.min_frame_size = min_fs;
+    out_stats.max_frame_size = max_fs;
+    md5_finalize(out_stats);
+    write_streaminfo_header(u16(bs_cfg), u16(bs_cfg), min_fs, max_fs, sr, ch_u8, bps, tsamp, out_stats.md5_hi, out_stats.md5_lo, out_flac);
+    out_stats.finished = 1u8;
+    out_len = out_pos;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c`, paired with `--checked-exports` wrappers)
+// ============================================================================
+export c i32 rhn_flac_stream_encoder_init(
+    out FlacStreamEncoder senc,
+    const FlacEncodeConfig cfg,
+    noalias u8[] out_header,
+    out usize out_header_len
+)
+modifies senc, out_header, out_header_len
+{
+    return flac_stream_encoder_init(senc, cfg, out_header, out_header_len);
+}
+
+export c i32 rhn_flac_stream_encoder_push_i32(
+    out FlacStreamEncoder senc,
+    noalias i32[] pcm_buf,
+    noalias const i32[] in_pcm,
+    out usize in_consumed,
+    noalias u8[] out_flac,
+    out usize out_written
+)
+modifies senc, pcm_buf, out_flac, in_consumed, out_written
+{
+    return flac_stream_encoder_push_i32(senc, pcm_buf, in_pcm, in_consumed, out_flac, out_written);
+}
+
+export c i32 rhn_flac_stream_encoder_push_i16(
+    out FlacStreamEncoder senc,
+    noalias i32[] pcm_buf,
+    noalias const i16[] in_pcm,
+    out usize in_consumed,
+    noalias u8[] out_flac,
+    out usize out_written
+)
+modifies senc, pcm_buf, out_flac, in_consumed, out_written
+{
+    return flac_stream_encoder_push_i16(senc, pcm_buf, in_pcm, in_consumed, out_flac, out_written);
+}
+
+export c i32 rhn_flac_stream_encoder_finish(
+    out FlacStreamEncoder senc,
+    noalias const i32[] pcm_buf,
+    noalias u8[] out_flac,
+    out usize out_written,
+    noalias u8[] out_header_42
+)
+modifies senc, out_flac, out_written, out_header_42
+{
+    return flac_stream_encoder_finish(senc, pcm_buf, out_flac, out_written, out_header_42);
+}
+
+export c i32 rhn_flac_encode_all_i32(
+    const FlacEncodeConfig cfg,
+    noalias const i32[] pcm,
+    noalias u8[] out_flac,
+    out usize out_len,
+    out FlacStreamEncoder out_stats
+)
+modifies out_flac, out_len, out_stats
+{
+    return flac_encode_all_i32(cfg, pcm, out_flac, out_len, out_stats);
+}
+
+export c i32 rhn_flac_encode_all_i16(
+    const FlacEncodeConfig cfg,
+    noalias const i16[] pcm,
+    noalias u8[] out_flac,
+    out usize out_len,
+    out FlacStreamEncoder out_stats
+)
+modifies out_flac, out_len, out_stats
+{
+    return flac_encode_all_i16(cfg, pcm, out_flac, out_len, out_stats);
+}

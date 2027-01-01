@@ -1,30 +1,35 @@
-//! Verified pure-Rhenium RFC 9649 WebP Container (`RIFF/WEBP`, `VP8X`, `ALPH`, `VP8L`, `VP8 `)
-//! Decoder & Lossless Encoder.
+//! Standalone pure-Rhenium RFC 9649 WebP Container (`RIFF/WEBP`, `VP8X`, `ALPH`,
+//! `ANIM`/`ANMF`, `VP8L`, `VP8 `) Decoder, Animated Iterator & Lossy/Lossless Encoder.
 //!
 //! Unified drop-in WebP codec composing:
-//!   - `webp.vp8l`: RFC 9649 lossless `VP8L` decoder & encoder (statically proved
-//!     immune to CVE-2023-4863 with kernel-only proofs, `domain_step=0`).
-//!   - `webp.vp8`: RFC 6386 lossy `VP8 ` keyframe/intra decoder.
-//!   - Full `RIFF/WEBP` container parser:
+//!   - `webp.vp8l`: RFC 9649 lossless `VP8L` decoder & encoder (certified immune to
+//!     CVE-2023-4863 with `domain_step=0`).
+//!   - `webp.vp8`: RFC 6386 lossy `VP8 ` keyframe/intra decoder & encoder.
+//!   - Full `RIFF/WEBP` container parser & streaming prefix probe (`webp_probe`):
 //!       * Simple lossless (`VP8L`) and simple lossy (`VP8 `) files.
 //!       * Extended `VP8X` files: cleanly skips metadata (`ICCP`, `EXIF`, `XMP `,
 //!         and unknown ancillary chunks) with checked RIFF even-byte chunk advancement,
-//!         rejects animated `ANIM`/`ANMF` streams cleanly (`ERR_UNSUPPORTED_ANIM`),
 //!         and decodes `ALPH` alpha planes (both uncompressed raw and lossless `VP8L`,
-//!         with all 4 RFC 9649 §2.7.2 inverse filters: None, Horizontal, Vertical,
-//!         and Gradient) composited directly into RGBA8888 with zero extra buffers.
-//!   - Complete `RIFF/WEBP` lossless RGBA encoder (`webp_encode_lossless_rgba`).
+//!         with all 4 RFC 9649 §2.7.1.2 inverse filters: None, Horizontal, Vertical,
+//!         and Gradient) with AVX2 SIMD alpha merging.
+//!       * Complete Animated WebP (`ANIM` + `ANMF`) zero-alloc caller-owned iterator
+//!         (`webp_anim_init`, `webp_anim_next_frame`, `webp_anim_reset`) supporting
+//!         mixed `VP8L` + `VP8 `+`ALPH` frames, sub-rectangles, alpha blending,
+//!         overwrite, and disposal to background directly onto caller's RGBA canvas.
+//!   - Complete `RIFF/WEBP` lossless (`webp_encode_lossless_rgba`) and lossy
+//!     (`webp_encode_lossy_rgba`, emitting `VP8 ` or `VP8X`+`ALPH`+`VP8 `) encoders.
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
-//! kernel-only proofs (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with kernel-only
+//! `.rhcert` proofs (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
 //
-// Attribution (RFC 9649 / RFC 6386 & Google `libwebp`):
-//   Implements WebP container/alpha framing (RFC 9649) and composes `webp.vp8l`
-//   and `webp.vp8` (Copyright (c) 2010 Google Inc.; RFC 6386 Copyright (c) 2011
-//   IETF Trust and Google Inc., BSD-3-Clause).
-//   See `webp/README.md` and `../THIRD_PARTY_NOTICES.md`.
+// Attribution (RFC 9649, RFC 6386 & Google `libwebp`):
+//   Container layout, `ALPH` filtering, and `ANIM`/`ANMF` non-premultiplied alpha
+//   compositing follow IETF RFC 9649 (The WebP Image Format) and Google's `libwebp` /
+//   `libwebpdemux` reference specification (Copyright (c) 2010, 2011, Google Inc.,
+//   BSD-3-Clause; RFC 6386 code components Copyright (c) 2011 IETF Trust, Revised
+//   BSD License). See `webp/README.md` and `../THIRD_PARTY_NOTICES.md`.
 module webp.codec;
 
 import webp.vp8l;
@@ -45,12 +50,13 @@ pub const i32 ERR_UNSUPPORTED_ANIM = -10;
 pub const u8 FORMAT_UNKNOWN = 0u8;
 pub const u8 FORMAT_VP8L = 1u8;
 pub const u8 FORMAT_VP8 = 2u8;
+pub const u8 FORMAT_ANIM = 3u8;
 
 pub const u32 MAX_DIM = 16_384u32;
 pub const usize MAX_PIXELS = 16_777_216;
 pub const usize MAX_RGBA_BYTES = 67_108_864;
 pub const usize MAX_STREAM_SIZE = 134_217_728;
-pub const usize MAX_SCRATCH_U32 = 33_554_432;
+pub const usize MAX_SCRATCH_U32 = 67_108_864;
 
 // Little-endian FourCC constants.
 const u32 FOURCC_RIFF = 0x4646_4952u32; // "RIFF"
@@ -76,6 +82,102 @@ pub struct WebpInfo {
     u8 has_xmp;
     u8 has_animation;
     u8 reserved;
+}
+
+pub struct WebpAnimInfo {
+    u32 canvas_width;
+    u32 canvas_height;
+    u32 bg_color_bgra;
+    u16 loop_count;
+    u8 has_alpha;
+    u8 is_animated;
+}
+
+pub struct WebpFrameInfo {
+    u32 x;
+    u32 y;
+    u32 width;
+    u32 height;
+    u32 duration_ms;
+    u8 dispose_to_bg;
+    u8 blend_overwrite;
+    u8 frame_format;
+    u8 reserved;
+}
+
+pub struct WebpAnimDecoder {
+    WebpAnimInfo info;
+    usize riff_end;
+    usize next_chunk_pos;
+    usize first_anmf_pos;
+    u32 frame_index;
+    u8 prev_dispose;
+    u8 prev_was_keyframe;
+    u32 prev_x;
+    u32 prev_y;
+    u32 prev_w;
+    u32 prev_h;
+}
+
+void reset_anim_info(out WebpAnimInfo info)
+ensures info.canvas_width == 0u32 && info.canvas_height == 0u32
+modifies info
+{
+    info.canvas_width = 0u32;
+    info.canvas_height = 0u32;
+    info.bg_color_bgra = 0u32;
+    info.loop_count = 0u16;
+    info.has_alpha = 0u8;
+    info.is_animated = 0u8;
+}
+
+void reset_frame_info(out WebpFrameInfo fi)
+ensures fi.width == 0u32 && fi.height == 0u32
+modifies fi
+{
+    fi.x = 0u32;
+    fi.y = 0u32;
+    fi.width = 0u32;
+    fi.height = 0u32;
+    fi.duration_ms = 0u32;
+    fi.dispose_to_bg = 0u8;
+    fi.blend_overwrite = 0u8;
+    fi.frame_format = FORMAT_UNKNOWN;
+    fi.reserved = 0u8;
+}
+
+void reset_anim_decoder(out WebpAnimDecoder dec)
+ensures dec.info.canvas_width == 0u32 && dec.info.canvas_height == 0u32
+modifies dec
+{
+    reset_anim_info(dec.info);
+    dec.riff_end = 0;
+    dec.next_chunk_pos = 0;
+    dec.first_anmf_pos = 0;
+    dec.frame_index = 0u32;
+    dec.prev_dispose = 0u8;
+    dec.prev_was_keyframe = 0u8;
+    dec.prev_x = 0u32;
+    dec.prev_y = 0u32;
+    dec.prev_w = 0u32;
+    dec.prev_h = 0u32;
+}
+
+inline void store_le24(u8[] buf, usize off, u32 v)
+requires buf.len <= MAX_STREAM_SIZE
+requires off <= buf.len && off + 3 <= buf.len
+modifies buf
+{
+    buf[off] = u8(v & 0xFFu32);
+    buf[off + 1] = u8((v >> 8u32) & 0xFFu32);
+    buf[off + 2] = u8((v >> 16u32) & 0xFFu32);
+}
+
+inline u16 load_le16(const u8[] buf, usize off)
+requires buf.len <= MAX_STREAM_SIZE
+requires off <= buf.len && off + 2 <= buf.len
+{
+    return u16(u32(buf[off]) | (u32(buf[off + 1]) << 8u32));
 }
 
 struct WebpLayout {
@@ -161,6 +263,48 @@ pub usize webp_scratch_u32_len(u32 width, u32 height) {
         return 0;
     }
     return s_vp8l >= s_vp8 ? s_vp8l : s_vp8;
+}
+
+/// Recommended caller-owned `u32` scratch length for animated WebP decoding
+/// (`webp_anim_next_frame`), covering full-canvas `VP8L` and `VP8 `+`ALPH` frames with O(1) buffers.
+pub usize webp_anim_scratch_u32_len(u32 canvas_w, u32 canvas_h) {
+    if (canvas_w == 0u32 || canvas_w > MAX_DIM || canvas_h == 0u32 || canvas_h > MAX_DIM) {
+        return 0;
+    }
+    const u64 px = u64(canvas_w) * u64(canvas_h);
+    if (px > u64(MAX_PIXELS)) {
+        return 0;
+    }
+    const usize base = webp_scratch_u32_len(canvas_w, canvas_h);
+    if (base == 0 || base > MAX_SCRATCH_U32 - usize(px)) {
+        return 0;
+    }
+    return usize(px) + base;
+}
+
+/// Recommended caller-owned `u32` scratch length for `webp_encode_lossy_rgba`.
+pub usize webp_lossy_scratch_u32_len(u32 width, u32 height) {
+    return vp8.vp8_encode_scratch_u32_len(width, height);
+}
+
+/// Conservative worst-case `RIFF/WEBP` lossy output size in bytes (including optional `VP8X`+`ALPH`).
+pub usize webp_max_lossy_encoded_size(u32 width, u32 height) {
+    if (width == 0u32 || width > MAX_DIM || height == 0u32 || height > MAX_DIM) {
+        return 0;
+    }
+    const u64 px = u64(width) * u64(height);
+    if (px > u64(MAX_PIXELS)) {
+        return 0;
+    }
+    const usize vp8_max = vp8.vp8_max_encoded_size(width, height);
+    if (vp8_max == 0 || vp8_max > MAX_STREAM_SIZE) {
+        return 0;
+    }
+    const u64 est = u64(vp8_max) + px + 64u64;
+    if (est > u64(MAX_STREAM_SIZE)) {
+        return MAX_STREAM_SIZE;
+    }
+    return usize(est);
 }
 
 /// Conservative worst-case `RIFF/WEBP` lossless output size in bytes, or `0` if invalid.
@@ -554,6 +698,90 @@ modifies dst_rgba
     }
 }
 
+target_feature("avx2") void merge_alph_green_avx2(const u32[] scratch, u8[] dst_rgba, usize total_px)
+requires scratch.len <= MAX_SCRATCH_U32
+requires dst_rgba.len <= MAX_RGBA_BYTES
+requires total_px <= MAX_PIXELS
+requires total_px <= scratch.len && total_px * 4 <= dst_rgba.len
+modifies dst_rgba
+{
+    const u32x8 kRgbMask = u32x8(0x00FF_FFFFu32);
+    const u32x8 kGMask = u32x8(0x0000_FF00u32);
+    usize i = 0;
+    while (i + 8 <= total_px)
+    invariant i <= total_px
+    decreases total_px - i {
+        const u32x8 rgba = vbitcast(u32x8, vload_bytes(u8x32, dst_rgba, i * 4));
+        const u32x8 g = vload(u32x8, scratch, i) & kGMask;
+        u32x8 a = u32x8(0u32);
+        wrapping { a = g << 16u32; }
+        vstore_bytes(dst_rgba, i * 4, vbitcast(u8x32, (rgba & kRgbMask) | a));
+        i += 8;
+    }
+    while (i < total_px)
+    invariant i <= total_px
+    decreases total_px - i {
+        dst_rgba[i * 4 + 3] = u8((scratch[i] >> 8u32) & 0xFFu32);
+        i += 1;
+    }
+}
+
+target_feature("avx2") void apply_alph_filter_vert_avx2(u8[] dst_rgba, usize w, usize h)
+requires w >= 1 && w <= usize(MAX_DIM)
+requires h >= 1 && h <= usize(MAX_DIM)
+requires dst_rgba.len <= MAX_RGBA_BYTES
+modifies dst_rgba
+{
+    const u64 px_u64 = u64(w) * u64(h);
+    if (px_u64 > u64(MAX_PIXELS) || usize(px_u64) * 4 > dst_rgba.len) {
+        return;
+    }
+    const usize row_bytes = w * 4;
+    if (row_bytes > dst_rgba.len) {
+        return;
+    }
+    for (usize x = 1; x < w; x++)
+    invariant x >= 1 && x <= w
+    decreases w - x {
+        const u32 left = u32(dst_rgba[(x - 1) * 4 + 3]);
+        const u32 cur = u32(dst_rgba[x * 4 + 3]);
+        dst_rgba[x * 4 + 3] = u8((cur + left) & 0xFFu32);
+    }
+    const u8x32 kAlphaOnly = vbitcast(u8x32, u32x8(0xFF00_0000u32));
+    usize row_off = row_bytes;
+    for (usize y = 1; y < h; y++)
+    invariant y >= 1 && y <= h
+    invariant row_off >= row_bytes && row_off <= dst_rgba.len
+    decreases h - y {
+        if (row_off + row_bytes > dst_rgba.len) {
+            return;
+        }
+        const usize prev_row = row_off - row_bytes;
+        usize b = 0;
+        while (b + 32 <= row_bytes)
+        invariant b <= row_bytes
+        invariant row_off + row_bytes <= dst_rgba.len && prev_row + row_bytes <= dst_rgba.len
+        decreases row_bytes - b {
+            const u8x32 up = vload_bytes(u8x32, dst_rgba, prev_row + b) & kAlphaOnly;
+            const u8x32 cur = vload_bytes(u8x32, dst_rgba, row_off + b);
+            u8x32 res = cur;
+            wrapping { res = cur + up; }
+            vstore_bytes(dst_rgba, row_off + b, res);
+            b += 32;
+        }
+        while (b + 4 <= row_bytes)
+        invariant b <= row_bytes
+        invariant row_off + row_bytes <= dst_rgba.len && prev_row + row_bytes <= dst_rgba.len
+        decreases row_bytes - b {
+            const u32 up = u32(dst_rgba[prev_row + b + 3]);
+            const u32 cur = u32(dst_rgba[row_off + b + 3]);
+            dst_rgba[row_off + b + 3] = u8((cur + up) & 0xFFu32);
+            b += 4;
+        }
+        row_off = row_off + row_bytes;
+    }
+}
+
 i32 decode_and_apply_alph(
     const u8[] alph_chunk,
     u32 width,
@@ -610,17 +838,25 @@ modifies dst_rgba, scratch
         if (dec_px != total_px || total_px > scratch.len) {
             return ERR_CORRUPT_DATA;
         }
-        for (usize i = 0; i < total_px; i++)
-        invariant i <= total_px
-        decreases total_px - i {
-            dst_rgba[i * 4 + 3] = u8((scratch[i] >> 8u32) & 0xFFu32);
+        if (total_px >= 8 && cpu_has("avx2")) {
+            merge_alph_green_avx2(scratch, dst_rgba, total_px);
+        } else {
+            for (usize i = 0; i < total_px; i++)
+            invariant i <= total_px
+            decreases total_px - i {
+                dst_rgba[i * 4 + 3] = u8((scratch[i] >> 8u32) & 0xFFu32);
+            }
         }
     }
 
     if (filter == 1u32) {
         apply_alph_filter_horiz(dst_rgba, usize(width), usize(height));
     } else if (filter == 2u32) {
-        apply_alph_filter_vert(dst_rgba, usize(width), usize(height));
+        if (cpu_has("avx2")) {
+            apply_alph_filter_vert_avx2(dst_rgba, usize(width), usize(height));
+        } else {
+            apply_alph_filter_vert(dst_rgba, usize(width), usize(height));
+        }
     } else if (filter == 3u32) {
         apply_alph_filter_grad(dst_rgba, usize(width), usize(height));
     }
@@ -632,13 +868,188 @@ modifies dst_rgba, scratch
 // ============================================================================
 
 /// Probe a `RIFF/WEBP` container without decoding pixel data.
+/// Supports BOTH full files (including animated `VP8X`+`ANIM` files, returning `ERR_OK`
+/// with `info.has_animation == 1`) AND streaming minimal-prefix reads (`>= 25` bytes for
+/// `VP8L`, `>= 30` bytes for `VP8 ` or `VP8X`).
 pub i32 webp_probe(const u8[] data, out WebpInfo info)
 requires data.len <= MAX_STREAM_SIZE
 ensures info.width <= MAX_DIM && info.height <= MAX_DIM
 modifies info
 {
-    WebpLayout layout;
-    return parse_webp_container(data, info, layout);
+    reset_webp_info(info);
+    if (data.len < 20) {
+        return ERR_TRUNCATED;
+    }
+    if (load_le32(data, 0) != FOURCC_RIFF || load_le32(data, 8) != FOURCC_WEBP) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 riff_sz_u32 = load_le32(data, 4);
+    if (riff_sz_u32 < 12u32 || riff_sz_u32 > u32(MAX_STREAM_SIZE)) {
+        return ERR_INVALID_HEADER;
+    }
+    const usize riff_end = 8 + usize(riff_sz_u32);
+    const u32 tag = load_le32(data, 12);
+    const u32 csz_u32 = load_le32(data, 16);
+    if (csz_u32 > u32(MAX_STREAM_SIZE)) {
+        return ERR_TRUNCATED;
+    }
+    const usize csz = usize(csz_u32);
+    if (csz > riff_end - 20) {
+        return ERR_TRUNCATED;
+    }
+
+    // Complete container path: run full validation (and allow valid animated VP8X).
+    if (data.len >= riff_end) {
+        if (tag == FOURCC_VP8X && csz == 10 && data.len >= 30 && ((data[20] & 0x02u8) != 0u8)) {
+            const u8 flags = data[20];
+            const u32 cw_m1 = load_le24(data, 24);
+            const u32 ch_m1 = load_le24(data, 27);
+            if (cw_m1 >= MAX_DIM || ch_m1 >= MAX_DIM) {
+                return ERR_IMAGE_TOO_LARGE;
+            }
+            const u32 cw = cw_m1 + 1u32;
+            const u32 ch = ch_m1 + 1u32;
+            if (u64(cw) * u64(ch) > u64(MAX_PIXELS)) {
+                return ERR_IMAGE_TOO_LARGE;
+            }
+            // Validate ANIM precedes at least one ANMF with intact chunk framing.
+            usize pos = 30;
+            bool found_anim = false;
+            bool found_anmf = false;
+            while (pos < riff_end)
+            invariant pos <= riff_end
+            decreases riff_end - pos {
+                if (riff_end - pos < 8) {
+                    return ERR_TRUNCATED;
+                }
+                const u32 ctag = load_le32(data, pos);
+                const u32 clen_u32 = load_le32(data, pos + 4);
+                if (clen_u32 > u32(MAX_STREAM_SIZE)) {
+                    return ERR_TRUNCATED;
+                }
+                const usize clen = usize(clen_u32);
+                const usize pay_off = pos + 8;
+                if (pay_off + clen > riff_end) {
+                    return ERR_TRUNCATED;
+                }
+                const usize pay_end = pay_off + clen;
+                assert pay_off <= pay_end && pay_end <= riff_end && riff_end <= data.len;
+                usize next_pos = pay_end;
+                if ((clen & 1) == 1 && pay_end < riff_end) {
+                    next_pos = pay_end + 1;
+                }
+                assert next_pos > pos && next_pos <= riff_end;
+                if (ctag == FOURCC_ANIM) {
+                    if (found_anim || clen < 6) {
+                        return ERR_INVALID_HEADER;
+                    }
+                    found_anim = true;
+                } else if (ctag == FOURCC_ANMF) {
+                    if (!found_anim) {
+                        return ERR_INVALID_HEADER;
+                    }
+                    found_anmf = true;
+                }
+                pos = next_pos;
+            }
+            if (!found_anim || !found_anmf) {
+                return ERR_INVALID_HEADER;
+            }
+            info.width = cw;
+            info.height = ch;
+            info.format = FORMAT_ANIM;
+            info.is_extended = 1u8;
+            info.has_iccp = (flags & 0x20u8) != 0u8 ? 1u8 : 0u8;
+            info.has_alpha = (flags & 0x10u8) != 0u8 ? 1u8 : 0u8;
+            info.has_exif = (flags & 0x08u8) != 0u8 ? 1u8 : 0u8;
+            info.has_xmp = (flags & 0x04u8) != 0u8 ? 1u8 : 0u8;
+            info.has_animation = 1u8;
+            return ERR_OK;
+        }
+        WebpLayout layout;
+        return parse_webp_container(data, info, layout);
+    }
+
+    // Streaming minimal-prefix path (`data.len < riff_end`): parse header from available prefix!
+    if (tag == FOURCC_VP8L) {
+        if (csz < 5 || data.len < 25) {
+            return ERR_TRUNCATED;
+        }
+        vp8l.Vp8lInfo vinfo;
+        const i32 rc = vp8l.vp8l_parse_header(data[20..25], vinfo);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        info.width = vinfo.width;
+        info.height = vinfo.height;
+        info.format = FORMAT_VP8L;
+        info.has_alpha = vinfo.has_alpha;
+        return ERR_OK;
+    }
+
+    if (tag == FOURCC_VP8) {
+        if (csz < 10 || data.len < 30) {
+            return ERR_TRUNCATED;
+        }
+        const u32 ptag = u32(data[20]) | (u32(data[21]) << 8u32) | (u32(data[22]) << 16u32);
+        const u32 frame_type = ptag & 1u32;
+        const u32 ver = (ptag >> 1u32) & 7u32;
+        const u32 show_frame = (ptag >> 4u32) & 1u32;
+        const usize fp_sz = usize(ptag >> 5u32);
+        if (frame_type != 0u32 || ver > 3u32) {
+            return ERR_UNSUPPORTED;
+        }
+        if (show_frame == 0u32 || data[23] != 0x9Du8 || data[24] != 0x01u8 || data[25] != 0x2Au8) {
+            return ERR_INVALID_HEADER;
+        }
+        if (fp_sz == 0 || 10 + fp_sz > csz) {
+            return ERR_TRUNCATED;
+        }
+        const u32 w = (u32(data[26]) | (u32(data[27]) << 8u32)) & 0x3FFFu32;
+        const u32 h = (u32(data[28]) | (u32(data[29]) << 8u32)) & 0x3FFFu32;
+        if (w == 0u32 || h == 0u32 || w > MAX_DIM || h > MAX_DIM) {
+            return ERR_INVALID_HEADER;
+        }
+        if (u64(w) * u64(h) > u64(MAX_PIXELS)) {
+            return ERR_IMAGE_TOO_LARGE;
+        }
+        info.width = w;
+        info.height = h;
+        info.format = FORMAT_VP8;
+        return ERR_OK;
+    }
+
+    if (tag == FOURCC_VP8X) {
+        if (csz != 10) {
+            return ERR_INVALID_HEADER;
+        }
+        if (data.len < 30) {
+            return ERR_TRUNCATED;
+        }
+        const u8 flags = data[20];
+        const u32 cw_m1 = load_le24(data, 24);
+        const u32 ch_m1 = load_le24(data, 27);
+        if (cw_m1 >= MAX_DIM || ch_m1 >= MAX_DIM) {
+            return ERR_IMAGE_TOO_LARGE;
+        }
+        const u32 cw = cw_m1 + 1u32;
+        const u32 ch = ch_m1 + 1u32;
+        if (u64(cw) * u64(ch) > u64(MAX_PIXELS)) {
+            return ERR_IMAGE_TOO_LARGE;
+        }
+        info.width = cw;
+        info.height = ch;
+        info.is_extended = 1u8;
+        info.has_iccp = (flags & 0x20u8) != 0u8 ? 1u8 : 0u8;
+        info.has_alpha = (flags & 0x10u8) != 0u8 ? 1u8 : 0u8;
+        info.has_exif = (flags & 0x08u8) != 0u8 ? 1u8 : 0u8;
+        info.has_xmp = (flags & 0x04u8) != 0u8 ? 1u8 : 0u8;
+        info.has_animation = (flags & 0x02u8) != 0u8 ? 1u8 : 0u8;
+        info.format = (info.has_animation != 0u8) ? FORMAT_ANIM : FORMAT_UNKNOWN;
+        return ERR_OK;
+    }
+
+    return ERR_INVALID_HEADER;
 }
 
 /// Decode any single-image WebP file (`VP8L`, `VP8 `, or `VP8X` + optional `ALPH`)
@@ -739,6 +1150,912 @@ modifies dst_webp, out_written
     return ERR_OK;
 }
 
+/// Encode RGBA8888 pixels into a complete, RFC 9649 / RFC 6386 compliant lossy `RIFF/WEBP`
+/// file (`quality` in `0..100`). Emits compact `VP8 ` when opaque, or `VP8X` + `ALPH` + `VP8 `
+/// when any pixel has alpha `< 255`.
+pub i32 webp_encode_lossy_rgba(
+    noalias const u8[] pixels,
+    u32 width,
+    u32 height,
+    u32 quality,
+    noalias u8[] dst_webp,
+    noalias u32[] scratch,
+    out usize out_written
+)
+requires pixels.len <= MAX_RGBA_BYTES
+requires dst_webp.len <= MAX_STREAM_SIZE
+requires scratch.len <= MAX_SCRATCH_U32
+ensures out_written <= dst_webp.len
+modifies dst_webp, scratch, out_written
+{
+    out_written = 0;
+    if (width == 0u32 || width > MAX_DIM || height == 0u32 || height > MAX_DIM) {
+        return ERR_INVALID_HEADER;
+    }
+    const u64 px_u64 = u64(width) * u64(height);
+    if (px_u64 > u64(MAX_PIXELS)) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    const usize total_px = usize(px_u64);
+    if (pixels.len < total_px * 4) {
+        return ERR_TRUNCATED;
+    }
+
+    // Detect whether any pixel has alpha != 255.
+    bool has_alpha = false;
+    for (usize i = 0; i < total_px; i++)
+    invariant i <= total_px
+    decreases total_px - i {
+        if (pixels[i * 4 + 3] != 255u8) {
+            has_alpha = true;
+            break;
+        }
+    }
+
+    if (!has_alpha) {
+        if (dst_webp.len < 36) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        usize vp8_len = 0;
+        const i32 rc = vp8.vp8_encode_rgba(pixels, width, height, quality, dst_webp[20..dst_webp.len], scratch, vp8_len);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        usize total_bytes = 20 + vp8_len;
+        if ((vp8_len & 1) == 1) {
+            if (total_bytes + 1 > dst_webp.len) {
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            dst_webp[total_bytes] = 0u8;
+            total_bytes = total_bytes + 1;
+        }
+        const u32 riff_sz = u32(total_bytes - 8);
+        store_le32(dst_webp, 0, FOURCC_RIFF);
+        store_le32(dst_webp, 4, riff_sz);
+        store_le32(dst_webp, 8, FOURCC_WEBP);
+        store_le32(dst_webp, 12, FOURCC_VP8);
+        store_le32(dst_webp, 16, u32(vp8_len));
+        out_written = total_bytes;
+        return ERR_OK;
+    }
+
+    // Extended `VP8X` (18 B) + `ALPH` (8 + 1 + total_px + pad) + `VP8 ` (8 + vp8_len + pad).
+    const usize alph_pay_len = 1 + total_px;
+    const usize alph_pad = alph_pay_len & 1;
+    const usize vp8_chunk_off = 30 + 8 + alph_pay_len + alph_pad;
+    if (vp8_chunk_off + 24 > dst_webp.len) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    // Write VP8X chunk at [12..30].
+    store_le32(dst_webp, 12, FOURCC_VP8X);
+    store_le32(dst_webp, 16, 10u32);
+    dst_webp[20] = 0x10u8; // Alpha flag
+    dst_webp[21] = 0u8;
+    dst_webp[22] = 0u8;
+    dst_webp[23] = 0u8;
+    store_le24(dst_webp, 24, width - 1u32);
+    store_le24(dst_webp, 27, height - 1u32);
+
+    // Write uncompressed ALPH chunk (comp=0, filter=0, preproc=0 -> 100% lossless exact alpha).
+    store_le32(dst_webp, 30, FOURCC_ALPH);
+    store_le32(dst_webp, 34, u32(alph_pay_len));
+    dst_webp[38] = 0u8;
+    for (usize i = 0; i < total_px; i++)
+    invariant i <= total_px
+    decreases total_px - i {
+        dst_webp[39 + i] = pixels[i * 4 + 3];
+    }
+    if (alph_pad == 1) {
+        dst_webp[39 + total_px] = 0u8;
+    }
+
+    // Encode lossy VP8 frame directly into `dst_webp[vp8_chunk_off + 8 ..]`.
+    usize vp8_len = 0;
+    const i32 vrc = vp8.vp8_encode_rgba(
+        pixels, width, height, quality, dst_webp[(vp8_chunk_off + 8)..dst_webp.len], scratch, vp8_len
+    );
+    if (vrc != ERR_OK) {
+        return vrc;
+    }
+    const usize base_bytes = vp8_chunk_off + 8 + vp8_len;
+    const usize pad = vp8_len & 1;
+    if (base_bytes + pad > dst_webp.len) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (pad == 1) {
+        dst_webp[base_bytes] = 0u8;
+    }
+    const usize total_bytes = base_bytes + pad;
+    store_le32(dst_webp, vp8_chunk_off, FOURCC_VP8);
+    store_le32(dst_webp, vp8_chunk_off + 4, u32(vp8_len));
+    store_le32(dst_webp, 0, FOURCC_RIFF);
+    store_le32(dst_webp, 4, u32(total_bytes - 8));
+    store_le32(dst_webp, 8, FOURCC_WEBP);
+    out_written = total_bytes;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Complete RFC 9649 Animated WebP Decoder (`ANIM` + `ANMF`) — Zero-Alloc Iterator
+// ============================================================================
+
+void apply_alph_filter_argb(u32[] scratch, usize w, usize h, u32 filter)
+requires w >= 1 && w <= usize(MAX_DIM) && h >= 1 && h <= usize(MAX_DIM)
+requires scratch.len <= MAX_SCRATCH_U32
+modifies scratch
+{
+    if (filter == 0u32) { return; }
+    const u64 px_u64 = u64(w) * u64(h);
+    if (px_u64 > u64(MAX_PIXELS) || usize(px_u64) > scratch.len) { return; }
+    const usize total_px = usize(px_u64);
+    if (w > total_px) { return; }
+
+    // Row 0 always uses left neighbor predictor for filters 1, 2, 3.
+    for (usize x = 1; x < w; x++)
+    invariant x >= 1 && x <= w
+    decreases w - x {
+        const u32 left = (scratch[x - 1] >> 24u32) & 0xFFu32;
+        const u32 cur = (scratch[x] >> 24u32) & 0xFFu32;
+        const u32 na = (cur + left) & 0xFFu32;
+        scratch[x] = (scratch[x] & 0x00FF_FFFFu32) | (na << 24u32);
+    }
+
+    usize row = w;
+    if (filter == 1u32) {
+        for (usize y = 1; y < h; y++)
+        invariant y >= 1 && y <= h
+        invariant row >= w && row <= total_px
+        decreases h - y {
+            if (row + w > total_px) { return; }
+            const usize prev = row - w;
+            const u32 up0 = (scratch[prev] >> 24u32) & 0xFFu32;
+            const u32 na0 = (((scratch[row] >> 24u32) & 0xFFu32) + up0) & 0xFFu32;
+            scratch[row] = (scratch[row] & 0x00FF_FFFFu32) | (na0 << 24u32);
+            for (usize x = 1; x < w; x++)
+            invariant x >= 1 && x <= w
+            invariant row + w <= total_px
+            decreases w - x {
+                const u32 left = (scratch[row + x - 1] >> 24u32) & 0xFFu32;
+                const u32 cur = (scratch[row + x] >> 24u32) & 0xFFu32;
+                const u32 na = (cur + left) & 0xFFu32;
+                scratch[row + x] = (scratch[row + x] & 0x00FF_FFFFu32) | (na << 24u32);
+            }
+            row = row + w;
+        }
+        return;
+    }
+    if (filter == 2u32) {
+        for (usize y = 1; y < h; y++)
+        invariant y >= 1 && y <= h
+        invariant row >= w && row <= total_px
+        decreases h - y {
+            if (row + w > total_px) { return; }
+            const usize prev = row - w;
+            for (usize x = 0; x < w; x++)
+            invariant x <= w
+            invariant row + w <= total_px
+            invariant prev + w <= total_px
+            decreases w - x {
+                const u32 up = (scratch[prev + x] >> 24u32) & 0xFFu32;
+                const u32 cur = (scratch[row + x] >> 24u32) & 0xFFu32;
+                const u32 na = (cur + up) & 0xFFu32;
+                scratch[row + x] = (scratch[row + x] & 0x00FF_FFFFu32) | (na << 24u32);
+            }
+            row = row + w;
+        }
+        return;
+    }
+    for (usize y = 1; y < h; y++)
+    invariant y >= 1 && y <= h
+    invariant row >= w && row <= total_px
+    decreases h - y {
+        if (row + w > total_px) { return; }
+        const usize prev = row - w;
+        const u32 up0 = (scratch[prev] >> 24u32) & 0xFFu32;
+        const u32 na0 = (((scratch[row] >> 24u32) & 0xFFu32) + up0) & 0xFFu32;
+        scratch[row] = (scratch[row] & 0x00FF_FFFFu32) | (na0 << 24u32);
+        for (usize x = 1; x < w; x++)
+        invariant x >= 1 && x <= w
+        invariant row + w <= total_px
+        invariant prev + w <= total_px
+        decreases w - x {
+            const i32 left = i32((scratch[row + x - 1] >> 24u32) & 0xFFu32);
+            const i32 top = i32((scratch[prev + x] >> 24u32) & 0xFFu32);
+            const i32 tl = i32((scratch[prev + x - 1] >> 24u32) & 0xFFu32);
+            const u32 pred = clamp_u8(left + top - tl);
+            const u32 cur = (scratch[row + x] >> 24u32) & 0xFFu32;
+            const u32 na = (cur + pred) & 0xFFu32;
+            scratch[row + x] = (scratch[row + x] & 0x00FF_FFFFu32) | (na << 24u32);
+        }
+        row = row + w;
+    }
+}
+
+// Decode an `ALPH` chunk and apply it directly into the top byte of packed ARGB `scratch[0 .. w*h]`,
+// using `scratch[w*h ..]` as the VP8L workspace when `comp == 1` (zero extra buffers!).
+i32 decode_alph_into_argb_scratch(
+    const u8[] alph_chunk,
+    u32 width,
+    u32 height,
+    noalias u32[] scratch
+)
+requires alph_chunk.len <= MAX_STREAM_SIZE
+requires width >= 1u32 && width <= MAX_DIM && height >= 1u32 && height <= MAX_DIM
+requires scratch.len <= MAX_SCRATCH_U32
+modifies scratch
+{
+    if (alph_chunk.len < 1) { return ERR_TRUNCATED; }
+    const u64 px_u64 = u64(width) * u64(height);
+    if (px_u64 > u64(MAX_PIXELS)) { return ERR_IMAGE_TOO_LARGE; }
+    const usize total_px = usize(px_u64);
+    if (total_px > scratch.len) { return ERR_SCRATCH_TOO_SMALL; }
+
+    const u8 hdr = alph_chunk[0];
+    const u32 preproc = u32(hdr >> 4u8) & 3u32;
+    const u32 filter = u32(hdr >> 2u8) & 3u32;
+    const u32 comp = u32(hdr) & 3u32;
+    if (preproc > 1u32 || comp > 1u32) {
+        return ERR_CORRUPT_DATA;
+    }
+
+    if (comp == 0u32) {
+        if (alph_chunk.len - 1 < total_px) { return ERR_TRUNCATED; }
+        for (usize i = 0; i < total_px; i++)
+        invariant i <= total_px
+        decreases total_px - i {
+            const u32 a = u32(alph_chunk[1 + i]);
+            scratch[i] = (scratch[i] & 0x00FF_FFFFu32) | (a << 24u32);
+        }
+    } else {
+        usize dec_px = 0;
+        const i32 rc = vp8l.vp8l_decode_argb_raw(
+            alph_chunk[1..alph_chunk.len], width, height, false, scratch[total_px..scratch.len], dec_px
+        );
+        if (rc != ERR_OK) { return rc; }
+        if (dec_px != total_px || total_px > scratch.len - total_px) {
+            return ERR_CORRUPT_DATA;
+        }
+        for (usize i = 0; i < total_px; i++)
+        invariant i <= total_px
+        decreases total_px - i {
+            const u32 a = (scratch[total_px + i] >> 8u32) & 0xFFu32;
+            scratch[i] = (scratch[i] & 0x00FF_FFFFu32) | (a << 24u32);
+        }
+    }
+
+    if (filter != 0u32) {
+        apply_alph_filter_argb(scratch, usize(width), usize(height), filter);
+    }
+    return ERR_OK;
+}
+
+void clear_canvas_rect_rgba(
+    u8[] canvas_rgba,
+    u32 canvas_w, u32 canvas_h,
+    u32 rx, u32 ry, u32 rw, u32 rh
+)
+requires canvas_rgba.len <= MAX_RGBA_BYTES
+requires canvas_w >= 1u32 && canvas_w <= MAX_DIM && canvas_h >= 1u32 && canvas_h <= MAX_DIM
+requires rx <= canvas_w && ry <= canvas_h && rw <= canvas_w && rh <= canvas_h
+modifies canvas_rgba
+{
+    if (rw == 0u32 || rh == 0u32) { return; }
+    if (u64(rx) + u64(rw) > u64(canvas_w) || u64(ry) + u64(rh) > u64(canvas_h)) { return; }
+    const u64 cpx = u64(canvas_w) * u64(canvas_h);
+    if (cpx > u64(MAX_PIXELS) || usize(cpx) * 4 > canvas_rgba.len) { return; }
+
+    const usize cw = usize(canvas_w);
+    const usize x0 = usize(rx);
+    const usize y0 = usize(ry);
+    const usize w = usize(rw);
+    const usize h = usize(rh);
+    const usize rect_bytes = w * 4;
+
+    for (usize dy = 0; dy < h; dy++)
+    invariant dy <= h
+    decreases h - dy {
+        const usize row_off = ((y0 + dy) * cw + x0) * 4;
+        if (row_off + rect_bytes > canvas_rgba.len) { return; }
+        for (usize b = 0; b < rect_bytes; b++)
+        invariant b <= rect_bytes && row_off + rect_bytes <= canvas_rgba.len
+        decreases rect_bytes - b {
+            canvas_rgba[row_off + b] = 0u8;
+        }
+    }
+}
+
+// Composite packed ARGB frame (`scratch[0 .. fw*fh]`) onto `canvas_rgba` at `(fx, fy)`.
+// When `blend_overwrite == 0`: copies directly inside `prev_disposed` sub-rectangle (exact
+// non-truncating blend over disposed background, matching `libwebpdemux`), and applies exact
+// RFC 9649 / `libwebpdemux` `BlendPixelNonPremult` SrcOver everywhere else.
+void composite_argb_onto_canvas(
+    const u32[] scratch,
+    u8[] canvas_rgba,
+    u32 canvas_w, u32 canvas_h,
+    u32 fx, u32 fy, u32 fw, u32 fh,
+    u8 blend_overwrite,
+    bool has_disposed,
+    u32 disp_x, u32 disp_y, u32 disp_w, u32 disp_h
+)
+requires scratch.len <= MAX_SCRATCH_U32
+requires canvas_rgba.len <= MAX_RGBA_BYTES
+requires canvas_w >= 1u32 && canvas_w <= MAX_DIM && canvas_h >= 1u32 && canvas_h <= MAX_DIM
+requires fw >= 1u32 && fw <= MAX_DIM && fh >= 1u32 && fh <= MAX_DIM
+requires fx <= canvas_w && fy <= canvas_h
+requires disp_x <= canvas_w && disp_y <= canvas_h && disp_w <= canvas_w && disp_h <= canvas_h
+modifies canvas_rgba
+{
+    if (u64(fx) + u64(fw) > u64(canvas_w) || u64(fy) + u64(fh) > u64(canvas_h)) { return; }
+    const u64 cpx = u64(canvas_w) * u64(canvas_h);
+    const u64 fpx = u64(fw) * u64(fh);
+    if (cpx > u64(MAX_PIXELS) || fpx > u64(MAX_PIXELS)) { return; }
+    if (usize(fpx) > scratch.len || usize(cpx) * 4 > canvas_rgba.len) { return; }
+
+    const usize cw = usize(canvas_w);
+    const usize w = usize(fw);
+    const usize h = usize(fh);
+    const usize x0 = usize(fx);
+    const usize y0 = usize(fy);
+    const usize dx0 = usize(disp_x);
+    const usize dx1 = dx0 + usize(disp_w);
+    const usize dy0 = usize(disp_y);
+    const usize dy1 = dy0 + usize(disp_h);
+    const bool overwrite = (blend_overwrite != 0u8);
+
+    for (usize dy = 0; dy < h; dy++)
+    invariant dy <= h
+    decreases h - dy {
+        const usize cy = y0 + dy;
+        const bool row_in_disp = has_disposed && cy >= dy0 && cy < dy1;
+        const usize src_row = dy * w;
+        const usize dst_row = (cy * cw + x0) * 4;
+        if (src_row + w > scratch.len || dst_row + w * 4 > canvas_rgba.len) { return; }
+        for (usize dx = 0; dx < w; dx++)
+        invariant dx <= w
+        invariant src_row + w <= scratch.len && dst_row + w * 4 <= canvas_rgba.len
+        decreases w - dx {
+            const u32 argb = scratch[src_row + dx];
+            const u32 sa = (argb >> 24u32) & 0xFFu32;
+            const u32 sr = (argb >> 16u32) & 0xFFu32;
+            const u32 sg = (argb >> 8u32) & 0xFFu32;
+            const u32 sb = argb & 0xFFu32;
+            const usize doff = dst_row + dx * 4;
+
+            if (overwrite || sa == 255u32) {
+                canvas_rgba[doff]     = u8(sr);
+                canvas_rgba[doff + 1] = u8(sg);
+                canvas_rgba[doff + 2] = u8(sb);
+                canvas_rgba[doff + 3] = u8(sa);
+            } else if (sa != 0u32) {
+                const usize cx = x0 + dx;
+                if (row_in_disp && cx >= dx0 && cx < dx1) {
+                    canvas_rgba[doff]     = u8(sr);
+                    canvas_rgba[doff + 1] = u8(sg);
+                    canvas_rgba[doff + 2] = u8(sb);
+                    canvas_rgba[doff + 3] = u8(sa);
+                } else {
+                    const u32 dr = u32(canvas_rgba[doff]);
+                    const u32 dg = u32(canvas_rgba[doff + 1]);
+                    const u32 db = u32(canvas_rgba[doff + 2]);
+                    const u32 da = u32(canvas_rgba[doff + 3]);
+                    const u32 dst_f = (da * (256u32 - sa)) >> 8u32;
+                    const u32 ba = sa + dst_f;
+                    const u64 sc = 16_777_216u64 / u64(ba);
+                    const u32 nr = u32((u64(sr * sa + dr * dst_f) * sc) >> 24u64);
+                    const u32 ng = u32((u64(sg * sa + dg * dst_f) * sc) >> 24u64);
+                    const u32 nb = u32((u64(sb * sa + db * dst_f) * sc) >> 24u64);
+                    canvas_rgba[doff]     = u8(nr <= 255u32 ? nr : 255u32);
+                    canvas_rgba[doff + 1] = u8(ng <= 255u32 ? ng : 255u32);
+                    canvas_rgba[doff + 2] = u8(nb <= 255u32 ? nb : 255u32);
+                    canvas_rgba[doff + 3] = u8(ba <= 255u32 ? ba : 255u32);
+                }
+            }
+        }
+    }
+}
+
+/// Initialize a caller-owned zero-alloc Animated WebP decoder (`WebpAnimDecoder`).
+/// Accepts BOTH animated `VP8X`+`ANIM`+`ANMF` files AND single-frame WebPs (`VP8L`, `VP8 `, `VP8X`).
+pub i32 webp_anim_init(const u8[] data, out WebpAnimDecoder dec)
+requires data.len <= MAX_STREAM_SIZE
+ensures dec.info.canvas_width <= MAX_DIM && dec.info.canvas_height <= MAX_DIM
+modifies dec
+{
+    reset_anim_decoder(dec);
+    if (data.len < 20) {
+        return ERR_TRUNCATED;
+    }
+    if (load_le32(data, 0) != FOURCC_RIFF || load_le32(data, 8) != FOURCC_WEBP) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 riff_sz_u32 = load_le32(data, 4);
+    if (riff_sz_u32 < 12u32 || riff_sz_u32 > u32(MAX_STREAM_SIZE)) {
+        return ERR_INVALID_HEADER;
+    }
+    const usize riff_end = 8 + usize(riff_sz_u32);
+    if (riff_end > data.len) {
+        return ERR_TRUNCATED;
+    }
+    const u32 tag = load_le32(data, 12);
+    const u32 csz_u32 = load_le32(data, 16);
+    if (csz_u32 > u32(MAX_STREAM_SIZE)) {
+        return ERR_TRUNCATED;
+    }
+    const usize csz = usize(csz_u32);
+    if (csz > riff_end - 20) {
+        return ERR_TRUNCATED;
+    }
+
+    // Animated VP8X container (`VP8X` with animation flag bit 0x02 set).
+    if (tag == FOURCC_VP8X && csz == 10 && ((data[20] & 0x02u8) != 0u8)) {
+        const u8 flags = data[20];
+        const u32 cw_m1 = load_le24(data, 24);
+        const u32 ch_m1 = load_le24(data, 27);
+        if (cw_m1 >= MAX_DIM || ch_m1 >= MAX_DIM) {
+            return ERR_IMAGE_TOO_LARGE;
+        }
+        const u32 cw = cw_m1 + 1u32;
+        const u32 ch = ch_m1 + 1u32;
+        if (u64(cw) * u64(ch) > u64(MAX_PIXELS)) {
+            return ERR_IMAGE_TOO_LARGE;
+        }
+
+        usize pos = 30;
+        bool found_anim = false;
+        bool found_anmf = false;
+        usize first_anmf = 0;
+        u32 bg_color = 0u32;
+        u16 loops = 0u16;
+
+        while (pos < riff_end)
+        invariant pos <= riff_end
+        invariant first_anmf <= riff_end
+        decreases riff_end - pos {
+            if (riff_end - pos < 8) {
+                return ERR_TRUNCATED;
+            }
+            const u32 ctag = load_le32(data, pos);
+            const u32 clen_u32 = load_le32(data, pos + 4);
+            if (clen_u32 > u32(MAX_STREAM_SIZE)) {
+                return ERR_TRUNCATED;
+            }
+            const usize clen = usize(clen_u32);
+            const usize pay_off = pos + 8;
+            if (pay_off + clen > riff_end) {
+                return ERR_TRUNCATED;
+            }
+            const usize pay_end = pay_off + clen;
+            assert pay_off <= pay_end && pay_end <= riff_end && riff_end <= data.len;
+            usize next_pos = pay_end;
+            if ((clen & 1) == 1 && pay_end < riff_end) {
+                next_pos = pay_end + 1;
+            }
+            assert next_pos > pos && next_pos <= riff_end;
+
+            if (ctag == FOURCC_ANIM) {
+                if (found_anim || clen < 6) {
+                    return ERR_INVALID_HEADER;
+                }
+                bg_color = load_le32(data, pay_off);
+                loops = load_le16(data, pay_off + 4);
+                found_anim = true;
+            } else if (ctag == FOURCC_ANMF) {
+                if (!found_anim) {
+                    return ERR_INVALID_HEADER;
+                }
+                if (!found_anmf) {
+                    first_anmf = pos;
+                    found_anmf = true;
+                }
+            }
+            pos = next_pos;
+        }
+
+        if (!found_anim || !found_anmf) {
+            return ERR_INVALID_HEADER;
+        }
+        dec.info.canvas_width = cw;
+        dec.info.canvas_height = ch;
+        dec.info.bg_color_bgra = bg_color;
+        dec.info.loop_count = loops;
+        dec.info.has_alpha = (flags & 0x10u8) != 0u8 ? 1u8 : 0u8;
+        dec.info.is_animated = 1u8;
+        dec.riff_end = riff_end;
+        dec.first_anmf_pos = first_anmf;
+        dec.next_chunk_pos = first_anmf;
+        dec.frame_index = 0u32;
+        dec.prev_dispose = 0u8;
+        dec.prev_was_keyframe = 0u8;
+        return ERR_OK;
+    }
+
+    // Fallback: single-frame WebP treated as a 1-frame animation stream.
+    WebpInfo sinfo;
+    WebpLayout layout;
+    const i32 rc = parse_webp_container(data, sinfo, layout);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    dec.info.canvas_width = sinfo.width;
+    dec.info.canvas_height = sinfo.height;
+    dec.info.bg_color_bgra = 0u32;
+    dec.info.loop_count = 1u16;
+    dec.info.has_alpha = sinfo.has_alpha;
+    dec.info.is_animated = 0u8;
+    dec.riff_end = riff_end;
+    dec.first_anmf_pos = 0;
+    dec.next_chunk_pos = 0;
+    dec.frame_index = 0u32;
+    dec.prev_dispose = 0u8;
+    dec.prev_was_keyframe = 0u8;
+    return ERR_OK;
+}
+
+/// Rewind an initialized `WebpAnimDecoder` back to frame 0 for looping playback.
+pub void webp_anim_reset(out WebpAnimDecoder dec)
+modifies dec
+{
+    dec.next_chunk_pos = dec.first_anmf_pos;
+    dec.frame_index = 0u32;
+    dec.prev_dispose = 0u8;
+    dec.prev_was_keyframe = 0u8;
+    dec.prev_x = 0u32;
+    dec.prev_y = 0u32;
+    dec.prev_w = 0u32;
+    dec.prev_h = 0u32;
+}
+
+// Parse inner subchunks of a single `ANMF` payload (`[sub_start .. sub_end]`).
+i32 parse_anmf_subchunks(
+    const u8[] data,
+    usize sub_start,
+    usize sub_end,
+    u32 fw,
+    u32 fh,
+    out u8 out_fmt,
+    out WebpLayout out_layout
+)
+requires data.len <= MAX_STREAM_SIZE
+requires sub_start <= sub_end && sub_end <= data.len
+requires fw >= 1u32 && fw <= MAX_DIM && fh >= 1u32 && fh <= MAX_DIM
+ensures out_layout.image_start <= out_layout.image_end && out_layout.image_end <= data.len
+ensures out_layout.alph_start <= out_layout.alph_end && out_layout.alph_end <= data.len
+modifies out_fmt, out_layout
+{
+    out_fmt = FORMAT_UNKNOWN;
+    reset_layout(out_layout);
+    usize pos = sub_start;
+    bool found_img = false;
+    bool has_a = false;
+    usize img_s = 0; usize img_e = 0;
+    usize a_s = 0; usize a_e = 0;
+    u8 fmt = FORMAT_UNKNOWN;
+
+    while (pos < sub_end)
+    invariant pos <= sub_end
+    invariant img_s <= img_e && img_e <= data.len
+    invariant a_s <= a_e && a_e <= data.len
+    decreases sub_end - pos {
+        if (sub_end - pos < 8) {
+            return ERR_TRUNCATED;
+        }
+        const u32 ctag = load_le32(data, pos);
+        const u32 clen_u32 = load_le32(data, pos + 4);
+        if (clen_u32 > u32(MAX_STREAM_SIZE)) {
+            return ERR_TRUNCATED;
+        }
+        const usize clen = usize(clen_u32);
+        const usize pay_off = pos + 8;
+        if (pay_off + clen > sub_end) {
+            return ERR_TRUNCATED;
+        }
+        const usize pay_end = pay_off + clen;
+        assert pay_off <= pay_end && pay_end <= sub_end && sub_end <= data.len;
+        usize next_pos = pay_end;
+        if ((clen & 1) == 1 && pay_end < sub_end) {
+            next_pos = pay_end + 1;
+        }
+        assert next_pos > pos && next_pos <= sub_end;
+
+        if (ctag == FOURCC_ALPH) {
+            if (has_a || found_img || clen < 1) {
+                return ERR_INVALID_HEADER;
+            }
+            has_a = true;
+            a_s = pay_off;
+            a_e = pay_end;
+        } else if (ctag == FOURCC_VP8L) {
+            if (found_img) {
+                return ERR_INVALID_HEADER;
+            }
+            vp8l.Vp8lInfo vinfo;
+            const i32 rc = vp8l.vp8l_parse_header(data[pay_off..pay_end], vinfo);
+            if (rc != ERR_OK) { return rc; }
+            if (vinfo.width != fw || vinfo.height != fh) {
+                return ERR_INVALID_HEADER;
+            }
+            has_a = false; a_s = 0; a_e = 0;
+            found_img = true;
+            fmt = FORMAT_VP8L;
+            img_s = pay_off;
+            img_e = pay_end;
+        } else if (ctag == FOURCC_VP8) {
+            if (found_img) {
+                return ERR_INVALID_HEADER;
+            }
+            vp8.Vp8Info vinfo;
+            const i32 rc = vp8.vp8_parse_header(data[pay_off..pay_end], vinfo);
+            if (rc != ERR_OK) { return rc; }
+            if (vinfo.width != fw || vinfo.height != fh) {
+                return ERR_INVALID_HEADER;
+            }
+            found_img = true;
+            fmt = FORMAT_VP8;
+            img_s = pay_off;
+            img_e = pay_end;
+        }
+        pos = next_pos;
+    }
+
+    if (!found_img) {
+        return ERR_INVALID_HEADER;
+    }
+    out_fmt = fmt;
+    out_layout.image_start = img_s;
+    out_layout.image_end = img_e;
+    out_layout.alph_start = a_s;
+    out_layout.alph_end = a_e;
+    out_layout.has_alph = has_a;
+    return ERR_OK;
+}
+
+/// Decode and composite the next frame of an Animated (or single-frame) WebP directly onto
+/// caller's `canvas_rgba` buffer (`canvas_width * canvas_height * 4` bytes).
+/// Sets `has_frame = true` when a frame was produced, or `has_frame = false` at end-of-stream.
+pub i32 webp_anim_next_frame(
+    noalias const u8[] data,
+    out WebpAnimDecoder dec,
+    noalias u8[] canvas_rgba,
+    noalias u32[] scratch,
+    out WebpFrameInfo frame_info,
+    out bool has_frame
+)
+requires data.len <= MAX_STREAM_SIZE
+requires canvas_rgba.len <= MAX_RGBA_BYTES
+requires scratch.len <= MAX_SCRATCH_U32
+modifies dec, canvas_rgba, scratch, frame_info, has_frame
+{
+    reset_frame_info(frame_info);
+    has_frame = false;
+
+    const u32 cw = dec.info.canvas_width;
+    const u32 ch = dec.info.canvas_height;
+    if (cw == 0u32 || cw > MAX_DIM || ch == 0u32 || ch > MAX_DIM) {
+        return ERR_INVALID_ARG;
+    }
+    const u64 cpx_u64 = u64(cw) * u64(ch);
+    if (cpx_u64 > u64(MAX_PIXELS)) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    if (usize(cpx_u64) * 4 > canvas_rgba.len) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (dec.riff_end > data.len) {
+        return ERR_TRUNCATED;
+    }
+
+    // Single-frame WebP path.
+    if (dec.info.is_animated == 0u8) {
+        if (dec.frame_index > 0u32) {
+            return ERR_OK;
+        }
+        WebpInfo sinfo;
+        usize written = 0;
+        const i32 rc = webp_decode_rgba(data, canvas_rgba, scratch, sinfo, written);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        frame_info.x = 0u32;
+        frame_info.y = 0u32;
+        frame_info.width = cw;
+        frame_info.height = ch;
+        frame_info.duration_ms = 0u32;
+        frame_info.dispose_to_bg = 0u8;
+        frame_info.blend_overwrite = 1u8;
+        frame_info.frame_format = sinfo.format;
+        dec.frame_index = 1u32;
+        has_frame = true;
+        return ERR_OK;
+    }
+
+    // Scan forward from `dec.next_chunk_pos` to locate the next `ANMF` chunk.
+    const usize riff_end = dec.riff_end;
+    usize pos = dec.next_chunk_pos;
+    if (pos > riff_end) {
+        return ERR_INVALID_ARG;
+    }
+
+    bool found = false;
+    usize anmf_pay = 0;
+    usize anmf_end = 0;
+    usize after_anmf = riff_end;
+
+    while (pos < riff_end)
+    invariant pos <= riff_end
+    invariant anmf_pay <= anmf_end && anmf_end <= riff_end
+    invariant after_anmf <= riff_end
+    decreases riff_end - pos {
+        if (riff_end - pos < 8) {
+            return ERR_TRUNCATED;
+        }
+        const u32 ctag = load_le32(data, pos);
+        const u32 clen_u32 = load_le32(data, pos + 4);
+        if (clen_u32 > u32(MAX_STREAM_SIZE)) {
+            return ERR_TRUNCATED;
+        }
+        const usize clen = usize(clen_u32);
+        const usize pay_off = pos + 8;
+        if (pay_off + clen > riff_end) {
+            return ERR_TRUNCATED;
+        }
+        const usize pay_end = pay_off + clen;
+        assert pay_off <= pay_end && pay_end <= riff_end && riff_end <= data.len;
+        usize next_pos = pay_end;
+        if ((clen & 1) == 1 && pay_end < riff_end) {
+            next_pos = pay_end + 1;
+        }
+        assert next_pos > pos && next_pos <= riff_end;
+
+        if (ctag == FOURCC_ANMF) {
+            anmf_pay = pay_off;
+            anmf_end = pay_end;
+            after_anmf = next_pos;
+            found = true;
+            break;
+        }
+        pos = next_pos;
+    }
+
+    if (!found) {
+        dec.next_chunk_pos = riff_end;
+        return ERR_OK;
+    }
+
+    if (anmf_end - anmf_pay < 16) {
+        return ERR_TRUNCATED;
+    }
+    const u32 fx_half = load_le24(data, anmf_pay);
+    const u32 fy_half = load_le24(data, anmf_pay + 3);
+    const u32 fw_m1 = load_le24(data, anmf_pay + 6);
+    const u32 fh_m1 = load_le24(data, anmf_pay + 9);
+    const u32 dur = load_le24(data, anmf_pay + 12);
+    const u8 fflags = data[anmf_pay + 15];
+    const u8 dispose = fflags & 1u8;
+    const u8 blend_ow = (fflags >> 1u8) & 1u8;
+
+    if (fx_half > MAX_DIM || fy_half > MAX_DIM || fw_m1 >= MAX_DIM || fh_m1 >= MAX_DIM) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 fx = fx_half * 2u32;
+    const u32 fy = fy_half * 2u32;
+    const u32 fw = fw_m1 + 1u32;
+    const u32 fh = fh_m1 + 1u32;
+    if (fx > cw || fy > ch || u64(fx) + u64(fw) > u64(cw) || u64(fy) + u64(fh) > u64(ch)) {
+        return ERR_INVALID_HEADER;
+    }
+
+    u8 ffmt = FORMAT_UNKNOWN;
+    WebpLayout flayout;
+    const i32 prc = parse_anmf_subchunks(data, anmf_pay + 16, anmf_end, fw, fh, ffmt, flayout);
+    if (prc != ERR_OK) {
+        return prc;
+    }
+
+    // Decode inner frame payload into packed ARGB `scratch[0 .. fw * fh]` BEFORE modifying canvas,
+    // so any malformed frame error leaves `canvas_rgba` untouched.
+    const usize img_s = flayout.image_start;
+    const usize img_e = flayout.image_end;
+    assert img_s <= img_e && img_e <= data.len;
+    const u64 fpx_u64 = u64(fw) * u64(fh);
+    if (fpx_u64 > u64(MAX_PIXELS)) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    const usize fpx = usize(fpx_u64);
+
+    if (ffmt == FORMAT_VP8L) {
+        usize dec_px = 0;
+        const i32 drc = vp8l.vp8l_decode_argb_raw(data[img_s..img_e], fw, fh, true, scratch, dec_px);
+        if (drc != ERR_OK) {
+            return drc;
+        }
+        if (dec_px != fpx) {
+            return ERR_CORRUPT_DATA;
+        }
+    } else if (ffmt == FORMAT_VP8) {
+        vp8.Vp8Info vinfo;
+        usize dec_px = 0;
+        const i32 drc = vp8.vp8_decode_argb_scratch(data[img_s..img_e], scratch, vinfo, dec_px);
+        if (drc != ERR_OK) {
+            return drc;
+        }
+        if (dec_px != fpx) {
+            return ERR_CORRUPT_DATA;
+        }
+        if (flayout.has_alph) {
+            const usize a_s = flayout.alph_start;
+            const usize a_e = flayout.alph_end;
+            assert a_s <= a_e && a_e <= data.len;
+            const i32 arc = decode_alph_into_argb_scratch(data[a_s..a_e], fw, fh, scratch);
+            if (arc != ERR_OK) {
+                return arc;
+            }
+        }
+    } else {
+        return ERR_INVALID_HEADER;
+    }
+
+    // Apply initial canvas clear (frame 0) or previous frame disposal-to-background.
+    bool is_clean_canvas = false;
+    bool has_disposed_subrect = false;
+    u32 disp_x = 0u32;
+    u32 disp_y = 0u32;
+    u32 disp_w = 0u32;
+    u32 disp_h = 0u32;
+    if (dec.frame_index == 0u32) {
+        clear_canvas_rect_rgba(canvas_rgba, cw, ch, 0u32, 0u32, cw, ch);
+        is_clean_canvas = true;
+    } else if (dec.prev_dispose != 0u8) {
+        if (dec.prev_x <= cw && dec.prev_y <= ch && dec.prev_w <= cw && dec.prev_h <= ch) {
+            clear_canvas_rect_rgba(canvas_rgba, cw, ch, dec.prev_x, dec.prev_y, dec.prev_w, dec.prev_h);
+            if (dec.prev_was_keyframe != 0u8
+                || (dec.prev_x == 0u32 && dec.prev_y == 0u32 && dec.prev_w == cw && dec.prev_h == ch)) {
+                is_clean_canvas = true;
+            } else {
+                has_disposed_subrect = true;
+                disp_x = dec.prev_x;
+                disp_y = dec.prev_y;
+                disp_w = dec.prev_w;
+                disp_h = dec.prev_h;
+            }
+        }
+    }
+
+    // Composite frame onto caller's RGBA canvas: direct copy on clean keyframe canvas or inside
+    // previous disposed sub-rectangle (exact match with `libwebpdemux`), SrcOver blend elsewhere.
+    const u8 eff_blend_ow = (blend_ow != 0u8 || is_clean_canvas) ? 1u8 : 0u8;
+    composite_argb_onto_canvas(
+        scratch, canvas_rgba, cw, ch, fx, fy, fw, fh, eff_blend_ow,
+        has_disposed_subrect, disp_x, disp_y, disp_w, disp_h
+    );
+
+    const bool full_canvas = (fx == 0u32 && fy == 0u32 && fw == cw && fh == ch);
+    const bool opaque_vp8 = (ffmt == FORMAT_VP8 && !flayout.has_alph);
+    const bool curr_is_kf = is_clean_canvas || (full_canvas && (blend_ow != 0u8 || opaque_vp8));
+
+    dec.next_chunk_pos = after_anmf;
+    if (dec.frame_index < 0xFFFF_FFFFu32) {
+        dec.frame_index = dec.frame_index + 1u32;
+    }
+    dec.prev_dispose = dispose;
+    dec.prev_was_keyframe = curr_is_kf ? 1u8 : 0u8;
+    dec.prev_x = fx;
+    dec.prev_y = fy;
+    dec.prev_w = fw;
+    dec.prev_h = fh;
+
+    frame_info.x = fx;
+    frame_info.y = fy;
+    frame_info.width = fw;
+    frame_info.height = fh;
+    frame_info.duration_ms = dur;
+    frame_info.dispose_to_bg = dispose;
+    frame_info.blend_overwrite = blend_ow;
+    frame_info.frame_format = ffmt;
+    has_frame = true;
+    return ERR_OK;
+}
+
 // ============================================================================
 // C ABI Exports (`export c` + `--checked-exports` compatible)
 // ============================================================================
@@ -747,8 +2064,20 @@ export c usize rhn_webp_scratch_u32_len(u32 width, u32 height) {
     return webp_scratch_u32_len(width, height);
 }
 
+export c usize rhn_webp_anim_scratch_u32_len(u32 canvas_w, u32 canvas_h) {
+    return webp_anim_scratch_u32_len(canvas_w, canvas_h);
+}
+
 export c usize rhn_webp_max_encoded_size(u32 width, u32 height) {
     return webp_max_encoded_size(width, height);
+}
+
+export c usize rhn_webp_lossy_scratch_u32_len(u32 width, u32 height) {
+    return webp_lossy_scratch_u32_len(width, height);
+}
+
+export c usize rhn_webp_max_lossy_encoded_size(u32 width, u32 height) {
+    return webp_max_lossy_encoded_size(width, height);
 }
 
 export c i32 rhn_webp_probe(noalias const u8[] data, out WebpInfo info) {
@@ -788,4 +2117,50 @@ export c i32 rhn_webp_encode_lossless_rgba(
         return ERR_IMAGE_TOO_LARGE;
     }
     return webp_encode_lossless_rgba(pixels, width, height, dst_webp, out_written);
+}
+
+export c i32 rhn_webp_encode_lossy_rgba(
+    noalias const u8[] pixels,
+    u32 width,
+    u32 height,
+    u32 quality,
+    noalias u8[] dst_webp,
+    noalias u32[] scratch,
+    out usize out_written
+)
+{
+    out_written = 0;
+    if (pixels.len > MAX_RGBA_BYTES || dst_webp.len > MAX_STREAM_SIZE || scratch.len > MAX_SCRATCH_U32) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return webp_encode_lossy_rgba(pixels, width, height, quality, dst_webp, scratch, out_written);
+}
+
+export c i32 rhn_webp_anim_init(noalias const u8[] data, out WebpAnimDecoder dec) {
+    reset_anim_decoder(dec);
+    if (data.len > MAX_STREAM_SIZE) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return webp_anim_init(data, dec);
+}
+
+export c void rhn_webp_anim_reset(out WebpAnimDecoder dec) {
+    webp_anim_reset(dec);
+}
+
+export c i32 rhn_webp_anim_next_frame(
+    noalias const u8[] data,
+    out WebpAnimDecoder dec,
+    noalias u8[] canvas_rgba,
+    noalias u32[] scratch,
+    out WebpFrameInfo frame_info,
+    out bool has_frame
+)
+{
+    reset_frame_info(frame_info);
+    has_frame = false;
+    if (data.len > MAX_STREAM_SIZE || canvas_rgba.len > MAX_RGBA_BYTES || scratch.len > MAX_SCRATCH_U32) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return webp_anim_next_frame(data, dec, canvas_rgba, scratch, frame_info, has_frame);
 }

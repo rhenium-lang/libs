@@ -168,17 +168,17 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 ```
 
-### 4. Xiph.Org Foundation `libogg`, `libvorbis` & `libFLAC` (`ogg/ogg_stream.rhn`, `vorbis/vorbis_decoder.rhn`, `flac/flac_meta.rhn`, `flac/flac_decoder.rhn`)
+### 4. Xiph.Org Foundation `libogg`, `libvorbis` & `libFLAC` (`ogg/ogg_stream.rhn`, `vorbis/vorbis_decoder.rhn`, `flac/flac_meta.rhn`, `flac/flac_decoder.rhn`, `flac/flac_encoder.rhn`)
 
 - **Upstream projects:** [https://xiph.org/ogg/](https://xiph.org/ogg/), [https://xiph.org/vorbis/](https://xiph.org/vorbis/), [https://xiph.org/flac/](https://xiph.org/flac/)
 - **Effective SPDX:** `(Apache-2.0 OR MIT) AND BSD-3-Clause`
-- **Attribution notice:** `ogg/ogg_stream.rhn`, `vorbis/vorbis_decoder.rhn`, `flac/flac_meta.rhn`, and `flac/flac_decoder.rhn` implement IETF RFC 3533 (Ogg), Vorbis I, and IETF RFC 9639 (FLAC) following the Xiph.Org Foundation `libogg`, `libvorbis` (including the 256-entry `FLOOR1_fromdB_LOOKUP` table), and `libFLAC` reference implementations.
-- **License:** BSD-3-Clause (verbatim notice preserved below and inline in `ogg/ogg_stream.rhn` and `vorbis/vorbis_decoder.rhn`):
+- **Attribution notice:** `ogg/ogg_stream.rhn`, `vorbis/vorbis_decoder.rhn`, `flac/flac_meta.rhn`, `flac/flac_decoder.rhn`, and `flac/flac_encoder.rhn` implement IETF RFC 3533 (Ogg), Vorbis I, and IETF RFC 9639 (FLAC) following the Xiph.Org Foundation `libogg`, `libvorbis` (including the 256-entry `FLOOR1_fromdB_LOOKUP` table), and `libFLAC` reference implementations.
+- **License:** BSD-3-Clause (verbatim notice preserved below and inline in `ogg/ogg_stream.rhn`, `vorbis/vorbis_decoder.rhn`, and `flac/README.md`):
 
 ```text
 Copyright (c) 2002-2020 Xiph.org Foundation
 Copyright (C) 2000-2009 Josh Coalson (FLAC)
-Copyright (C) 2011-2024 Xiph.Org Foundation (FLAC)
+Copyright (C) 2011-2025 Xiph.Org Foundation (FLAC)
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions
@@ -212,16 +212,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 - **Upstream project & specifications:** [https://chromium.googlesource.com/webm/libwebp](https://chromium.googlesource.com/webm/libwebp), [IETF RFC 6386](https://www.rfc-editor.org/rfc/rfc6386) (*VP8 Data Format and Decoding Guide*, November 2011, §20.26), and [IETF RFC 9649](https://www.rfc-editor.org/rfc/rfc9649) (*WebP Image Format*)
 - **Effective SPDX:** `(Apache-2.0 OR MIT) AND BSD-3-Clause`
-- **Attribution notice:** `webp/webp_vp8.rhn` incorporates the normative VP8 probability, dequantization, zigzag, and coefficient-band tables from RFC 6386; `webp/webp_vp8l.rhn` and `webp/webp_codec.rhn` implement RFC 9649 (including the §3.4.1 120-entry 2D distance map, spatial/alpha transforms, and `RIFF/WEBP` container). Both the Google Inc. `libwebp` BSD-3-Clause notice and the IETF RFC 6386 §20.26 Revised BSD License notice are reproduced below:
+- **Attribution notice:** `webp/webp_vp8.rhn` incorporates the normative VP8 probability, dequantization, zigzag, and coefficient-band tables from RFC 6386 for lossy keyframe decoding and encoding; `webp/webp_vp8l.rhn` and `webp/webp_codec.rhn` implement RFC 9649 (including the §3.6.2.2.1 120-entry 2D distance map, spatial/alpha transforms, `RIFF/WEBP` container, and `ANIM`/`ANMF` non-premultiplied compositing following `libwebp`/`libwebpdemux`). Both Google Inc.'s `libwebp` / RFC 6386 §20.26 BSD-3-Clause notice and the IETF Trust RFC 6386 code-component Revised BSD License notice are reproduced below:
 
-#### Google Inc. `libwebp` (BSD-3-Clause)
+#### Google Inc. `libwebp` & IETF RFC 6386 §20.26 (BSD-3-Clause)
 
 ```text
-Copyright (c) 2010, Google Inc. All rights reserved.
+Copyright (c) 2010, 2011, Google Inc.  All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
+modification, are permitted provided that the following conditions
+are met:
 
   * Redistributions of source code must retain the above copyright
     notice, this list of conditions and the following disclaimer.
@@ -248,11 +248,11 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-#### IETF RFC 6386 §20.26 Normative Code Components (Revised BSD License)
+#### IETF RFC 6386 Code Components (Revised BSD License)
 
 ```text
-Copyright (c) 2011 IETF Trust and the persons identified as authors of the code (Google Inc.).
-All rights reserved.
+Copyright (c) 2011 IETF Trust and the persons identified as the
+document authors.  All rights reserved.
 
 Redistribution and use in source and binary forms, with or without modification,
 are permitted provided that the following conditions are met:
@@ -656,6 +656,6 @@ The library modules themselves have **zero external third-party C/C++ codec runt
 | **libpng** (`-lpng`, `<png.h>`) | libpng License (`libpng-2.0`) | Differential cross-verification and benchmarking in `png/test/test_png_vs_libpng.c` and `png/bench/bench_png.c` |
 | **OpenSSL (`libcrypto`)** (`-lcrypto`, `<openssl/evp.h>`, `<openssl/hmac.h>`, `<openssl/x509.h>`) | Apache-2.0 | Optional differential cross-verification and benchmarking in `crypto/test/test_crypto*.c`, `crypto/bench/bench_crypto.c`, and `asn1/test/test_asn1.c` |
 | **libjpeg / libjpeg-turbo** (`-ljpeg` / `libjpeg.so.62`) | IJG / BSD-3-Clause / zlib | Differential cross-verification and encoder interop testing in `jpeg/test/test_jpeg.c` |
-| **libwebp** (`libwebp.so.7` via `dlopen`) | BSD-3-Clause | Optional differential cross-verification in `webp/test/test_webp.c` |
+| **libwebp & libwebpdemux** (`libwebp.so.7`, `libwebpdemux.so.2` via `dlopen`) | BSD-3-Clause | Optional still & animated WebP differential cross-verification and benchmarking in `webp/test/test_webp.c` and `webp/bench/bench_webp.c` |
 | **Snappy** (`libsnappy.so.1` via `dlopen`) | BSD-3-Clause | Optional differential cross-verification in `snappy/test/test_snappy.c` |
 | **FFmpeg** (`ffmpeg` CLI) | LGPL-2.1+ / GPL-2.0+ | Optional reference bitstream generation and differential audio/image testing in `ogg/test/test_ogg.c`, `vorbis/test/test_vorbis.c`, `flac/test/test_flac.c`, `mp3/test/test_mp3.c`, `webp/test/test_webp.c`, and `jpeg/test/test_jpeg.c` |

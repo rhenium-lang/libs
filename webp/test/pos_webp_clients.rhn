@@ -78,3 +78,65 @@ modifies info
 {
     return webp.webp_probe(file, info);
 }
+
+pub i32 test_webp_lossy_roundtrip(
+    noalias const u8[] pixels,
+    u32 w,
+    u32 h,
+    u32 quality,
+    noalias u8[] enc_buf,
+    noalias u8[] dec_rgba,
+    noalias u32[] scratch,
+    out webp.WebpInfo info,
+    out usize out_n
+)
+requires pixels.len <= webp.MAX_RGBA_BYTES
+requires enc_buf.len <= webp.MAX_STREAM_SIZE
+requires dec_rgba.len <= webp.MAX_RGBA_BYTES
+requires scratch.len <= webp.MAX_SCRATCH_U32
+modifies enc_buf, dec_rgba, scratch, info, out_n
+{
+    out_n = 0;
+    usize enc_n = 0;
+    const i32 rc1 = webp.webp_encode_lossy_rgba(pixels, w, h, quality, enc_buf, scratch, enc_n);
+    if (rc1 != webp.ERR_OK) {
+        info.width = 0u32;
+        info.height = 0u32;
+        info.format = webp.FORMAT_UNKNOWN;
+        info.has_alpha = 0u8;
+        info.is_extended = 0u8;
+        info.has_iccp = 0u8;
+        info.has_exif = 0u8;
+        info.has_xmp = 0u8;
+        info.has_animation = 0u8;
+        info.reserved = 0u8;
+        return rc1;
+    }
+    return webp.webp_decode_rgba(enc_buf[0..enc_n], dec_rgba, scratch, info, out_n);
+}
+
+pub i32 test_webp_anim_client(
+    noalias const u8[] file,
+    noalias u8[] canvas_rgba,
+    noalias u32[] scratch,
+    out webp.WebpAnimDecoder dec,
+    out webp.WebpFrameInfo finfo,
+    out bool has_frame
+)
+requires file.len <= webp.MAX_STREAM_SIZE
+requires canvas_rgba.len <= webp.MAX_RGBA_BYTES
+requires scratch.len <= webp.MAX_SCRATCH_U32
+modifies canvas_rgba, scratch, dec, finfo, has_frame
+{
+    has_frame = false;
+    finfo.x = 0u32; finfo.y = 0u32; finfo.width = 0u32; finfo.height = 0u32;
+    finfo.duration_ms = 0u32; finfo.dispose_to_bg = 0u8; finfo.blend_overwrite = 0u8;
+    finfo.frame_format = webp.FORMAT_UNKNOWN; finfo.reserved = 0u8;
+    const i32 rc = webp.webp_anim_init(file, dec);
+    if (rc != webp.ERR_OK) {
+        return rc;
+    }
+    const i32 rc2 = webp.webp_anim_next_frame(file, dec, canvas_rgba, scratch, finfo, has_frame);
+    webp.webp_anim_reset(dec);
+    return rc2;
+}
