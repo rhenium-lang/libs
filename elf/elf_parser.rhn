@@ -7,7 +7,7 @@
 //!
 //! Security & Verification Properties:
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero libc calls (`nm -u` empty).
-//!   - Certified under `--minimal-tcb` (`domain_step=0`) and `--verify-translation`,
+//!   - Certified with kernel-only proofs (`domain_step=0`) and `--verify-translation`,
 //!     with `--checked-exports` C-boundary wrappers on every `export c` symbol.
 //!   - All offset/size/stride multiplications and additions use overflow-free `mul_wide_u64`
 //!     and checked subtraction against `file.len` before any memory load.

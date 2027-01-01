@@ -1,5 +1,4 @@
-//! Verified pure-Rhenium NIST FIPS 197 AES-128 / AES-256 and NIST SP 800-38D AES-128-GCM / AES-256-GCM
-//! in Rhenium.
+//! Verified pure-Rhenium NIST FIPS 197 AES-128 / AES-256 and NIST SP 800-38D AES-128-GCM / AES-256-GCM.
 //!
 //! Security & constant-time architecture:
 //!   - 100% table-free, bitsliced AES-128 and AES-256 (`secret`-typed end-to-end):

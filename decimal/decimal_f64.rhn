@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND (Apache-2.0 OR MIT OR BSL-1.0)
 //
-// Defensive upstream attribution:
+// Attribution:
 //   Implements the Eisel-Lemire 128-bit fast float-parsing algorithm and
 //   5^q power-of-five table design popularized by Daniel Lemire's `fast_float`
 //   (https://github.com/fastfloat/fast_float, Copyright (c) Daniel Lemire and

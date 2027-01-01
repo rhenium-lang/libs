@@ -1,6 +1,6 @@
 # Verified Protocol Buffers v2/v3 Binary Wire Codec (`protobuf.wire`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation Google Protocol Buffers v2/v3 binary wire-format streaming decoder (`PbReader`), encoder (`PbWriter`), and exact wire-size calculation suite written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, zero undefined external symbols `nm -u`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation Google Protocol Buffers v2/v3 binary wire-format streaming decoder (`PbReader`), encoder (`PbWriter`), and exact wire-size calculation suite written in pure Rhenium and certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, `domain_step=0`, zero undefined external symbols `nm -u`).
 
 ## Architecture & Format Contract
 

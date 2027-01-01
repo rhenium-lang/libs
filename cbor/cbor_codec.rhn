@@ -19,7 +19,7 @@
 //!     matching (rejecting odd-item indefinite maps, dangling tags, and invalid chunks),
 //!     non-recursive iterative `cbor_skip_next` / `cbor_skip_rest`, and optional RFC 8742
 //!     CBOR Sequence mode (`CBOR_FLAG_SEQUENCE`).
-//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb`,
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), kernel-only proofs,
 //!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT

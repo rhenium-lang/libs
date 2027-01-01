@@ -1,4 +1,4 @@
-//! Verified pure-Rhenium xxHash64 (one-shot and streaming) in Rhenium.
+//! Verified pure-Rhenium xxHash64 (one-shot and streaming).
 //!
 //! Matches Yann Collet's official xxHash64 specification across arbitrary chunk boundaries
 //! and 64-bit seeds:
@@ -8,12 +8,12 @@
 //!   - Caller-owned zero-allocation `Xxh64State` with non-destructive `digest`
 //!
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime
-//! symbols (`nm -u` empty), statically proved under `--minimal-tcb` (`domain_step=0`)
+//! symbols (`nm -u` empty), certified with kernel-only proofs (`domain_step=0`)
 //! and `--verify-translation`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-2-Clause
 //
-// Defensive upstream attribution:
+// Attribution:
 //   Implements Yann Collet's xxHash64 algorithm and specification
 //   (`xxHash`, https://github.com/Cyan4973/xxHash, Copyright (c) 2012-2024
 //   Yann Collet, BSD-2-Clause). See `../THIRD_PARTY_NOTICES.md`.

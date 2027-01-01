@@ -1,6 +1,6 @@
 # Verified Binary Delta & Q11 Range Codec (`bdelta.range`, `bdelta.codec`)
 
-Zero-`unsafe`, zero-allocation binary delta (`BDLT` v1) codec, standalone buffer (`BDC1`) compressor, and Q11 adaptive binary range + LZMA-lite entropy coder written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`).
+Zero-`unsafe`, zero-allocation binary delta (`BDLT` v1) codec, standalone buffer (`BDC1`) compressor, and Q11 adaptive binary range + LZMA-lite entropy coder written in Rhenium and certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, `domain_step=0`).
 
 ## Modules & Composed Stack
 
@@ -17,11 +17,11 @@ Zero-`unsafe`, zero-allocation binary delta (`BDLT` v1) codec, standalone buffer
 
 ## Verification Scope (What Is and Is Not Formally Proved)
 
-- **Formally proved by the `--minimal-tcb` elementary kernel (`domain_step=0`):**
+- **Formally proved by the elementary kernel (`domain_step=0`):**
   - Memory safety (every slice, array, hash table, and SIMD vector access statically in bounds), shift-width safety, zero unintended integer overflow/underflow, zero division by zero, loop termination across every encoder, decoder, and range-coder loop, range-coder normalization invariants (`range >= 2^24`, bounded lookahead), and declared output bounds (`out_written <= dst.len`).
 - **Translation validation & symbol isolation:**
   - Built with `--verify-translation` and `--checked-exports`.
-  - `make verify` replays both `.rhcert` v5 certificates against `rhenium-verify-cert --minimal-tcb` and enforces via `nm -u` that `bdelta_range.o` imports only freestanding `memset`/`memcpy` and `bdelta_codec.o` imports only certified `hash.xxh64`, `lz4.block`, `bdelta.range`, and freestanding `memcpy`/`memset`.
+  - `make verify` replays both `.rhcert` certificates against `rhenium-verify-cert` and enforces via `nm -u` that `bdelta_range.o` imports only freestanding `memset`/`memcpy` and `bdelta_codec.o` imports only certified `hash.xxh64`, `lz4.block`, `bdelta.range`, and freestanding `memcpy`/`memset`.
 - **Tested (not formally proved to a specification):**
   - Wire-format equivalence to `BDLT` v1 / `BDC1` (including pinned reference golden vectors), Scalar vs AVX2 bit-exact parity, round-trip correctness across all modes and entropy codecs, adversarial corruption/truncation rejection, `PROT_NONE` guard-page truncation safety, and `--checked-exports` NULL/overlap enforcement in `test/test_bdelta.c`.
 

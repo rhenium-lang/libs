@@ -4,7 +4,7 @@ Standalone pure-Rhenium (`Apache-2.0 OR MIT`), zero-`unsafe`, zero-allocation IE
 
 ## Verification Scope & Guarantees
 
-- **Formal safety certificate (`--minimal-tcb --no-abort-alloc --verify-translation`):** Proves memory safety, slice bounds, integer-overflow freedom, and absence of runtime traps across **1039/1039** elementary proof obligations (`interval=526`, `farkas=513`, `domain_step=0`, `const=0`, `float=0`). Both `--mcpu=x86-64-v3` and `--mcpu=x86-64` verify the same target-independent IR (`ir_hash`), while target ISA compliance (strict baseline SSE2 with zero AVX/SSSE3/BMI2/CPUID on `--mcpu=x86-64`) is enforced by object-file disassembly inspection.
+- **Formal safety certificate (`--no-abort-alloc --verify-translation`):** Proves memory safety, slice bounds, integer-overflow freedom, and absence of runtime traps across **1039/1039** elementary proof obligations (`interval=526`, `farkas=513`, `domain_step=0`, `const=0`, `float=0`). Both `--mcpu=x86-64-v3` and `--mcpu=x86-64` verify the same target-independent IR (`ir_hash`), while target ISA compliance (strict baseline SSE2 with zero AVX/SSSE3/BMI2/CPUID on `--mcpu=x86-64`) is enforced by object-file disassembly inspection.
 - **IEEE-754 binary64 rounding exactness:** Established by the Clinger / 128-bit Eisel-Lemire / 768-digit exact fallback rounding bounds and differential testing against `glibc strtod` (requires the default IEEE-754 round-to-nearest-even mode, `FE_TONEAREST`, because the short Clinger path executes a hardware `f64` division).
 
 ## Architecture

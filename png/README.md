@@ -4,17 +4,17 @@ A 2-module, zero-`unsafe`, `--no-abort-alloc` ISO 15948 / RFC 2083 PNG encoder a
 
 ## Modules
 
-| File | Module | Obligations (`.rhcert` v5) | Summary |
+| File | Module | Verified Obligations | Summary |
 | --- | --- | --- | --- |
 | `png_filters.rhn` | `png.filters` | 1,255 verified | All 5 PNG scanline filters (`None`, `Sub`, `Up`, `Average`, `Paeth`) for `bpp` in `1..=8`, with AVX2 `u8x32` (`vmin`/`vavg`/`vsad`) adaptive minimum-SAD scoring and Up unfiltering dispatched via `cpu_has("avx2")` (100% bit-exact to `libpng`) |
 | `png_codec.rhn` | `png.codec` | 1,221 verified | Full ISO 15948 PNG encoder/decoder: all 15 `(color_type, bit_depth)` pairs, 12-bit `sBIT=12` helpers, `PLTE`/`tRNS`, 7-pass Adam7 interlacing, row-fused L1-hot Adler-32, exact 8 KiB IDAT framing in Path A, optional single-IDAT fast mode (`--cfg fast_encode` / `rhn_png_encode_fast`), and per-chunk CRC-32 + ordering validation (`IHDR`, `sBIT`, `gAMA`, `PLTE`, `tRNS`, consecutive `IDAT`, `IEND`, unknown critical chunk rejection) |
 
-Total across `png.*`: **2,476/2,476** proof obligations (**5,626/5,626** combined with `zlib.*`), all certified in `.rhcert` v5 files verified offline by `rhenium-verify-cert`.
+Total across `png.*`: **2,476/2,476** proof obligations (**5,656/5,656** combined with the v1 `zlib.*` modules it imports; **12,695/12,695** including `zlib` v2), all certified in kernel-only `.rhcert` files verified offline by `rhenium-verify-cert`.
 
 ## Build, Verify, Test, and Benchmark
 
 ```bash
-# Build ../zlib and librhenium_png.a, emit .rhi/.h/.rhcert, verify all 5 proof certificates
+# Build ../zlib and librhenium_png.a, emit .rhi/.h/.rhcert, verify zlib and png .rhcert certificates
 make lib
 
 # Run libpng cross-verification suite (113 bidirectional + multi-IDAT + probe + 21 adversarial classes)

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND libpng-2.0
 //
-// Defensive upstream attribution (PNG Reference Library `libpng`):
+// Attribution (PNG Reference Library `libpng`):
 //   Implements ISO 15948 / RFC 2083 PNG framing and `libpng`-compatible 8192-byte
 //   IDAT chunking & strategy selection conventions (PNG Reference Library,
 //   libpng-2.0 License). See `../THIRD_PARTY_NOTICES.md`.

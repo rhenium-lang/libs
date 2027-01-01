@@ -1,6 +1,6 @@
 # `gif` — Verified GIF87a / GIF89a Multi-Frame Decoder with Verified LZW
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation (`--no-abort-alloc`) hardened GIF87a/GIF89a multi-frame decoder written in pure Rhenium and certified under `--minimal-tcb --verify-translation --checked-exports` (`domain_step=0`, freestanding `memset` only).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation (`--no-abort-alloc`) hardened GIF87a/GIF89a multi-frame decoder written in pure Rhenium and certified with kernel-only proofs (`--verify-translation --checked-exports`, `domain_step=0`, freestanding `memset` only).
 
 ## Features
 

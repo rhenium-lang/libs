@@ -21,12 +21,12 @@
 //!     complete frame CRC-16 before returning decoded PCM samples (zeroing caller output
 //!     on any mid-frame or CRC-16 error).
 //!   - Memory-, bounds-, arithmetic-, and termination-safety verified under zero `unsafe`,
-//!     `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`), `--verify-translation`,
+//!     `--no-abort-alloc`, kernel-only proofs (`domain_step=0`), `--verify-translation`,
 //!     `--checked-exports`, and zero libc/libm/runtime external symbols.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
 //
-// Defensive upstream attribution (RFC 9639 & Xiph.Org Foundation `libFLAC`):
+// Attribution (RFC 9639 & Xiph.Org Foundation `libFLAC`):
 //   Implements the IETF RFC 9639 FLAC lossless audio decoding specification
 //   originating from Xiph.Org Foundation's `libFLAC` (Copyright (c) 2000-2024
 //   Josh Coalson & Xiph.Org Foundation, BSD-3-Clause).

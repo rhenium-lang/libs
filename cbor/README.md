@@ -1,6 +1,6 @@
 # Verified RFC 8949 CBOR Streaming Codec (`cbor.codec`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 8949 CBOR streaming pull decoder (`CborCursor`) and streaming encoder (`CborWriter`) written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 8949 CBOR streaming pull decoder (`CborCursor`) and streaming encoder (`CborWriter`) written in pure Rhenium and certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, `domain_step=0`).
 
 ## Architecture & Format Contract
 

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-2-Clause
 //
-// Defensive upstream attribution:
+// Attribution:
 //   Implements Yann Collet's LZ4 Block Format specification (`lz4`,
 //   https://github.com/lz4/lz4, Copyright (c) 2011-2024 Yann Collet, BSD-2-Clause).
 //   See `../THIRD_PARTY_NOTICES.md` for the full BSD-2-Clause notice.
@@ -26,8 +26,8 @@
 //!     match occurred, and prioritizes `ERR_TRUNCATED` over `ERR_OUTPUT_TOO_SMALL`
 //!     on truncated extended literals.
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (0 prover-trusted domain steps) and `--verify-translation`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (0 prover-trusted domain steps) and `--verify-translation`.
 module lz4.block;
 
 pub const u32 ERR_OK = 0;

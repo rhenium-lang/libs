@@ -1,6 +1,6 @@
 # Verified RFC 9562 UUID & ULID Codec (`uuid.rfc9562`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 9562 UUID (v1/v4/v5/v6/v7/v8 + Nil/Max; v3 parse/inspect only) and ULID codec written in pure Rhenium, with memory, bounds, arithmetic-overflow, and termination safety certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,193/1,193** elementary proof obligations: `interval=935, farkas=256, rup=2, const=0, domain_step=0`; `nm -u` empty).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 9562 UUID (v1/v4/v5/v6/v7/v8 + Nil/Max; v3 parse/inspect only) and ULID codec written in pure Rhenium, with memory, bounds, arithmetic-overflow, and termination safety certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **1,193/1,193** elementary proof obligations: `interval=935, farkas=256, rup=2, const=0, domain_step=0`; `nm -u` empty).
 
 ## Features & Contracts
 
@@ -25,7 +25,7 @@ Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 9562 UUID (v1/v4/v5/
 
 ## Verification Scope (What Is and Is Not Formally Proved)
 
-- **Formally proved by the `--minimal-tcb` elementary kernel (`1,193/1,193` obligations, `domain_step=0`):**
+- **Formally proved by the elementary kernel (`1,193/1,193` obligations, `domain_step=0`):**
   - Memory safety (every array and slice access is statically in bounds), shift-width safety, zero unintended integer overflow/underflow, zero division by zero, loop termination, and declared range/bound postconditions (`out_len <= dst.len`, `version <= 15`, `variant <= 3`, `timestamp_ms <= 2^48 - 1`, `ts_100ns <= 2^60 - 1`, `cmp in -1..=1`).
 - **Translation validation & remaining trusted base:**
   - Built with `--verify-translation` (formal translation validation where supported, bounded differential validation on looped kernels such as SHA-1/UUIDv5 and parsers). The compiler frontend/IR lowering, machine codegen, C wrapper glue, and linking remain in the trusted base; standalone `make verify` replays the emitted `.rhcert` against the minimal kernel and enforces empty `nm -u`, but does not re-link the certificate to `.o`/`.a`.

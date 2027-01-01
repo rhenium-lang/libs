@@ -1,6 +1,6 @@
 # Verified Gzip & POSIX Tar Archives (`archive.gzip`, `archive.tar`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation (`--no-abort-alloc`) RFC 1952 Gzip and POSIX `ustar`/PAX/GNU Tar codecs with Tar-Slip/Zip-Slip path sanitization, certified under `--minimal-tcb --verify-translation --checked-exports` (`domain_step=0`, zero Rhenium runtime or heap dependencies; `tar.o` references only compiler-emitted freestanding `memcpy`/`memset`, and `gzip.o` references only `memcpy` plus verified `zlib.*`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation (`--no-abort-alloc`) RFC 1952 Gzip and POSIX `ustar`/PAX/GNU Tar codecs with Tar-Slip/Zip-Slip path sanitization, certified with kernel-only proofs (`--verify-translation --checked-exports`, `domain_step=0`, zero Rhenium runtime or heap dependencies; `tar.o` references only compiler-emitted freestanding `memcpy`/`memset`, and `gzip.o` references only `memcpy` plus verified `zlib.*`).
 
 ## Modules
 

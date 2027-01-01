@@ -1,6 +1,6 @@
 # Verified SIMD Streaming JSON Pull Parser (`json.pull`)
 
-Verified, zero-`unsafe`, zero-allocation RFC 8259 streaming pull parser written in Rhenium (dual-licensed `Apache-2.0 OR MIT`), decoding numbers directly to IEEE-754 `float64` via `libs/decimal` (`decimal.f64`) and certified under `--minimal-tcb --no-abort-alloc --verify-translation` (**1,893/1,893** elementary proof obligations, `domain_step=0`, `const=0`, 0 runtime traps).
+Verified, zero-`unsafe`, zero-allocation RFC 8259 streaming pull parser written in Rhenium (dual-licensed `Apache-2.0 OR MIT`), decoding numbers directly to IEEE-754 `float64` via [`../decimal`](../decimal/README.md) (`decimal.f64`) and certified with kernel-only proofs (`--no-abort-alloc --verify-translation`, **1,893/1,893** elementary proof obligations, `domain_step=0`, `const=0`, 0 runtime traps).
 
 ## Architecture
 
@@ -15,11 +15,11 @@ Verified, zero-`unsafe`, zero-allocation RFC 8259 streaming pull parser written 
 
 - **Floating-point environment:** Callers must invoke the C ABI in the standard IEEE-754 default floating-point environment (`FE_TONEAREST`, normal subnormal handling without FTZ/DAZ).
 - **Unicode & nesting policy:** As a stricter library policy beyond RFC 8259 §8.2's ABNF grammar, unmatched escaped UTF-16 surrogates (`\uD800`..`\uDFFF`) are rejected. Container nesting depth is capped at 64 levels.
-- **Numeric parsing & `decimal.f64` limits:** Numbers delegate to `libs/decimal` (`decimal.f64`), inheriting its `10^11` digit-displacement saturation limit documented in `libs/README.md`. As a library policy, valid finite numbers overflowing binary64 (such as `1e400`) decode to `±inf`.
+- **Numeric parsing & `decimal.f64` limits:** Numbers delegate to [`../decimal`](../decimal/README.md) (`decimal.f64`), inheriting its `10^11` digit-displacement saturation limit documented in [`../README.md`](../README.md). As a library policy, valid finite numbers overflowing binary64 (such as `1e400`) decode to `±inf`.
 - **Error reporting (`scan_document` / `scan_ndjson`):** Error codes and `stats.error_offset` are library-defined policies matching `pull_next` byte-for-byte. On any error return (`rc != ERR_OK`), all counter and accumulator fields in `JsonScanStats` are zeroed and `stats.error_offset` records the exact failing byte offset. Callers of `rhn_json_pull_next` must pull through `ERR_EOF` to enforce trailing-token rejection.
 - **NDJSON dialect (`rhn_json_pull_scan_ndjson`):** Splits input on `\n` (trailing `\r` and JSON whitespace inside lines are accepted by the JSON parser), silently skips empty or whitespace-only lines, permits an unterminated final record, accumulates counters and `f64_sum` left-to-right across lines (XORing `f64_bits_xor`), and stops on the first invalid line with document-relative `stats.error_offset` and zeroed counters.
 - **GeoJSON bounding box (`rhn_json_pull_canada_bbox`):** Computes planar 2D `[min_lon, max_lon, min_lat, max_lat]` extrema and left-to-right `coord_sum` assuming valid GeoJSON geometry structure. It whitelists RFC 7946 structural keys (`features`, `geometry`, `geometries`, `coordinates`, including RFC 8259 §8.3 escaped keys), skips foreign member subtrees (`properties`, `metadata`, etc.) and 3rd+ altitude ordinates, and returns zeroed bounds on empty geometries; it does not perform full GeoJSON schema validation or compute minimal antimeridian-spanning boxes (RFC 7946 §5.2).
-- **Provenance:** Written in Rhenium using published SIMD structural-indexing (`pclmulqdq` quote parity, odd-bits escape carry) and nibble-LUT UTF-8 classification algorithms, with no source code copied from external codebases (`Apache-2.0 OR MIT`).
+- **Attribution:** Two-stage 64-byte AVX2+PCLMUL structural-tape indexing and 3-table `vpshufb` UTF-8 validation draw on the algorithms published by Daniel Lemire, Geoff Langdale, and John Keiser in [`simdjson`](https://github.com/simdjson/simdjson) (`Apache-2.0 OR MIT`); see [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
 
 ## Build & Test
 

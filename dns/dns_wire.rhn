@@ -19,8 +19,8 @@
 //!   - Full wire encoder for DNS headers, domain names, questions, and RRs (`A`, `AAAA`,
 //!     `CNAME`/`NS`/`PTR`, `MX`, `TXT`, `SOA`, `SRV`, `OPT`).
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
 module dns.wire;
 
 pub const i32 DNS_OK = 0;

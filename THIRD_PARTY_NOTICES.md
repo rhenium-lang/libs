@@ -1,8 +1,8 @@
-# Third-Party Notices & Defensive Upstream Attributions
+# Third-Party Notices
 
 Original Rhenium code in `rhenium-lang/libs` is dual-licensed under **Apache-2.0 OR MIT** (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`; see [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE-MIT](LICENSE-MIT)).
 
-**Defensive Attribution Policy:** Where modules in `rhenium-lang/libs` port upstream code, carry lineage from an earlier codebase, adapt fixed-point routines or specification tables, or draw from the algorithms, data structures, or designs of permissive upstream reference implementations, the corresponding upstream copyright and license notices are preserved defensively below and referenced inline in the `.rhn` source files. All upstream licenses collected here (`Zlib`, `MIT`, `Apache-2.0`, `BSL-1.0`, `BSD-2-Clause`, `BSD-3-Clause`, `IJG`, `libpng-2.0`, `CC0-1.0`) are permissive and compatible with `Apache-2.0 OR MIT`.
+Where modules in `rhenium-lang/libs` port upstream code, carry lineage from an earlier codebase, adapt fixed-point routines or specification tables, or draw from the algorithms, data structures, or designs of permissive upstream reference implementations, the corresponding upstream copyright and license notices are preserved below and referenced inline in the `.rhn` source files. All upstream licenses collected here (`Zlib`, `MIT`, `Apache-2.0`, `BSL-1.0`, `BSD-2-Clause`, `BSD-3-Clause`, `IJG`, `libpng-2.0`, `CC0-1.0`) are permissive and compatible with `Apache-2.0 OR MIT`.
 
 ---
 
@@ -13,7 +13,7 @@ Original Rhenium code in `rhenium-lang/libs` is dual-licensed under **Apache-2.0
 - **Upstream project:** [https://www.zlib.net/](https://www.zlib.net/)
 - **Upstream version:** 1.2.11 (January 15, 2017)
 - **Effective SPDX:** `(Apache-2.0 OR MIT) AND Zlib` (`zlib_deflate.rhn`); `(Apache-2.0 OR MIT) AND MIT AND Zlib` (`zlib_inflate.rhn`, `zlib_inflate_v2.rhn`, `zlib_deflate_v2.rhn`)
-- **Altered-source notice:** `zlib/zlib_deflate.rhn` is an altered Rhenium port of zlib 1.2.11's `deflate.c` (hash-chain LZ77 matcher and level configuration table) and `trees.c` (Huffman tree construction, bit-length limiting, and block flushing), rewritten in statically verified Rhenium with explicit SIMD match extension, optional `--cfg fast_encode` presets, and static safety proofs. It is **not** the original C `zlib` software. The v1/v2 inflate and v2 deflate modules also preserve the zlib notice defensively alongside `libdeflate`.
+- **Altered-source notice:** `zlib/zlib_deflate.rhn` is an altered Rhenium port of zlib 1.2.11's `deflate.c` (hash-chain LZ77 matcher and level configuration table) and `trees.c` (Huffman tree construction, bit-length limiting, and block flushing), rewritten in statically verified Rhenium with explicit SIMD match extension, optional `--cfg fast_encode` presets, and static safety proofs. It is **not** the original C `zlib` software. `zlib_inflate_v2.rhn` and `zlib_deflate_v2.rhn` also retain the zlib notice inline alongside `libdeflate`, while `zlib_inflate.rhn` carries an attribution pointer to this file.
 - **License:** zlib License (verbatim notice below, preserved unaltered per clause 3):
 
 ```text
@@ -99,9 +99,22 @@ the Independent JPEG Group".
 (3) Permission for use of this software is granted only if the user accepts
 full responsibility for any undesirable consequences; the authors accept
 NO LIABILITY for damages of any kind.
+
+These conditions apply to any software derived from or based on the IJG code,
+not just to the unmodified library.  If you use our work, you ought to
+acknowledge us.
+
+Permission is NOT granted for the use of any IJG author's name or company name
+in advertising or publicity relating to this software or products derived from
+it.  This software may be referred to only as "the Independent JPEG Group's
+software".
+
+We specifically permit and encourage the use of this software as the basis of
+commercial products, provided that all warranty or liability claims are
+assumed by the product vendor.
 ```
 
-#### `libjpeg-turbo` Modified (3-Clause) BSD License & zlib License
+#### `libjpeg-turbo` Modified (3-Clause) BSD License
 
 ```text
 Copyright (C) 2009-2024 D. R. Commander.  All Rights Reserved.
@@ -132,7 +145,28 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 ```
 
-*(SIMD/TurboJPEG components of `libjpeg-turbo` also carry the zlib License; see the zlib License notice in Section 1 above.)*
+#### `libjpeg-turbo` SIMD Extensions (zlib License)
+
+```text
+Copyright (C) 1999-2006, MIYASAKA Masaru.
+Copyright (C) 2009-2024, D. R. Commander.
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+```
 
 ### 4. Xiph.Org Foundation `libogg`, `libvorbis` & `libFLAC` (`ogg/ogg_stream.rhn`, `vorbis/vorbis_decoder.rhn`, `flac/flac_meta.rhn`, `flac/flac_decoder.rhn`)
 
@@ -178,12 +212,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 - **Upstream project & specifications:** [https://chromium.googlesource.com/webm/libwebp](https://chromium.googlesource.com/webm/libwebp), [IETF RFC 6386](https://www.rfc-editor.org/rfc/rfc6386) (*VP8 Data Format and Decoding Guide*, November 2011, §20.26), and [IETF RFC 9649](https://www.rfc-editor.org/rfc/rfc9649) (*WebP Image Format*)
 - **Effective SPDX:** `(Apache-2.0 OR MIT) AND BSD-3-Clause`
-- **Attribution notice:** `webp/webp_vp8.rhn` incorporates the normative VP8 probability, dequantization, zigzag, and coefficient-band tables from RFC 6386; `webp/webp_vp8l.rhn` and `webp/webp_codec.rhn` implement RFC 9649 (including the §3.4.1 120-entry 2D distance map, spatial/alpha transforms, and `RIFF/WEBP` container) and defensively preserve the Google Inc. `libwebp` BSD-3-Clause notice:
+- **Attribution notice:** `webp/webp_vp8.rhn` incorporates the normative VP8 probability, dequantization, zigzag, and coefficient-band tables from RFC 6386; `webp/webp_vp8l.rhn` and `webp/webp_codec.rhn` implement RFC 9649 (including the §3.4.1 120-entry 2D distance map, spatial/alpha transforms, and `RIFF/WEBP` container). Both the Google Inc. `libwebp` BSD-3-Clause notice and the IETF RFC 6386 §20.26 Revised BSD License notice are reproduced below:
+
+#### Google Inc. `libwebp` (BSD-3-Clause)
 
 ```text
 Copyright (c) 2010, Google Inc. All rights reserved.
-Copyright (c) 2011 IETF Trust and the persons identified as authors of the code (Google Inc.).
-All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -197,10 +231,9 @@ met:
     the documentation and/or other materials provided with the
     distribution.
 
-  * Neither the name of Google, Internet Society, IETF or IETF Trust,
-    nor the names of their contributors may be used to endorse or
-    promote products derived from this software without specific prior
-    written permission.
+  * Neither the name of Google nor the names of its contributors may
+    be used to endorse or promote products derived from this software
+    without specific prior written permission.
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
 "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
@@ -215,6 +248,36 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+#### IETF RFC 6386 §20.26 Normative Code Components (Revised BSD License)
+
+```text
+Copyright (c) 2011 IETF Trust and the persons identified as authors of the code (Google Inc.).
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+- Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+- Redistributions in binary form must reproduce the above copyright notice, this
+  list of conditions and the following disclaimer in the documentation and/or
+  other materials provided with the distribution.
+- Neither the name of Internet Society, IETF or IETF Trust, nor the names of
+  specific contributors, may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ### 6. `minimp3` (`mp3/mp3_decoder.rhn`)
 
 - **Upstream project:** [https://github.com/lieff/minimp3](https://github.com/lieff/minimp3)
@@ -224,9 +287,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## Defensive Attributions for Algorithm- & Specification-Inspired Reference Implementations
+## Algorithm & Specification Reference Notices
 
-The following libraries implement public specifications or published algorithms whose designs correspond to permissive upstream reference implementations. Their upstream copyright and license notices are preserved defensively below.
+The following libraries implement public specifications or published algorithms whose designs correspond to permissive upstream reference implementations. Their upstream copyright and license notices are preserved below.
 
 ### 7. Eric Biggers `libdeflate` (`zlib/zlib_inflate.rhn`, `zlib/zlib_inflate_v2.rhn`, `zlib/zlib_deflate_v2.rhn`)
 
@@ -327,7 +390,8 @@ SOFTWARE.
 - **License:** BSD-2-Clause:
 
 ```text
-Copyright (c) 2011-2024, Yann Collet
+Copyright (c) 2011-2024, Yann Collet (lz4)
+Copyright (c) 2012-2024, Yann Collet (xxHash)
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without modification,
@@ -593,4 +657,5 @@ The library modules themselves have **zero external third-party C/C++ codec runt
 | **OpenSSL (`libcrypto`)** (`-lcrypto`, `<openssl/evp.h>`, `<openssl/hmac.h>`, `<openssl/x509.h>`) | Apache-2.0 | Optional differential cross-verification and benchmarking in `crypto/test/test_crypto*.c`, `crypto/bench/bench_crypto.c`, and `asn1/test/test_asn1.c` |
 | **libjpeg / libjpeg-turbo** (`-ljpeg` / `libjpeg.so.62`) | IJG / BSD-3-Clause / zlib | Differential cross-verification and encoder interop testing in `jpeg/test/test_jpeg.c` |
 | **libwebp** (`libwebp.so.7` via `dlopen`) | BSD-3-Clause | Optional differential cross-verification in `webp/test/test_webp.c` |
+| **Snappy** (`libsnappy.so.1` via `dlopen`) | BSD-3-Clause | Optional differential cross-verification in `snappy/test/test_snappy.c` |
 | **FFmpeg** (`ffmpeg` CLI) | LGPL-2.1+ / GPL-2.0+ | Optional reference bitstream generation and differential audio/image testing in `ogg/test/test_ogg.c`, `vorbis/test/test_vorbis.c`, `flac/test/test_flac.c`, `mp3/test/test_mp3.c`, `webp/test/test_webp.c`, and `jpeg/test/test_jpeg.c` |

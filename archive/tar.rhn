@@ -26,7 +26,7 @@
 //!
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero Rhenium runtime
 //! dependencies (`nm -u` references only compiler-emitted freestanding `memcpy`/`memset`),
-//! statically proved under `--minimal-tcb` (`domain_step=0`) and `--verify-translation`.
+//! certified with kernel-only proofs (`domain_step=0`) and `--verify-translation`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module archive.tar;

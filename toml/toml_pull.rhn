@@ -30,7 +30,7 @@
 //!     handling `\b\t\n\f\r\"\\\uXXXX\UXXXXXXXX` (rejecting UTF-16 surrogates and
 //!     `> U+10FFFF`) and multiline line-ending backslash trimming into caller buffer.
 //!
-//! Certified under `--minimal-tcb` (`domain_step=0`), `--no-abort-alloc`,
+//! Certified with kernel-only proofs (`domain_step=0`), `--no-abort-alloc`,
 //! `--verify-translation`, and `--checked-exports`.
 module toml.pull;
 

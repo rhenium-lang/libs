@@ -37,7 +37,7 @@
 //!     `export KEY=...` lines for INI/`.env` parsers, NOT POSIX shell-escaped scripts
 //!     (do not `source` or `eval` untrusted writer output in a shell).
 //!
-//! Certified under `--minimal-tcb` (`domain_step=0`), `--no-abort-alloc`,
+//! Certified with kernel-only proofs (`domain_step=0`), `--no-abort-alloc`,
 //! `--verify-translation`, and `--checked-exports`.
 module ini.parser;
 

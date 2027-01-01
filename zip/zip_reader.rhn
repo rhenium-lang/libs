@@ -35,7 +35,7 @@
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`).
 //!   - Object `nm -u` imports ONLY `zlib.checksum.crc32`, `zlib.inflate_v2.deflate_decompress_v2_ws`,
 //!     and freestanding LLVM `memcpy`/`memset` intrinsics.
-//!   - Certified under `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and
+//!   - Certified with kernel-only proofs (`domain_step=0`), `--verify-translation`, and
 //!     `--checked-exports`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT

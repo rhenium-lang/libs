@@ -8,7 +8,7 @@
 //!     `peek`, `replace_root`, `clear`, and `verify` (full heap-property checker),
 //!     with runtime metadata validation (`buf.len == cap`, `kind`, `len <= cap`).
 //!   - Memory-, bounds-, arithmetic-, and termination-safety verified under
-//!     zero `unsafe`, `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`),
+//!     zero `unsafe`, `--no-abort-alloc`, kernel-only proofs (`domain_step=0`),
 //!     `--verify-translation`, `--checked-exports`, and empty `nm -u`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT

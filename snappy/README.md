@@ -1,6 +1,6 @@
 # Verified Snappy Block & Framing Codec (`snappy.codec`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation Snappy raw block compressor/decompressor/validator, Snappy Framing Format codec, and Castagnoli CRC-32C library written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,107/1,107** elementary kernel-checked obligations, `domain_step=0`, empty `nm -u`, zero trap instructions, `< 4 KiB` call-graph stack budget).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation Snappy raw block compressor/decompressor/validator, Snappy Framing Format codec, and Castagnoli CRC-32C library written in pure Rhenium and certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **1,107/1,107** elementary kernel-checked obligations, `domain_step=0`, empty `nm -u`, zero trap instructions, `< 4 KiB` call-graph stack budget).
 
 ## Architecture & Format Contract
 

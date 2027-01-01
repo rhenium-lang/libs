@@ -1,6 +1,6 @@
 # Verified LZ4 Block & Frame Codec (`lz4.block`, `lz4.frame`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation LZ4 block codec, LZ4 Frame v1.6.4 codec, and xxHash32 written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation` (**1,440 + 349 = 1,789/1,789** elementary proof obligations, `domain_step=0`, `const=0`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation LZ4 block codec, LZ4 Frame v1.6.4 codec, and xxHash32 written in Rhenium and certified with kernel-only proofs (`--no-abort-alloc --verify-translation`, **1,440 + 349 = 1,789/1,789** elementary proof obligations, `domain_step=0`, `const=0`).
 
 ## Architecture & Format Contract
 

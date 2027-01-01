@@ -1,6 +1,6 @@
 # Verified ELF32 & ELF64 Binary Inspector (`elf.parser`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation ELF32 & ELF64 (little-endian and big-endian) binary inspector written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**604/604** elementary proof obligations, `domain_step=0`, zero undefined external symbols in `nm -u`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation ELF32 & ELF64 (little-endian and big-endian) binary inspector written in Rhenium and certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **604/604** elementary proof obligations, `domain_step=0`, zero undefined external symbols in `nm -u`).
 
 ## Features
 

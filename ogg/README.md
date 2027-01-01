@@ -2,7 +2,7 @@
 
 Zero-`unsafe`, zero-allocation RFC 3533 Ogg container demuxer, atomic page writer, RFC 3533 CRC-32 checksum engine, and stream header inspector for Opus (RFC 7845), Vorbis I, and Ogg FLAC (`ogg.stream`).
 
-Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**621/621** elementary kernel-checked obligations, `domain_step=0`, empty `nm -u`, zero trap instructions, `<= 4,096 B` call-graph stack budget).
+Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **621/621** elementary kernel-checked obligations, `domain_step=0`, empty `nm -u`, zero trap instructions, `<= 4,096 B` call-graph stack budget).
 
 ## Module: `ogg.stream` (`ogg_stream.rhn`)
 

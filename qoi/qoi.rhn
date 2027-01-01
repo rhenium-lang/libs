@@ -1,4 +1,4 @@
-//! Verified pure-Rhenium QOI (Quite OK Image format v1.0) lossless encoder and decoder in Rhenium.
+//! Verified pure-Rhenium QOI (Quite OK Image format v1.0) lossless encoder and decoder.
 //!
 //! Full specification support:
 //!   - RGB (`channels = 3`) and RGBA (`channels = 4`), sRGB (`0`) and linear (`1`) colorspaces
@@ -9,12 +9,12 @@
 //!     (`00 00 00 00 00 00 00 01`) with zero trailing garbage permitted.
 //!
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime
-//! symbols (`nm -u` empty), statically proved under `--minimal-tcb` (`domain_step=0`)
+//! symbols (`nm -u` empty), certified with kernel-only proofs (`domain_step=0`)
 //! and `--verify-translation`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND MIT
 //
-// Defensive attribution: implements the QOI (Quite OK Image) v1.0 format and
+// Attribution: implements the QOI (Quite OK Image) v1.0 format and
 // reference algorithm by Dominic Szablewski (`qoi`, Copyright (c) 2021
 // Dominic Szablewski, MIT License). Full notice in THIRD_PARTY_NOTICES.md.
 module qoi.codec;

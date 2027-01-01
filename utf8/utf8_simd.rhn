@@ -19,8 +19,8 @@
 //!     fast-path UTF-8 <-> UTF-16LE / UTF-16BE transcoders with exact surrogate-pair
 //!     handling and strict unpaired-surrogate rejection.
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
 module utf8.simd;
 pub const i32 ERR_OK = 0;
 pub const i32 ERR_EOF = 1;

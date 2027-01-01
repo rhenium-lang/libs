@@ -23,8 +23,8 @@
 //!   - Exact RFC 3986 §5.2.4 `remove_dot_segments` normalizer operating into a caller
 //!     buffer without mutating input or allocating heap memory.
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
 module uri.rfc3986;
 pub const i32 ERR_OK = 0;
 pub const i32 ERR_EMPTY = -1;

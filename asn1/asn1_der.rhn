@@ -14,8 +14,8 @@
 //!     rejection, and strict calendar-validated `UTCTime` / `GeneralizedTime` UTC epoch
 //!     parsing.
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
 module asn1.der;
 
 pub const i32 DER_OK = 0;

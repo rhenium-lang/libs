@@ -40,7 +40,7 @@
 //!   - DoS-resistant input caps (`MAX_VERSION_LEN = 4_096`, `MAX_REQ_LEN = 16_384`),
 //!     zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero undefined
 //!     external symbols (`nm -u` empty), with memory/bounds/overflow/termination
-//!     safety certified under `--minimal-tcb` (`domain_step=0`), built with
+//!     safety certified with kernel-only proofs (`domain_step=0`), built with
 //!     `--verify-translation` and `--checked-exports`.
 module semver.v2;
 // ============================================================================

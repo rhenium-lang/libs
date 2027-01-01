@@ -18,8 +18,8 @@
 //!   - Atomic-checking escaping `CsvWriter` writing directly into caller-provided buffers
 //!     with SIMD quote-necessity detection.
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
 module csv.pull;
 pub const i32 ERR_OK = 0;
 pub const i32 ERR_EOF = 1;

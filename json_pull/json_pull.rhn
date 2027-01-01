@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //
-// Defensive upstream attribution:
+// Attribution:
 //   Two-stage 64-byte AVX2+PCLMUL structural-tape indexing and 3-table `vpshufb`
 //   UTF-8 validation draw on the algorithms published by Daniel Lemire, Geoff
 //   Langdale, and John Keiser in `simdjson` (https://github.com/simdjson/simdjson,
@@ -26,8 +26,8 @@
 //!     streaming pull consumers (`rhn_json_pull_scan_doc`, `rhn_json_pull_canada_bbox`,
 //!     `rhn_json_pull_scan_ndjson`).
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (0 prover-trusted domain steps) and `--verify-translation`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (0 prover-trusted domain steps) and `--verify-translation`.
 module json.pull;
 
 import decimal.f64 as dec;

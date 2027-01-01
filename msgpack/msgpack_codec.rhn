@@ -24,7 +24,7 @@
 //!     `decoder_skip_container`), full validator (`validate`), and atomic
 //!     sticky-failure minimal-width canonical `MsgPackWriter`.
 //!
-//! Certified under `--minimal-tcb` (`domain_step=0`), `--no-abort-alloc`,
+//! Certified with kernel-only proofs (`domain_step=0`), `--no-abort-alloc`,
 //! `--verify-translation`, and `--checked-exports`, with zero external runtime
 //! or allocator dependencies.
 module msgpack.codec;

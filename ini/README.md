@@ -1,6 +1,6 @@
 # Verified Streaming INI / `.env` / Gitconfig-Style Parser & Escaping Writer (`ini.parser`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation streaming INI, `.env`, and gitconfig-style section pull parser, validator, value unescaper, and atomic escaping writer written in pure Rhenium, certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,429/1,429** elementary kernel-verified proof obligations, `domain_step=0`, zero undefined external object symbols verified via `nm -u`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation streaming INI, `.env`, and gitconfig-style section pull parser, validator, value unescaper, and atomic escaping writer written in pure Rhenium, certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **1,429/1,429** elementary kernel-verified proof obligations, `domain_step=0`, zero undefined external object symbols verified via `nm -u`).
 
 ## Features
 
@@ -68,7 +68,7 @@ Standalone pure-Rhenium, zero-`unsafe`, zero-allocation streaming INI, `.env`, a
 
 ## Build, Certify & Test
 
-Requires GNU Make >= 4.3 (for grouped targets `&:`) and a Rhenium toolchain supporting `.rhcert` v5 (`--minimal-tcb`) and `--checked-exports`.
+Requires GNU Make >= 4.3 (for grouped targets `&:`) and a Rhenium toolchain supporting kernel-only `.rhcert` proofs and `--checked-exports`.
 
 ```bash
 make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verify-cert

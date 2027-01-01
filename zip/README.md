@@ -1,6 +1,6 @@
 # Verified PKWARE ZIP Archive Validator & Extractor (`zip.reader`)
 
-Zero-`unsafe`, zero-allocation PKWARE ZIP archive reader, structural validator, and authenticated extractor written in Rhenium on top of `zlib.inflate_v2` and `zlib.checksum` (`-I ../zlib/ifaces`). Certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,392/1,392** elementary obligations, `domain_step=0`; `nm -u` imports only `zlib.checksum.crc32`, `zlib.inflate_v2.deflate_decompress_v2_ws`, `memcpy`, and `memset`).
+Zero-`unsafe`, zero-allocation PKWARE ZIP archive reader, structural validator, and authenticated extractor written in Rhenium on top of `zlib.inflate_v2` and `zlib.checksum` (`-I ../zlib/ifaces`). Certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **1,392/1,392** elementary obligations, `domain_step=0`; `nm -u` imports only `zlib.checksum.crc32`, `zlib.inflate_v2.deflate_decompress_v2_ws`, `memcpy`, and `memset`).
 
 ## Security Properties
 

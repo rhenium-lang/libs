@@ -1,6 +1,6 @@
 # `wav` — Verified RIFF/WAVE Container Reader, Writer & Sample Codec (`wav.codec`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RIFF/WAVE reader, writer, and PCM/IEEE-float sample codec written in pure Rhenium. Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**469/469** elementary kernel-checked obligations, `domain_step=0`, empty `nm -u`, zero trap instructions, `<= 4 KiB` call-graph stack budget).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RIFF/WAVE reader, writer, and PCM/IEEE-float sample codec written in pure Rhenium. Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **469/469** elementary kernel-checked obligations, `domain_step=0`, empty `nm -u`, zero trap instructions, `<= 4 KiB` call-graph stack budget).
 
 ## Features
 

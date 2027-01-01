@@ -1,6 +1,6 @@
 # Verified RFC 6455 WebSocket Wire Framing (`websocket.frame`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 6455 WebSocket frame parser, encoder, portable 16-byte SIMD XOR masker, streaming RFC 3629 UTF-8 validator, Close payload validator, and fragmentation state machine certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, `const=0`, zero Rhenium runtime or heap-allocator symbols).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 6455 WebSocket frame parser, encoder, portable 16-byte SIMD XOR masker, streaming RFC 3629 UTF-8 validator, Close payload validator, and fragmentation state machine certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, `domain_step=0`, `const=0`, zero Rhenium runtime or heap-allocator symbols).
 
 ## Scope & RFC 6455 / Autobahn Guarantees
 

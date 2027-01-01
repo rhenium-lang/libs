@@ -1,6 +1,6 @@
 # Verified Overflow-Free Calendar, RFC 3339 & RFC 9110 HTTP-Date (`time.rfc3339`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation proleptic Gregorian calendar, RFC 3339 / ISO-8601 timestamp parser & formatter, and RFC 9110 §5.6.7 IMF-fixdate HTTP-date parser & formatter written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,026/1,026** elementary proof obligations: `interval=584, farkas=442, const=0, domain_step=0`; `nm -u` empty).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation proleptic Gregorian calendar, RFC 3339 / ISO-8601 timestamp parser & formatter, and RFC 9110 §5.6.7 IMF-fixdate HTTP-date parser & formatter written in pure Rhenium and certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **1,026/1,026** elementary proof obligations: `interval=584, farkas=442, const=0, domain_step=0`; `nm -u` empty).
 
 ## Features & Contracts
 
@@ -22,7 +22,7 @@ Standalone pure-Rhenium, zero-`unsafe`, zero-allocation proleptic Gregorian cale
 
 ## Verification Scope
 
-- **Static proof certificate (`--minimal-tcb --verify-translation`):** Proves memory safety, slice bounds safety, zero integer overflow/underflow, zero division-by-zero, valid output ranges (`year in [-999_999, +999_999]`, `month in 1..=12`, `day in 1..=31`, `weekday in 0..=6`, `out_len <= out_buf.len`), and termination across all code paths (`1,026/1,026` elementary kernel-checked witnesses, `domain_step=0`).
+- **Static proof certificate (kernel-only `.rhcert` + `--verify-translation`):** Proves memory safety, slice bounds safety, zero integer overflow/underflow, zero division-by-zero, valid output ranges (`year in [-999_999, +999_999]`, `month in 1..=12`, `day in 1..=31`, `weekday in 0..=6`, `out_len <= out_buf.len`), and termination across all code paths (`1,026/1,026` elementary kernel-checked witnesses, `domain_step=0`).
 - **Exhaustive & differential test suite (`test/test_time.c`):** Verifies functional calendar bijection (`days_from_civil` ↔ `civil_from_days`), leap-year rules, and weekdays across every single day of `0000..=9999` (`3,652,425` days), independently anchored boundary spans near `±999,999` and century transitions, `10,017` differential checks against POSIX `gmtime_r`, RFC 3339 / RFC 9110 test vectors, invalid/adversarial inputs, atomic buffer preservation, and all 17 `--checked-exports` boundary wrappers.
 
 ## C ABI Status Codes & `--checked-exports` Contract

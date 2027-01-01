@@ -5,7 +5,7 @@
 //! Algorithmic techniques (including predecoded Huffman lookup tables, 64-bit branchless
 //! bit-buffer refill, fast-path word/vector match copying, degenerate 1-bit tree handling,
 //! and sliding-window enforcement) draw on well-known DEFLATE/Zlib designs from `libdeflate`
-//! and `zlib`. Their permissive upstream copyright and license notices are retained below:
+//! and `zlib`. Their upstream copyright and permissive license notices are retained below:
 //!
 //!   libdeflate (MIT License):
 //!     Copyright 2016 Eric Biggers
@@ -73,8 +73,8 @@
 //!     dispatch with a zero-global 32-byte/iter baseline `x86-64` SSE2/portable fallback.
 //!   - Strict RFC 1950 `CINFO` sliding-window enforcement baked into distance tables.
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (0 prover-trusted domain steps) and `--verify-translation`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (0 prover-trusted domain steps) and `--verify-translation`.
 module zlib.inflate_v2;
 
 pub const u32 ERR_OK = 0;

@@ -5,7 +5,7 @@
 //! Algorithmic techniques (including multi-level LZ77 hash-table / bucketed match finding,
 //! lazy evaluation, bounded block splitting, length-limited canonical Huffman coding, and
 //! 64-bit bit-buffer emission) draw on well-known DEFLATE/Zlib designs from `libdeflate`
-//! and `zlib`. Their permissive upstream copyright and license notices are retained below:
+//! and `zlib`. Their upstream copyright and permissive license notices are retained below:
 //!
 //!   libdeflate (MIT License):
 //!     Copyright 2016 Eric Biggers
@@ -75,7 +75,7 @@
 //!     `zlib.inflate_v2`).
 //!
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved for memory,
-//! bounds, overflow, and termination safety under `--minimal-tcb` (0 prover-trusted domain
+//! bounds, overflow, and termination safety with kernel-only proofs (0 prover-trusted domain
 //! steps) and `--verify-translation`.
 module zlib.deflate_v2;
 
@@ -1819,7 +1819,7 @@ modifies lit_cost, len_cost, dist_cost, out_avg_lit
     out_avg_lit = avg;
 }
 
-// High-speed 64-bit branchless `store_le64` helpers (modular for instant --minimal-tcb verification).
+// High-speed 64-bit branchless `store_le64` helpers (modular for instant kernel-only verification).
 cold bool drain_bits_tail(
     noalias u8[] dst,
     usize op_in,
@@ -3388,7 +3388,7 @@ requires best_len_in >= 3 && best_len_in <= MAX_MATCH
     return 0u64;
 }
 
-// Modular `min_rel` helper: establishes exact linear postconditions for `--minimal-tcb`; LLVM -O3 inlines to 1 cmov!
+// Modular `min_rel` helper: establishes exact linear postconditions for kernel-only proofs; LLVM -O3 inlines to 1 cmov!
 u32 calc_min_rel(u32 rel)
 requires rel >= 1u32
 ensures result >= 1u32

@@ -30,12 +30,12 @@
 //!     `0xFF 0x00` byte-stuffing, `EOI`, and atomic output buffer sizing.
 //!
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external symbols
-//! (`nm -u` empty), zero trap instructions, statically proved under `--minimal-tcb`
+//! (`nm -u` empty), zero trap instructions, certified with kernel-only proofs
 //! (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND IJG AND BSD-3-Clause AND Zlib
 //
-// Defensive upstream attribution (IJG `libjpeg` & `libjpeg-turbo`):
+// Attribution (IJG `libjpeg` & `libjpeg-turbo`):
 //   This software is based in part on the work of the Independent JPEG Group.
 //   The 13-bit fixed-point Loeffler 8x8 integer IDCT/FDCT scaling constants,
 //   butterfly structure (`idct_1d_4`/`idct_1d_8_avx2`, `fdct_1d_4`/`fdct_1d_8_avx2`),

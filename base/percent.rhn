@@ -1,4 +1,4 @@
-//! Verified pure-Rhenium RFC 3986 Percent-Encoding codec (strict unreserved & form-query modes) in Rhenium.
+//! Verified pure-Rhenium RFC 3986 Percent-Encoding codec (strict unreserved & form-query modes).
 //!
 //! Features:
 //!   - Strict RFC 3986 §2.3 unreserved set (`ALPHA / DIGIT / "-" / "." / "_" / "~"`):
@@ -12,7 +12,7 @@
 //!     `%GG` escapes) while passing non-`%` bytes through unchanged.
 //!   - 16-byte SIMD fast pass-through for unreserved / non-escaped ASCII runs.
 //!   - Exact output sizing helpers (`percent_encoded_len`, `percent_decoded_len`).
-//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb`,
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), kernel-only proofs,
 //!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT

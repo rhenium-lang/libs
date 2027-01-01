@@ -1,4 +1,4 @@
-//! Verified pure-Rhenium RFC 4648 Section 8 Hex (Base16) codec in Rhenium.
+//! Verified pure-Rhenium RFC 4648 Section 8 Hex (Base16) codec.
 //!
 //! Features:
 //!   - Lowercase and uppercase encoding with portable 16-byte SIMD (`u8x16`) fast path.
@@ -6,7 +6,7 @@
 //!   - Constant-time `secret`-typed encode and decode APIs (`hex_encode_secret`,
 //!     `hex_decode_secret`, `rhn_hex_encode_secret`, `rhn_hex_decode_secret`) with
 //!     zero table lookups, zero secret branches, and full output zeroization on failure.
-//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb`,
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), kernel-only proofs,
 //!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT

@@ -358,7 +358,7 @@ static void run_ffmpeg_diff_suite(uint8_t** out_sample_mp3, size_t* out_sample_l
 
     static const DiffCase cases[] = {
         { "mpeg1_44k_cbr128_stereo_raw",   SIG_CHORD_STEREO, 44100, 2, 22050, "-b:a 128k -joint_stereo 0 -write_xing 0 -id3v2_version 0", 1, 0, 0, 0 },
-        { "mpeg1_44k_cbr128_jstereo_tags", SIG_SWEEP,        44100, 2, 22050, "-b:a 128k -joint_stereo 1 -id3v2_version 3 -write_id3v1 1 -metadata title=Rhenium -metadata artist=Foundry", 1, 1, 1, 1 },
+        { "mpeg1_44k_cbr128_jstereo_tags", SIG_SWEEP,        44100, 2, 22050, "-b:a 128k -joint_stereo 1 -id3v2_version 3 -write_id3v1 1 -metadata title=Rhenium -metadata artist=Rhenium", 1, 1, 1, 1 },
         { "mpeg1_44k_cbr320_jstereo",      SIG_CHORD_STEREO, 44100, 2, 22050, "-b:a 320k -joint_stereo 1 -id3v2_version 0", 1, 0, 0, 1 },
         { "mpeg1_48k_vbr_q2_jstereo",      SIG_SWEEP,        48000, 2, 24000, "-q:a 2 -joint_stereo 1 -id3v2_version 0", 1, 0, 0, 1 },
         { "mpeg1_44k_cbr128_mono",         SIG_SWEEP,        44100, 1, 22050, "-b:a 128k -id3v2_version 0", 1, 0, 0, 1 },

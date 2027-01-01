@@ -1,6 +1,6 @@
 # Verified Bech32 / Bech32m, Base32 & Base58Check Codecs (`bech32.codec`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation checksummed address and binary-to-text codecs written in pure Rhenium — implementing **BIP-173 Bech32**, **BIP-350 Bech32m** (including **SegWit v0..v16**), **RFC 4648 Base32 / Base32hex / Crockford Base32**, and **Bitcoin Base58 / Base58Check** (delegating double-SHA256 to the certified constant-time `crypto.sha256` module) — certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`, no libc dependency beyond compiler-emitted freestanding `memcpy`/`memset`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation checksummed address and binary-to-text codecs written in pure Rhenium — implementing **BIP-173 Bech32**, **BIP-350 Bech32m** (including **SegWit v0..v16**), **RFC 4648 Base32 / Base32hex / Crockford Base32**, and **Bitcoin Base58 / Base58Check** (delegating double-SHA256 to the certified constant-time `crypto.sha256` module) — certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, `domain_step=0`, no libc dependency beyond compiler-emitted freestanding `memcpy`/`memset`).
 
 ## Features & Contracts
 
@@ -25,7 +25,7 @@ Only the underlying `crypto.sha256` module is constant-time. The Bech32, Base32,
 
 ## Verification Scope (What Is and Is Not Formally Proved)
 
-- **Formally proved by the `--minimal-tcb` elementary kernel (`1,298 / 1,298` obligations, `domain_step=0`):**
+- **Formally proved by the elementary kernel (`1,298 / 1,298` obligations, `domain_step=0`):**
   - Memory safety (every array and slice access statically in bounds), shift-width safety, zero unintended integer overflow/underflow, zero division by zero, loop termination across all codecs and scratch loops, and declared output bounds (`out_len <= dst.len`, `out_variant <= 2`, `out_witver <= 16`).
 - **Translation validation & remaining trusted base:**
   - Built with `--verify-translation` (formal translation validation where supported, bounded differential validation on looped kernels). The compiler frontend/IR lowering, machine codegen, C wrapper glue, and linking remain in the trusted base; standalone `make verify` replays `.rhcert` against the minimal kernel and enforces via `nm -u` that `bech32_codec.o` depends on no external symbols other than `__rhn_6crypto6sha256__sha256` and compiler-emitted freestanding `memcpy`/`memset` (which freestanding targets must supply), but does not re-link the certificate to `.o`/`.a`.

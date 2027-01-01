@@ -1,4 +1,4 @@
-//! Verified pure-Rhenium RFC 8032 Ed25519 digital signatures in Rhenium
+//! Verified pure-Rhenium RFC 8032 Ed25519 digital signatures
 //! (Daniel J. Bernstein et al., "High-speed high-security signatures", 2011; RFC 8032).
 //!
 //! Security & constant-time architecture:
@@ -24,7 +24,7 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //
-// Defensive attribution: implements Ed25519 digital signatures by Daniel J.
+// Attribution: implements Ed25519 digital signatures by Daniel J.
 // Bernstein, Niels Duif, Tanja Lange, Peter Schwabe, and Bo-Yin Yang (public
 // domain; IETF RFC 8032). See THIRD_PARTY_NOTICES.md.
 module crypto.ed25519;

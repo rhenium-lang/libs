@@ -1,6 +1,6 @@
 # Verified Zero-Allocation Core Data Structures (`collections`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation, caller-buffer-backed core data structures written in pure Rhenium. Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,409/1,409** elementary kernel-checked obligations across 5 modules, `domain_step=0`, empty `nm -u`, zero `ud2`/`int3` trap instructions, `<= 4 KiB` call-graph stack budget), and functional correctness is verified by reference-model differential fuzzing across all 5 modules.
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation, caller-buffer-backed core data structures written in pure Rhenium. Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **1,409/1,409** elementary kernel-checked obligations across 5 modules, `domain_step=0`, empty `nm -u`, zero `ud2`/`int3` trap instructions, `<= 4 KiB` call-graph stack budget), and functional correctness is verified by reference-model differential fuzzing across all 5 modules.
 
 ## Modules & Verification Summary
 
@@ -67,7 +67,7 @@ When calling `*_checked` wrappers:
 `make check` verifies across all 5 compiled object files (`ring.o`, `bitset.o`, `bloom.o`, `heap.o`, `lru.o`) that:
 - `nm -u` is completely empty (zero Rhenium runtime symbols, zero libc `memcpy`/`memset`, zero `libm` dependencies in `librhenium_collections.a`),
 - `objdump -d` contains zero `ud2`/`int3` trap instructions, and
-- `rheniumc --check --minimal-tcb --max-stack-bytes=4096` succeeds for every module.
+- `rheniumc --check --max-stack-bytes=4096` succeeds for every module.
 
 ## Build, Certify & Test
 

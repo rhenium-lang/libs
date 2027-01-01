@@ -1,4 +1,4 @@
-//! Verified pure-Rhenium RFC 1952 Gzip encoder and decoder in verified Rhenium.
+//! Verified pure-Rhenium RFC 1952 Gzip encoder and decoder.
 //!
 //! Wraps `zlib.deflate_v2`, `zlib.inflate_v2`, and `zlib.checksum` (`-I ../zlib/ifaces`)
 //! with full RFC 1952 framing:
@@ -10,8 +10,8 @@
 //!     CRC-32 + ISIZE (mod 2^32) trailer verification.
 //!   - Zero-copy header inspection (`gzip_parse_header`).
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (`domain_step=0`) and `--verify-translation`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (`domain_step=0`) and `--verify-translation`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module archive.gzip;

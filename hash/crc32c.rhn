@@ -5,7 +5,7 @@
 //! `load_le32`) and a verified scalar tail.
 //!
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime
-//! symbols (`nm -u` empty), statically proved under `--minimal-tcb` (`domain_step=0`)
+//! symbols (`nm -u` empty), certified with kernel-only proofs (`domain_step=0`)
 //! and `--verify-translation`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT

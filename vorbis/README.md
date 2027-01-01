@@ -2,7 +2,7 @@
 
 Zero-`unsafe`, zero-allocation, zero-`libm` Xiph Ogg Vorbis I 1.0 audio decoder (`vorbis.decoder`), importing `ogg.stream` (`../ogg/ifaces`) for RFC 3533 container demuxing and header inspection.
 
-Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**3,223/3,223** elementary kernel-checked obligations, `domain_step=0`, zero libc/libm/runtime undefined symbols, zero trap instructions, `<= 4,096 B` call-graph stack budget). Differential conformance is verified against `ffmpeg` (`libvorbis` / `vorbis`) across mono, stereo, and 5.1 surround streams, 44.1 kHz and 48 kHz sample rates, qualities `-q:a 1..8`, and sharp short/long block transitions (exact frame-count parity, RMS error `< 4e-8`, correlation `1.00000000`).
+Memory, bounds, arithmetic, aliasing, and loop-termination safety are statically certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **3,223/3,223** elementary kernel-checked obligations, `domain_step=0`, zero libc/libm/runtime undefined symbols, zero trap instructions, `<= 4,096 B` call-graph stack budget). Differential conformance is verified against `ffmpeg` (`libvorbis` / `vorbis`) across mono, stereo, and 5.1 surround streams, 44.1 kHz and 48 kHz sample rates, qualities `-q:a 1..8`, and sharp short/long block transitions (exact frame-count parity, RMS error `< 4e-8`, correlation `1.00000000`).
 
 ## Module: `vorbis.decoder` (`vorbis_decoder.rhn`)
 

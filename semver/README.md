@@ -1,6 +1,6 @@
 # Verified SemVer 2.0.0 Parser, Comparator, Formatter & Range Matcher (`semver.v2`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation SemVer 2.0.0 parser, exact §11 precedence comparator, atomic formatter, and streaming version-requirement matcher written in pure Rhenium, with memory, bounds, arithmetic-overflow, span-bounds, and termination safety certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**764/764** elementary proof obligations: `interval=194, farkas=570, const=0, domain_step=0`; `nm -u` empty).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation SemVer 2.0.0 parser, exact §11 precedence comparator, atomic formatter, and streaming version-requirement matcher written in pure Rhenium, with memory, bounds, arithmetic-overflow, span-bounds, and termination safety certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **764/764** elementary proof obligations: `interval=194, farkas=570, const=0, domain_step=0`; `nm -u` empty).
 
 ## Features & Contracts
 
@@ -26,14 +26,14 @@ Standalone pure-Rhenium, zero-`unsafe`, zero-allocation SemVer 2.0.0 parser, exa
 
 ## Verification Scope (What Is and Is Not Formally Proved)
 
-- **Formally proved by the `--minimal-tcb` elementary kernel (`764/764` obligations, `domain_step=0`):**
+- **Formally proved by the elementary kernel (`764/764` obligations, `domain_step=0`):**
   - Memory safety (all array/slice indices statically in bounds), zero unintended integer overflow/underflow, zero division by zero, loop termination across all scanners/comparators/formatters/range loops, `semver_parse` zero-copy span bounds (`pre_off + pre_len <= src.len`, `build_off + build_len <= src.len`), and declared output bounds (`out_cmp in -1..=1`, `out_eq in 0..=1`, `out_matches in 0..=1`, `out_len <= dst.len`).
 - **Translation validation & remaining trusted base:**
   - Built with `--verify-translation` (formal translation validation where supported, bounded differential validation on looped kernels). The compiler frontend/IR lowering, machine codegen, C wrapper glue, and linking remain in the trusted base; standalone `make verify` replays the emitted `.rhcert` against the minimal kernel and enforces empty `nm -u` (checking `nm`'s exit status), but does not re-link the certificate to `.o`/`.a`.
 - **Not formally proved (tested by corpus, table-driven, 256-byte character-oracle, and randomized tests in `test/test_semver.c`):**
   - Exact SemVer 2.0.0 BNF grammar equivalence, §11 total-order algebra, formatter string equivalence, npm-style range-matching semantics, and error-path zeroing / untouched-`dst` postconditions.
   - `test/test_semver.c` tests the SemVer 2.0.0 valid/invalid corpus, a 256-byte identifier character oracle, `u64::MAX` & `MAX_VERSION_LEN`/`MAX_REQ_LEN` boundaries, the §11 precedence chain + arbitrarily long numeric pre-releases + 10,000-triple reflexivity/antisymmetry/transitivity fuzzing, exact-capacity atomic formatting + round-trip closure, a 151-case caret/tilde/wildcard/hyphen/OR/pre-release-opt-in range matrix (including `u64::MAX`), 56 malformed requirements, and all 10 `--checked-exports` C boundary wrappers.
-  - Native Rhenium helpers `semver_cmp_parsed` and `semver_matches_req_parsed` are not exported in the C ABI (C callers pass zero-copy spans to `rhn_semver_cmp_parts` / `rhn_semver_matches_req_parts`); their contracts are composed and proved via `test/pos_semver_client.rhn` under `--check --minimal-tcb` and share the tested internal comparator/matcher kernels.
+  - Native Rhenium helpers `semver_cmp_parsed` and `semver_matches_req_parsed` are not exported in the C ABI (C callers pass zero-copy spans to `rhn_semver_cmp_parts` / `rhn_semver_matches_req_parts`); their contracts are composed and proved via `test/pos_semver_client.rhn` under `--check` and share the tested internal comparator/matcher kernels.
 
 ## Usage, Complexity & C ABI Notes
 

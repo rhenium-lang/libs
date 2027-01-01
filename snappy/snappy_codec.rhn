@@ -1,5 +1,5 @@
 //! Verified pure-Rhenium Snappy raw block and framing format compressor, decompressor,
-//! block validator, and Castagnoli CRC-32C checksum library in Rhenium.
+//! block validator, and Castagnoli CRC-32C checksum library.
 //!
 //! Features:
 //!   - Snappy Raw Block Format (`format_description.txt`):
@@ -30,13 +30,13 @@
 //!         data chunk.
 //!       * Skippable chunks (`0x80..0xFD`), padding chunks (`0xFE`), and strict
 //!         rejection of reserved unskippable chunks (`0x02..0x7F`).
-//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb`
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), kernel-only proofs
 //!     (`domain_step=0`), `--verify-translation`, `--checked-exports`, and empty
 //!     `nm -u` (freestanding, zero libc/runtime symbol dependencies).
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
 //
-// Defensive upstream attribution (Google `snappy`):
+// Attribution (Google `snappy`):
 //   Implements Google's Snappy raw block and framing format specifications
 //   (`format_description.txt`, `framing_format.txt`; https://github.com/google/snappy,
 //   Copyright (c) 2011 Google Inc., BSD-3-Clause). See `../THIRD_PARTY_NOTICES.md`.

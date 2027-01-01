@@ -33,7 +33,7 @@
 //!
 //! Security & Verification Properties:
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero libc symbols (`nm -u` empty).
-//!   - Certified under `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and
+//!   - Certified with kernel-only proofs (`domain_step=0`), `--verify-translation`, and
 //!     `--checked-exports`.
 //!   - Unknown flag bits are rejected with `ERR_INVALID_FLAGS` (fail-closed).
 //!   - All stateful iterators revalidate bounds against `wasm.len` on every step, reject

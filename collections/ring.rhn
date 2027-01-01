@@ -4,7 +4,7 @@
 //!   - Supports both power-of-2 and arbitrary capacities up to 256 MiB with
 //!     caller-provided backing slices (`u8[]` / `u64[]`) and zero heap allocation.
 //!   - Memory-, bounds-, arithmetic-, and termination-safety verified under
-//!     zero `unsafe`, `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`),
+//!     zero `unsafe`, `--no-abort-alloc`, kernel-only proofs (`domain_step=0`),
 //!     `--verify-translation`, `--checked-exports`, and empty `nm -u`.
 //!   - Runtime metadata validation (`head`/`tail`/`count`, `is_pow2`/`mask`,
 //!     exact `buf.len == cap`) on every entry point.

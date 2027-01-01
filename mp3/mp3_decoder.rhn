@@ -20,7 +20,7 @@
 //!     alias-reduction butterflies, fast 36-pt / 12-pt IMDCT + windowing + overlap-add,
 //!     and 32-band polyphase QMF synthesis filterbank outputting `float32` and `i16` PCM.
 //!   - Memory-, bounds-, arithmetic-, and termination-safety statically certified under
-//!     zero `unsafe`, `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`),
+//!     zero `unsafe`, `--no-abort-alloc`, kernel-only proofs (`domain_step=0`),
 //!     `--verify-translation`, `--checked-exports`, empty `nm -u`, and zero traps.
 //!
 //! Attribution:

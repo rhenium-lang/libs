@@ -1,4 +1,4 @@
-//! Verified pure-Rhenium RFC 6386 VP8 Keyframe (Intra) Lossy WebP Decoder in verified Rhenium.
+//! Verified pure-Rhenium RFC 6386 VP8 Keyframe (Intra) Lossy WebP Decoder.
 //!
 //! Full RFC 6386 keyframe specification support:
 //!   - 10-byte uncompressed keyframe header (`frame_type == 0`, `0x9D 0x01 0x2A`,
@@ -15,17 +15,17 @@
 //!   - Complete RFC 6386 Section 15 Normal and Simple in-loop deblocking filters
 //!   - BT.601 YUV420 to RGBA8888 reconstruction with fancy 9:3:3:1 bilinear chroma upsampling
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
 //
-// Defensive upstream attribution (RFC 6386 & Google `libwebp`):
+// Attribution (RFC 6386 & Google `libwebp`):
 //   Incorporates the normative VP8 probability, dequantization, zigzag, and
 //   coefficient-band tables from IETF RFC 6386 ("VP8 Data Format and Decoding
 //   Guide", J. Bankoski et al., November 2011; §20.26) and follows Google Inc.'s
 //   WebP / VP8 reference decoding conventions (`libwebp`, BSD-3-Clause).
-//   Copyright (c) 2010-2024 Google Inc. and Copyright (c) 2011 IETF Trust.
+//   Copyright (c) 2010 Google Inc. and Copyright (c) 2011 IETF Trust.
 //   See `webp/README.md` and `../THIRD_PARTY_NOTICES.md` for full BSD-3-Clause text.
 module webp.vp8;
 

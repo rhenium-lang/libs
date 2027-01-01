@@ -1,4 +1,4 @@
-//! Verified pure-Rhenium BLAKE3 cryptographic hash, keyed MAC, KDF, and XOF in Rhenium.
+//! Verified pure-Rhenium BLAKE3 cryptographic hash, keyed MAC, KDF, and XOF.
 //!
 //! Implements the full public BLAKE3 specification (Jack O'Connor, Jean-Philippe Aumasson,
 //! Samuel Neves, Zooko Wilcox-O'Hearn): single-chunk and arbitrary-depth
@@ -31,7 +31,7 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND (CC0-1.0 OR Apache-2.0)
 //
-// Defensive attribution: implements the BLAKE3 specification and Merkle-tree
+// Attribution: implements the BLAKE3 specification and Merkle-tree
 // SIMD architecture of the BLAKE3 team (Jack O'Connor, Jean-Philippe Aumasson,
 // Samuel Neves, Zooko Wilcox-O'Hearn; CC0-1.0 OR Apache-2.0). Full notice in
 // THIRD_PARTY_NOTICES.md.

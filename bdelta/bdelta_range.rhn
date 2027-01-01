@@ -44,7 +44,7 @@
 //!     window, O(1) epoch-reusing caller hash workspace).
 //!
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved
-//! under `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and
+//! with kernel-only proofs (`domain_step=0`), `--verify-translation`, and
 //! `--checked-exports`.
 module bdelta.range;
 pub const u32 PROB_BITS = 11u32;

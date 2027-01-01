@@ -35,7 +35,7 @@
 //!     with atomic destination-capacity checks and optional SIMD masking.
 //!
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved
-//! under `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and
+//! with kernel-only proofs (`domain_step=0`), `--verify-translation`, and
 //! `--checked-exports`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT

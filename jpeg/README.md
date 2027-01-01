@@ -1,6 +1,6 @@
 # Verified ITU-T T.81 / JFIF JPEG Codec (`jpeg`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation ITU-T T.81 / JFIF JPEG decoder (Baseline `SOF0`, Extended Sequential `SOF1`, Progressive `SOF2`) and Baseline RGB24 encoder (`jpeg.codec`) written in statically verified Rhenium. Memory, bounds, arithmetic, aliasing, and loop-termination safety are certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**4,708/4,708** elementary kernel-checked obligations: `2,364` interval + `2,344` Farkas, `domain_step=0`, empty `nm -u`, zero trap instructions, clean C++20 headers, `<= 32 KiB` static call-graph stack budget).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation ITU-T T.81 / JFIF JPEG decoder (Baseline `SOF0`, Extended Sequential `SOF1`, Progressive `SOF2`) and Baseline RGB24 encoder (`jpeg.codec`) written in statically verified Rhenium. Memory, bounds, arithmetic, aliasing, and loop-termination safety are certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **4,708/4,708** elementary kernel-checked obligations: `2,364` interval + `2,344` Farkas, `domain_step=0`, empty `nm -u`, zero trap instructions, clean C++20 headers, `<= 32 KiB` static call-graph stack budget).
 
 ## Features (`jpeg.codec` — `jpeg_codec.rhn`)
 
@@ -28,7 +28,7 @@ Standalone pure-Rhenium, zero-`unsafe`, zero-allocation ITU-T T.81 / JFIF JPEG d
 ## Verified Benchmark Results (1920×1080 Q85, Single-Threaded)
 
 **Host:** Linux x86-64, Intel Xeon Silver 4110 @ 2.10 GHz (pinned to Socket 0 via `taskset -c 0-7`).
-**Rhenium:** `rheniumc` (`-O2 --mcpu=generic --no-abort-alloc --minimal-tcb --verify-translation --checked-exports`, runtime AVX2 dispatch).
+**Rhenium:** `rheniumc` (`-O2 --mcpu=generic --no-abort-alloc --verify-translation --checked-exports`, runtime AVX2 dispatch).
 **System C baseline:** Host `/usr/lib64/libjpeg.so.62` (`libjpeg-turbo 2.0.90`, `JDCT_ISLOW`, `do_block_smoothing=0`, hand-written AVX2 assembly).
 **Methodology:** Deterministic 1920×1080 synthetic photographic gradient/wave/noise RGB24 image, 15 alternating timed iterations (11 for encode) reporting median throughput and maximum per-channel pixel difference across all 6,220,800 decoded RGB bytes.
 
@@ -52,4 +52,4 @@ make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verif
 
 Original Rhenium code is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`), with overall effective SPDX `(Apache-2.0 OR MIT) AND IJG AND BSD-3-Clause AND Zlib`.
 
-This software is based in part on the work of the Independent JPEG Group: the 13-bit fixed-point Loeffler 8×8 integer IDCT/FDCT scaling constants and butterfly structure (`idct_1d_4`/`idct_1d_8_avx2`, `fdct_1d_4`/`fdct_1d_8_avx2`) follow IJG's `jidctint.c` / `jfdctint.c` reference formulation, and `libjpeg-turbo` BSD-3-Clause / Zlib notices are preserved defensively alongside ITU-T T.81 Annex K standard tables. See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for full notices.
+This software is based in part on the work of the Independent JPEG Group: the 13-bit fixed-point Loeffler 8×8 integer IDCT/FDCT scaling constants and butterfly structure (`idct_1d_4`/`idct_1d_8_avx2`, `fdct_1d_4`/`fdct_1d_8_avx2`) follow IJG's `jidctint.c` / `jfdctint.c` reference formulation, and `libjpeg-turbo` BSD-3-Clause / Zlib notices are preserved alongside ITU-T T.81 Annex K standard tables. See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for full notices.

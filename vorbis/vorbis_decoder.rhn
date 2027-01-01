@@ -29,7 +29,7 @@
 //!       + `out_info.bytes_consumed`), and pure-integer F32->PCM16.
 //!     - Note: whole-file decode buffers require up to `blocksize_1 / 2` (at most 4,096) frames of
 //!       headroom for untrimmed leading/EOS packets before trimming.
-//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb` (`domain_step=0`),
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), kernel-only proofs (`domain_step=0`),
 //!     `--verify-translation`, `--checked-exports`, zero libc/libm/runtime calls, zero traps,
 //!     and `<= 4096 B` call-graph stack budget.
 //!

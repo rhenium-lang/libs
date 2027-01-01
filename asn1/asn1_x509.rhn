@@ -22,8 +22,8 @@
 //!     and `SubjectAltName` (rejecting NUL/non-ASCII in DNS/RFC822/URI and non-4/16-byte
 //!     IP addresses), plus counts unrecognized critical extensions.
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
 module asn1.x509;
 
 import asn1.der as der;

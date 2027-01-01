@@ -1,4 +1,4 @@
-//! Verified pure-Rhenium constant-time SipHash-2-4 and SipHash-1-3 keyed PRF in Rhenium
+//! Verified pure-Rhenium constant-time SipHash-2-4 and SipHash-1-3 keyed PRF
 //! (Jean-Philippe Aumasson & Daniel J. Bernstein, 2012).
 //!
 //! All 128-bit keys (`k0`, `k1` or 16-byte slices), internal state words (`v0..v3`),
@@ -8,12 +8,12 @@
 //! and the single `ct_select`-barriered constant-time verification boolean.
 //!
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime
-//! symbols (`nm -u` empty), statically proved under `--minimal-tcb` (`domain_step=0`)
+//! symbols (`nm -u` empty), certified with kernel-only proofs (`domain_step=0`)
 //! and `--verify-translation`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND CC0-1.0
 //
-// Defensive upstream attribution:
+// Attribution:
 //   Implements SipHash-2-4 and SipHash-1-3 by Jean-Philippe Aumasson and
 //   Daniel J. Bernstein (2012; reference implementation dedicated under CC0-1.0).
 //   See `../THIRD_PARTY_NOTICES.md`.

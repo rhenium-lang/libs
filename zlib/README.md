@@ -4,7 +4,7 @@ A 5-module, zero-`unsafe`, `--no-abort-alloc` RFC 1950 (Zlib) and RFC 1951 (Defl
 
 ## Modules
 
-| File | Module | `--minimal-tcb` Obligations | Summary |
+| File | Module | Verified Obligations | Summary |
 | --- | --- | ---: | --- |
 | `zlib_checksum.rhn` | `zlib.checksum` | 442 | 4-way 128-bit CLMUL IEEE CRC-32 (`pclmul`/`pmull`, slice-by-8 fallback) and AVX2 `u8x32` Adler-32 (16-lane portable fallback); 512 MiB slice cap |
 | `zlib_inflate.rhn` | `zlib.inflate` | 1,146 | v1 RFC 1950/1951 Inflate with 11-bit primary Huffman LUT, 64-bit refill, deferred Adler-32 for PNG fusion; 512 MiB slice cap |
@@ -12,14 +12,14 @@ A 5-module, zero-`unsafe`, `--no-abort-alloc` RFC 1950 (Zlib) and RFC 1951 (Defl
 | `zlib_inflate_v2.rhn` | `zlib.inflate_v2` | 3,008 | Verified v2 Inflate: canonical doubling 11-bit litlen + 9-bit dist LUTs (with RFC 1950 `CINFO` window enforcement baked in), principled O(1) per-block code-length-mass 3-engine dispatcher (`ENG_CLEAN` fall-through 4-lit peel + branchless 32B `vpshufb` pattern-widening match copy; `ENG_BRL_LD` single-lookup 11-bit fused len+dist; `ENG_SUP3` 1..3-literal multi-symbol fusion), 64B/iter AVX2 Adler-32 (`target_has("avx2")` with zero-global 32B/iter baseline SSE2/portable fallback), fixed-table caching across consecutive `BTYPE=1` blocks, `zlib`/`libdeflate`-compatible degenerate 1-bit Huffman handling, reusable 24 KiB workspace (`u32[6144]`), 512 MiB slice cap |
 | `zlib_deflate_v2.rhn` | `zlib.deflate_v2` | 4,031 | Verified v2 Deflate: L0 stored, L1–3 fast 1-probe hash, L4–7 `4K x 16` ZERO-STF shift-insert SIMD-tagged buckets (64 B/bucket, single cache line when 64B-aligned) + 16-bit exact-tagged `16K` 3-byte hash + 1-instruction saturating-sub 32 KiB rebase + cost-aware lazy-1 + entropy-drift block splitting (default L6), L8–9 bounded 4 KiB heuristic DP; 64-bit branchless `store_le64` sequence emitter, 64B/iter AVX2 Adler-32 (`target_has("avx2")` with zero-global 32B/iter baseline SSE2/portable fallback), length-limited canonical Huffman encoder with post-repair Kraft completeness check (stored fallback if violated), exact stored/static/dynamic bit-cost selection, reusable 768 KiB workspace (`u32[196_608]`), 256 MiB raw input cap |
 
-Total across all 5 library modules (`zlib_checksum`, v1 `zlib_inflate`, v1 `zlib_deflate`, `zlib_inflate_v2`, `zlib_deflate_v2`): **10,219/10,219** elementary proof obligations certified in `.rhcert` v5 files and verified offline by `rhenium-verify-cert --minimal-tcb` (`domain_step=0`, `const=0`). *(Verified offline on `x86-64-v3`, baseline `x86-64`, and `aarch64`.)*
+Total across all 5 library modules (`zlib_checksum`, v1 `zlib_inflate`, v1 `zlib_deflate`, `zlib_inflate_v2`, `zlib_deflate_v2`): **10,219/10,219** elementary proof obligations certified in kernel-only `.rhcert` files and verified offline by `rhenium-verify-cert` (`domain_step=0`, `const=0`). *(Verified offline on `x86-64-v3`, baseline `x86-64`, and `aarch64`.)*
 
 > **Compiler note:** `zlib_inflate_v2.rhn` and `zlib_deflate_v2.rhn` use Rhenium's portable SIMD intrinsics (`vshuffle`, `vselect`, `vsub_sat`, `vmovemask`, `vmask_from_bits`, `vdot_u8_i8`, `vdot_i16`, `vhsum_wide`, `vpshufb`, `simd_mismatch_u8x32`) and compile-time `target_has("avx2")` dispatch from `rhenium-lang/rhenium` `main`.
 
 ## Build and Test
 
 ```bash
-# Build librhenium_zlib.a, .rhi interfaces, C headers, and verify all 5 --minimal-tcb .rhcert proofs
+# Build librhenium_zlib.a, .rhi interfaces, C headers, and verify all 5 kernel-only .rhcert proofs
 make lib
 
 # Run full cross-verification suites:
@@ -56,7 +56,7 @@ Generated headers (`build/zlib_*.h`) export C functions validating buffer sizes 
 Original Rhenium code is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`).
 
 - `zlib_deflate.rhn` (v1) is an altered source port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) by Jean-loup Gailly and Mark Adler (`(Apache-2.0 OR MIT) AND Zlib`) and retains the verbatim zlib copyright and license notice inline and in [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
-- `zlib_inflate.rhn`, `zlib_inflate_v2.rhn`, and `zlib_deflate_v2.rhn` (`(Apache-2.0 OR MIT) AND MIT AND Zlib`) draw on established DEFLATE/Zlib algorithmic designs from `libdeflate` (Eric Biggers / Google LLC, MIT License) and `zlib` (Jean-loup Gailly and Mark Adler, zlib License), and defensively preserve both verbatim upstream copyright and permission notices inline and in [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) (reproduced below).
+- `zlib_inflate_v2.rhn` and `zlib_deflate_v2.rhn` (`(Apache-2.0 OR MIT) AND MIT AND Zlib`) draw on established DEFLATE/Zlib algorithmic designs from `libdeflate` (Eric Biggers / Google LLC, MIT License) and `zlib` (Jean-loup Gailly and Mark Adler, zlib License), preserving both verbatim upstream copyright and license notices inline (reproduced below) and in [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md). `zlib_inflate.rhn` (`(Apache-2.0 OR MIT) AND MIT AND Zlib`) carries an attribution header referencing [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
 - `zlib_checksum.rhn` implements IEEE 802.3 CRC-32 and RFC 1950 Adler-32 (`Apache-2.0 OR MIT`).
 
 ### `libdeflate` (MIT License)

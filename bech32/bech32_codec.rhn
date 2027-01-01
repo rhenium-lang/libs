@@ -34,7 +34,7 @@
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), no libc
 //!     runtime calls beyond compiler-emitted freestanding `memcpy`/`memset`
 //!     and certified `crypto.sha256`, with memory/bounds/overflow/termination
-//!     safety certified under `--minimal-tcb` (`domain_step=0`), built with
+//!     safety certified with kernel-only proofs (`domain_step=0`), built with
 //!     `--verify-translation` and `--checked-exports`.
 //!   - Side-channel note: only `crypto.sha256` is constant-time; these codecs
 //!     use data-dependent branches/table lookups and do not zeroize stack

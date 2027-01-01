@@ -14,7 +14,7 @@
 //!     legacy groups 3/4 in strict proto3 mode), or iteratively validates/skips matched
 //!     nested groups up to depth 64 when `PB_FLAG_ALLOW_GROUPS` is enabled.
 //!   - Exact wire-size calculation helpers for zero-reallocation single-pass serialization.
-//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb`,
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), kernel-only proofs,
 //!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: Apache-2.0 OR MIT

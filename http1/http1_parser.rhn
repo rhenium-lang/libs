@@ -26,8 +26,8 @@
 //!   - Clean `HTTP_INCOMPLETE` (`1`) vs `HTTP_OK` (`0`) vs specific negative error
 //!     codes for incremental socket buffers (byte-by-byte identical to full buffers).
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
 module http1.parser;
 
 pub const i32 HTTP_OK = 0;

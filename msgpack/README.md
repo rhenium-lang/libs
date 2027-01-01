@@ -1,6 +1,6 @@
 # Verified MessagePack Streaming Codec (`msgpack.codec`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation MessagePack Specification streaming pull decoder, validator, skipper, and minimal-width canonical encoder written in pure Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (**1,259/1,259** elementary kernel-verified proof obligations, `domain_step=0`, `const=0`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation MessagePack Specification streaming pull decoder, validator, skipper, and minimal-width canonical encoder written in pure Rhenium and certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, **1,259/1,259** elementary kernel-verified proof obligations, `domain_step=0`, `const=0`).
 
 ## Specification Coverage
 
@@ -50,7 +50,7 @@ Every `export c` symbol (`rhn_msgpack_*`) ships with a `<sym>_checked` defensive
 
 ## Build, Certify & Test
 
-Requires a Rhenium toolchain supporting `--minimal-tcb`, `--no-abort-alloc`, `--verify-translation`, and `--checked-exports`:
+Requires a Rhenium toolchain supporting kernel-only `.rhcert` proofs, `--no-abort-alloc`, `--verify-translation`, and `--checked-exports`:
 
 ```bash
 make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verify-cert

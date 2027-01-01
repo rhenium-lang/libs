@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
 //
-// Defensive attribution: linear-time Thompson NFA / PikeVM regex architecture
+// Attribution: linear-time Thompson NFA / PikeVM regex architecture
 // draws from Ken Thompson (1968) and Russ Cox / Google `RE2` (Copyright (c)
 // 2009 The RE2 Authors, BSD-3-Clause). Full notice in THIRD_PARTY_NOTICES.md.
 //! Verified pure-Rhenium linear-time O(n * m) ReDoS-proof Thompson NFA / PikeVM regex engine
@@ -26,8 +26,8 @@
 //!     guaranteeing strict worst-case O(n * m) time even on exponential ReDoS patterns
 //!     such as `(a+)+b`, `(a|aa)+b`, and `(a*)*c`.
 //!
-//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
-//! `--minimal-tcb` (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with
+//! kernel-only proofs (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
 module regex.nfa;
 pub const i32 ERR_OK = 0;
 pub const i32 ERR_NO_MATCH = 1;

@@ -1,4 +1,4 @@
-//! Verified pure-Rhenium FIPS 180-4 SHA-256 and RFC 2104 / RFC 4231 HMAC-SHA256 in Rhenium.
+//! Verified pure-Rhenium FIPS 180-4 SHA-256 and RFC 2104 / RFC 4231 HMAC-SHA256.
 //!
 //! All hash state words, block buffers, HMAC key material, and MAC accumulators carry
 //! the `secret` qualifier so Rhenium's constant-time type system statically forbids

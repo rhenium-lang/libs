@@ -1,6 +1,6 @@
 # Verified Strict RFC 3986 URI, IPv4/IPv6 & Path Normalizer (`uri.rfc3986`)
 
-Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 3986 URI / URI-reference parser, strict IPv4 and IPv6 parsers, RFC 3986 §5.2.4 `remove_dot_segments` path normalizer, and RFC 3986 §2.1 percent-encoding/decoding library written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation --checked-exports` (`domain_step=0`).
+Standalone pure-Rhenium, zero-`unsafe`, zero-allocation RFC 3986 URI / URI-reference parser, strict IPv4 and IPv6 parsers, RFC 3986 §5.2.4 `remove_dot_segments` path normalizer, and RFC 3986 §2.1 percent-encoding/decoding library written in Rhenium and certified with kernel-only proofs (`--no-abort-alloc --verify-translation --checked-exports`, `domain_step=0`).
 
 ## Features & Contracts
 

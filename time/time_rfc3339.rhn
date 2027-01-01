@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND MIT
 //
-// Defensive attribution: proleptic Gregorian `days_from_civil` and
+// Attribution: proleptic Gregorian `days_from_civil` and
 // `civil_from_days` algorithms draw from Howard Hinnant's chrono-compatible
 // civil-calendar algorithms (Public Domain / MIT). See THIRD_PARTY_NOTICES.md.
 //! Standalone pure-Rhenium, overflow-free proleptic Gregorian calendar, RFC 3339 / ISO-8601
@@ -37,7 +37,7 @@
 //!     `ERR_WEEKDAY_MISMATCH` on disagreement; obsolete RFC 850 and `asctime()`
 //!     forms are intentionally rejected).
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero undefined
-//!     external symbols (`nm -u` empty), certified under `--minimal-tcb`
+//!     external symbols (`nm -u` empty), certified with kernel-only proofs
 //!     (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
 module time.rfc3339;
 // ============================================================================

@@ -1,6 +1,6 @@
 # `hpack/` (`hpack.codec`)
 
-Zero-allocation, statically verified RFC 7541 HTTP/2 HPACK header compression decoder and encoder written in pure Rhenium (`--no-abort-alloc`, `--minimal-tcb`, `--verify-translation`, `--checked-exports`, zero `unsafe`).
+Zero-allocation, statically verified RFC 7541 HTTP/2 HPACK header compression decoder and encoder written in pure Rhenium (`--no-abort-alloc`, `--verify-translation`, `--checked-exports`, zero `unsafe`).
 
 ## Capabilities
 
@@ -85,6 +85,6 @@ Zero-allocation, statically verified RFC 7541 HTTP/2 HPACK header compression de
 Requires GNU Make 4.3+ (`&:` grouped targets), `rheniumc`, `rhenium-verify-cert`, `ar`, and a C compiler.
 
 ```bash
-make lib    # Builds librhenium_hpack.a, build/hpack_codec.h, ifaces/hpack.codec.rhi, and verifies .rhcert v5
+make lib    # Builds librhenium_hpack.a, build/hpack_codec.h, ifaces/hpack.codec.rhi, and verifies `.rhcert`
 make check  # Runs native Rhenium .rhi client check and C ABI RFC 7541 Appendix A/B/C + adversarial suite
 ```

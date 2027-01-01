@@ -174,7 +174,7 @@ clean:
 help:
 	@echo "rhenium-lang/libs targets:"
 	@echo "  make lib    - Build & certify all 44 verified libraries (70 modules)"
-	@echo "  make check  - Build, verify .rhcert v5 proofs (--minimal-tcb), and run all test suites"
+	@echo "  make check  - Build, verify kernel-only .rhcert proofs, and run all test suites"
 	@echo "  make test   - Alias for make check"
 	@echo "  make bench  - Run SIMD-accelerated Rhenium benchmarks (png vs libpng/zlib and crypto vs OpenSSL)"
 	@echo "  make clean  - Remove all build artifacts"

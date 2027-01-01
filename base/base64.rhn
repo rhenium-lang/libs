@@ -1,4 +1,4 @@
-//! Verified pure-Rhenium RFC 4648 Base64 codec (Standard & URL-safe, Padded & Unpadded) in Rhenium.
+//! Verified pure-Rhenium RFC 4648 Base64 codec (Standard & URL-safe, Padded & Unpadded).
 //!
 //! Features:
 //!   - Strict canonical RFC 4648 §3.5 decoding: rejects non-alphabet bytes, misplaced or
@@ -9,12 +9,12 @@
 //!     enforced by Rhenium's compile-time `secret` type system (zero LUT lookups, zero
 //!     secret branches/indices/shifts/divisions, full output zeroization on error).
 //!   - Exact output sizing helpers for zero-reallocation buffer pre-sizing.
-//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), `--minimal-tcb`,
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), kernel-only proofs,
 //!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-2-Clause
 //
-// Defensive attribution: SIMD Base64 lane-reordering formulation draws from
+// Attribution: SIMD Base64 lane-reordering formulation draws from
 // Wojciech Muła & Daniel Lemire (`fastbase64`, Copyright (c) 2015-2018
 // Wojciech Muła and Daniel Lemire, BSD-2-Clause). Full notice in
 // THIRD_PARTY_NOTICES.md.

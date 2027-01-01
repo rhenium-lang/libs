@@ -21,7 +21,7 @@
 //!     extractor, and lossless 128-bit UUID <-> ULID conversion.
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero undefined
 //!     external symbols (`nm -u` empty), with memory/bounds/overflow/termination
-//!     safety certified under `--minimal-tcb` (`domain_step=0`), built with
+//!     safety certified with kernel-only proofs (`domain_step=0`), built with
 //!     `--verify-translation` and `--checked-exports`.
 module uuid.rfc9562;
 // ============================================================================

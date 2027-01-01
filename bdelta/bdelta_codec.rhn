@@ -47,7 +47,7 @@
 //!   - Composable split-payload encode/decode entry points for external outer
 //!     block compressors.
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved
-//!     under `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and
+//!     with kernel-only proofs (`domain_step=0`), `--verify-translation`, and
 //!     `--checked-exports`.
 module bdelta.codec;
 import hash.xxh64 as xxh;
