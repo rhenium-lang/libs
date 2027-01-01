@@ -1,0 +1,71 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium composition check importing `semver.v2` via `.rhi`.
+module semver.pos_semver_client;
+import semver.v2 as sv;
+pub i32 parse_check_and_reformat(
+    const u8[] ver_str,
+    const u8[] req_str,
+    noalias u8[] dst,
+    out usize out_len,
+    out i32 out_matches
+)
+ensures out_len <= dst.len
+ensures out_matches >= 0 && out_matches <= 1
+modifies dst, out_len, out_matches
+{
+    out_len = 0;
+    out_matches = 0;
+    sv.SemVer v;
+    const i32 rc1 = sv.semver_parse(ver_str, v);
+    if (rc1 != sv.ERR_OK) {
+        return rc1;
+    }
+    const i32 rc2 = sv.semver_matches_req_parsed(v, ver_str, req_str, out_matches);
+    if (rc2 != sv.ERR_OK) {
+        return rc2;
+    }
+    const i32 rc3 = sv.semver_format(
+        v.major,
+        v.minor,
+        v.patch,
+        ver_str[v.pre_off..v.pre_off + v.pre_len],
+        ver_str[v.build_off..v.build_off + v.build_len],
+        dst,
+        out_len
+    );
+    if (rc3 != sv.ERR_OK) {
+        out_matches = 0;
+        return rc3;
+    }
+    return sv.ERR_OK;
+}
+
+pub i32 compare_parsed_and_check_eq(const u8[] a, const u8[] b, out i32 out_cmp, out i32 out_eq)
+ensures out_cmp >= -1 && out_cmp <= 1
+ensures out_eq >= 0 && out_eq <= 1
+modifies out_cmp, out_eq
+{
+    out_cmp = 0;
+    out_eq = 0;
+    sv.SemVer va;
+    const i32 rca = sv.semver_parse(a, va);
+    if (rca != sv.ERR_OK) {
+        return rca;
+    }
+    sv.SemVer vb;
+    const i32 rcb = sv.semver_parse(b, vb);
+    if (rcb != sv.ERR_OK) {
+        return rcb;
+    }
+    const i32 rc1 = sv.semver_cmp_parsed(va, a, vb, b, out_cmp);
+    if (rc1 != sv.ERR_OK) {
+        return rc1;
+    }
+    const i32 rc2 = sv.semver_eq_with_build(a, b, out_eq);
+    if (rc2 != sv.ERR_OK) {
+        out_cmp = 0;
+        return rc2;
+    }
+    return sv.ERR_OK;
+}

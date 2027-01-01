@@ -1,0 +1,1859 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room, zero-allocation SemVer 2.0.0 parser, §11 precedence comparator,
+//! atomic formatter, and streaming version-requirement matcher (`semver.v2`).
+//!
+//! Features:
+//!   - Strict SemVer 2.0.0 BNF parser (`semver_parse`, `semver_validate`):
+//!     * Enforces `MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]` with zero-copy spans
+//!       for `prerelease` and `build`.
+//!     * Rejects leading zeros on numeric `major`/`minor`/`patch` and numeric
+//!       pre-release identifiers (`01`, `00`), while allowing leading zeros on
+//!       alphanumeric pre-release identifiers (`01a`, `0-1`) and build metadata
+//!       (`+001`, `+00.01`).
+//!     * Rejects empty identifiers (`1.0.0-`, `1.0.0+`, `1.0.0-a..b`), leading
+//!       `v`, whitespace, partial versions, non-ASCII bytes, and `u64` core
+//!       overflow (with syntax errors checked before overflow).
+//!   - Exact SemVer 2.0.0 §11 precedence comparator (`semver_cmp`,
+//!     `semver_cmp_parts`, `semver_cmp_parsed`):
+//!     * Compares `major`, `minor`, `patch`, release > pre-release, and
+//!       dot-separated pre-release identifiers (arbitrarily long pure-numeric
+//!       identifiers compared numerically with zero `u64` overflow via
+//!       length-then-lexicographic order; numeric < alphanumeric; ASCII order;
+//!       fewer fields < more fields), ignoring build metadata per §11.1.
+//!     * Companion `semver_cmp_full` (deterministic build tie-breaker) and
+//!       `semver_eq_with_build` (exact equality including build metadata).
+//!   - Atomic SemVer 2.0.0 formatter (`semver_format`): validates pre-release
+//!     and build slices, checks buffer capacity atomically (leaving `dst`
+//!     untouched on error), and writes `MAJOR.MINOR.PATCH[-PRE][+BUILD]`.
+//!   - Zero-allocation streaming version requirement matcher
+//!     (`semver_matches_req`, `semver_matches_req_parts`, `semver_validate_req`):
+//!     * Supports `||` OR-clauses, whitespace/comma-separated AND-comparators,
+//!       `=`, `>`, `>=`, `<`, `<=`, `^` (npm-style `0.0.x`/`0.x.y`/`>=1.x.y`
+//!       semantics, overflow-free even at `u64::MAX`), `~`, `*`/`x`/`X`
+//!       wildcards, and hyphen ranges `A - B`, with a strict grammar (bare
+//!       `1.2.3` is exact `=1.2.3`; `v` prefixes, `~>`, and empty clauses are
+//!       rejected).
+//!     * Enforces strict npm/Cargo-style pre-release opt-in per comparator set
+//!       and always validates the entire requirement string without
+//!       short-circuiting past malformed later clauses.
+//!   - DoS-resistant input caps (`MAX_VERSION_LEN = 4_096`, `MAX_REQ_LEN = 16_384`),
+//!     zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero undefined
+//!     external symbols (`nm -u` empty), with memory/bounds/overflow/termination
+//!     safety certified under `--minimal-tcb` (`domain_step=0`), built with
+//!     `--verify-translation` and `--checked-exports`.
+module semver.v2;
+// ============================================================================
+// Status Codes & Constants
+// ============================================================================
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_INVALID_SYNTAX = -2;
+pub const i32 ERR_OVERFLOW = -3;
+pub const i32 ERR_BUFFER_TOO_SMALL = -4;
+// Maximum byte length for version strings and pre-release/build slices (4 KiB; 16x npm's 256-char limit).
+pub const usize MAX_VERSION_LEN = 4_096;
+// Maximum byte length for requirement expressions (16 KiB; bounds worst-case O(|ver| * |req|) matching).
+pub const usize MAX_REQ_LEN = 16_384;
+// Internal upper bound across both version and requirement slices.
+const usize MAX_SCAN_LEN = 16_384;
+// Internal comparator operators.
+const u8 OP_BARE = 0u8;
+const u8 OP_EQ = 1u8;
+const u8 OP_GT = 2u8;
+const u8 OP_GE = 3u8;
+const u8 OP_LT = 4u8;
+const u8 OP_LE = 5u8;
+const u8 OP_CARET = 6u8;
+const u8 OP_TILDE = 7u8;
+// ============================================================================
+// Public Data Structures
+// ============================================================================
+/// Parsed SemVer 2.0.0 version with zero-copy byte spans into the source slice.
+/// When `pre_len == 0`, `pre_off == 0` (release version).
+/// When `build_len == 0`, `build_off == 0` (no build metadata).
+pub struct SemVer {
+    u64 major;
+    u64 minor;
+    u64 patch;
+    usize pre_off;
+    usize pre_len;
+    usize build_off;
+    usize build_len;
+}
+
+struct PartialVer {
+    u64 major;
+    u64 minor;
+    u64 patch;
+    usize pre_off;
+    usize pre_len;
+    usize build_off;
+    usize build_len;
+    u8 prec; // 0 = *, 1 = M / M.*, 2 = M.m / M.m.*, 3 = M.m.p[-pre][+build]
+}
+
+// ============================================================================
+// Low-Level Character & Struct Helpers
+// ============================================================================
+inline void zero_semver(out SemVer v)
+ensures v.major == 0u64 && v.minor == 0u64 && v.patch == 0u64
+ensures v.pre_off == 0 && v.pre_len == 0 && v.build_off == 0 && v.build_len == 0
+modifies v
+{
+    v.major = 0u64;
+    v.minor = 0u64;
+    v.patch = 0u64;
+    v.pre_off = 0;
+    v.pre_len = 0;
+    v.build_off = 0;
+    v.build_len = 0;
+}
+
+inline void zero_partial(out PartialVer pv)
+ensures pv.major == 0u64 && pv.minor == 0u64 && pv.patch == 0u64
+ensures pv.pre_off == 0 && pv.pre_len == 0 && pv.build_off == 0 && pv.build_len == 0 && pv.prec == 0u8
+modifies pv
+{
+    pv.major = 0u64;
+    pv.minor = 0u64;
+    pv.patch = 0u64;
+    pv.pre_off = 0;
+    pv.pre_len = 0;
+    pv.build_off = 0;
+    pv.build_len = 0;
+    pv.prec = 0u8;
+}
+
+inline bool is_digit(u8 c) {
+    return c >= b'0' && c <= b'9';
+}
+
+inline bool is_ident_char(u8 c) {
+    return (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || c == b'-';
+}
+
+inline bool is_wild_char(u8 c) {
+    return c == b'*' || c == b'x' || c == b'X';
+}
+
+inline bool is_hws(u8 c) {
+    return c == b' ' || c == b'\t';
+}
+
+inline bool is_req_delim(u8 c) {
+    return c == b' ' || c == b'\t' || c == b',' || c == b'|';
+}
+
+// ============================================================================
+// Strict SemVer 2.0.0 Component Validators & Scanners
+// ============================================================================
+/// Parse a strict SemVer 2.0.0 numeric core component (`0` or `[1-9][0-9]*`)
+/// from `src[pos..end]`, advancing `pos` past all consecutive ASCII digits.
+/// Rejects empty or leading-zero multi-digit numbers with `ERR_INVALID_SYNTAX`.
+/// On `u64` overflow, sets `overflowed = true` and still consumes remaining digits
+/// so downstream syntax errors take precedence over overflow.
+i32 scan_core_u64(const u8[] src, usize end, out usize pos, out u64 out_val, out bool overflowed)
+requires end <= src.len && src.len <= MAX_SCAN_LEN
+requires pos <= end
+ensures pos <= end
+modifies pos, out_val, overflowed
+{
+    out_val = 0u64;
+    if (pos >= end) {
+        return ERR_INVALID_SYNTAX;
+    }
+    const u8 first = src[pos];
+    if (first < b'0' || first > b'9') {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (first == b'0') {
+        pos += 1;
+        if (pos < end) {
+            const u8 next = src[pos];
+            if (next >= b'0' && next <= b'9') {
+                return ERR_INVALID_SYNTAX;
+            }
+        }
+        return ERR_OK;
+    }
+    u64 acc = u64(first - b'0');
+    pos += 1;
+    while (pos < end)
+    invariant pos <= end
+    decreases end - pos {
+        const u8 ch = src[pos];
+        if (ch < b'0' || ch > b'9') {
+            break;
+        }
+        const u64 d = u64(ch - b'0');
+        if (acc < 1_844_674_407_370_955_161u64) {
+            acc = acc * 10u64 + d;
+        } else if (acc == 1_844_674_407_370_955_161u64 && d <= 5u64) {
+            acc = acc * 10u64 + d;
+        } else {
+            overflowed = true;
+        }
+        pos += 1;
+    }
+    out_val = acc;
+    return ERR_OK;
+}
+
+/// Validate a non-empty SemVer 2.0.0 `<pre-release>` slice `src[start..end]`:
+/// dot-separated non-empty identifiers of `[0-9A-Za-z-]`, where pure-numeric
+/// identifiers MUST NOT have a leading `'0'` when length > 1.
+bool validate_prerelease_range(const u8[] src, usize start, usize end)
+requires start <= end && end <= src.len && src.len <= MAX_SCAN_LEN
+{
+    if (start >= end) {
+        return false;
+    }
+    u8 id_state = 0u8; // 0 = empty, 1 = 1 char, 2 = >=2 chars
+    bool all_digits = true;
+    u8 id_first = 0u8;
+    for (usize p = start; p < end; p++)
+    invariant p >= start && p <= end
+    decreases end - p {
+        const u8 ch = src[p];
+        if (ch == b'.') {
+            if (id_state == 0u8) {
+                return false;
+            }
+            if (all_digits && id_state == 2u8 && id_first == b'0') {
+                return false;
+            }
+            id_state = 0u8;
+            all_digits = true;
+            id_first = 0u8;
+        } else {
+            if (!is_ident_char(ch)) {
+                return false;
+            }
+            if (id_state == 0u8) {
+                id_first = ch;
+                id_state = 1u8;
+            } else {
+                id_state = 2u8;
+            }
+            if (!is_digit(ch)) {
+                all_digits = false;
+            }
+        }
+    }
+    if (id_state == 0u8) {
+        return false;
+    }
+    if (all_digits && id_state == 2u8 && id_first == b'0') {
+        return false;
+    }
+    return true;
+}
+
+/// Validate a non-empty SemVer 2.0.0 `<build>` slice `src[start..end]`:
+/// dot-separated non-empty identifiers of `[0-9A-Za-z-]` (leading zeros allowed).
+bool validate_build_range(const u8[] src, usize start, usize end)
+requires start <= end && end <= src.len && src.len <= MAX_SCAN_LEN
+{
+    if (start >= end) {
+        return false;
+    }
+    bool has_char = false;
+    for (usize p = start; p < end; p++)
+    invariant p >= start && p <= end
+    decreases end - p {
+        const u8 ch = src[p];
+        if (ch == b'.') {
+            if (!has_char) {
+                return false;
+            }
+            has_char = false;
+        } else {
+            if (!is_ident_char(ch)) {
+                return false;
+            }
+            has_char = true;
+        }
+    }
+    return has_char;
+}
+
+/// Find the byte index of the first `'+'` in `src[start..end]`, or `end` if absent.
+usize find_plus_in_range(const u8[] src, usize start, usize end)
+requires start <= end && end <= src.len && src.len <= MAX_SCAN_LEN
+ensures result >= start && result <= end
+{
+    usize p = start;
+    while (p < end)
+    invariant p >= start && p <= end
+    decreases end - p {
+        if (src[p] == b'+') {
+            return p;
+        }
+        p += 1;
+    }
+    return end;
+}
+
+// ============================================================================
+// Strict SemVer 2.0.0 Parser & Validator
+// ============================================================================
+/// Strictly parse a SemVer 2.0.0 version string `src` into `out_ver` with
+/// zero-copy spans for `prerelease` and `build`.
+/// Syntax errors take precedence over `u64` core overflow.
+/// Zeroes `out_ver` on any error.
+pub i32 semver_parse(const u8[] src, out SemVer out_ver)
+ensures out_ver.pre_off <= src.len && out_ver.pre_len <= src.len - out_ver.pre_off
+ensures out_ver.build_off <= src.len && out_ver.build_len <= src.len - out_ver.build_off
+modifies out_ver
+{
+    zero_semver(out_ver);
+    if (src.len > MAX_VERSION_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (src.len < 5) {
+        return ERR_INVALID_SYNTAX;
+    }
+    usize pos = 0;
+    u64 maj = 0u64;
+    u64 min = 0u64;
+    u64 pat = 0u64;
+    bool overflowed = false;
+    const i32 rc1 = scan_core_u64(src, src.len, pos, maj, overflowed);
+    if (rc1 != ERR_OK || pos >= src.len || src[pos] != b'.') {
+        return ERR_INVALID_SYNTAX;
+    }
+    pos += 1;
+    const i32 rc2 = scan_core_u64(src, src.len, pos, min, overflowed);
+    if (rc2 != ERR_OK || pos >= src.len || src[pos] != b'.') {
+        return ERR_INVALID_SYNTAX;
+    }
+    pos += 1;
+    const i32 rc3 = scan_core_u64(src, src.len, pos, pat, overflowed);
+    if (rc3 != ERR_OK) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (pos == src.len) {
+        if (overflowed) {
+            return ERR_OVERFLOW;
+        }
+        out_ver.major = maj;
+        out_ver.minor = min;
+        out_ver.patch = pat;
+        return ERR_OK;
+    }
+    const u8 sep = src[pos];
+    if (sep == b'-') {
+        const usize pre_start = pos + 1;
+        const usize plus_pos = find_plus_in_range(src, pre_start, src.len);
+        if (!validate_prerelease_range(src, pre_start, plus_pos)) {
+            return ERR_INVALID_SYNTAX;
+        }
+        if (plus_pos == src.len) {
+            if (overflowed) {
+                return ERR_OVERFLOW;
+            }
+            out_ver.major = maj;
+            out_ver.minor = min;
+            out_ver.patch = pat;
+            out_ver.pre_off = pre_start;
+            out_ver.pre_len = plus_pos - pre_start;
+            return ERR_OK;
+        }
+        const usize bld_start = plus_pos + 1;
+        if (!validate_build_range(src, bld_start, src.len)) {
+            return ERR_INVALID_SYNTAX;
+        }
+        if (overflowed) {
+            return ERR_OVERFLOW;
+        }
+        out_ver.major = maj;
+        out_ver.minor = min;
+        out_ver.patch = pat;
+        out_ver.pre_off = pre_start;
+        out_ver.pre_len = plus_pos - pre_start;
+        out_ver.build_off = bld_start;
+        out_ver.build_len = src.len - bld_start;
+        return ERR_OK;
+    }
+    if (sep == b'+') {
+        const usize bld_start = pos + 1;
+        if (!validate_build_range(src, bld_start, src.len)) {
+            return ERR_INVALID_SYNTAX;
+        }
+        if (overflowed) {
+            return ERR_OVERFLOW;
+        }
+        out_ver.major = maj;
+        out_ver.minor = min;
+        out_ver.patch = pat;
+        out_ver.build_off = bld_start;
+        out_ver.build_len = src.len - bld_start;
+        return ERR_OK;
+    }
+    return ERR_INVALID_SYNTAX;
+}
+
+/// Strictly validate a SemVer 2.0.0 version string without allocating a struct.
+pub i32 semver_validate(const u8[] src) {
+    SemVer v;
+    return semver_parse(src, v);
+}
+
+// ============================================================================
+// SemVer 2.0.0 §11 Precedence Comparator & Equality Helpers
+// ============================================================================
+inline i32 cmp_u64(u64 a, u64 b)
+ensures result >= -1 && result <= 1
+{
+    if (a < b) {
+        return -1;
+    }
+    if (a > b) {
+        return 1;
+    }
+    return 0;
+}
+
+/// Compare two validated slices bytewise in unsigned ASCII order (`-1`, `0`, `+1`).
+i32 cmp_bytes_range(const u8[] a, usize a_start, usize a_end, const u8[] b, usize b_start, usize b_end)
+requires a_start <= a_end && a_end <= a.len && a.len <= MAX_SCAN_LEN
+requires b_start <= b_end && b_end <= b.len && b.len <= MAX_SCAN_LEN
+ensures result >= -1 && result <= 1
+{
+    const usize alen = a_end - a_start;
+    const usize blen = b_end - b_start;
+    usize i = 0;
+    while (i < alen && i < blen)
+    invariant i <= alen && i <= blen
+    decreases alen - i {
+        const u8 ca = a[a_start + i];
+        const u8 cb = b[b_start + i];
+        if (ca < cb) {
+            return -1;
+        }
+        if (ca > cb) {
+            return 1;
+        }
+        i += 1;
+    }
+    if (alen < blen) {
+        return -1;
+    }
+    if (alen > blen) {
+        return 1;
+    }
+    return 0;
+}
+
+/// Check if a non-empty validated identifier `src[start..end]` consists solely of ASCII digits.
+bool range_is_all_digits(const u8[] src, usize start, usize end)
+requires start <= end && end <= src.len && src.len <= MAX_SCAN_LEN
+{
+    usize p = start;
+    while (p < end)
+    invariant p >= start && p <= end
+    decreases end - p {
+        if (!is_digit(src[p])) {
+            return false;
+        }
+        p += 1;
+    }
+    return start < end;
+}
+
+/// Advance to the next dot or `end` inside `src[start..end]`.
+usize find_dot_in_range(const u8[] src, usize start, usize end)
+requires start <= end && end <= src.len && src.len <= MAX_SCAN_LEN
+ensures result >= start && result <= end
+{
+    usize p = start;
+    while (p < end)
+    invariant p >= start && p <= end
+    decreases end - p {
+        if (src[p] == b'.') {
+            return p;
+        }
+        p += 1;
+    }
+    return end;
+}
+
+/// Compare two validated SemVer 2.0.0 pre-release ranges (`len == 0` means release).
+/// Pure-numeric identifiers are compared numerically with zero overflow via
+/// length-then-ASCII comparison (valid numeric pre-release identifiers have no
+/// leading zeros except `"0"`).
+i32 cmp_prerelease_ranges(const u8[] a, usize a_off, usize a_len, const u8[] b, usize b_off, usize b_len)
+requires a_off <= a.len && a_len <= a.len - a_off && a.len <= MAX_SCAN_LEN
+requires b_off <= b.len && b_len <= b.len - b_off && b.len <= MAX_SCAN_LEN
+ensures result >= -1 && result <= 1
+{
+    if (a_len == 0 && b_len == 0) {
+        return 0;
+    }
+    // §11.3: Release has higher precedence than pre-release.
+    if (a_len == 0) {
+        return 1;
+    }
+    if (b_len == 0) {
+        return -1;
+    }
+    const usize a_end = a_off + a_len;
+    const usize b_end = b_off + b_len;
+    usize ap = a_off;
+    usize bp = b_off;
+    while (ap < a_end && bp < b_end)
+    invariant ap >= a_off && ap <= a_end
+    invariant bp >= b_off && bp <= b_end
+    decreases a_end - ap {
+        const usize ad = find_dot_in_range(a, ap, a_end);
+        const usize bd = find_dot_in_range(b, bp, b_end);
+        const bool a_num = range_is_all_digits(a, ap, ad);
+        const bool b_num = range_is_all_digits(b, bp, bd);
+        if (a_num && b_num) {
+            // §11.4.1: Arbitrarily long canonical decimal integers: shorter < longer, else ASCII.
+            const usize alen = ad - ap;
+            const usize blen = bd - bp;
+            if (alen < blen) {
+                return -1;
+            }
+            if (alen > blen) {
+                return 1;
+            }
+            const i32 c = cmp_bytes_range(a, ap, ad, b, bp, bd);
+            if (c != 0) {
+                return c;
+            }
+        } else if (a_num) {
+            // §11.4.3: Numeric identifiers always have lower precedence than non-numeric.
+            return -1;
+        } else if (b_num) {
+            return 1;
+        } else {
+            // §11.4.2: Alphanumeric identifiers compared lexically in ASCII sort order.
+            const i32 c = cmp_bytes_range(a, ap, ad, b, bp, bd);
+            if (c != 0) {
+                return c;
+            }
+        }
+        // Advance past identifier (and trailing dot if present).
+        if (ad < a_end) {
+            if (bd < b_end) {
+                const usize next_ap = ad + 1;
+                const usize next_bp = bd + 1;
+                assert next_ap >= a_off && next_ap > ap && next_ap <= a_end;
+                assert next_bp >= b_off && next_bp > bp && next_bp <= b_end;
+                ap = next_ap;
+                bp = next_bp;
+            } else {
+                // `a` has more fields than `b` -> `a > b` (§11.4.4).
+                return 1;
+            }
+        } else {
+            if (bd < b_end) {
+                // `b` has more fields than `a` -> `a < b` (§11.4.4).
+                return -1;
+            }
+            return 0;
+        }
+    }
+    // §11.4.4: Larger set of pre-release fields has higher precedence.
+    if (ap < a_end) {
+        return 1;
+    }
+    if (bp < b_end) {
+        return -1;
+    }
+    return 0;
+}
+
+/// Core §11 precedence comparator on validated components (build metadata ignored).
+i32 cmp_core_and_pre(
+    u64 a_maj,
+    u64 a_min,
+    u64 a_pat,
+    const u8[] a_src,
+    usize a_pre_off,
+    usize a_pre_len,
+    u64 b_maj,
+    u64 b_min,
+    u64 b_pat,
+    const u8[] b_src,
+    usize b_pre_off,
+    usize b_pre_len
+)
+requires a_pre_off <= a_src.len && a_pre_len <= a_src.len - a_pre_off && a_src.len <= MAX_SCAN_LEN
+requires b_pre_off <= b_src.len && b_pre_len <= b_src.len - b_pre_off && b_src.len <= MAX_SCAN_LEN
+ensures result >= -1 && result <= 1
+{
+    const i32 c1 = cmp_u64(a_maj, b_maj);
+    if (c1 != 0) {
+        return c1;
+    }
+    const i32 c2 = cmp_u64(a_min, b_min);
+    if (c2 != 0) {
+        return c2;
+    }
+    const i32 c3 = cmp_u64(a_pat, b_pat);
+    if (c3 != 0) {
+        return c3;
+    }
+    return cmp_prerelease_ranges(a_src, a_pre_off, a_pre_len, b_src, b_pre_off, b_pre_len);
+}
+
+/// Compare two SemVer 2.0.0 version strings per exact SemVer 2.0.0 §11 precedence
+/// (`out_cmp` in `-1..=1`; build metadata ignored per §11.1).
+/// Validates `a_str` before `b_str`; zeroes `out_cmp` on any parse error.
+pub i32 semver_cmp(const u8[] a_str, const u8[] b_str, out i32 out_cmp)
+ensures out_cmp >= -1 && out_cmp <= 1
+modifies out_cmp
+{
+    out_cmp = 0;
+    if (a_str.len > MAX_VERSION_LEN || b_str.len > MAX_VERSION_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    SemVer va;
+    const i32 rca = semver_parse(a_str, va);
+    if (rca != ERR_OK) {
+        return rca;
+    }
+    SemVer vb;
+    const i32 rcb = semver_parse(b_str, vb);
+    if (rcb != ERR_OK) {
+        return rcb;
+    }
+    out_cmp = cmp_core_and_pre(
+        va.major,
+        va.minor,
+        va.patch,
+        a_str,
+        va.pre_off,
+        va.pre_len,
+        vb.major,
+        vb.minor,
+        vb.patch,
+        b_str,
+        vb.pre_off,
+        vb.pre_len
+    );
+    return ERR_OK;
+}
+
+/// Total-order comparator extending SemVer 2.0.0 §11 precedence with a
+/// deterministic build-metadata tie-breaker (no build < has build, then ASCII
+/// bytewise comparison). Validates `a_str` before `b_str`. Note: build ordering
+/// is outside SemVer 2.0.0 §10/§11 and provided solely for deterministic sorting.
+pub i32 semver_cmp_full(const u8[] a_str, const u8[] b_str, out i32 out_cmp)
+ensures out_cmp >= -1 && out_cmp <= 1
+modifies out_cmp
+{
+    out_cmp = 0;
+    if (a_str.len > MAX_VERSION_LEN || b_str.len > MAX_VERSION_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    SemVer va;
+    const i32 rca = semver_parse(a_str, va);
+    if (rca != ERR_OK) {
+        return rca;
+    }
+    SemVer vb;
+    const i32 rcb = semver_parse(b_str, vb);
+    if (rcb != ERR_OK) {
+        return rcb;
+    }
+    const i32 c = cmp_core_and_pre(
+        va.major,
+        va.minor,
+        va.patch,
+        a_str,
+        va.pre_off,
+        va.pre_len,
+        vb.major,
+        vb.minor,
+        vb.patch,
+        b_str,
+        vb.pre_off,
+        vb.pre_len
+    );
+    if (c != 0) {
+        out_cmp = c;
+        return ERR_OK;
+    }
+    if (va.build_len == 0 && vb.build_len == 0) {
+        out_cmp = 0;
+        return ERR_OK;
+    }
+    if (va.build_len == 0) {
+        out_cmp = -1;
+        return ERR_OK;
+    }
+    if (vb.build_len == 0) {
+        out_cmp = 1;
+        return ERR_OK;
+    }
+    out_cmp = cmp_bytes_range(
+        a_str,
+        va.build_off,
+        va.build_off + va.build_len,
+        b_str,
+        vb.build_off,
+        vb.build_off + vb.build_len
+    );
+    return ERR_OK;
+}
+
+/// Exact SemVer 2.0.0 equality including build metadata (`out_eq` is `1` if
+/// major, minor, patch, pre-release, and build metadata are all identical, `0`
+/// otherwise). Zeroes `out_eq` on parse error.
+pub i32 semver_eq_with_build(const u8[] a_str, const u8[] b_str, out i32 out_eq)
+ensures out_eq >= 0 && out_eq <= 1
+modifies out_eq
+{
+    out_eq = 0;
+    i32 c = 0;
+    const i32 rc = semver_cmp_full(a_str, b_str, c);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    out_eq = (c == 0) ? 1 : 0;
+    return ERR_OK;
+}
+
+/// Compare two caller-supplied SemVer component tuples per exact SemVer 2.0.0 §11.
+/// Validates `a_pre` and `b_pre` (empty or valid `<pre-release>`).
+pub i32 semver_cmp_parts(
+    u64 a_maj,
+    u64 a_min,
+    u64 a_pat,
+    const u8[] a_pre,
+    u64 b_maj,
+    u64 b_min,
+    u64 b_pat,
+    const u8[] b_pre,
+    out i32 out_cmp
+)
+ensures out_cmp >= -1 && out_cmp <= 1
+modifies out_cmp
+{
+    out_cmp = 0;
+    if (a_pre.len > MAX_VERSION_LEN || b_pre.len > MAX_VERSION_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (a_pre.len > 0 && !validate_prerelease_range(a_pre, 0, a_pre.len)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (b_pre.len > 0 && !validate_prerelease_range(b_pre, 0, b_pre.len)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    out_cmp = cmp_core_and_pre(
+        a_maj,
+        a_min,
+        a_pat,
+        a_pre,
+        0,
+        a_pre.len,
+        b_maj,
+        b_min,
+        b_pat,
+        b_pre,
+        0,
+        b_pre.len
+    );
+    return ERR_OK;
+}
+
+/// Compare two parsed `SemVer` structs with their backing slices per exact §11.
+/// Validates span bounds and pre-release syntax before comparing.
+pub i32 semver_cmp_parsed(SemVer a, const u8[] a_src, SemVer b, const u8[] b_src, out i32 out_cmp)
+ensures out_cmp >= -1 && out_cmp <= 1
+modifies out_cmp
+{
+    out_cmp = 0;
+    if (a_src.len > MAX_VERSION_LEN || b_src.len > MAX_VERSION_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (a.pre_off > a_src.len || a.pre_len > a_src.len - a.pre_off) {
+        return ERR_INVALID_ARG;
+    }
+    if (b.pre_off > b_src.len || b.pre_len > b_src.len - b.pre_off) {
+        return ERR_INVALID_ARG;
+    }
+    if (a.pre_len > 0 && !validate_prerelease_range(a_src, a.pre_off, a.pre_off + a.pre_len)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (b.pre_len > 0 && !validate_prerelease_range(b_src, b.pre_off, b.pre_off + b.pre_len)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    out_cmp = cmp_core_and_pre(
+        a.major,
+        a.minor,
+        a.patch,
+        a_src,
+        a.pre_off,
+        a.pre_len,
+        b.major,
+        b.minor,
+        b.patch,
+        b_src,
+        b.pre_off,
+        b.pre_len
+    );
+    return ERR_OK;
+}
+
+// ============================================================================
+// Atomic SemVer 2.0.0 Formatter
+// ============================================================================
+usize u64_decimal_len(u64 val)
+ensures result >= 1 && result <= 20
+{
+    u64 v = val / 10u64;
+    usize n = 1;
+    for (usize step = 0; step < 19; step++)
+    invariant n >= 1 && n <= 20 && step <= 19
+    decreases 19 - step {
+        if (v > 0u64 && n < 20) {
+            v = v / 10u64;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// Format a `u64` into exact `expected_len` bytes at `dst[pos..pos+expected_len]`.
+void write_u64_exact(u64 val, usize expected_len, noalias u8[] dst, usize pos)
+requires expected_len >= 1 && expected_len <= 20
+requires pos <= dst.len && dst.len - pos >= expected_len
+modifies dst
+{
+    u8[20] tmp;
+    tmp[0] = b'0' + u8(val % 10u64);
+    u64 v = val / 10u64;
+    usize n = 1;
+    for (usize step = 0; step < 19; step++)
+    invariant n >= 1 && n <= 20 && step <= 19
+    decreases 19 - step {
+        if (v > 0u64 && n < 20) {
+            tmp[n] = b'0' + u8(v % 10u64);
+            v = v / 10u64;
+            n += 1;
+        }
+    }
+    usize i = 0;
+    while (i < n && i < expected_len)
+    invariant i <= n && i <= expected_len && n <= 20
+    decreases expected_len - i {
+        dst[pos + i] = tmp[n - 1 - i];
+        i += 1;
+    }
+}
+
+/// Copy a validated non-zero-byte slice into `dst[pos..pos+src.len]`.
+/// Checking `c != 0u8` keeps LLVM from replacing the loop with an external `memcpy`.
+void copy_ident_bytes(const u8[] src, noalias u8[] dst, usize pos)
+requires src.len <= MAX_VERSION_LEN
+requires pos <= dst.len && dst.len - pos >= src.len
+modifies dst
+{
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len
+    decreases src.len - i {
+        const u8 c = src[i];
+        if (c == 0u8) {
+            break;
+        }
+        dst[pos + i] = c;
+    }
+}
+
+/// Format a SemVer 2.0.0 version (`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`) into `dst`.
+/// Validates `prerelease` and `build` (empty or valid SemVer 2.0.0 syntax) and
+/// rejects formatted lengths exceeding `MAX_VERSION_LEN` (`ERR_INVALID_ARG`) to
+/// guarantee round-trip closure with `semver_parse`.
+/// Atomic: leaves `dst` completely untouched and sets `out_len = 0` on any error.
+pub i32 semver_format(
+    u64 major,
+    u64 minor,
+    u64 patch,
+    const u8[] prerelease,
+    const u8[] build,
+    noalias u8[] dst,
+    out usize out_len
+)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (prerelease.len > MAX_VERSION_LEN || build.len > MAX_VERSION_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (prerelease.len > 0 && !validate_prerelease_range(prerelease, 0, prerelease.len)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (build.len > 0 && !validate_build_range(build, 0, build.len)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    const usize d_maj = u64_decimal_len(major);
+    const usize d_min = u64_decimal_len(minor);
+    const usize d_pat = u64_decimal_len(patch);
+    const usize off_dot1 = d_maj;
+    const usize off_min = off_dot1 + 1;
+    const usize off_dot2 = off_min + d_min;
+    const usize off_pat = off_dot2 + 1;
+    const usize core_len = off_pat + d_pat;
+    if (prerelease.len == 0 && build.len == 0) {
+        if (dst.len < core_len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        write_u64_exact(major, d_maj, dst, 0);
+        dst[off_dot1] = b'.';
+        write_u64_exact(minor, d_min, dst, off_min);
+        dst[off_dot2] = b'.';
+        write_u64_exact(patch, d_pat, dst, off_pat);
+        out_len = core_len;
+        return ERR_OK;
+    }
+    if (prerelease.len > 0 && build.len == 0) {
+        const usize off_pre = core_len + 1;
+        const usize total_len = off_pre + prerelease.len;
+        if (total_len > MAX_VERSION_LEN) {
+            return ERR_INVALID_ARG;
+        }
+        if (dst.len < total_len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        write_u64_exact(major, d_maj, dst, 0);
+        dst[off_dot1] = b'.';
+        write_u64_exact(minor, d_min, dst, off_min);
+        dst[off_dot2] = b'.';
+        write_u64_exact(patch, d_pat, dst, off_pat);
+        dst[core_len] = b'-';
+        copy_ident_bytes(prerelease, dst, off_pre);
+        out_len = total_len;
+        return ERR_OK;
+    }
+    if (prerelease.len == 0 && build.len > 0) {
+        const usize off_bld = core_len + 1;
+        const usize total_len = off_bld + build.len;
+        if (total_len > MAX_VERSION_LEN) {
+            return ERR_INVALID_ARG;
+        }
+        if (dst.len < total_len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        write_u64_exact(major, d_maj, dst, 0);
+        dst[off_dot1] = b'.';
+        write_u64_exact(minor, d_min, dst, off_min);
+        dst[off_dot2] = b'.';
+        write_u64_exact(patch, d_pat, dst, off_pat);
+        dst[core_len] = b'+';
+        copy_ident_bytes(build, dst, off_bld);
+        out_len = total_len;
+        return ERR_OK;
+    }
+    const usize off_pre = core_len + 1;
+    const usize off_plus = off_pre + prerelease.len;
+    const usize off_bld = off_plus + 1;
+    const usize total_len = off_bld + build.len;
+    if (total_len > MAX_VERSION_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (dst.len < total_len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    write_u64_exact(major, d_maj, dst, 0);
+    dst[off_dot1] = b'.';
+    write_u64_exact(minor, d_min, dst, off_min);
+    dst[off_dot2] = b'.';
+    write_u64_exact(patch, d_pat, dst, off_pat);
+    dst[core_len] = b'-';
+    copy_ident_bytes(prerelease, dst, off_pre);
+    dst[off_plus] = b'+';
+    copy_ident_bytes(build, dst, off_bld);
+    out_len = total_len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Streaming Zero-Allocation Version Requirement / Range Matcher
+// ============================================================================
+usize skip_hws(const u8[] src, usize pos)
+requires pos <= src.len && src.len <= MAX_REQ_LEN
+ensures result >= pos && result <= src.len
+{
+    usize p = pos;
+    while (p < src.len && is_hws(src[p]))
+    invariant p >= pos && p <= src.len
+    decreases src.len - p {
+        p += 1;
+    }
+    return p;
+}
+
+/// Find end of a version token inside a requirement expression (stops at hws, `,`, `|`, or EOF).
+usize find_token_end(const u8[] req, usize pos)
+requires pos <= req.len && req.len <= MAX_REQ_LEN
+ensures result >= pos && result <= req.len
+{
+    usize p = pos;
+    while (p < req.len)
+    invariant p >= pos && p <= req.len
+    decreases req.len - p {
+        if (is_req_delim(req[p])) {
+            break;
+        }
+        p += 1;
+    }
+    return p;
+}
+
+/// Parse a partial/wildcard/full version token `req[start..end]` for a range comparator.
+/// Supports `*`/`x`/`X`, `M`, `M.*`, `M.*.*`, `M.m`, `M.m.*`, `M.m.p[-pre][+build]`.
+/// Syntax errors take precedence over `u64` core overflow (recorded in `overflowed`).
+i32 parse_partial_token(const u8[] req, usize start, usize end, out PartialVer out_pv, out bool overflowed)
+requires start <= end && end <= req.len && req.len <= MAX_REQ_LEN
+ensures out_pv.prec <= 3u8
+ensures out_pv.pre_off <= req.len && out_pv.pre_len <= req.len - out_pv.pre_off
+ensures out_pv.build_off <= req.len && out_pv.build_len <= req.len - out_pv.build_off
+modifies out_pv, overflowed
+{
+    zero_partial(out_pv);
+    if (start >= end) {
+        return ERR_INVALID_SYNTAX;
+    }
+    usize p = start;
+    // 1. Major component (or wildcard major `*` / `x` / `X`).
+    if (is_wild_char(req[p])) {
+        p += 1;
+        // Optional `.*` and optional second `.*`
+        if (p < end) {
+            if (req[p] != b'.') {
+                return ERR_INVALID_SYNTAX;
+            }
+            p += 1;
+            if (p >= end || !is_wild_char(req[p])) {
+                return ERR_INVALID_SYNTAX;
+            }
+            p += 1;
+            if (p < end) {
+                if (req[p] != b'.') {
+                    return ERR_INVALID_SYNTAX;
+                }
+                p += 1;
+                if (p >= end || !is_wild_char(req[p])) {
+                    return ERR_INVALID_SYNTAX;
+                }
+                p += 1;
+            }
+        }
+        if (p != end) {
+            return ERR_INVALID_SYNTAX;
+        }
+        out_pv.prec = 0u8;
+        return ERR_OK;
+    }
+    u64 maj = 0u64;
+    const i32 rc1 = scan_core_u64(req, end, p, maj, overflowed);
+    if (rc1 != ERR_OK) {
+        return ERR_INVALID_SYNTAX;
+    }
+    out_pv.major = maj;
+    out_pv.prec = 1u8;
+    if (p == end) {
+        return ERR_OK;
+    }
+    if (req[p] != b'.') {
+        return ERR_INVALID_SYNTAX;
+    }
+    p += 1;
+    if (p >= end) {
+        return ERR_INVALID_SYNTAX;
+    }
+    // 2. Minor component (or wildcard minor).
+    if (is_wild_char(req[p])) {
+        p += 1;
+        if (p < end) {
+            if (req[p] != b'.') {
+                return ERR_INVALID_SYNTAX;
+            }
+            p += 1;
+            if (p >= end || !is_wild_char(req[p])) {
+                return ERR_INVALID_SYNTAX;
+            }
+            p += 1;
+        }
+        if (p != end) {
+            return ERR_INVALID_SYNTAX;
+        }
+        return ERR_OK;
+    }
+    u64 min = 0u64;
+    const i32 rc2 = scan_core_u64(req, end, p, min, overflowed);
+    if (rc2 != ERR_OK) {
+        return ERR_INVALID_SYNTAX;
+    }
+    out_pv.minor = min;
+    out_pv.prec = 2u8;
+    if (p == end) {
+        return ERR_OK;
+    }
+    if (req[p] != b'.') {
+        return ERR_INVALID_SYNTAX;
+    }
+    p += 1;
+    if (p >= end) {
+        return ERR_INVALID_SYNTAX;
+    }
+    // 3. Patch component (or wildcard patch).
+    if (is_wild_char(req[p])) {
+        p += 1;
+        if (p != end) {
+            return ERR_INVALID_SYNTAX;
+        }
+        return ERR_OK;
+    }
+    u64 pat = 0u64;
+    const i32 rc3 = scan_core_u64(req, end, p, pat, overflowed);
+    if (rc3 != ERR_OK) {
+        return ERR_INVALID_SYNTAX;
+    }
+    out_pv.patch = pat;
+    out_pv.prec = 3u8;
+    if (p == end) {
+        return ERR_OK;
+    }
+    // 4. Optional `-prerelease` and/or `+build` (only valid on full M.m.p).
+    if (req[p] == b'-') {
+        const usize pre_start = p + 1;
+        const usize plus_pos = find_plus_in_range(req, pre_start, end);
+        if (!validate_prerelease_range(req, pre_start, plus_pos)) {
+            return ERR_INVALID_SYNTAX;
+        }
+        if (plus_pos == end) {
+            out_pv.pre_off = pre_start;
+            out_pv.pre_len = plus_pos - pre_start;
+            return ERR_OK;
+        }
+        const usize bld_start = plus_pos + 1;
+        if (!validate_build_range(req, bld_start, end)) {
+            return ERR_INVALID_SYNTAX;
+        }
+        out_pv.pre_off = pre_start;
+        out_pv.pre_len = plus_pos - pre_start;
+        out_pv.build_off = bld_start;
+        out_pv.build_len = end - bld_start;
+        return ERR_OK;
+    }
+    if (req[p] == b'+') {
+        const usize bld_start = p + 1;
+        if (!validate_build_range(req, bld_start, end)) {
+            return ERR_INVALID_SYNTAX;
+        }
+        out_pv.build_off = bld_start;
+        out_pv.build_len = end - bld_start;
+        return ERR_OK;
+    }
+    return ERR_INVALID_SYNTAX;
+}
+
+/// Evaluate `>= partial` (overflow-free even at `u64::MAX`).
+bool eval_ge(
+    u64 v_maj,
+    u64 v_min,
+    u64 v_pat,
+    const u8[] v_src,
+    usize v_pre_off,
+    usize v_pre_len,
+    PartialVer r,
+    const u8[] req
+)
+requires v_pre_off <= v_src.len && v_pre_len <= v_src.len - v_pre_off && v_src.len <= MAX_VERSION_LEN
+requires r.pre_off <= req.len && r.pre_len <= req.len - r.pre_off && req.len <= MAX_REQ_LEN
+{
+    if (r.prec == 0u8) {
+        return true;
+    }
+    if (r.prec == 1u8) {
+        return cmp_core_and_pre(
+            v_maj,
+            v_min,
+            v_pat,
+            v_src,
+            v_pre_off,
+            v_pre_len,
+            r.major,
+            0u64,
+            0u64,
+            req,
+            0,
+            0
+        ) >= 0;
+    }
+    if (r.prec == 2u8) {
+        return cmp_core_and_pre(
+            v_maj,
+            v_min,
+            v_pat,
+            v_src,
+            v_pre_off,
+            v_pre_len,
+            r.major,
+            r.minor,
+            0u64,
+            req,
+            0,
+            0
+        ) >= 0;
+    }
+    return cmp_core_and_pre(
+        v_maj,
+        v_min,
+        v_pat,
+        v_src,
+        v_pre_off,
+        v_pre_len,
+        r.major,
+        r.minor,
+        r.patch,
+        req,
+        r.pre_off,
+        r.pre_len
+    ) >= 0;
+}
+
+/// Evaluate `<= partial` (overflow-free even at `u64::MAX`).
+bool eval_le(
+    u64 v_maj,
+    u64 v_min,
+    u64 v_pat,
+    const u8[] v_src,
+    usize v_pre_off,
+    usize v_pre_len,
+    PartialVer r,
+    const u8[] req
+)
+requires v_pre_off <= v_src.len && v_pre_len <= v_src.len - v_pre_off && v_src.len <= MAX_VERSION_LEN
+requires r.pre_off <= req.len && r.pre_len <= req.len - r.pre_off && req.len <= MAX_REQ_LEN
+{
+    if (r.prec == 0u8) {
+        return true;
+    }
+    if (r.prec == 1u8) {
+        return v_maj <= r.major;
+    }
+    if (r.prec == 2u8) {
+        return v_maj < r.major || (v_maj == r.major && v_min <= r.minor);
+    }
+    return cmp_core_and_pre(
+        v_maj,
+        v_min,
+        v_pat,
+        v_src,
+        v_pre_off,
+        v_pre_len,
+        r.major,
+        r.minor,
+        r.patch,
+        req,
+        r.pre_off,
+        r.pre_len
+    ) <= 0;
+}
+
+/// Evaluate a single comparator `(op, r)` against candidate version `v`.
+/// Overflow-free even when `r.major`, `r.minor`, or `r.patch == u64::MAX`.
+bool eval_single_comparator(
+    u8 op,
+    PartialVer r,
+    const u8[] req,
+    u64 v_maj,
+    u64 v_min,
+    u64 v_pat,
+    const u8[] v_src,
+    usize v_pre_off,
+    usize v_pre_len
+)
+requires v_pre_off <= v_src.len && v_pre_len <= v_src.len - v_pre_off && v_src.len <= MAX_VERSION_LEN
+requires r.pre_off <= req.len && r.pre_len <= req.len - r.pre_off && req.len <= MAX_REQ_LEN
+{
+    if (op == OP_BARE || op == OP_EQ) {
+        if (r.prec == 0u8) {
+            return true;
+        }
+        if (r.prec == 1u8) {
+            // M / M.*: >=M.0.0, <(M+1).0.0-0
+            return eval_ge(v_maj, v_min, v_pat, v_src, v_pre_off, v_pre_len, r, req) && v_maj == r.major;
+        }
+        if (r.prec == 2u8) {
+            // M.m / M.m.*: >=M.m.0, <M.(m+1).0-0
+            return eval_ge(v_maj, v_min, v_pat, v_src, v_pre_off, v_pre_len, r, req) && v_maj == r.major && v_min == r.minor;
+        }
+        return cmp_core_and_pre(
+            v_maj,
+            v_min,
+            v_pat,
+            v_src,
+            v_pre_off,
+            v_pre_len,
+            r.major,
+            r.minor,
+            r.patch,
+            req,
+            r.pre_off,
+            r.pre_len
+        ) == 0;
+    }
+    if (op == OP_GT) {
+        if (r.prec == 0u8) {
+            return false;
+        }
+        if (r.prec == 1u8) {
+            // >M / >M.*: >=(M+1).0.0 (excludes (M+1).0.0-prerelease, overflow-free at u64::MAX)
+            if (v_maj <= r.major) {
+                return false;
+            }
+            return v_maj - r.major > 1u64 || v_min > 0u64 || v_pat > 0u64 || v_pre_len == 0;
+        }
+        if (r.prec == 2u8) {
+            // >M.m / >M.m.*: >=M.(m+1).0 (excludes M.(m+1).0-prerelease, overflow-free at u64::MAX)
+            if (v_maj > r.major) {
+                return true;
+            }
+            if (v_maj < r.major || v_min <= r.minor) {
+                return false;
+            }
+            return v_min - r.minor > 1u64 || v_pat > 0u64 || v_pre_len == 0;
+        }
+        return cmp_core_and_pre(
+            v_maj,
+            v_min,
+            v_pat,
+            v_src,
+            v_pre_off,
+            v_pre_len,
+            r.major,
+            r.minor,
+            r.patch,
+            req,
+            r.pre_off,
+            r.pre_len
+        ) > 0;
+    }
+    if (op == OP_GE) {
+        return eval_ge(v_maj, v_min, v_pat, v_src, v_pre_off, v_pre_len, r, req);
+    }
+    if (op == OP_LT) {
+        if (r.prec == 0u8) {
+            return false;
+        }
+        if (r.prec == 1u8) {
+            return v_maj < r.major;
+        }
+        if (r.prec == 2u8) {
+            return v_maj < r.major || (v_maj == r.major && v_min < r.minor);
+        }
+        return cmp_core_and_pre(
+            v_maj,
+            v_min,
+            v_pat,
+            v_src,
+            v_pre_off,
+            v_pre_len,
+            r.major,
+            r.minor,
+            r.patch,
+            req,
+            r.pre_off,
+            r.pre_len
+        ) < 0;
+    }
+    if (op == OP_LE) {
+        return eval_le(v_maj, v_min, v_pat, v_src, v_pre_off, v_pre_len, r, req);
+    }
+    if (op == OP_CARET) {
+        if (r.prec == 0u8) {
+            return true;
+        }
+        if (!eval_ge(v_maj, v_min, v_pat, v_src, v_pre_off, v_pre_len, r, req)) {
+            return false;
+        }
+        if (r.prec == 1u8) {
+            // ^M (including ^0): >=M.0.0, <(M+1).0.0-0
+            return v_maj == r.major;
+        }
+        if (r.prec == 2u8) {
+            if (r.major > 0u64) {
+                // ^M.m (M > 0): >=M.m.0, <(M+1).0.0-0
+                return v_maj == r.major;
+            }
+            // ^0.m (including ^0.0): >=0.m.0, <0.(m+1).0-0
+            return v_maj == 0u64 && v_min == r.minor;
+        }
+        // Full ^M.m.p[-pre]:
+        if (r.major > 0u64) {
+            return v_maj == r.major;
+        }
+        if (r.minor > 0u64) {
+            return v_maj == 0u64 && v_min == r.minor;
+        }
+        // ^0.0.p[-pre]: only patch `p` allowed
+        return v_maj == 0u64 && v_min == 0u64 && v_pat == r.patch;
+    }
+    // OP_TILDE
+    if (r.prec == 0u8) {
+        return true;
+    }
+    if (!eval_ge(v_maj, v_min, v_pat, v_src, v_pre_off, v_pre_len, r, req)) {
+        return false;
+    }
+    if (r.prec == 1u8) {
+        // ~M: >=M.0.0, <(M+1).0.0-0
+        return v_maj == r.major;
+    }
+    // ~M.m and ~M.m.p[-pre]: >=M.m.p[-pre], <M.(m+1).0-0
+    return v_maj == r.major && v_min == r.minor;
+}
+
+inline bool partial_grants_prerelease_opt_in(PartialVer r, u64 v_maj, u64 v_min, u64 v_pat) {
+    return r.prec == 3u8 && r.pre_len > 0 && r.major == v_maj && r.minor == v_min && r.patch == v_pat;
+}
+
+/// Parse and evaluate a single AND-clause starting at `start_pos` up to `||` or EOF.
+i32 eval_one_clause(
+    u64 v_maj,
+    u64 v_min,
+    u64 v_pat,
+    const u8[] v_src,
+    usize v_pre_off,
+    usize v_pre_len,
+    const u8[] req,
+    usize start_pos,
+    out usize out_end_pos,
+    out bool out_matched,
+    out bool overflowed
+)
+requires v_pre_off <= v_src.len && v_pre_len <= v_src.len - v_pre_off && v_src.len <= MAX_VERSION_LEN
+requires start_pos <= req.len && req.len <= MAX_REQ_LEN
+ensures out_end_pos >= start_pos && out_end_pos <= req.len
+modifies out_end_pos, out_matched, overflowed
+{
+    out_end_pos = start_pos;
+    out_matched = false;
+    usize pos = start_pos;
+    bool clause_all_match = true;
+    bool clause_pre_opt_in = false;
+    bool has_comp = false;
+    while (pos < req.len)
+    invariant pos >= start_pos && pos <= req.len
+    decreases req.len - pos {
+        const usize loop_start = pos;
+        pos = skip_hws(req, pos);
+        if (pos >= req.len) {
+            break;
+        }
+        const u8 c0 = req[pos];
+        if (c0 == b'|') {
+            if (pos + 1 < req.len && req[pos + 1] == b'|') {
+                break;
+            }
+            return ERR_INVALID_SYNTAX;
+        }
+        if (c0 == b',') {
+            if (!has_comp) {
+                return ERR_INVALID_SYNTAX;
+            }
+            pos += 1;
+            pos = skip_hws(req, pos);
+            if (pos >= req.len) {
+                return ERR_INVALID_SYNTAX;
+            }
+            const u8 after_comma = req[pos];
+            if (after_comma == b',' || after_comma == b'|') {
+                return ERR_INVALID_SYNTAX;
+            }
+        }
+        // Parse optional operator prefix.
+        u8 op = OP_BARE;
+        const u8 ch = req[pos];
+        if (ch == b'>') {
+            if (pos + 1 < req.len && req[pos + 1] == b'=') {
+                pos += 2;
+                op = OP_GE;
+            } else {
+                pos += 1;
+                op = OP_GT;
+            }
+        } else if (ch == b'<') {
+            if (pos + 1 < req.len && req[pos + 1] == b'=') {
+                pos += 2;
+                op = OP_LE;
+            } else {
+                pos += 1;
+                op = OP_LT;
+            }
+        } else if (ch == b'=') {
+            pos += 1;
+            op = OP_EQ;
+        } else if (ch == b'^') {
+            pos += 1;
+            op = OP_CARET;
+        } else if (ch == b'~') {
+            pos += 1;
+            op = OP_TILDE;
+        }
+        if (pos >= req.len) {
+            return ERR_INVALID_SYNTAX;
+        }
+        if (op != OP_BARE) {
+            pos = skip_hws(req, pos);
+            if (pos >= req.len) {
+                return ERR_INVALID_SYNTAX;
+            }
+        }
+        const usize tok_end = find_token_end(req, pos);
+        if (tok_end <= pos) {
+            return ERR_INVALID_SYNTAX;
+        }
+        // Reject single '|' glued onto token (`1.0.0|2.0.0`).
+        if (tok_end < req.len && req[tok_end] == b'|') {
+            if (tok_end + 1 >= req.len || req[tok_end + 1] != b'|') {
+                return ERR_INVALID_SYNTAX;
+            }
+        }
+        PartialVer pv_a;
+        const i32 rc_a = parse_partial_token(req, pos, tok_end, pv_a, overflowed);
+        if (rc_a != ERR_OK) {
+            return rc_a;
+        }
+        pos = tok_end;
+        // Check for hyphen range: `<ws>+ "-" <ws>+ <partial_b>`
+        const usize after_ws = skip_hws(req, pos);
+        if (after_ws > pos && after_ws < req.len && req[after_ws] == b'-') {
+            if (op != OP_BARE || pv_a.prec == 0u8) {
+                return ERR_INVALID_SYNTAX;
+            }
+            const usize after_dash = after_ws + 1;
+            if (after_dash >= req.len || !is_hws(req[after_dash])) {
+                return ERR_INVALID_SYNTAX;
+            }
+            const usize b_start = skip_hws(req, after_dash);
+            if (b_start >= req.len) {
+                return ERR_INVALID_SYNTAX;
+            }
+            const usize b_end = find_token_end(req, b_start);
+            if (b_end <= b_start) {
+                return ERR_INVALID_SYNTAX;
+            }
+            if (b_end < req.len && req[b_end] == b'|') {
+                if (b_end + 1 >= req.len || req[b_end + 1] != b'|') {
+                    return ERR_INVALID_SYNTAX;
+                }
+            }
+            PartialVer pv_b;
+            const i32 rc_b = parse_partial_token(req, b_start, b_end, pv_b, overflowed);
+            if (rc_b != ERR_OK || pv_b.prec == 0u8) {
+                return ERR_INVALID_SYNTAX;
+            }
+            pos = b_end;
+            // Reject chained hyphen ranges (`1.0 - 2.0 - 3.0`).
+            const usize peek_chain = skip_hws(req, pos);
+            if (peek_chain > pos && peek_chain < req.len && req[peek_chain] == b'-') {
+                return ERR_INVALID_SYNTAX;
+            }
+            if (
+                !eval_ge(v_maj, v_min, v_pat, v_src, v_pre_off, v_pre_len, pv_a, req) || !eval_le(
+                    v_maj,
+                    v_min,
+                    v_pat,
+                    v_src,
+                    v_pre_off,
+                    v_pre_len,
+                    pv_b,
+                    req
+                )
+            ) {
+                clause_all_match = false;
+            }
+            if (
+                partial_grants_prerelease_opt_in(pv_a, v_maj, v_min, v_pat) || partial_grants_prerelease_opt_in(
+                    pv_b,
+                    v_maj,
+                    v_min,
+                    v_pat
+                )
+            ) {
+                clause_pre_opt_in = true;
+            }
+        } else {
+            if (!eval_single_comparator(op, pv_a, req, v_maj, v_min, v_pat, v_src, v_pre_off, v_pre_len)) {
+                clause_all_match = false;
+            }
+            if (partial_grants_prerelease_opt_in(pv_a, v_maj, v_min, v_pat)) {
+                clause_pre_opt_in = true;
+            }
+        }
+        has_comp = true;
+        if (pos <= loop_start) {
+            return ERR_INVALID_SYNTAX;
+        }
+    }
+    if (!has_comp || pos < start_pos) {
+        return ERR_INVALID_SYNTAX;
+    }
+    out_end_pos = pos;
+    out_matched = clause_all_match && (v_pre_len == 0 || clause_pre_opt_in);
+    return ERR_OK;
+}
+
+/// Core streaming evaluator over `req_str`. Always validates the ENTIRE requirement
+/// string without short-circuiting past malformed later clauses.
+i32 eval_req_core(
+    u64 v_maj,
+    u64 v_min,
+    u64 v_pat,
+    const u8[] v_src,
+    usize v_pre_off,
+    usize v_pre_len,
+    const u8[] req,
+    out i32 out_matches
+)
+requires v_pre_off <= v_src.len && v_pre_len <= v_src.len - v_pre_off && v_src.len <= MAX_VERSION_LEN
+requires req.len <= MAX_REQ_LEN
+ensures out_matches >= 0 && out_matches <= 1
+modifies out_matches
+{
+    out_matches = 0;
+    usize pos = skip_hws(req, 0);
+    if (pos >= req.len) {
+        return ERR_INVALID_SYNTAX;
+    }
+    bool any_clause_matched = false;
+    bool overflowed = false;
+    while (pos < req.len)
+    invariant pos <= req.len
+    decreases req.len - pos {
+        usize next_pos = pos;
+        bool clause_matched = false;
+        const i32 rc = eval_one_clause(
+            v_maj,
+            v_min,
+            v_pat,
+            v_src,
+            v_pre_off,
+            v_pre_len,
+            req,
+            pos,
+            next_pos,
+            clause_matched,
+            overflowed
+        );
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        if (clause_matched) {
+            any_clause_matched = true;
+        }
+        if (next_pos >= req.len) {
+            break;
+        }
+        // Must be at `||`.
+        if (next_pos + 1 >= req.len || req[next_pos] != b'|' || req[next_pos + 1] != b'|') {
+            return ERR_INVALID_SYNTAX;
+        }
+        pos = skip_hws(req, next_pos + 2);
+        if (pos >= req.len) {
+            // Trailing `||` with empty clause.
+            return ERR_INVALID_SYNTAX;
+        }
+    }
+    if (overflowed) {
+        return ERR_OVERFLOW;
+    }
+    out_matches = any_clause_matched ? 1 : 0;
+    return ERR_OK;
+}
+
+/// Strictly validate a version requirement expression (`ERR_OK`, `ERR_INVALID_SYNTAX`,
+/// `ERR_OVERFLOW`, or `ERR_INVALID_ARG`).
+pub i32 semver_validate_req(const u8[] req_str) {
+    if (req_str.len > MAX_REQ_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    u8[1] empty_src;
+    empty_src[0] = 0u8;
+    i32 dummy = 0;
+    return eval_req_core(0u64, 0u64, 0u64, empty_src, 0, 0, req_str, dummy);
+}
+
+/// Match a SemVer 2.0.0 version string against a version requirement expression.
+/// Validates `ver_str` first, then validates and evaluates the entire `req_str`
+/// (never short-circuiting past malformed later OR-clauses). Sets `out_matches`
+/// to `1` (matched) or `0`.
+pub i32 semver_matches_req(const u8[] ver_str, const u8[] req_str, out i32 out_matches)
+ensures out_matches >= 0 && out_matches <= 1
+modifies out_matches
+{
+    out_matches = 0;
+    if (ver_str.len > MAX_VERSION_LEN || req_str.len > MAX_REQ_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    SemVer v;
+    const i32 rc = semver_parse(ver_str, v);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    return eval_req_core(
+        v.major,
+        v.minor,
+        v.patch,
+        ver_str,
+        v.pre_off,
+        v.pre_len,
+        req_str,
+        out_matches
+    );
+}
+
+/// Match caller-supplied SemVer components `(major, minor, patch, pre)` against `req_str`.
+/// Validates `pre` (empty or valid `<pre-release>`) before validating the entire `req_str`.
+pub i32 semver_matches_req_parts(
+    u64 major,
+    u64 minor,
+    u64 patch,
+    const u8[] pre,
+    const u8[] req_str,
+    out i32 out_matches
+)
+ensures out_matches >= 0 && out_matches <= 1
+modifies out_matches
+{
+    out_matches = 0;
+    if (pre.len > MAX_VERSION_LEN || req_str.len > MAX_REQ_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (pre.len > 0 && !validate_prerelease_range(pre, 0, pre.len)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    return eval_req_core(major, minor, patch, pre, 0, pre.len, req_str, out_matches);
+}
+
+/// Match a parsed `SemVer` (with its backing `ver_src`) against `req_str`.
+pub i32 semver_matches_req_parsed(SemVer v, const u8[] ver_src, const u8[] req_str, out i32 out_matches)
+ensures out_matches >= 0 && out_matches <= 1
+modifies out_matches
+{
+    out_matches = 0;
+    if (ver_src.len > MAX_VERSION_LEN || req_str.len > MAX_REQ_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (v.pre_off > ver_src.len || v.pre_len > ver_src.len - v.pre_off) {
+        return ERR_INVALID_ARG;
+    }
+    if (v.pre_len > 0 && !validate_prerelease_range(ver_src, v.pre_off, v.pre_off + v.pre_len)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    return eval_req_core(
+        v.major,
+        v.minor,
+        v.patch,
+        ver_src,
+        v.pre_off,
+        v.pre_len,
+        req_str,
+        out_matches
+    );
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+/// C ABI: Strictly parse a SemVer 2.0.0 version string into `SemVer`.
+export c i32 rhn_semver_parse(const u8[] src, out SemVer out_ver)
+modifies out_ver
+{
+    return semver_parse(src, out_ver);
+}
+
+/// C ABI: Strictly validate a SemVer 2.0.0 version string.
+export c i32 rhn_semver_validate(const u8[] src) {
+    return semver_validate(src);
+}
+
+/// C ABI: Exact SemVer 2.0.0 §11 precedence comparison (`-1`/`0`/`+1`; build ignored).
+export c i32 rhn_semver_cmp(const u8[] a, const u8[] b, out i32 out_cmp)
+modifies out_cmp
+{
+    return semver_cmp(a, b, out_cmp);
+}
+
+/// C ABI: Total-order comparison extending §11 with deterministic build tie-breaking.
+export c i32 rhn_semver_cmp_full(const u8[] a, const u8[] b, out i32 out_cmp)
+modifies out_cmp
+{
+    return semver_cmp_full(a, b, out_cmp);
+}
+
+/// C ABI: Exact SemVer 2.0.0 equality including build metadata (`out_eq` in `0..=1`).
+export c i32 rhn_semver_eq_with_build(const u8[] a, const u8[] b, out i32 out_eq)
+modifies out_eq
+{
+    return semver_eq_with_build(a, b, out_eq);
+}
+
+/// C ABI: Compare two caller-supplied SemVer tuples per exact §11 precedence.
+export c i32 rhn_semver_cmp_parts(
+    u64 a_maj,
+    u64 a_min,
+    u64 a_pat,
+    const u8[] a_pre,
+    u64 b_maj,
+    u64 b_min,
+    u64 b_pat,
+    const u8[] b_pre,
+    out i32 out_cmp
+)
+modifies out_cmp
+{
+    return semver_cmp_parts(a_maj, a_min, a_pat, a_pre, b_maj, b_min, b_pat, b_pre, out_cmp);
+}
+
+/// C ABI: Atomically format `MAJOR.MINOR.PATCH[-PRE][+BUILD]` into `dst`.
+export c i32 rhn_semver_format(
+    u64 major,
+    u64 minor,
+    u64 patch,
+    const u8[] prerelease,
+    const u8[] build,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return semver_format(major, minor, patch, prerelease, build, dst, out_len);
+}
+
+/// C ABI: Strictly validate a version requirement expression.
+export c i32 rhn_semver_validate_req(const u8[] req) {
+    return semver_validate_req(req);
+}
+
+/// C ABI: Match a SemVer 2.0.0 version string against a version requirement expression.
+export c i32 rhn_semver_matches_req(const u8[] ver_str, const u8[] req_str, out i32 out_matches)
+modifies out_matches
+{
+    return semver_matches_req(ver_str, req_str, out_matches);
+}
+
+/// C ABI: Match caller-supplied SemVer components against a version requirement expression.
+export c i32 rhn_semver_matches_req_parts(
+    u64 major,
+    u64 minor,
+    u64 patch,
+    const u8[] pre,
+    const u8[] req_str,
+    out i32 out_matches
+)
+modifies out_matches
+{
+    return semver_matches_req_parts(major, minor, patch, pre, req_str, out_matches);
+}
