@@ -1,0 +1,95 @@
+//! Native Rhenium client composition test across `audio.wav` and `audio.flac_meta`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module audio.pos_audio_clients;
+
+import audio.wav as wav;
+import audio.flac_meta as flac;
+
+pub i32 compose_wav_roundtrip(
+    noalias const float32[] samples,
+    noalias u8[] pcm_scratch,
+    noalias u8[] wav_buf,
+    noalias float32[] decoded,
+    out usize out_frames
+)
+modifies pcm_scratch, wav_buf, decoded, out_frames
+{
+    out_frames = 0;
+    usize pcm_bytes = 0;
+    const i32 erc = wav.wav_encode_f32_to_pcm16(samples, pcm_scratch, pcm_bytes);
+    if (erc != wav.ERR_OK) {
+        return erc;
+    }
+    if (pcm_bytes > pcm_scratch.len) {
+        return wav.ERR_INVALID_ARG;
+    }
+
+    wav.WavSpec cfg;
+    cfg.format_tag = wav.WAV_FORMAT_PCM;
+    cfg.effective_format = wav.WAV_FORMAT_PCM;
+    cfg.channels = 1u16;
+    cfg.bits_per_sample = 16u16;
+    cfg.valid_bits_per_sample = 16u16;
+    cfg.reserved = 0u16;
+    cfg.sample_rate = 48_000u32;
+    cfg.channel_mask = 0u32;
+
+    usize written = 0;
+    const i32 wrc = wav.wav_write(cfg, pcm_scratch[0..pcm_bytes], wav_buf, written);
+    if (wrc != wav.ERR_OK) {
+        return wrc;
+    }
+    wav.WavInfo info;
+    const i32 prc = wav.wav_parse(wav_buf[0..written], info);
+    if (prc != wav.ERR_OK) {
+        return prc;
+    }
+    if (info.data_offset > written || info.data_size > written - info.data_offset) {
+        return wav.ERR_TRUNCATED;
+    }
+    usize n_dec = 0;
+    const i32 drc = wav.wav_decode_pcm16_to_f32(
+        wav_buf[info.data_offset .. info.data_offset + info.data_size],
+        decoded,
+        n_dec
+    );
+    if (drc != wav.ERR_OK) {
+        return drc;
+    }
+    out_frames = info.frame_count;
+    return 0;
+}
+
+pub i32 compose_flac_inspect(
+    const u8[] src,
+    out u32 out_sample_rate,
+    out u32 out_first_block_size
+)
+modifies out_sample_rate, out_first_block_size
+{
+    out_sample_rate = 0u32;
+    out_first_block_size = 0u32;
+
+    flac.FlacStreamInfo si;
+    usize first_frame_off = 0;
+    u32 nblocks = 0u32;
+    const i32 vrc = flac.flac_validate_container(src, si, first_frame_off, nblocks);
+    if (vrc != flac.ERR_OK) {
+        return vrc;
+    }
+    out_sample_rate = si.sample_rate;
+    if (first_frame_off < src.len) {
+        flac.FlacFrameHeader hdr;
+        const i32 hrc = flac.flac_parse_frame_header_with_streaminfo(
+            src[first_frame_off..src.len],
+            si,
+            hdr
+        );
+        if (hrc != flac.ERR_OK) {
+            return hrc;
+        }
+        out_first_block_size = hdr.block_size;
+    }
+    return 0;
+}

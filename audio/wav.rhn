@@ -1,0 +1,1186 @@
+//! Clean-room hardened zero-allocation RIFF/WAVE reader, writer & sample codec (`audio.wav`).
+//!
+//! Features:
+//!   - Supports PCM (`0x0001`: 8/16/24/32-bit), IEEE float (`0x0003`: 32/64-bit), and
+//!     `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`: PCM & IEEE float subformat GUIDs, `valid_bits_per_sample`,
+//!     and `channel_mask`).
+//!   - Strict RIFF/chunk bounds validation: rejects truncated RIFF/chunks, duplicate
+//!     `fmt `/`data` chunks, `channels == 0`, `sample_rate == 0`, `block_align == 0`,
+//!     `block_align != channels * (bits_per_sample / 8)`, inconsistent `byte_rate`,
+//!     partial/misaligned `data` frames, and >4,096 chunk floods. Mid-stream odd-sized
+//!     chunks step past 1 RIFF pad byte (pad value ignored); an odd final chunk ending
+//!     at `riff_end` without a trailing pad byte is tolerated for compatibility.
+//!   - Plain PCM/IEEE float `fmt ` chunks require 16 bytes or 18 bytes with `cbSize == 0`.
+//!   - Arbitrary chunk ordering (unknown chunks such as `JUNK`, `LIST`, `fact`, `bext` safely
+//!     skipped), exact frame count, and zero-copy `data` offset/size extraction.
+//!   - Zero-libm PCM16/PCM24/F32 sample decode/encode helpers (round-half-away-from-zero,
+//!     NaN -> 0) and atomic WAV writer (compact 44-byte / 68-byte headers without `fact`).
+//!   - Memory-, bounds-, arithmetic-, and termination-safety verified under
+//!     zero `unsafe`, `--no-abort-alloc`, `--minimal-tcb` (`domain_step=0`),
+//!     `--verify-translation`, `--checked-exports`, and empty `nm -u`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module audio.wav;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_TRUNCATED = -2;
+pub const i32 ERR_INVALID_MAGIC = -3;
+pub const i32 ERR_INVALID_FMT = -4;
+pub const i32 ERR_UNSUPPORTED_FORMAT = -5;
+pub const i32 ERR_MISSING_FMT = -6;
+pub const i32 ERR_MISSING_DATA = -7;
+pub const i32 ERR_DUPLICATE_CHUNK = -8;
+pub const i32 ERR_MISALIGNED_DATA = -9;
+pub const i32 ERR_TOO_MANY_CHUNKS = -10;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -11;
+pub const i32 ERR_INPUT_TOO_LARGE = -12;
+
+pub const u16 WAV_FORMAT_PCM = 0x0001u16;
+pub const u16 WAV_FORMAT_IEEE_FLOAT = 0x0003u16;
+pub const u16 WAV_FORMAT_EXTENSIBLE = 0xfffeu16;
+
+pub const usize MAX_WAV_SIZE = 268_435_456;       // 256 MiB
+pub const u16 MAX_WAV_CHANNELS = 64u16;
+pub const u32 MAX_WAV_SAMPLE_RATE = 15_360_000u32;
+pub const usize MAX_WAV_CHUNKS = 4096;
+
+// Little-endian RIFF FourCC codes.
+const u32 FOURCC_RIFF = 0x46464952u32; // "RIFF"
+const u32 FOURCC_WAVE = 0x45564157u32; // "WAVE"
+const u32 FOURCC_FMT  = 0x20746d66u32; // "fmt "
+const u32 FOURCC_DATA = 0x61746164u32; // "data"
+
+// Microsoft KSDATAFORMAT_SUBTYPE_PCM & KSDATAFORMAT_SUBTYPE_IEEE_FLOAT GUIDs:
+//   PCM:        01 00 00 00  00 00 10 00  80 00 00 AA  00 38 9B 71
+//   IEEE_FLOAT: 03 00 00 00  00 00 10 00  80 00 00 AA  00 38 9B 71
+const u32 GUID_PCM_W0   = 0x00000001u32;
+const u32 GUID_FLOAT_W0 = 0x00000003u32;
+const u32 GUID_TAIL_W1  = 0x00100000u32;
+const u32 GUID_TAIL_W2  = 0xaa000080u32;
+const u32 GUID_TAIL_W3  = 0x719b3800u32;
+
+/// Parsed RIFF/WAVE stream metadata and zero-copy `data` chunk span.
+pub struct WavInfo {
+    u16 format_tag;            // Raw fmt format tag (1, 3, or 0xFFFE)
+    u16 effective_format;      // Resolved format (WAV_FORMAT_PCM or WAV_FORMAT_IEEE_FLOAT)
+    u16 channels;              // 1 .. MAX_WAV_CHANNELS
+    u16 block_align;           // Proved == channels * (bits_per_sample / 8), >= 1
+    u16 bits_per_sample;       // Container bits per sample (8/16/24/32 PCM; 32/64 Float)
+    u16 valid_bits_per_sample; // 1 .. bits_per_sample (equals bits_per_sample for non-extensible)
+    u32 sample_rate;           // 1 .. MAX_WAV_SAMPLE_RATE
+    u32 byte_rate;             // Proved == sample_rate * block_align
+    u32 channel_mask;          // Speaker position bitmask (0 for non-extensible)
+    u32 chunk_count;           // Total RIFF subchunks parsed
+    usize riff_end;            // Authoritative RIFF payload end offset (8 + riff_size <= src.len)
+    usize data_offset;         // Byte offset of `data` payload within source buffer
+    usize data_size;           // Byte length of `data` payload (exact multiple of block_align)
+    usize frame_count;         // data_size / block_align
+    usize sample_count;        // frame_count * channels
+}
+
+/// Parameters for writing a RIFF/WAVE file with `wav_write`.
+pub struct WavSpec {
+    u16 format_tag;            // WAV_FORMAT_PCM, WAV_FORMAT_IEEE_FLOAT, or WAV_FORMAT_EXTENSIBLE
+    u16 effective_format;      // Required when format_tag == WAV_FORMAT_EXTENSIBLE (1 or 3); ignored otherwise
+    u16 channels;              // 1 .. MAX_WAV_CHANNELS
+    u16 bits_per_sample;       // 8/16/24/32 for PCM; 32/64 for IEEE float
+    u16 valid_bits_per_sample; // 0 (defaults to bits_per_sample) or 1 .. bits_per_sample
+    u16 reserved;              // Must be 0
+    u32 sample_rate;           // 1 .. MAX_WAV_SAMPLE_RATE
+    u32 channel_mask;          // Speaker bitmask (used for WAV_FORMAT_EXTENSIBLE)
+}
+
+// ============================================================================
+// Internal Freestanding Helpers (zero external `memcpy`/`memset`/`libm`)
+// ============================================================================
+
+inline u8 opaque_zero_u8() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u8, 0u8));
+}
+
+inline u32 opaque_zero_u32() {
+    const secret bool f = false;
+    return declassify(ct_select(f, 1u32, 0u32));
+}
+
+inline void copy_bytes_freestanding(
+    noalias const u8[] src,
+    usize src_off,
+    noalias u8[] dst,
+    usize dst_off,
+    usize n
+)
+requires src_off <= src.len && n <= src.len - src_off
+requires dst_off <= dst.len && n <= dst.len - dst_off
+modifies dst
+{
+    const u8 z = opaque_zero_u8();
+    const u64 z64 = u64(z);
+    usize rem = n;
+    while (rem >= 16)
+    invariant rem <= n
+    decreases rem {
+        rem -= 16;
+        assert src_off + rem + 16 <= src.len;
+        assert dst_off + rem + 16 <= dst.len;
+        const u64 w0 = load_le64(src, src_off + rem) ^ z64;
+        const u64 w1 = load_le64(src, src_off + rem + 8) ^ z64;
+        store_le64(dst, dst_off + rem, w0);
+        store_le64(dst, dst_off + rem + 8, w1);
+    }
+    while (rem >= 8)
+    invariant rem <= n
+    decreases rem {
+        rem -= 8;
+        assert src_off + rem + 8 <= src.len;
+        assert dst_off + rem + 8 <= dst.len;
+        const u64 w = load_le64(src, src_off + rem) ^ z64;
+        store_le64(dst, dst_off + rem, w);
+    }
+    while (rem > 0)
+    invariant rem <= n
+    decreases rem {
+        rem -= 1;
+        assert src_off + rem < src.len;
+        assert dst_off + rem < dst.len;
+        dst[dst_off + rem] = src[src_off + rem] ^ z;
+    }
+}
+
+inline u32 f32_to_bits(float32 x) {
+    const f32x4 v = f32x4{ x, 0.0float32, 0.0float32, 0.0float32 };
+    return vbitcast(u32x4, v)[0];
+}
+
+inline float32 bits_to_f32(u32 bits) {
+    const u32x4 v = u32x4{ bits, 0u32, 0u32, 0u32 };
+    return vbitcast(f32x4, v)[0];
+}
+
+inline void zero_wav_info(out WavInfo info)
+modifies info
+{
+    info.format_tag = 0u16;
+    info.effective_format = 0u16;
+    info.channels = 0u16;
+    info.block_align = 0u16;
+    info.bits_per_sample = 0u16;
+    info.valid_bits_per_sample = 0u16;
+    info.sample_rate = 0u32;
+    info.byte_rate = 0u32;
+    info.channel_mask = 0u32;
+    info.chunk_count = 0u32;
+    info.riff_end = 0;
+    info.data_offset = 0;
+    info.data_size = 0;
+    info.frame_count = 0;
+    info.sample_count = 0;
+}
+
+inline bool valid_bits_for_format(u16 eff_fmt, u16 bps) {
+    if (eff_fmt == WAV_FORMAT_PCM) {
+        return bps == 8u16 || bps == 16u16 || bps == 24u16 || bps == 32u16;
+    }
+    if (eff_fmt == WAV_FORMAT_IEEE_FLOAT) {
+        return bps == 32u16 || bps == 64u16;
+    }
+    return false;
+}
+
+inline usize advance_riff_chunk(usize payload_end, usize csize, usize riff_end)
+requires payload_end <= riff_end
+ensures result >= payload_end && result <= riff_end
+{
+    if ((csize & 1) == 1 && payload_end < riff_end) {
+        return payload_end + 1;
+    }
+    return payload_end;
+}
+
+// ============================================================================
+// RIFF/WAVE Reader & Validator
+// ============================================================================
+
+i32 parse_fmt_chunk(
+    const u8[] fmt_payload,
+    out u16 out_fmt_tag,
+    out u16 out_eff_fmt,
+    out u16 out_channels,
+    out u16 out_block_align,
+    out u16 out_bps,
+    out u16 out_valid_bps,
+    out u32 out_sample_rate,
+    out u32 out_byte_rate,
+    out u32 out_channel_mask
+)
+modifies out_fmt_tag, out_eff_fmt, out_channels, out_block_align, out_bps, out_valid_bps, out_sample_rate, out_byte_rate, out_channel_mask
+{
+    out_fmt_tag = 0u16;
+    out_eff_fmt = 0u16;
+    out_channels = 0u16;
+    out_block_align = 0u16;
+    out_bps = 0u16;
+    out_valid_bps = 0u16;
+    out_sample_rate = 0u32;
+    out_byte_rate = 0u32;
+    out_channel_mask = 0u32;
+
+    const usize csize = fmt_payload.len;
+    if (csize < 16) {
+        return ERR_INVALID_FMT;
+    }
+    const u16 tag = load_le16(fmt_payload, 0);
+    const u16 ch = load_le16(fmt_payload, 2);
+    const u32 sr = load_le32(fmt_payload, 4);
+    const u32 br = load_le32(fmt_payload, 8);
+    const u16 ba = load_le16(fmt_payload, 12);
+    const u16 bits = load_le16(fmt_payload, 14);
+
+    if (ch == 0u16 || ch > MAX_WAV_CHANNELS) {
+        return ERR_INVALID_FMT;
+    }
+    if (sr == 0u32 || sr > MAX_WAV_SAMPLE_RATE) {
+        return ERR_INVALID_FMT;
+    }
+    if (ba == 0u16) {
+        return ERR_INVALID_FMT;
+    }
+
+    u16 resolved_fmt = 0u16;
+    u16 resolved_vbps = bits;
+    u32 resolved_mask = 0u32;
+
+    if (tag == WAV_FORMAT_PCM || tag == WAV_FORMAT_IEEE_FLOAT) {
+        if (csize == 18) {
+            const u16 cb_size = load_le16(fmt_payload, 16);
+            if (cb_size != 0u16) {
+                return ERR_INVALID_FMT;
+            }
+        } else if (csize != 16) {
+            return ERR_INVALID_FMT;
+        }
+        resolved_fmt = tag;
+    } else if (tag == WAV_FORMAT_EXTENSIBLE) {
+        if (csize < 40) {
+            return ERR_INVALID_FMT;
+        }
+        const u16 cb_size = load_le16(fmt_payload, 16);
+        if (cb_size < 22u16 || usize(cb_size) > csize - 18) {
+            return ERR_INVALID_FMT;
+        }
+        const u16 vbits = load_le16(fmt_payload, 18);
+        const u32 cmask = load_le32(fmt_payload, 20);
+        const u32 gw0 = load_le32(fmt_payload, 24);
+        const u32 gw1 = load_le32(fmt_payload, 28);
+        const u32 gw2 = load_le32(fmt_payload, 32);
+        const u32 gw3 = load_le32(fmt_payload, 36);
+
+        if (gw1 != GUID_TAIL_W1 || gw2 != GUID_TAIL_W2 || gw3 != GUID_TAIL_W3) {
+            return ERR_UNSUPPORTED_FORMAT;
+        }
+        if (gw0 == GUID_PCM_W0) {
+            resolved_fmt = WAV_FORMAT_PCM;
+        } else if (gw0 == GUID_FLOAT_W0) {
+            resolved_fmt = WAV_FORMAT_IEEE_FLOAT;
+        } else {
+            return ERR_UNSUPPORTED_FORMAT;
+        }
+        if (vbits == 0u16 || vbits > bits) {
+            return ERR_INVALID_FMT;
+        }
+        if (resolved_fmt == WAV_FORMAT_IEEE_FLOAT && vbits != bits) {
+            return ERR_INVALID_FMT;
+        }
+        resolved_vbps = vbits;
+        resolved_mask = cmask;
+    } else {
+        return ERR_UNSUPPORTED_FORMAT;
+    }
+
+    if (!valid_bits_for_format(resolved_fmt, bits)) {
+        return ERR_INVALID_FMT;
+    }
+    const u32 bytes_per_sample = u32(bits / 8u16);
+    const u32 expected_ba = u32(ch) * bytes_per_sample;
+    if (u32(ba) != expected_ba) {
+        return ERR_INVALID_FMT;
+    }
+    const u64 expected_br = u64(sr) * u64(ba);
+    if (expected_br > 0xffff_ffffu64 || u64(br) != expected_br) {
+        return ERR_INVALID_FMT;
+    }
+
+    out_fmt_tag = tag;
+    out_eff_fmt = resolved_fmt;
+    out_channels = ch;
+    out_block_align = ba;
+    out_bps = bits;
+    out_valid_bps = resolved_vbps;
+    out_sample_rate = sr;
+    out_byte_rate = br;
+    out_channel_mask = resolved_mask;
+    return ERR_OK;
+}
+
+/// Parses and validates a RIFF/WAVE file in `src`, populating `out_info` with format
+/// parameters and zero-copy `data` chunk span (`data_offset`, `data_size`, `frame_count`).
+pub i32 wav_parse(const u8[] src, out WavInfo out_info)
+modifies out_info
+{
+    zero_wav_info(out_info);
+
+    if (src.len > MAX_WAV_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (src.len < 12) {
+        return ERR_TRUNCATED;
+    }
+
+    const u32 riff_id = load_le32(src, 0);
+    const u32 riff_size_u32 = load_le32(src, 4);
+    const u32 wave_id = load_le32(src, 8);
+    if (riff_id != FOURCC_RIFF || wave_id != FOURCC_WAVE) {
+        return ERR_INVALID_MAGIC;
+    }
+    if (riff_size_u32 < 4u32) {
+        return ERR_TRUNCATED;
+    }
+    const usize riff_size = usize(riff_size_u32);
+    if (riff_size > src.len - 8) {
+        return ERR_TRUNCATED;
+    }
+    const usize riff_end = 8 + riff_size;
+    assert riff_end <= src.len;
+
+    bool seen_fmt = false;
+    bool seen_data = false;
+
+    u16 fmt_tag = 0u16;
+    u16 eff_fmt = 0u16;
+    u16 channels = 0u16;
+    u16 block_align = 0u16;
+    u16 bps = 0u16;
+    u16 valid_bps = 0u16;
+    u32 sample_rate = 0u32;
+    u32 byte_rate = 0u32;
+    u32 channel_mask = 0u32;
+
+    usize data_offset = 0;
+    usize data_size = 0;
+    usize chunk_count = 0;
+
+    usize pos = 12;
+    while (pos < riff_end)
+    invariant pos <= riff_end
+    invariant chunk_count <= MAX_WAV_CHUNKS
+    decreases riff_end - pos {
+        if (chunk_count >= MAX_WAV_CHUNKS) {
+            return ERR_TOO_MANY_CHUNKS;
+        }
+        if (riff_end - pos < 8) {
+            return ERR_TRUNCATED;
+        }
+        const u32 cid = load_le32(src, pos);
+        const u32 csize_u32 = load_le32(src, pos + 4);
+        const usize payload_off = pos + 8;
+        const usize csize = usize(csize_u32);
+        if (csize > riff_end - payload_off) {
+            return ERR_TRUNCATED;
+        }
+        const usize payload_end = payload_off + csize;
+
+        if (cid == FOURCC_FMT) {
+            if (seen_fmt) {
+                return ERR_DUPLICATE_CHUNK;
+            }
+            const i32 frc = parse_fmt_chunk(
+                src[payload_off..payload_end],
+                fmt_tag,
+                eff_fmt,
+                channels,
+                block_align,
+                bps,
+                valid_bps,
+                sample_rate,
+                byte_rate,
+                channel_mask
+            );
+            if (frc != ERR_OK) {
+                return frc;
+            }
+            seen_fmt = true;
+        } else if (cid == FOURCC_DATA) {
+            if (seen_data) {
+                return ERR_DUPLICATE_CHUNK;
+            }
+            data_offset = payload_off;
+            data_size = csize;
+            seen_data = true;
+        }
+
+        chunk_count += 1;
+        // RIFF odd-sized chunk padding: advance past pad byte when present inside riff_end.
+        pos = advance_riff_chunk(payload_end, csize, riff_end);
+    }
+
+    if (!seen_fmt) {
+        return ERR_MISSING_FMT;
+    }
+    if (!seen_data) {
+        return ERR_MISSING_DATA;
+    }
+    if (block_align == 0u16 || channels == 0u16 || channels > MAX_WAV_CHANNELS) {
+        return ERR_INVALID_FMT;
+    }
+    const usize ba_sz = usize(block_align);
+    if ((data_size % ba_sz) != 0) {
+        return ERR_MISALIGNED_DATA;
+    }
+    const usize frames = data_size / ba_sz;
+    const usize ch_sz = usize(channels);
+    if (frames > MAX_WAV_SIZE || ch_sz > 64) {
+        return ERR_INVALID_FMT;
+    }
+    // Since bytes_per_sample >= 1, ba_sz >= ch_sz, so frames * ch_sz <= data_size <= MAX_WAV_SIZE.
+    const usize total_samples = frames * ch_sz;
+
+    out_info.format_tag = fmt_tag;
+    out_info.effective_format = eff_fmt;
+    out_info.channels = channels;
+    out_info.block_align = block_align;
+    out_info.bits_per_sample = bps;
+    out_info.valid_bits_per_sample = valid_bps;
+    out_info.sample_rate = sample_rate;
+    out_info.byte_rate = byte_rate;
+    out_info.channel_mask = channel_mask;
+    out_info.chunk_count = u32(chunk_count);
+    out_info.riff_end = riff_end;
+    out_info.data_offset = data_offset;
+    out_info.data_size = data_size;
+    out_info.frame_count = frames;
+    out_info.sample_count = total_samples;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Sample Decode / Encode Helpers (Zero `libm`, Bounds-Proved)
+// ============================================================================
+
+// Pure-integer IEEE-754 float32 -> signed 16-bit PCM `[-32768, 32767]` (round-half-away-from-zero, NaN -> 0, zero libm).
+inline i32 f32_to_pcm16(float32 x)
+ensures result >= -32768i32 && result <= 32767i32
+{
+    const u32 bits = f32_to_bits(x);
+    const u32 sign = (bits >> 31u32) & 1u32;
+    const u32 exp = (bits >> 23u32) & 0xffu32;
+    const u32 mant = bits & 0x007f_ffffu32;
+
+    if (exp == 0xffu32) {
+        if (mant != 0u32) {
+            return 0i32;
+        }
+        return (sign == 1u32) ? -32768i32 : 32767i32;
+    }
+    if (exp < 111u32) {
+        return 0i32;
+    }
+    if (exp >= 127u32) {
+        return (sign == 1u32) ? -32768i32 : 32767i32;
+    }
+
+    // 111 <= exp <= 126 => rshift = 135 - exp in [9 .. 24].
+    const u32 rshift = 135u32 - exp;
+    u32 mag = 0u32;
+    wrapping {
+        const u32 sig = 0x0080_0000u32 | mant;
+        const u32 half = 1u32 << (rshift - 1u32);
+        mag = (sig + half) >> rshift;
+    }
+
+    if (sign == 1u32) {
+        if (mag >= 32768u32) {
+            return -32768i32;
+        }
+        return -i32(mag);
+    }
+    if (mag >= 32767u32) {
+        return 32767i32;
+    }
+    return i32(mag);
+}
+
+// Pure-integer IEEE-754 float32 -> signed 24-bit PCM `[-8388608, 8388607]` (round-half-away-from-zero, NaN -> 0, zero libm).
+inline i32 f32_to_pcm24(float32 x)
+ensures result >= -8_388_608i32 && result <= 8_388_607i32
+{
+    const u32 bits = f32_to_bits(x);
+    const u32 sign = (bits >> 31u32) & 1u32;
+    const u32 exp = (bits >> 23u32) & 0xffu32;
+    const u32 mant = bits & 0x007f_ffffu32;
+
+    if (exp == 0xffu32) {
+        if (mant != 0u32) {
+            return 0i32;
+        }
+        return (sign == 1u32) ? -8_388_608i32 : 8_388_607i32;
+    }
+    if (exp < 103u32) {
+        return 0i32;
+    }
+    if (exp >= 127u32) {
+        return (sign == 1u32) ? -8_388_608i32 : 8_388_607i32;
+    }
+
+    // 103 <= exp <= 126 => rshift = 127 - exp in [1 .. 24].
+    const u32 rshift = 127u32 - exp;
+    u32 mag = 0u32;
+    wrapping {
+        const u32 sig = 0x0080_0000u32 | mant;
+        const u32 half = 1u32 << (rshift - 1u32);
+        mag = (sig + half) >> rshift;
+    }
+
+    if (sign == 1u32) {
+        if (mag >= 8_388_608u32) {
+            return -8_388_608i32;
+        }
+        return -i32(mag);
+    }
+    if (mag >= 8_388_607u32) {
+        return 8_388_607i32;
+    }
+    return i32(mag);
+}
+
+/// Decodes little-endian signed 16-bit PCM bytes into normalized `float32` samples `[-1.0, +1.0)`.
+pub i32 wav_decode_pcm16_to_f32(
+    noalias const u8[] pcm_bytes,
+    noalias float32[] out_samples,
+    out usize out_count
+)
+modifies out_samples, out_count
+{
+    out_count = 0;
+    if (pcm_bytes.len > MAX_WAV_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if ((pcm_bytes.len & 1) != 0) {
+        return ERR_MISALIGNED_DATA;
+    }
+    const usize n = pcm_bytes.len / 2;
+    if (out_samples.len < n) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    const float32 inv_scale = 1.0float32 / 32768.0float32;
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        const u16 u = load_le16(pcm_bytes, i * 2);
+        const i32 s = (u >= 32768u16) ? (i32(u) - 65536i32) : i32(u);
+        out_samples[i] = float32(s) * inv_scale;
+    }
+    out_count = n;
+    return ERR_OK;
+}
+
+/// Encodes normalized `float32` samples into little-endian signed 16-bit PCM bytes.
+/// Clamps out-of-range values to `[-32768, 32767]` and maps `NaN` to `0`.
+pub i32 wav_encode_f32_to_pcm16(
+    noalias const float32[] samples,
+    noalias u8[] out_pcm_bytes,
+    out usize out_bytes
+)
+modifies out_pcm_bytes, out_bytes
+{
+    out_bytes = 0;
+    if (samples.len > MAX_WAV_SIZE / 2) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    const usize need = samples.len * 2;
+    if (out_pcm_bytes.len < need) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    for (usize i = 0; i < samples.len; i++)
+    invariant i <= samples.len
+    decreases samples.len - i {
+        const i32 q = f32_to_pcm16(samples[i]);
+        const u32 bits = (q < 0i32) ? u32(q + 65536i32) : u32(q);
+        store_le16(out_pcm_bytes, i * 2, u16(bits & 0xffffu32));
+    }
+    out_bytes = need;
+    return ERR_OK;
+}
+
+/// Decodes little-endian signed 24-bit PCM bytes into sign-extended `i32` (`[-8388608, 8388607]`).
+pub i32 wav_decode_pcm24_to_i32(
+    noalias const u8[] pcm_bytes,
+    noalias i32[] out_samples,
+    out usize out_count
+)
+modifies out_samples, out_count
+{
+    out_count = 0;
+    if (pcm_bytes.len > MAX_WAV_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if ((pcm_bytes.len % 3) != 0) {
+        return ERR_MISALIGNED_DATA;
+    }
+    const usize n = pcm_bytes.len / 3;
+    if (out_samples.len < n) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        const usize off = i * 3;
+        const u32 b0 = u32(pcm_bytes[off]);
+        const u32 b1 = u32(pcm_bytes[off + 1]);
+        const u32 b2 = u32(pcm_bytes[off + 2]);
+        const u32 u24 = b0 | (b1 << 8u32) | (b2 << 16u32);
+        const i32 s = (u24 >= 8_388_608u32) ? (i32(u24) - 16_777_216i32) : i32(u24);
+        out_samples[i] = s;
+    }
+    out_count = n;
+    return ERR_OK;
+}
+
+/// Encodes `i32` samples (clamped to `[-8388608, 8388607]`) into little-endian signed 24-bit PCM bytes.
+pub i32 wav_encode_i32_to_pcm24(
+    noalias const i32[] samples,
+    noalias u8[] out_pcm_bytes,
+    out usize out_bytes
+)
+modifies out_pcm_bytes, out_bytes
+{
+    out_bytes = 0;
+    if (samples.len > MAX_WAV_SIZE / 3) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    const usize need = samples.len * 3;
+    if (out_pcm_bytes.len < need) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    for (usize i = 0; i < samples.len; i++)
+    invariant i <= samples.len
+    decreases samples.len - i {
+        i32 v = samples[i];
+        if (v < -8_388_608i32) {
+            v = -8_388_608i32;
+        } else if (v > 8_388_607i32) {
+            v = 8_388_607i32;
+        }
+        const u32 u24 = (v < 0i32) ? u32(v + 16_777_216i32) : u32(v);
+        const usize off = i * 3;
+        out_pcm_bytes[off] = u8(u24 & 0xffu32);
+        out_pcm_bytes[off + 1] = u8((u24 >> 8u32) & 0xffu32);
+        out_pcm_bytes[off + 2] = u8((u24 >> 16u32) & 0xffu32);
+    }
+    out_bytes = need;
+    return ERR_OK;
+}
+
+/// Decodes little-endian signed 24-bit PCM bytes into normalized `float32` samples `[-1.0, +1.0)`.
+pub i32 wav_decode_pcm24_to_f32(
+    noalias const u8[] pcm_bytes,
+    noalias float32[] out_samples,
+    out usize out_count
+)
+modifies out_samples, out_count
+{
+    out_count = 0;
+    if (pcm_bytes.len > MAX_WAV_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if ((pcm_bytes.len % 3) != 0) {
+        return ERR_MISALIGNED_DATA;
+    }
+    const usize n = pcm_bytes.len / 3;
+    if (out_samples.len < n) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    const float32 inv_scale = 1.0float32 / 8388608.0float32;
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        const usize off = i * 3;
+        const u32 u24 = u32(pcm_bytes[off]) | (u32(pcm_bytes[off + 1]) << 8u32) | (u32(pcm_bytes[off + 2]) << 16u32);
+        const i32 s = (u24 >= 8_388_608u32) ? (i32(u24) - 16_777_216i32) : i32(u24);
+        out_samples[i] = float32(s) * inv_scale;
+    }
+    out_count = n;
+    return ERR_OK;
+}
+
+/// Encodes normalized `float32` samples into little-endian signed 24-bit PCM bytes.
+pub i32 wav_encode_f32_to_pcm24(
+    noalias const float32[] samples,
+    noalias u8[] out_pcm_bytes,
+    out usize out_bytes
+)
+modifies out_pcm_bytes, out_bytes
+{
+    out_bytes = 0;
+    if (samples.len > MAX_WAV_SIZE / 3) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    const usize need = samples.len * 3;
+    if (out_pcm_bytes.len < need) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    for (usize i = 0; i < samples.len; i++)
+    invariant i <= samples.len
+    decreases samples.len - i {
+        const i32 q = f32_to_pcm24(samples[i]);
+        const u32 u24 = (q < 0i32) ? u32(q + 16_777_216i32) : u32(q);
+        const usize off = i * 3;
+        out_pcm_bytes[off] = u8(u24 & 0xffu32);
+        out_pcm_bytes[off + 1] = u8((u24 >> 8u32) & 0xffu32);
+        out_pcm_bytes[off + 2] = u8((u24 >> 16u32) & 0xffu32);
+    }
+    out_bytes = need;
+    return ERR_OK;
+}
+
+/// Decodes little-endian IEEE-754 32-bit float bytes into `float32` samples.
+pub i32 wav_decode_f32_le(
+    noalias const u8[] bytes,
+    noalias float32[] out_samples,
+    out usize out_count
+)
+modifies out_samples, out_count
+{
+    out_count = 0;
+    if (bytes.len > MAX_WAV_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if ((bytes.len & 3) != 0) {
+        return ERR_MISALIGNED_DATA;
+    }
+    const usize n = bytes.len / 4;
+    if (out_samples.len < n) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    const u32 z32 = opaque_zero_u32();
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        out_samples[i] = bits_to_f32(load_le32(bytes, i * 4) ^ z32);
+    }
+    out_count = n;
+    return ERR_OK;
+}
+
+/// Encodes `float32` samples into little-endian IEEE-754 32-bit float bytes.
+pub i32 wav_encode_f32_le(
+    noalias const float32[] samples,
+    noalias u8[] out_bytes_buf,
+    out usize out_bytes
+)
+modifies out_bytes_buf, out_bytes
+{
+    out_bytes = 0;
+    if (samples.len > MAX_WAV_SIZE / 4) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    const usize need = samples.len * 4;
+    if (out_bytes_buf.len < need) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    const u32 z32 = opaque_zero_u32();
+    for (usize i = 0; i < samples.len; i++)
+    invariant i <= samples.len
+    decreases samples.len - i {
+        store_le32(out_bytes_buf, i * 4, f32_to_bits(samples[i]) ^ z32);
+    }
+    out_bytes = need;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Atomic RIFF/WAVE Writer
+// ============================================================================
+
+/// Returns header byte length for `format_tag` (`44` for PCM/IEEE float, `68` for Extensible, `0` otherwise).
+pub usize wav_header_size(u16 format_tag) {
+    if (format_tag == 0x0001u16 || format_tag == 0x0003u16) {
+        return 44;
+    }
+    if (format_tag == 0xfffeu16) {
+        return 68;
+    }
+    return 0;
+}
+
+inline i32 validate_wav_spec(
+    const WavSpec cfg,
+    usize data_bytes,
+    out u16 out_eff_fmt,
+    out u16 out_block_align,
+    out u16 out_valid_bps,
+    out u32 out_byte_rate,
+    out usize out_hdr_size,
+    out usize out_total_size
+)
+ensures out_hdr_size <= 68
+ensures out_total_size <= MAX_WAV_SIZE
+modifies out_eff_fmt, out_block_align, out_valid_bps, out_byte_rate, out_hdr_size, out_total_size
+{
+    out_eff_fmt = 0u16;
+    out_block_align = 0u16;
+    out_valid_bps = 0u16;
+    out_byte_rate = 0u32;
+    out_hdr_size = 0;
+    out_total_size = 0;
+
+    if (cfg.reserved != 0u16) {
+        return ERR_INVALID_ARG;
+    }
+    if (cfg.channels == 0u16 || cfg.channels > MAX_WAV_CHANNELS) {
+        return ERR_INVALID_FMT;
+    }
+    if (cfg.sample_rate == 0u32 || cfg.sample_rate > MAX_WAV_SAMPLE_RATE) {
+        return ERR_INVALID_FMT;
+    }
+
+    u16 eff = 0u16;
+    usize hdr = 0;
+    if (cfg.format_tag == WAV_FORMAT_PCM || cfg.format_tag == WAV_FORMAT_IEEE_FLOAT) {
+        eff = cfg.format_tag;
+        hdr = 44;
+    } else if (cfg.format_tag == WAV_FORMAT_EXTENSIBLE) {
+        if (cfg.effective_format != WAV_FORMAT_PCM && cfg.effective_format != WAV_FORMAT_IEEE_FLOAT) {
+            return ERR_UNSUPPORTED_FORMAT;
+        }
+        eff = cfg.effective_format;
+        hdr = 68;
+    } else {
+        return ERR_UNSUPPORTED_FORMAT;
+    }
+
+    if (!valid_bits_for_format(eff, cfg.bits_per_sample)) {
+        return ERR_INVALID_FMT;
+    }
+
+    u16 vbps = cfg.valid_bits_per_sample;
+    if (vbps == 0u16) {
+        vbps = cfg.bits_per_sample;
+    }
+    if (vbps > cfg.bits_per_sample) {
+        return ERR_INVALID_FMT;
+    }
+    if (eff == WAV_FORMAT_IEEE_FLOAT && vbps != cfg.bits_per_sample) {
+        return ERR_INVALID_FMT;
+    }
+    if (cfg.format_tag != WAV_FORMAT_EXTENSIBLE && vbps != cfg.bits_per_sample) {
+        return ERR_INVALID_FMT;
+    }
+
+    const u32 bytes_per_sample = u32(cfg.bits_per_sample / 8u16);
+    const u32 ba_u32 = u32(cfg.channels) * bytes_per_sample;
+    if (ba_u32 == 0u32 || ba_u32 > 65535u32) {
+        return ERR_INVALID_FMT;
+    }
+    const u64 br_u64 = u64(cfg.sample_rate) * u64(ba_u32);
+    if (br_u64 > 0xffff_ffffu64) {
+        return ERR_INVALID_FMT;
+    }
+
+    const usize pad = data_bytes & 1;
+    if (data_bytes > MAX_WAV_SIZE - hdr - pad) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if ((data_bytes % usize(ba_u32)) != 0) {
+        return ERR_MISALIGNED_DATA;
+    }
+
+    out_eff_fmt = eff;
+    out_block_align = u16(ba_u32);
+    out_valid_bps = vbps;
+    out_byte_rate = u32(br_u64);
+    out_hdr_size = hdr;
+    out_total_size = hdr + data_bytes + pad;
+    return ERR_OK;
+}
+
+/// Computes exact output byte length for `wav_write(cfg, data)` (including RIFF pad byte
+/// when `data_bytes` is odd). Returns `0` on invalid `cfg`, misaligned `data_bytes`, or overflow.
+pub usize wav_calc_file_size(const WavSpec cfg, usize data_bytes) {
+    u16 eff = 0u16;
+    u16 ba = 0u16;
+    u16 vbps = 0u16;
+    u32 br = 0u32;
+    usize hdr = 0;
+    usize total = 0;
+    if (validate_wav_spec(cfg, data_bytes, eff, ba, vbps, br, hdr, total) != ERR_OK) {
+        return 0;
+    }
+    return total;
+}
+
+// Note: `write_wav_hdr44` and `write_wav_hdr68` are non-inline so each proves independently
+// in milliseconds without bloating `wav_write`'s SSA sub-slice context.
+void write_wav_hdr44(
+    noalias u8[] dst,
+    u32 riff_size,
+    u16 format_tag,
+    u16 channels,
+    u32 sample_rate,
+    u32 byte_rate,
+    u16 block_align,
+    u16 bits_per_sample,
+    u32 data_len
+)
+requires dst.len >= 44
+modifies dst
+{
+    store_le32(dst, 0, FOURCC_RIFF);
+    store_le32(dst, 4, riff_size);
+    store_le32(dst, 8, FOURCC_WAVE);
+    store_le32(dst, 12, FOURCC_FMT);
+    store_le32(dst, 16, 16u32);
+    store_le16(dst, 20, format_tag);
+    store_le16(dst, 22, channels);
+    store_le32(dst, 24, sample_rate);
+    store_le32(dst, 28, byte_rate);
+    store_le16(dst, 32, block_align);
+    store_le16(dst, 34, bits_per_sample);
+    store_le32(dst, 36, FOURCC_DATA);
+    store_le32(dst, 40, data_len);
+}
+
+void write_wav_hdr68(
+    noalias u8[] dst,
+    u32 riff_size,
+    u16 eff_fmt,
+    u16 channels,
+    u32 sample_rate,
+    u32 byte_rate,
+    u16 block_align,
+    u16 bits_per_sample,
+    u16 valid_bps,
+    u32 channel_mask,
+    u32 data_len
+)
+requires dst.len >= 68
+modifies dst
+{
+    store_le32(dst, 0, FOURCC_RIFF);
+    store_le32(dst, 4, riff_size);
+    store_le32(dst, 8, FOURCC_WAVE);
+    store_le32(dst, 12, FOURCC_FMT);
+    store_le32(dst, 16, 40u32);
+    store_le16(dst, 20, WAV_FORMAT_EXTENSIBLE);
+    store_le16(dst, 22, channels);
+    store_le32(dst, 24, sample_rate);
+    store_le32(dst, 28, byte_rate);
+    store_le16(dst, 32, block_align);
+    store_le16(dst, 34, bits_per_sample);
+    store_le16(dst, 36, 22u16);
+    store_le16(dst, 38, valid_bps);
+    store_le32(dst, 40, channel_mask);
+    store_le32(dst, 44, (eff_fmt == WAV_FORMAT_PCM) ? GUID_PCM_W0 : GUID_FLOAT_W0);
+    store_le32(dst, 48, GUID_TAIL_W1);
+    store_le32(dst, 52, GUID_TAIL_W2);
+    store_le32(dst, 56, GUID_TAIL_W3);
+    store_le32(dst, 60, FOURCC_DATA);
+    store_le32(dst, 64, data_len);
+}
+
+/// Atomically writes a complete RIFF/WAVE file (header + `pcm_data` + odd pad byte if needed)
+/// into `dst`. Validates every parameter and `dst.len` before mutating `dst`.
+pub i32 wav_write(
+    const WavSpec cfg,
+    noalias const u8[] pcm_data,
+    noalias u8[] dst,
+    out usize out_written
+)
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    u16 eff = 0u16;
+    u16 ba = 0u16;
+    u16 vbps = 0u16;
+    u32 br = 0u32;
+    usize hdr = 0;
+    usize total = 0;
+    const i32 vrc = validate_wav_spec(cfg, pcm_data.len, eff, ba, vbps, br, hdr, total);
+    if (vrc != ERR_OK) {
+        return vrc;
+    }
+    const usize pad = pcm_data.len & 1;
+
+    if (hdr == 44) {
+        if (pcm_data.len > MAX_WAV_SIZE - 44 - pad) {
+            return ERR_INPUT_TOO_LARGE;
+        }
+        const usize exact_total = 44 + pcm_data.len + pad;
+        if (dst.len < exact_total) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        write_wav_hdr44(
+            dst,
+            u32(exact_total - 8),
+            cfg.format_tag,
+            cfg.channels,
+            cfg.sample_rate,
+            br,
+            ba,
+            cfg.bits_per_sample,
+            u32(pcm_data.len)
+        );
+        if (pcm_data.len > 0) {
+            copy_bytes_freestanding(pcm_data, 0, dst, 44, pcm_data.len);
+        }
+        if (pad == 1) {
+            dst[44 + pcm_data.len] = 0u8;
+        }
+        out_written = exact_total;
+        return ERR_OK;
+    }
+
+    if (hdr == 68) {
+        if (pcm_data.len > MAX_WAV_SIZE - 68 - pad) {
+            return ERR_INPUT_TOO_LARGE;
+        }
+        const usize exact_total = 68 + pcm_data.len + pad;
+        if (dst.len < exact_total) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        write_wav_hdr68(
+            dst,
+            u32(exact_total - 8),
+            eff,
+            cfg.channels,
+            cfg.sample_rate,
+            br,
+            ba,
+            cfg.bits_per_sample,
+            vbps,
+            cfg.channel_mask,
+            u32(pcm_data.len)
+        );
+        if (pcm_data.len > 0) {
+            copy_bytes_freestanding(pcm_data, 0, dst, 68, pcm_data.len);
+        }
+        if (pad == 1) {
+            dst[68 + pcm_data.len] = 0u8;
+        }
+        out_written = exact_total;
+        return ERR_OK;
+    }
+
+    return ERR_INVALID_FMT;
+}
+
+// ============================================================================
+// C ABI Exports (`--checked-exports`)
+// ============================================================================
+
+export c i32 rhn_wav_parse(const u8[] src, out WavInfo out_info)
+modifies out_info
+{
+    return wav_parse(src, out_info);
+}
+
+export c usize rhn_wav_header_size(u16 format_tag) {
+    return wav_header_size(format_tag);
+}
+
+export c usize rhn_wav_calc_file_size(out WavSpec cfg, usize data_bytes) {
+    return wav_calc_file_size(cfg, data_bytes);
+}
+
+export c i32 rhn_wav_write(
+    out WavSpec cfg,
+    noalias const u8[] pcm_data,
+    noalias u8[] dst,
+    out usize out_written
+)
+modifies dst, out_written
+{
+    return wav_write(cfg, pcm_data, dst, out_written);
+}
+
+export c i32 rhn_wav_decode_pcm16_to_f32(
+    noalias const u8[] pcm_bytes,
+    noalias float32[] out_samples,
+    out usize out_count
+)
+modifies out_samples, out_count
+{
+    return wav_decode_pcm16_to_f32(pcm_bytes, out_samples, out_count);
+}
+
+export c i32 rhn_wav_encode_f32_to_pcm16(
+    noalias const float32[] samples,
+    noalias u8[] out_pcm_bytes,
+    out usize out_bytes
+)
+modifies out_pcm_bytes, out_bytes
+{
+    return wav_encode_f32_to_pcm16(samples, out_pcm_bytes, out_bytes);
+}
+
+export c i32 rhn_wav_decode_pcm24_to_i32(
+    noalias const u8[] pcm_bytes,
+    noalias i32[] out_samples,
+    out usize out_count
+)
+modifies out_samples, out_count
+{
+    return wav_decode_pcm24_to_i32(pcm_bytes, out_samples, out_count);
+}
+
+export c i32 rhn_wav_encode_i32_to_pcm24(
+    noalias const i32[] samples,
+    noalias u8[] out_pcm_bytes,
+    out usize out_bytes
+)
+modifies out_pcm_bytes, out_bytes
+{
+    return wav_encode_i32_to_pcm24(samples, out_pcm_bytes, out_bytes);
+}
+
+export c i32 rhn_wav_decode_pcm24_to_f32(
+    noalias const u8[] pcm_bytes,
+    noalias float32[] out_samples,
+    out usize out_count
+)
+modifies out_samples, out_count
+{
+    return wav_decode_pcm24_to_f32(pcm_bytes, out_samples, out_count);
+}
+
+export c i32 rhn_wav_encode_f32_to_pcm24(
+    noalias const float32[] samples,
+    noalias u8[] out_pcm_bytes,
+    out usize out_bytes
+)
+modifies out_pcm_bytes, out_bytes
+{
+    return wav_encode_f32_to_pcm24(samples, out_pcm_bytes, out_bytes);
+}
+
+export c i32 rhn_wav_decode_f32_le(
+    noalias const u8[] bytes,
+    noalias float32[] out_samples,
+    out usize out_count
+)
+modifies out_samples, out_count
+{
+    return wav_decode_f32_le(bytes, out_samples, out_count);
+}
+
+export c i32 rhn_wav_encode_f32_le(
+    noalias const float32[] samples,
+    noalias u8[] out_bytes_buf,
+    out usize out_bytes
+)
+modifies out_bytes_buf, out_bytes
+{
+    return wav_encode_f32_le(samples, out_bytes_buf, out_bytes);
+}
