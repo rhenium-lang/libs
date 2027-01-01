@@ -9,10 +9,10 @@ A 5-module, zero-`unsafe`, `--no-abort-alloc` RFC 1950 (Zlib) and RFC 1951 (Defl
 | `zlib_checksum.rhn` | `zlib.checksum` | 442 | 4-way 128-bit CLMUL IEEE CRC-32 (`pclmul`/`pmull`, slice-by-8 fallback) and AVX2 `u8x32` Adler-32 (16-lane portable fallback); 512 MiB slice cap |
 | `zlib_inflate.rhn` | `zlib.inflate` | 1,146 | v1 RFC 1950/1951 Inflate with 11-bit primary Huffman LUT, 64-bit refill, deferred Adler-32 for PNG fusion; 512 MiB slice cap |
 | `zlib_deflate.rhn` | `zlib.deflate` | 1,592 | v1 altered Rhenium port of `zlib 1.2.11` producing byte-exact output across levels 0–9 (`Z_DEFAULT_STRATEGY` & `Z_FILTERED`); 256 MiB input / 512 MiB output cap |
-| `zlib_inflate_v2.rhn` | `zlib.inflate_v2` | 1,443 | Clean-room v2 Inflate: predecoded 32-bit fused LUTs (11-bit litlen + 9-bit dist + subtables), branchless 64-bit refill, 16B/32B SIMD copy, fixed-table caching across consecutive `BTYPE=1` blocks, `zlib`/`libdeflate`-compatible degenerate 1-bit Huffman handling, reusable 24 KiB workspace (`u32[6144]`), 512 MiB slice cap |
-| `zlib_deflate_v2.rhn` | `zlib.deflate_v2` | 2,231 | Clean-room v2 Deflate: L0 stored, L1–3 fast 1-probe hash, L4–7 lazy hash-chain matcher (default L6), L8–9 bounded 4 KiB heuristic DP; length-limited canonical Huffman encoder with post-repair Kraft completeness check (stored fallback if violated), exact stored/static/dynamic bit-cost selection, reusable 768 KiB workspace (`u32[196_608]`), 256 MiB raw input cap |
+| `zlib_inflate_v2.rhn` | `zlib.inflate_v2` | 1,338 | Clean-room v2 Inflate: predecoded 32-bit fused LUTs (11-bit litlen + 9-bit dist + subtables), branchless 64-bit refill, 16B/32B SIMD copy, fixed-table caching across consecutive `BTYPE=1` blocks, `zlib`/`libdeflate`-compatible degenerate 1-bit Huffman handling, reusable 24 KiB workspace (`u32[6144]`), 512 MiB slice cap |
+| `zlib_deflate_v2.rhn` | `zlib.deflate_v2` | 2,311 | Clean-room v2 Deflate: L0 stored, L1–3 fast 1-probe hash, L4–7 lazy hash-chain matcher (default L6), L8–9 bounded 4 KiB heuristic DP; length-limited canonical Huffman encoder with post-repair Kraft completeness check (stored fallback if violated), exact stored/static/dynamic bit-cost selection, reusable 768 KiB workspace (`u32[196_608]`), 256 MiB raw input cap |
 
-Total: **6,854/6,854** elementary proof obligations certified in `.rhcert` v5 files and verified offline by `rhenium-verify-cert --minimal-tcb` (`domain_step=0`, `const=0`).
+Total: **6,829/6,829** elementary proof obligations certified in `.rhcert` v5 files and verified offline by `rhenium-verify-cert --minimal-tcb` (`domain_step=0`, `const=0`).
 
 ## Build and Test
 

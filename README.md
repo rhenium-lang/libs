@@ -6,11 +6,11 @@ Statically verified, zero-`unsafe`, `--no-abort-alloc` codec and parsing librari
 
 | Library | Modules | Description | `--minimal-tcb` Obligations |
 | --- | --- | --- | ---: |
-| [`decimal/`](decimal/README.md) | `decimal.f64` | IEEE-754 binary64 decimal parser (`strtod` & RFC 8259 strict JSON modes) with 16-byte SIMD mantissa scanner, 128-bit Eisel-Lemire fast path, and exact 768-digit fallback | 666 |
-| [`lz4/`](lz4/README.md) | `lz4.block`, `lz4.frame` | Strict LZ4 block codec, LZ4 Frame v1.6.4 codec, and xxHash32 with caller-provided 16 KiB workspace | 988 (697 + 291) |
-| [`zlib/`](zlib/README.md) | `zlib.checksum`, `zlib.inflate`, `zlib.deflate`, `zlib.inflate_v2`, `zlib.deflate_v2` | RFC 1950/1951 Zlib & Deflate (v1 bit-exact `zlib 1.2.11` port + v2 high-speed workspace-reusing Inflate v2 & Deflate v2 with L0 stored, L1–3 fast, L4–7 lazy, L8–9 bounded 4 KiB DP) | 6,854 (442 + 1,146 + 1,592 + 1,443 + 2,231) |
+| [`decimal/`](decimal/README.md) | `decimal.f64` | IEEE-754 binary64 decimal parser (`strtod` & RFC 8259 strict JSON modes) with 16-byte SIMD mantissa scanner, 128-bit Eisel-Lemire fast path, and exact 768-digit fallback | 905 |
+| [`lz4/`](lz4/README.md) | `lz4.block`, `lz4.frame` | Strict LZ4 block codec, LZ4 Frame v1.6.4 codec, and xxHash32 with caller-provided 16 KiB workspace | 1,165 (874 + 291) |
+| [`zlib/`](zlib/README.md) | `zlib.checksum`, `zlib.inflate`, `zlib.deflate`, `zlib.inflate_v2`, `zlib.deflate_v2` | RFC 1950/1951 Zlib & Deflate (v1 bit-exact `zlib 1.2.11` port + v2 high-speed workspace-reusing Inflate v2 & Deflate v2 with L0 stored, L1–3 fast, L4–7 lazy, L8–9 bounded 4 KiB DP) | 6,829 (442 + 1,146 + 1,592 + 1,338 + 2,311) |
 | [`png/`](png/README.md) | `png.filters`, `png.codec` | ISO 15948 / RFC 2083 PNG encoder & decoder (all 15 color/depth modes, 12-bit `sBIT=12`, PLTE/tRNS, 7-pass Adam7, AVX2 adaptive filters) | 2,476 |
-| [`json_pull/`](json_pull/README.md) | `json.pull` | Zero-allocation RFC 8259 SIMD streaming JSON pull parser with integrated `decimal.f64` decoding, NDJSON scanner, and RFC 7946 GeoJSON bbox extractor | 532 |
+| [`json_pull/`](json_pull/README.md) | `json.pull` | Zero-allocation RFC 8259 SIMD streaming JSON pull parser with integrated `decimal.f64` decoding, NDJSON scanner, and RFC 7946 GeoJSON bbox extractor | 850 |
 | [`crypto/`](crypto/README.md) | `crypto.chacha20_poly1305`, `crypto.sha256`, `crypto.blake3` | Constant-time `secret`-typed RFC 8439 ChaCha20-Poly1305 AEAD, FIPS 180-4 SHA-256 + RFC 4231 HMAC-SHA256, and SIMD Merkle-tree BLAKE3 (hash, keyed MAC, KDF, seekable XOF) with `--checked-exports` | 3,958 (1,356 + 479 + 2,123) |
 
 Looking for DOM-style JSON? The verified RFC 8259 DOM JSON library (`json.string`, `json.number`, `json.codec`, plus `Rhenium::JsonValue`) ships in [`rhenium-lang/rhenium/libs/json`](https://github.com/rhenium-lang/rhenium/tree/main/libs/json).

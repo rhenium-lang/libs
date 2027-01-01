@@ -3,11 +3,10 @@
 //!
 //! Architecture:
 //!   1. Branchless sign handling + single compact hot path.
-//!   2. Specialized 1..3-integer-digit + 16-byte SIMD fractional scanner
-//!      (`vload` + single `vpshufb` + `vdot_u8_i8` / `vdot_i16`) parsing up to 18-digit
-//!      fixed-point numbers (map coordinates, JSON floats) in a single 16B vector load,
-//!      plus 16-byte SIMD skipping for long (>19-digit) decimals and a lean inline scalar
-//!      path for short (<16B) tight slices.
+//!   2. Specialized 1..3-integer-digit + 8/4-byte SWAR fractional scanner parsing up to
+//!      18-digit fixed-point numbers (map coordinates, JSON floats) with `load_le64` /
+//!      `load_le32` digit chunking, plus 16-byte SIMD digit skipping for long (>19-digit)
+//!      decimals and a lean inline scalar path for short tight slices.
 //!   3. Branchless 128-bit Eisel-Lemire fast path (`clz64` + `mul_wide_u64` + single-test
 //!      `((hi + 1) & 0x1ff) > 1` rounding) + two-sided interval exit (`b1 == b2`) for
 //!      truncated long decimals.
@@ -59,62 +58,26 @@ const u64[17] kPow10U64 = {
     10_000_000_000_000_000u64,
 };
 
-const u8[256] kRemoveDot = {
-    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0d, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0f, 0x80,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x80,
-};
-
-const u8[256] kRemoveDotEnd16 = {
-    0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0d, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0e, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0f,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
-};
-
-const u8[272] kRightAlign = {
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x01,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x01, 0x02,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x01, 0x02, 0x03,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
-    0x80, 0x80, 0x80, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
-    0x80, 0x80, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
-    0x80, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
-    0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+// Max `sig` allowed before appending `flen` (0..=16) fractional digits so
+// `sig * 10^flen + (10^flen - 1) <= 10^19 - 1 < 2^64` (zero u64 overflow!).
+const u64[17] kMaxSigForFrac = {
+    18_446_744_073_709_551_615u64, // flen = 0
+    1_000_000_000_000_000_000u64,  // flen = 1  (10^18)
+    100_000_000_000_000_000u64,    // flen = 2  (10^17)
+    10_000_000_000_000_000u64,     // flen = 3  (10^16)
+    1_000_000_000_000_000u64,      // flen = 4  (10^15)
+    100_000_000_000_000u64,        // flen = 5  (10^14)
+    10_000_000_000_000u64,         // flen = 6  (10^13)
+    1_000_000_000_000u64,          // flen = 7  (10^12)
+    100_000_000_000u64,            // flen = 8  (10^11)
+    10_000_000_000u64,             // flen = 9  (10^10)
+    1_000_000_000u64,              // flen = 10 (10^9)
+    100_000_000u64,                // flen = 11 (10^8)
+    10_000_000u64,                 // flen = 12 (10^7)
+    1_000_000u64,                  // flen = 13 (10^6)
+    100_000u64,                    // flen = 14 (10^5)
+    10_000u64,                     // flen = 15 (10^4)
+    1_000u64,                      // flen = 16 (10^3)
 };
 
 const u64[651] kPow5Hi = {
@@ -455,23 +418,99 @@ inline float64 f64_from_bits(u64 bits) {
     return vbitcast(f64x2, v)[0];
 }
 
-inline u64 digits16_to_u64(u8x16 d) {
-    const i16x8 t1 = vdot_u8_i8(
-        d,
-        i8x16{ 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1 }
-    );
-    const i32x4 t2 = vdot_i16(t1, i16x8{ 100, 1, 100, 1, 100, 1, 100, 1 });
-    const i16x8 t2n = vnarrow_trunc(t2, t2);
-    const i32x4 t3 = vdot_i16(t2n, i16x8{ 10000, 1, 10000, 1, 0, 0, 0, 0 });
-    u64 hi = 0;
-    u64 lo = 0;
+// Borrow-free 3-op 8-byte SWAR non-digit mask: high nibble of byte i is non-zero
+// iff byte i is NOT '0'..'9', and zero iff byte i IS '0'..'9'.
+// Thus `ctz64(mask) >> 3` gives the exact byte index (0..7) of the first non-digit!
+inline u64 swar_non_digit_mask8(u64 w) {
     u64 res = 0;
     wrapping {
-        hi = u64(u32(t3[0]));
-        lo = u64(u32(t3[1]));
-        res = hi * 100_000_000u64 + lo;
+        const u64 x = w ^ 0x3030_3030_3030_3030u64;
+        const u64 d = w & 0x0f0f_0f0f_0f0f_0f0fu64;
+        res = ((d + 0x0606_0606_0606_0606u64) | x) & 0xf0f0_f0f0_f0f0_f0f0u64;
     }
     return res;
+}
+
+// Convert `n` (0..=8) leading ASCII digit bytes of `w` into their decimal value
+// (0..99_999_999) with ZERO branches (impossible to lower to a mispredicted jump!).
+inline u64 swar_digits_0to8(u64 w, u32 n)
+requires n <= 8u32
+{
+    u64 res = 0;
+    wrapping {
+        const u64 d = w & 0x0f0f_0f0f_0f0f_0f0fu64;
+        const u64 nz_mask = 0u64 - u64(n != 0u32 ? 1u32 : 0u32);
+        const u64 sh = u64(((8u32 - n) & 7u32) << 3u32);
+        u64 v = (d & nz_mask) << sh;
+        v = (v * 2561u64) >> 8u64;
+        v = ((v & 0x00ff_00ff_00ff_00ffu64) * 6_553_601u64) >> 16u64;
+        res = ((v & 0x0000_ffff_0000_ffffu64) * 42_949_672_960_001u64) >> 32u64;
+    }
+    return res;
+}
+
+// Convert all 8 ASCII digit bytes of `w` into their decimal value (0..99_999_999).
+inline u64 swar_digits_all8(u64 w) {
+    u64 res = 0;
+    wrapping {
+        u64 v = w & 0x0f0f_0f0f_0f0f_0f0fu64;
+        v = (v * 2561u64) >> 8u64;
+        v = ((v & 0x00ff_00ff_00ff_00ffu64) * 6_553_601u64) >> 16u64;
+        res = ((v & 0x0000_ffff_0000_ffffu64) * 42_949_672_960_001u64) >> 32u64;
+    }
+    return res;
+}
+
+// Borrow-free 3-op 4-byte SWAR non-digit mask (`ctz32(mask) >> 3` = first non-digit in 0..3).
+inline u32 swar_non_digit_mask4(u32 w) {
+    u32 res = 0;
+    wrapping {
+        const u32 x = w ^ 0x3030_3030u32;
+        const u32 d = w & 0x0f0f_0f0fu32;
+        res = ((d + 0x0606_0606u32) | x) & 0xf0f0_f0f0u32;
+    }
+    return res;
+}
+
+// Convert `n` (0..=4) leading ASCII digit bytes of `w` into their decimal value (0..9999) with ZERO branches!
+inline u64 swar_digits_0to4(u32 w, u32 n)
+requires n <= 4u32
+ensures result <= 16383u64
+{
+    u32 v = 0u32;
+    wrapping {
+        const u32 d = w & 0x0f0f_0f0fu32;
+        const u32 nz_mask = 0u32 - (n != 0u32 ? 1u32 : 0u32);
+        const u32 sh = ((4u32 - n) & 3u32) << 3u32;
+        v = (d & nz_mask) << sh;
+        v = (v * 2561u32) >> 8u32;
+        v = ((v & 0x00ff_00ffu32) * 6_553_601u32) >> 16u32;
+    }
+    return u64(v & 0x3fffu32);
+}
+
+
+// Fast conversion when `!truncated` and `sig > 0`.
+// Uses direct cvtsi2sd for exact integers (`exp10 == 0` and `sig < 2^53`), and 128-bit
+// Eisel-Lemire (`mul_wide_u64` + single-test rounding) for general exponents.
+inline bool fast_sig_exp_to_f64(u64 sig, i32 exp10, bool neg, out float64 out_val)
+requires sig > 0
+modifies out_val
+{
+    out_val = 0.0;
+    if (exp10 == 0i32 && sig <= 9_007_199_254_740_991u64) {
+        const float64 v = float64(sig);
+        out_val = neg ? -v : v;
+        return true;
+    }
+    if (exp10 >= -342i32 && exp10 <= 308i32) {
+        u64 bits = 0;
+        if (eisel_lemire_try(sig, exp10, neg, bits)) {
+            out_val = f64_from_bits(bits);
+            return true;
+        }
+    }
+    return false;
 }
 
 // ============================================================================
@@ -1212,213 +1251,48 @@ modifies out_val, out_end
     return ERR_INVALID;
 }
 
-u32 parse_long_frac_tail(
+
+// ============================================================================
+// Cold Out-Of-Line General Fallback Path (long integers, leading '.', long
+// exponents, or non-standard token shapes). Keeping this non-inline keeps the
+// hot SWAR fast path tiny with minimal callee-saved spills.
+// ============================================================================
+
+u32 parse_f64_general_mantissa(
     const u8[] src,
     usize mant_start,
-    usize fp_in,
-    u64 sig_in,
-    i64 exp10_in,
     bool neg,
     bool strict_json,
     out float64 out_val,
     out usize out_end
 )
-requires mant_start <= fp_in && fp_in <= src.len
-requires exp10_in >= -MAX_DIG_EXP && exp10_in <= 0i64
+requires mant_start < src.len
 ensures out_end >= mant_start && out_end <= src.len
 modifies out_val, out_end
 {
     out_val = 0.0;
     out_end = mant_start;
-    usize fp = fp_in;
-    u64 sig = sig_in;
-    i64 exp10 = exp10_in;
-    bool truncated = false;
-
-    while (fp < src.len && sig < LIMIT_18_DIGITS)
-    invariant fp >= mant_start && fp <= src.len
-    invariant exp10 >= -MAX_DIG_EXP && exp10 <= 0i64
-    decreases src.len - fp {
-        const u8 ch = src[fp];
-        if (ch < b'0' || ch > b'9') {
-            break;
-        }
-        const u64 dig = u64(ch - b'0');
-        sig = sig * 10u64 + dig;
-        if (exp10 > -MAX_DIG_EXP) {
-            exp10 -= 1i64;
-        }
-        fp += 1;
-    }
-    usize mant_end = fp;
-    if (fp < src.len && src[fp] >= b'0' && src[fp] <= b'9') {
-        usize next_fp = fp;
-        i64 dummy_adj = 0i64;
-        bool next_trunc = truncated;
-        skip_excess_digits(src, fp, next_fp, 0i64, dummy_adj, false, truncated, next_trunc);
-        mant_end = next_fp;
-        truncated = next_trunc;
-    }
-    if (mant_end < mant_start) {
-        return ERR_INVALID;
-    }
-    usize end_p = mant_end;
-    i64 exp_part = 0i64;
-    bool exp_err = false;
-    parse_exponent_opt(src, mant_end, end_p, exp_part, strict_json, exp_err);
-    if (exp_err) {
-        return ERR_INVALID;
-    }
-    out_end = end_p;
-    const i64 total_exp = exp10 + exp_part;
-    out_val = finish_f64_general(src, mant_start, mant_end, sig, total_exp, exp_part, neg, truncated);
-    return ERR_OK;
-}
-
-// ============================================================================
-// Single Compact Hot Path:
-//   1. Branchless sign.
-//   2. 1..3 int digits + '.' + 16-byte SIMD fractional load (ONE vload + ONE vpshufb,
-//      zero tail branches for ALL 1..16-fractional-digit floats including canada.json!).
-//   3. Lean inline scalar fallback for short (<16B) tight slices (e.g. mesh_6dec tight)
-//      and general numbers, calling out-of-line helpers only for >18 digits or exponents.
-// ============================================================================
-
-u32 parse_f64_impl(
-    const u8[] src,
-    usize start_pos,
-    bool strict_json,
-    out float64 out_val,
-    out usize out_end
-)
-requires start_pos <= src.len
-ensures out_end >= start_pos && out_end <= src.len
-modifies out_val, out_end
-{
-    out_val = 0.0;
-    out_end = start_pos;
-    if (start_pos >= src.len) {
-        return ERR_INVALID;
-    }
-
-    const u8 c0 = src[start_pos];
-    const bool neg = (c0 == b'-');
-    const bool has_plus = (!strict_json) && (c0 == b'+');
-    const usize mant_start = start_pos + ((neg || has_plus) ? 1usize : 0usize);
-    if (mant_start >= src.len) {
-        return ERR_INVALID;
-    }
-
-    const u8 d0_ch = src[mant_start];
-    if (strict_json) {
-        if (d0_ch < b'0' || d0_ch > b'9') {
-            return ERR_INVALID;
-        }
-        if (d0_ch == b'0' && src.len - mant_start >= 2
-            && src[mant_start + 1] >= b'0' && src[mant_start + 1] <= b'9') {
-            return ERR_INVALID;
-        }
-    } else if ((d0_ch < b'0' || d0_ch > b'9') && d0_ch != b'.') {
-        usize spec_end = mant_start;
-        const u32 src_rc = parse_special_f64(src, mant_start, neg, out_val, spec_end);
-        out_end = spec_end;
-        return src_rc;
-    }
-
-    // ========================================================================
-    // FAST PATH A: 1..3 int digits + '.' + >=16 bytes remaining after '.'
-    // Covers 98%+ of canada.json (15 frac digits) & streaming mesh/GeoJSON in
-    // ONE `vmovdqu` + ONE `vpshufb` + `vpmaddubsw`/`vpmaddwd` + branchless Eisel-Lemire!
-    // ========================================================================
-    if (d0_ch >= b'0' && d0_ch <= b'9' && src.len - mant_start >= 20) {
-        u64 int_val = u64(d0_ch - b'0');
-        usize frac_pos = 0;
-        const u8 b1 = src[mant_start + 1];
-        if (b1 == b'.') {
-            frac_pos = mant_start + 2;
-        } else if (b1 >= b'0' && b1 <= b'9') {
-            int_val = int_val * 10u64 + u64(b1 - b'0');
-            const u8 b2 = src[mant_start + 2];
-            if (b2 == b'.') {
-                frac_pos = mant_start + 3;
-            } else if (b2 >= b'0' && b2 <= b'9') {
-                int_val = int_val * 10u64 + u64(b2 - b'0');
-                if (src[mant_start + 3] == b'.') {
-                    frac_pos = mant_start + 4;
-                }
-            }
-        }
-
-        if (frac_pos >= mant_start + 2 && frac_pos <= src.len && src.len - frac_pos >= 16) {
-            const u8x16 raw = vload(u8x16, src, frac_pos);
-            u8x16 d = u8x16(0);
-            wrapping {
-                d = raw - u8x16(48);
-            }
-            const u32 dig_mask = u32(vmovemask(d < u8x16(10)));
-            const u32 non_dig = (~dig_mask) & 0xffffu32;
-            const u32 flen = ctz32(non_dig | 0x10000u32); // 0..=16
-
-            if (flen >= 1u32 && flen <= 16u32) {
-                const u8x16 sh = vload(u8x16, kRightAlign, usize(flen) * 16);
-                const u64 frac_val = digits16_to_u64(vpshufb(d, sh));
-                const usize fp = frac_pos + usize(flen);
-                // Safe combine: int_val <= 999. For flen <= 15, int_val * 10^15 + frac < 10^18 < u64.max.
-                // For flen == 16, only combine if int_val <= 99 (otherwise 19 digits; check int_val <= 18).
-                if (flen <= 15u32 || int_val <= 99u64) {
-                    u64 sig = 0;
-                    wrapping {
-                        sig = int_val * kPow10U64[usize(flen)] + frac_val;
-                    }
-                    const i32 exp10 = -i32(flen);
-
-                    // Check if more fractional digits follow (only possible when flen == 16!)
-                    if (flen == 16u32 && fp < src.len && src[fp] >= b'0' && src[fp] <= b'9') {
-                        return parse_long_frac_tail(
-                            src, mant_start, fp, sig, i64(exp10), neg, strict_json, out_val, out_end
-                        );
-                    }
-                    if (fp >= src.len || (src[fp] != b'e' && src[fp] != b'E')) {
-                        out_end = fp;
-                        if (sig == 0u64) {
-                            const u64 sm = neg ? F64_SIGN_BIT : 0u64;
-                            out_val = f64_from_bits(sm);
-                            return ERR_OK;
-                        }
-                        u64 bits = 0;
-                        if (eisel_lemire_try(sig, exp10, neg, bits)) {
-                            out_val = f64_from_bits(bits);
-                            return ERR_OK;
-                        }
-                        out_val = decimal_exact_fallback(src, mant_start, fp, neg, 0i64);
-                        return ERR_OK;
-                    }
-                    usize end_p = fp;
-                    i64 exp_part = 0i64;
-                    bool exp_err = false;
-                    parse_exponent_opt(src, fp, end_p, exp_part, strict_json, exp_err);
-                    if (exp_err) {
-                        return ERR_INVALID;
-                    }
-                    out_end = end_p;
-                    const i64 total_exp = i64(exp10) + exp_part;
-                    out_val = finish_f64_general(src, mant_start, fp, sig, total_exp, exp_part, neg, false);
-                    return ERR_OK;
-                }
-            }
-        }
-    }
-
-    // ========================================================================
-    // FAST PATH B: Lean inline scalar loop (short tight slices like mesh_6dec
-    // & tight canada_coords, integers, leading '.', and long >18-digit decimals).
-    // ========================================================================
     usize gp = mant_start;
     u64 sig = 0;
     i64 exp10 = 0i64;
     bool truncated = false;
     bool any_digit = false;
 
+    // 8-digit SWAR integer scan for long integer prefixes
+    while (src.len - gp >= 8 && sig < 10_000_000_000u64)
+    invariant gp >= mant_start && gp <= src.len
+    decreases src.len - gp {
+        const u64 w = load_le64(src, gp);
+        if (swar_non_digit_mask8(w) != 0u64) {
+            break;
+        }
+        const u64 d8 = swar_digits_all8(w);
+        wrapping {
+            sig = sig * 100_000_000u64 + d8;
+        }
+        gp += 8;
+        any_digit = true;
+    }
     while (gp < src.len)
     invariant gp >= mant_start && gp <= src.len
     invariant exp10 >= -MAX_DIG_EXP && exp10 <= MAX_DIG_EXP
@@ -1448,29 +1322,16 @@ modifies out_val, out_end
     if (gp < src.len && src[gp] == b'.') {
         gp += 1;
         const usize frac_start = gp;
-        // 8-digit SWAR fast path (zero inter-lane carry, handles tight 15-digit canada coords & x86-64 SSE2!)
         while (src.len - gp >= 8 && sig < 10_000_000_000u64)
         invariant gp >= mant_start && gp <= src.len
         invariant exp10 >= -MAX_DIG_EXP && exp10 <= MAX_DIG_EXP
         decreases src.len - gp {
             const u64 w = load_le64(src, gp);
-            const u64 hi_nib = w & 0xf0f0_f0f0_f0f0_f0f0u64;
-            if (hi_nib != 0x3030_3030_3030_3030u64) {
+            if (swar_non_digit_mask8(w) != 0u64) {
                 break;
             }
-            u64 w6 = 0;
+            const u64 d8 = swar_digits_all8(w);
             wrapping {
-                w6 = w + 0x0606_0606_0606_0606u64;
-            }
-            if ((w6 & 0xf0f0_f0f0_f0f0_f0f0u64) != 0x3030_3030_3030_3030u64) {
-                break;
-            }
-            u64 d8 = 0;
-            wrapping {
-                u64 v = w & 0x0f0f_0f0f_0f0f_0f0fu64;
-                v = (v * 2561u64) >> 8u64;
-                v = ((v & 0x00ff_00ff_00ff_00ffu64) * 6_553_601u64) >> 16u64;
-                d8 = ((v & 0x0000_ffff_0000_ffffu64) * 42_949_672_960_001u64) >> 32u64;
                 sig = sig * 100_000_000u64 + d8;
             }
             if (exp10 >= -MAX_DIG_EXP + 8i64) {
@@ -1526,9 +1387,9 @@ modifies out_val, out_end
             return ERR_OK;
         }
         if (!truncated && exp10 >= -342i64 && exp10 <= 308i64) {
-            u64 bits = 0;
-            if (eisel_lemire_try(sig, i32(exp10), neg, bits)) {
-                out_val = f64_from_bits(bits);
+            float64 fv = 0.0;
+            if (fast_sig_exp_to_f64(sig, i32(exp10), neg, fv)) {
+                out_val = fv;
                 return ERR_OK;
             }
         }
@@ -1545,6 +1406,509 @@ modifies out_val, out_end
     }
     out_end = end_p;
     const i64 total_exp = exp10 + exp_part;
+    out_val = finish_f64_general(src, mant_start, mant_end, sig, total_exp, exp_part, neg, truncated);
+    return ERR_OK;
+}
+
+// Unused legacy helper removed; parse_f64_impl now uses a single compact tail.
+
+// ============================================================================
+// Single Compact Hot Path (ZERO duplicated Eisel-Lemire / exponent tails!):
+//   1. Branchless sign + unified integer digit scan (handles 1..18 int digits
+//      with zero cliff at 4 digits — covers 100% of mesh_6dec, canada_coords,
+//      sci_mixed, and long_40_80d!).
+//   2. Borrow-free 8-byte SWAR (`load_le64`) + 4-byte SWAR (`load_le32`) fractional
+//      scanner — works on BOTH streaming and tight slices on BOTH x86-64-v3 & x86-64!
+//   3. SINGLE shared inline 1..3-digit exponent + 128-bit Eisel-Lemire conversion
+//      (compact <2 KiB function, zero I-cache bloat, zero vdivsd!).
+// ============================================================================
+
+inline bool parse_exp_inline(
+    const u8[] src,
+    usize mant_end,
+    bool strict_json,
+    out usize out_end,
+    out i64 out_exp
+)
+requires mant_end <= src.len
+ensures out_end >= mant_end && out_end <= src.len
+ensures out_exp >= -MAX_EXP_PART && out_exp <= MAX_EXP_PART
+modifies out_end, out_exp
+{
+    out_end = mant_end;
+    out_exp = 0i64;
+    if (mant_end >= src.len) {
+        return true;
+    }
+    if ((src[mant_end] | 0x20u8) != b'e') {
+        return true;
+    }
+    usize q = mant_end + 1;
+    if (q >= src.len) {
+        return !strict_json;
+    }
+    bool exp_neg = false;
+    const u8 sc = src[q];
+    if (sc == b'-') {
+        exp_neg = true;
+        q += 1;
+    } else if (sc == b'+') {
+        q += 1;
+    }
+    // Branchless 1..3-digit SWAR exponent fast path (handles 100% of streaming sci_mixed & long_40_80d!).
+    if (q < src.len && src.len - q >= 4) {
+        const u32 w4 = load_le32(src, q);
+        const u32 nd4 = swar_non_digit_mask4(w4);
+        if (nd4 != 0u32) {
+            const u32 elen = ctz32(nd4) >> 3u32;
+            if (elen >= 1u32 && elen <= 3u32) {
+                const u64 ev = swar_digits_0to4(w4, elen);
+                out_end = q + usize(elen);
+                out_exp = exp_neg ? -i64(ev) : i64(ev);
+                return true;
+            }
+        }
+    } else if (q < src.len) {
+        const u8 e0 = src[q];
+        if (e0 >= b'0' && e0 <= b'9') {
+            i32 ev = i32(e0 - b'0');
+            q += 1;
+            if (q < src.len) {
+                const u8 e1 = src[q];
+                if (e1 >= b'0' && e1 <= b'9') {
+                    ev = ev * 10i32 + i32(e1 - b'0');
+                    q += 1;
+                    if (q < src.len) {
+                        const u8 e2 = src[q];
+                        if (e2 >= b'0' && e2 <= b'9') {
+                            ev = ev * 10i32 + i32(e2 - b'0');
+                            q += 1;
+                        }
+                    }
+                }
+            }
+            if (q >= src.len || src[q] < b'0' || src[q] > b'9') {
+                out_end = q;
+                out_exp = exp_neg ? -i64(ev) : i64(ev);
+                return true;
+            }
+        }
+    }
+    usize end_p = mant_end;
+    i64 exp_p = 0i64;
+    bool exp_err = false;
+    parse_exponent_opt(src, mant_end, end_p, exp_p, strict_json, exp_err);
+    if (exp_err) {
+        return false;
+    }
+    out_end = end_p;
+    out_exp = exp_p;
+    return true;
+}
+
+inline void scan_int_inline(
+    const u8[] src,
+    usize mant_start,
+    u8 d0_ch,
+    out u64 out_sig,
+    out usize out_p,
+    out i64 out_exp10,
+    out bool out_trunc
+)
+requires mant_start < src.len
+requires d0_ch >= b'0' && d0_ch <= b'9'
+ensures out_p >= mant_start + 1 && out_p <= src.len
+ensures out_exp10 >= -MAX_DIG_EXP && out_exp10 <= MAX_DIG_EXP
+modifies out_sig, out_p, out_exp10, out_trunc
+{
+    u64 sig = u64(d0_ch - b'0');
+    usize p = mant_start + 1;
+    out_exp10 = 0i64;
+    out_trunc = false;
+
+    // Fast unrolled 1..4 integer digits (2-4 LEA cycles vs 14-cycle 4B SWAR;
+    // covers 100% of sci_mixed, long_40_80d, canada_coords, and mesh_6dec!).
+    if (p >= src.len) {
+        out_sig = sig;
+        out_p = p;
+        return;
+    }
+    const u8 c1 = src[p];
+    if (c1 < b'0' || c1 > b'9') {
+        out_sig = sig;
+        out_p = p;
+        return;
+    }
+    sig = sig * 10u64 + u64(c1 - b'0');
+    p += 1;
+
+    if (p >= src.len) {
+        out_sig = sig;
+        out_p = p;
+        return;
+    }
+    const u8 c2 = src[p];
+    if (c2 < b'0' || c2 > b'9') {
+        out_sig = sig;
+        out_p = p;
+        return;
+    }
+    sig = sig * 10u64 + u64(c2 - b'0');
+    p += 1;
+
+    if (p >= src.len) {
+        out_sig = sig;
+        out_p = p;
+        return;
+    }
+    const u8 c3 = src[p];
+    if (c3 < b'0' || c3 > b'9') {
+        out_sig = sig;
+        out_p = p;
+        return;
+    }
+    sig = sig * 10u64 + u64(c3 - b'0');
+    p += 1;
+
+    if (p >= src.len || src[p] < b'0' || src[p] > b'9') {
+        out_sig = sig;
+        out_p = p;
+        return;
+    }
+
+    i64 exp10 = 0i64;
+    bool truncated = false;
+    while (p < src.len)
+    invariant p >= mant_start + 4 && p <= src.len
+    invariant exp10 >= -MAX_DIG_EXP && exp10 <= MAX_DIG_EXP
+    decreases src.len - p {
+        const u8 ch = src[p];
+        if (ch < b'0' || ch > b'9') {
+            break;
+        }
+        if (sig < LIMIT_18_DIGITS) {
+            sig = sig * 10u64 + u64(ch - b'0');
+            p += 1;
+        } else {
+            usize next_p = p;
+            i64 next_exp = exp10;
+            bool next_trunc = truncated;
+            skip_excess_digits(src, p, next_p, exp10, next_exp, true, truncated, next_trunc);
+            assert next_p >= mant_start + 4 && next_p <= src.len;
+            p = next_p;
+            exp10 = next_exp;
+            truncated = next_trunc;
+            break;
+        }
+    }
+    out_sig = sig;
+    out_p = p;
+    out_exp10 = exp10;
+    out_trunc = truncated;
+}
+
+inline void scan_frac_tail_inline(
+    const u8[] src,
+    usize p_in,
+    u64 sig_in,
+    i64 exp10_in,
+    bool trunc_in,
+    out u64 out_sig,
+    out usize out_p,
+    out i64 out_exp10,
+    out bool out_trunc
+)
+requires p_in <= src.len
+requires exp10_in >= -MAX_DIG_EXP && exp10_in <= MAX_DIG_EXP
+ensures out_p >= p_in && out_p <= src.len
+ensures out_exp10 >= -MAX_DIG_EXP && out_exp10 <= MAX_DIG_EXP
+modifies out_sig, out_p, out_exp10, out_trunc
+{
+    u64 sig = sig_in;
+    usize p = p_in;
+    i64 exp10 = exp10_in;
+    bool truncated = trunc_in;
+    while (p < src.len)
+    invariant p >= p_in && p <= src.len
+    invariant exp10 >= -MAX_DIG_EXP && exp10 <= MAX_DIG_EXP
+    decreases src.len - p {
+        const u8 ch = src[p];
+        if (ch < b'0' || ch > b'9') {
+            break;
+        }
+        if (sig < LIMIT_18_DIGITS) {
+            sig = sig * 10u64 + u64(ch - b'0');
+            if (exp10 > -MAX_DIG_EXP) {
+                exp10 -= 1i64;
+            }
+            p += 1;
+        } else {
+            usize next_p = p;
+            i64 dummy_exp = 0i64;
+            bool next_trunc = truncated;
+            skip_excess_digits(src, p, next_p, 0i64, dummy_exp, false, truncated, next_trunc);
+            assert next_p >= p_in && next_p <= src.len;
+            p = next_p;
+            truncated = next_trunc;
+            break;
+        }
+    }
+    out_sig = sig;
+    out_p = p;
+    out_exp10 = exp10;
+    out_trunc = truncated;
+}
+
+inline bool scan_frac_opt_inline(
+    const u8[] src,
+    usize p_in,
+    bool strict_json,
+    u64 sig_in,
+    i64 exp10_in,
+    bool trunc_in,
+    out u64 out_sig,
+    out usize out_p,
+    out i64 out_exp10,
+    out bool out_trunc
+)
+requires p_in <= src.len
+requires exp10_in >= -MAX_DIG_EXP && exp10_in <= MAX_DIG_EXP
+ensures out_p >= p_in && out_p <= src.len
+ensures out_exp10 >= -MAX_DIG_EXP && out_exp10 <= MAX_DIG_EXP
+modifies out_sig, out_p, out_exp10, out_trunc
+{
+    out_sig = sig_in;
+    out_p = p_in;
+    out_exp10 = exp10_in;
+    out_trunc = trunc_in;
+
+    if (p_in >= src.len || src[p_in] != b'.') {
+        return true;
+    }
+
+    const usize frac_start = p_in + 1;
+    const usize rem = src.len - frac_start;
+
+    // Unified ZERO-LOOP SWAR for ALL rem >= 8 (BOTH streaming >=16B AND tight 8..15B
+    // via safe overlapping end-load shifted right with 0x00 non-digit sentinels!).
+    if (rem >= 8) {
+        const u64 w0 = load_le64(src, frac_start);
+        const u64 nd0 = swar_non_digit_mask8(w0);
+        if (nd0 != 0u64) {
+            // 0..7 fractional digits: skip w1/nd1/v1 completely!
+            const u32 n0 = u32(ctz64(nd0) >> 3u32);
+            if (n0 <= 7u32 && sig_in < kMaxSigForFrac[usize(n0)]) {
+                const usize adv0 = usize(n0);
+                assert adv0 <= 7 && adv0 <= rem;
+                const u64 v0 = swar_digits_0to8(w0, n0);
+                u64 sig7 = sig_in;
+                wrapping {
+                    sig7 = sig_in * kPow10U64[adv0] + v0;
+                }
+                i64 exp7 = exp10_in;
+                if (exp7 >= -MAX_DIG_EXP + 8i64) {
+                    exp7 -= i64(n0);
+                }
+                if (strict_json && n0 == 0u32) {
+                    return false;
+                }
+                out_sig = sig7;
+                out_p = frac_start + adv0;
+                out_exp10 = exp7;
+                out_trunc = trunc_in;
+                return true;
+            }
+            scan_frac_tail_inline(src, frac_start, sig_in, exp10_in, trunc_in, out_sig, out_p, out_exp10, out_trunc);
+            if (strict_json && out_p == frac_start) {
+                return false;
+            }
+            return true;
+        }
+
+        // First 8 fractional bytes are ALL digits: start w1 load + nd1 IN PARALLEL
+        // with swar_digits_all8(w0) (zero tzcnt/shlx latency on w0)!
+        if (sig_in < 100_000_000_000u64) {
+            const usize p8 = frac_start + 8;
+            assert p8 >= frac_start && p8 <= src.len;
+
+            u64 w1 = 0u64;
+            if (rem >= 16) {
+                w1 = load_le64(src, p8);
+            } else if (rem > 8) {
+                const usize sh_bytes = 16 - rem;
+                assert sh_bytes >= 1 && sh_bytes <= 7;
+                w1 = load_le64(src, src.len - 8) >> u64(sh_bytes << 3);
+            }
+            const u64 nd1 = swar_non_digit_mask8(w1);
+            const u64 v0 = swar_digits_all8(w0);
+            u64 sig8 = sig_in;
+            wrapping {
+                sig8 = sig_in * 100_000_000u64 + v0;
+            }
+            i64 exp8 = exp10_in;
+            if (exp8 >= -MAX_DIG_EXP + 8i64) {
+                exp8 -= 8i64;
+            }
+
+            const u32 n1 = (nd1 == 0u64) ? 8u32 : u32(ctz64(nd1) >> 3u32);
+            const usize adv1 = usize(n1);
+            if (n1 <= 8u32 && adv1 <= 8 && adv1 <= src.len - p8 && (sig_in < 1000u64 || sig8 < kMaxSigForFrac[adv1])) {
+                const u64 v1 = swar_digits_0to8(w1, n1);
+                u64 sig16 = sig8;
+                wrapping {
+                    sig16 = sig8 * kPow10U64[adv1] + v1;
+                }
+                i64 exp16 = exp8;
+                if (exp16 >= -MAX_DIG_EXP + 8i64) {
+                    exp16 -= i64(n1);
+                }
+                const usize p1 = p8 + adv1;
+                assert p1 >= frac_start && p1 <= src.len;
+                if (n1 < 8u32) {
+                    out_sig = sig16;
+                    out_p = p1;
+                    out_exp10 = exp16;
+                    out_trunc = trunc_in;
+                    return true;
+                }
+                scan_frac_tail_inline(src, p1, sig16, exp16, trunc_in, out_sig, out_p, out_exp10, out_trunc);
+                return true;
+            }
+            scan_frac_tail_inline(src, p8, sig8, exp8, trunc_in, out_sig, out_p, out_exp10, out_trunc);
+            return true;
+        }
+        scan_frac_tail_inline(src, frac_start, sig_in, exp10_in, trunc_in, out_sig, out_p, out_exp10, out_trunc);
+        if (strict_json && out_p == frac_start) {
+            return false;
+        }
+        return true;
+    }
+
+    // Tight-slice 4..7 bytes (e.g. mesh_6dec tight = 6 bytes!): ONE overlapping 2x4B load
+    // packed into a single 64-bit word with 0x00 non-digit sentinels -> ZERO loops!
+    if (rem >= 4 && sig_in < 100_000_000_000u64) {
+        const u32 lo4 = load_le32(src, frac_start);
+        u32 hi4 = 0u32;
+        if (rem > 4) {
+            const usize sh_b = 8 - rem;
+            assert sh_b >= 1 && sh_b <= 3;
+            hi4 = load_le32(src, src.len - 4) >> u32(sh_b << 3);
+        }
+        const u64 w0 = u64(lo4) | (u64(hi4) << 32u64);
+        const u64 nd0 = swar_non_digit_mask8(w0);
+        const u32 n0 = (nd0 == 0u64) ? 8u32 : u32(ctz64(nd0) >> 3u32);
+        if (n0 <= 7u32 && usize(n0) <= rem) {
+            const usize adv0 = usize(n0);
+            assert adv0 <= 7 && adv0 <= rem;
+            const u64 v0 = swar_digits_0to8(w0, n0);
+            u64 sig7 = sig_in;
+            wrapping {
+                sig7 = sig_in * kPow10U64[adv0] + v0;
+            }
+            i64 exp7 = exp10_in;
+            if (exp7 >= -MAX_DIG_EXP + 8i64) {
+                exp7 -= i64(n0);
+            }
+            if (strict_json && n0 == 0u32) {
+                return false;
+            }
+            out_sig = sig7;
+            out_p = frac_start + adv0;
+            out_exp10 = exp7;
+            out_trunc = trunc_in;
+            return true;
+        }
+    }
+
+    scan_frac_tail_inline(src, frac_start, sig_in, exp10_in, trunc_in, out_sig, out_p, out_exp10, out_trunc);
+    if (strict_json && out_p == frac_start) {
+        return false;
+    }
+    return true;
+}
+
+inline u32 parse_f64_impl(
+    const u8[] src,
+    usize start_pos,
+    bool strict_json,
+    out float64 out_val,
+    out usize out_end
+)
+requires start_pos <= src.len
+ensures out_end >= start_pos && out_end <= src.len
+modifies out_val, out_end
+{
+    out_val = 0.0;
+    out_end = start_pos;
+    if (start_pos >= src.len) {
+        return ERR_INVALID;
+    }
+
+    const u8 c0 = src[start_pos];
+    const bool neg = (c0 == b'-');
+    const bool has_plus = (!strict_json) && (c0 == b'+');
+    const usize mant_start = start_pos + ((neg || has_plus) ? 1usize : 0usize);
+    if (mant_start >= src.len) {
+        return ERR_INVALID;
+    }
+
+    const u8 d0_ch = src[mant_start];
+    if (strict_json) {
+        if (d0_ch < b'0' || d0_ch > b'9') {
+            return ERR_INVALID;
+        }
+        if (d0_ch == b'0' && src.len - mant_start >= 2
+            && src[mant_start + 1] >= b'0' && src[mant_start + 1] <= b'9') {
+            return ERR_INVALID;
+        }
+    } else if (d0_ch < b'0' || d0_ch > b'9') {
+        if (d0_ch == b'.') {
+            return parse_f64_general_mantissa(src, mant_start, neg, false, out_val, out_end);
+        }
+        usize spec_end = mant_start;
+        const u32 src_rc = parse_special_f64(src, mant_start, neg, out_val, spec_end);
+        out_end = spec_end;
+        return src_rc;
+    }
+
+    // 1. Branchless 1..4-digit SWAR integer prefix.
+    u64 int_sig = 0u64;
+    usize int_end = mant_start + 1;
+    i64 int_exp10 = 0i64;
+    bool int_trunc = false;
+    scan_int_inline(src, mant_start, d0_ch, int_sig, int_end, int_exp10, int_trunc);
+
+    // 2. Optional fractional digits (branchless dual-SWAR stream / 8B+4B SWAR tight).
+    u64 sig = int_sig;
+    usize mant_end = int_end;
+    i64 exp10 = int_exp10;
+    bool truncated = int_trunc;
+    if (!scan_frac_opt_inline(src, int_end, strict_json, int_sig, int_exp10, int_trunc, sig, mant_end, exp10, truncated)) {
+        return ERR_INVALID;
+    }
+
+    // 3. SINGLE shared tail: optional branchless 1..3-digit SWAR exponent + 128-bit Eisel-Lemire!
+    usize final_p = mant_end;
+    i64 exp_part = 0i64;
+    if (!parse_exp_inline(src, mant_end, strict_json, final_p, exp_part)) {
+        return ERR_INVALID;
+    }
+
+    out_end = final_p;
+    if (sig == 0u64) {
+        out_val = f64_from_bits(neg ? F64_SIGN_BIT : 0u64);
+        return ERR_OK;
+    }
+
+    const i64 total_exp = exp10 + exp_part;
+    if (!truncated && total_exp >= -342i64 && total_exp <= 308i64) {
+        float64 fv = 0.0;
+        if (fast_sig_exp_to_f64(sig, i32(total_exp), neg, fv)) {
+            out_val = fv;
+            return ERR_OK;
+        }
+    }
+
     out_val = finish_f64_general(src, mant_start, mant_end, sig, total_exp, exp_part, neg, truncated);
     return ERR_OK;
 }

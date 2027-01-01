@@ -407,6 +407,233 @@ static void test_z02_and_z04_regressions(uint32_t *inf_ws, size_t inf_ws_len,
            (long long)clen);
 }
 
+typedef struct {
+    uint8_t *buf;
+    size_t cap;
+    size_t len;
+    uint64_t bitbuf;
+    unsigned bitcnt;
+} TestBitWriter;
+
+static void tbw_put_bits(TestBitWriter *w, uint32_t val, unsigned nbits) {
+    w->bitbuf |= ((uint64_t)val) << w->bitcnt;
+    w->bitcnt += nbits;
+    while (w->bitcnt >= 8u) {
+        CHECK(w->len < w->cap);
+        w->buf[w->len++] = (uint8_t)(w->bitbuf & 0xffu);
+        w->bitbuf >>= 8u;
+        w->bitcnt -= 8u;
+    }
+}
+
+static void tbw_put_huff_msb(TestBitWriter *w, uint32_t code, unsigned nbits) {
+    uint32_t rev = 0;
+    for (unsigned i = 0; i < nbits; i++) {
+        rev = (rev << 1u) | ((code >> i) & 1u);
+    }
+    tbw_put_bits(w, rev, nbits);
+}
+
+static void tbw_flush(TestBitWriter *w) {
+    if (w->bitcnt > 0u) {
+        CHECK(w->len < w->cap);
+        w->buf[w->len++] = (uint8_t)(w->bitbuf & 0xffu);
+        w->bitbuf = 0;
+        w->bitcnt = 0;
+    }
+}
+
+// Build a dynamic DEFLATE block declaring `hdist` distance entries (30, 31, or 32)
+// encoding a single literal 'A' + EOB. If `reserved_nonzero` is set (requires hdist == 32),
+// symbols 30 & 31 get code length 1 (complete Kraft tree); if `emit_reserved` is also set,
+// emits length-3 + distance symbol 30 before EOB to verify runtime rejection.
+static size_t build_hdist_dynamic_block(uint8_t *out, size_t cap, unsigned hdist,
+                                        int reserved_nonzero, int emit_reserved) {
+    TestBitWriter w = { out, cap, 0, 0, 0 };
+    tbw_put_bits(&w, 1u, 1u);           // BFINAL = 1
+    tbw_put_bits(&w, 2u, 2u);           // BTYPE = 2 (dynamic)
+    tbw_put_bits(&w, 0u, 5u);           // HLIT = 257 - 257 = 0
+    tbw_put_bits(&w, hdist - 1u, 5u);   // HDIST = hdist - 1
+    // HCLEN = 19 - 4 = 15 so all code-length symbols are declared cleanly.
+    // Code-length alphabet order: 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
+    // Assign 2-bit canonical codes to {0, 1, 17, 18}:
+    //   sym 0 -> 00 (2b), sym 1 -> 01 (2b), sym 17 -> 10 (2b), sym 18 -> 11 (2b).
+    tbw_put_bits(&w, 15u, 4u);          // HCLEN = 19 - 4
+    static const unsigned cl_order[19] = {
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+    };
+    for (int i = 0; i < 19; i++) {
+        unsigned s = cl_order[i];
+        unsigned len = (s == 0 || s == 1 || s == 17 || s == 18) ? 2u : 0u;
+        tbw_put_bits(&w, len, 3u);
+    }
+    // Emit litlen lengths (257 entries):
+    //   lit 'A' (65): len 1 (code 0), EOB (256): len 1 (code 1)
+    //   or if emit_reserved: 'A' (65): len 2 (00), EOB (256): len 2 (01), len-3 (257)? -> use hlit=258
+    // Keep hlit=257 when !emit_reserved; for emit_reserved we only need valid len=2 codes:
+    // Actually use hlit=257 + reserved_nonzero unused, and for emit_reserved encode len-3 via fixed or hlit=258.
+    (void)emit_reserved;
+    // 65 zeros: sym 18 (code 11_2 = 3) with extra = 65 - 11 = 54 (7 bits)
+    tbw_put_huff_msb(&w, 3u, 2u);
+    tbw_put_bits(&w, 54u, 7u);
+    // sym 65 ('A'): len 1 -> cl sym 1 (code 01_2 = 1)
+    tbw_put_huff_msb(&w, 1u, 2u);
+    // 190 zeros (66..255): 138 + 52 zeros via sym 18
+    tbw_put_huff_msb(&w, 3u, 2u);
+    tbw_put_bits(&w, 127u, 7u); // 138 zeros
+    tbw_put_huff_msb(&w, 3u, 2u);
+    tbw_put_bits(&w, 41u, 7u);  // 52 zeros
+    // sym 256 (EOB): len 1 -> cl sym 1 (code 01_2 = 1)
+    tbw_put_huff_msb(&w, 1u, 2u);
+    // Emit `hdist` distance lengths:
+    if (reserved_nonzero) {
+        CHECK(hdist == 32u);
+        // 30 zeros (0..29): sym 18 with extra = 30 - 11 = 19 (7 bits)
+        tbw_put_huff_msb(&w, 3u, 2u);
+        tbw_put_bits(&w, 19u, 7u);
+        // sym 30 & 31: len 1 each (complete Kraft tree, unused)
+        tbw_put_huff_msb(&w, 1u, 2u);
+        tbw_put_huff_msb(&w, 1u, 2u);
+    } else {
+        // `hdist` zeros (30..32): sym 18 with extra = hdist - 11
+        tbw_put_huff_msb(&w, 3u, 2u);
+        tbw_put_bits(&w, hdist - 11u, 7u);
+    }
+    // Payload: literal 'A' (code 0, 1 bit) + EOB (code 1, 1 bit)
+    tbw_put_bits(&w, 0u, 1u);
+    tbw_put_bits(&w, 1u, 1u);
+    tbw_flush(&w);
+    return w.len;
+}
+
+// Build a fixed-Huffman zlib stream with CINFO=0 (256-byte advertised window).
+// Emits `prefix_len` literals ('A'), then a length-3 match at `dist` (256 or 257),
+// then `suffix_len` literals ('B'), then EOB, wrapped in zlib CMF=0x08 FLG=0x1d + Adler-32.
+static size_t build_cinfo0_zlib_stream(uint8_t *out, size_t cap,
+                                       unsigned prefix_len, unsigned dist, unsigned suffix_len,
+                                       uint8_t *expected, size_t *expected_len) {
+    CHECK(dist == 256u || dist == 257u);
+    CHECK(prefix_len >= dist);
+    uint8_t raw[1024];
+    TestBitWriter w = { raw, sizeof(raw), 0, 0, 0 };
+    tbw_put_bits(&w, 1u, 1u); // BFINAL = 1
+    tbw_put_bits(&w, 1u, 2u); // BTYPE = 1 (fixed)
+    size_t pos = 0;
+    for (unsigned i = 0; i < prefix_len; i++) {
+        tbw_put_huff_msb(&w, 0x30u + 'A', 8u);
+        expected[pos++] = 'A';
+    }
+    // Length 3 (sym 257 -> 7-bit fixed code 0x01, 0 extra bits)
+    tbw_put_huff_msb(&w, 0x01u, 7u);
+    if (dist == 256u) {
+        // sym 15 (base 193, 6 extra bits = 63)
+        tbw_put_huff_msb(&w, 15u, 5u);
+        tbw_put_bits(&w, 63u, 6u);
+    } else {
+        // sym 16 (base 257, 7 extra bits = 0)
+        tbw_put_huff_msb(&w, 16u, 5u);
+        tbw_put_bits(&w, 0u, 7u);
+    }
+    for (unsigned i = 0; i < 3u; i++) {
+        expected[pos] = expected[pos - dist];
+        pos++;
+    }
+    for (unsigned i = 0; i < suffix_len; i++) {
+        tbw_put_huff_msb(&w, 0x30u + 'B', 8u);
+        expected[pos++] = 'B';
+    }
+    // EOB (sym 256 -> 7-bit fixed code 0x00)
+    tbw_put_huff_msb(&w, 0x00u, 7u);
+    tbw_flush(&w);
+
+    *expected_len = pos;
+    uLong ad = adler32(1L, expected, (uInt)pos);
+    CHECK(w.len + 6u <= cap);
+    out[0] = 0x08u; // CM=8, CINFO=0 (window = 256 bytes)
+    out[1] = 0x1du; // (0x081d % 31) == 0, FDICT=0
+    memcpy(out + 2, raw, w.len);
+    out[2 + w.len + 0] = (uint8_t)((ad >> 24) & 0xffu);
+    out[2 + w.len + 1] = (uint8_t)((ad >> 16) & 0xffu);
+    out[2 + w.len + 2] = (uint8_t)((ad >> 8) & 0xffu);
+    out[2 + w.len + 3] = (uint8_t)(ad & 0xffu);
+    return w.len + 6u;
+}
+
+static void test_rfc1951_hdist_and_rfc1950_cinfo_regressions(uint32_t *inf_ws, size_t inf_ws_len) {
+    uint8_t out[2048];
+    uint8_t exp[2048];
+    uint8_t stream[2048];
+
+    // 1. RFC 1951 §3.2.7: HDIST up to 32 (exact reproducer + 30/31/32 + reserved-nonzero unused)
+    static const uint8_t hdist32_repro[15] = {
+        0x05, 0xff, 0x81, 0x08, 0x00, 0x00, 0x00, 0x00,
+        0x20, 0xb0, 0xed, 0x2f, 0xf5, 0x9b, 0x08
+    };
+    int64_t r = rhn_deflate_v2_decompress_ws(hdist32_repro, sizeof(hdist32_repro),
+                                             out, sizeof(out), inf_ws, inf_ws_len);
+    CHECK(r == 1 && out[0] == 'A');
+
+    for (unsigned hd = 30u; hd <= 32u; hd++) {
+        size_t slen = build_hdist_dynamic_block(stream, sizeof(stream), hd, 0, 0);
+        r = rhn_deflate_v2_decompress_ws(stream, slen, out, sizeof(out), inf_ws, inf_ws_len);
+        CHECK(r == 1 && out[0] == 'A');
+    }
+    // Reserved distance symbols 30 & 31 declared non-zero in complete Kraft tree, never emitted:
+    {
+        size_t slen = build_hdist_dynamic_block(stream, sizeof(stream), 32u, 1, 0);
+        r = rhn_deflate_v2_decompress_ws(stream, slen, out, sizeof(out), inf_ws, inf_ws_len);
+        CHECK(r == 1 && out[0] == 'A');
+    }
+    // Reserved distance symbol 30 actually emitted in a fixed-Huffman stream -> MUST reject (-8):
+    {
+        TestBitWriter w = { stream, sizeof(stream), 0, 0, 0 };
+        tbw_put_bits(&w, 1u, 1u);             // BFINAL=1
+        tbw_put_bits(&w, 1u, 2u);             // BTYPE=1 (fixed)
+        tbw_put_huff_msb(&w, 0x30u + 'A', 8u); // lit 'A'
+        tbw_put_huff_msb(&w, 0x01u, 7u);      // length 3 (sym 257)
+        tbw_put_huff_msb(&w, 30u, 5u);        // reserved distance symbol 30!
+        tbw_put_huff_msb(&w, 0x00u, 7u);      // EOB
+        tbw_flush(&w);
+        r = rhn_deflate_v2_decompress_ws(stream, w.len, out, sizeof(out), inf_ws, inf_ws_len);
+        CHECK(r == -8);
+    }
+
+    // 2. RFC 1950 §§2.2-2.3: CINFO window-size enforcement on both tail and fast paths!
+    // Exact reproducer: CMF=0x08 (256B window), distance-257 match -> MUST reject with -8!
+    static const uint8_t cinfo0_repro[13] = {
+        0x08, 0x1d, 0x73, 0x1c, 0xe9, 0x00, 0x18, 0x00,
+        0x00, 0xa9, 0xfd, 0x42, 0x05
+    };
+    r = rhn_zlib_v2_decompress_ws(cinfo0_repro, sizeof(cinfo0_repro),
+                                  out, sizeof(out), inf_ws, inf_ws_len);
+    CHECK(r == -8); // -ERR_INVALID_DISTANCE
+    // Same raw DEFLATE payload (without zlib CINFO=0 header) MUST succeed (32 KiB raw window):
+    r = rhn_deflate_v2_decompress_ws(cinfo0_repro + 2, sizeof(cinfo0_repro) - 6,
+                                     out, sizeof(out), inf_ws, inf_ws_len);
+    CHECK(r == 260);
+    for (int i = 0; i < 260; i++) CHECK(out[i] == 'A');
+
+    // Tail path & fast path boundary tests: dist=256 MUST pass, dist=257 MUST fail (-8) in zlib
+    // and pass in raw DEFLATE!
+    const unsigned suffixes[2] = { 4u, 520u }; // 4 -> tail path; 520 -> fast path (dst.len >= 432, in >= 16)
+    for (int mode = 0; mode < 2; mode++) {
+        size_t elen = 0;
+        // Boundary dist = 256 (within 256B window) -> PASS
+        size_t slen = build_cinfo0_zlib_stream(stream, sizeof(stream), 260u, 256u, suffixes[mode], exp, &elen);
+        r = rhn_zlib_v2_decompress_ws(stream, slen, out, sizeof(out), inf_ws, inf_ws_len);
+        CHECK(r == (int64_t)elen && memcmp(out, exp, elen) == 0);
+
+        // One byte beyond window: dist = 257 -> FAIL (-8) in zlib, PASS in raw DEFLATE
+        slen = build_cinfo0_zlib_stream(stream, sizeof(stream), 260u, 257u, suffixes[mode], exp, &elen);
+        r = rhn_zlib_v2_decompress_ws(stream, slen, out, sizeof(out), inf_ws, inf_ws_len);
+        CHECK(r == -8);
+        r = rhn_deflate_v2_decompress_ws(stream + 2, slen - 6, out, sizeof(out), inf_ws, inf_ws_len);
+        CHECK(r == (int64_t)elen && memcmp(out, exp, elen) == 0);
+    }
+
+    printf("  [PASS] RFC 1951 HDIST=30..32 + RFC 1950 CINFO window-size (256 vs 257, tail & fast path) regressions\n");
+}
+
 int main(int argc, char **argv) {
     printf("=== Pure-Rhenium Zlib v2 Cross-Verification ===\n");
     size_t inf_ws_len = rhn_zlib_v2_inflate_workspace_u32_len(0);
@@ -448,6 +675,7 @@ int main(int argc, char **argv) {
 
     test_adversarial_v2(inf_ws, inf_ws_len);
     test_z02_and_z04_regressions(inf_ws, inf_ws_len, def_ws, def_ws_len);
+    test_rfc1951_hdist_and_rfc1950_cinfo_regressions(inf_ws, inf_ws_len);
 
     // Optional large file args (e.g. Silesia mozilla 51.2 MB, webster 41.5 MB!)
     for (int i = 1; i < argc; i++) {

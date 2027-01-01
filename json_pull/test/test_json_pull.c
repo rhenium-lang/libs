@@ -124,6 +124,32 @@ static int test_step_pull_api(void) {
                     rc, (unsigned long long)bb.coord_count, bb.min_lon, bb.max_lon, bb.min_lat, bb.max_lat);
             return 1;
         }
+        // Regression: fast coord ring path must leave coord_idx == 2 identically to generic path
+        // when bare trailing numbers follow a committed `[lon, lat]` pair in the outer array.
+        const char *geo_mixed1 = "{\"coordinates\":[[1,2],3,4]}";
+        rc = rhn_json_pull_canada_bbox((const uint8_t *)geo_mixed1, strlen(geo_mixed1), &bb);
+        if (rc != 0 || bb.coord_count != 2 || bb.min_lon != 1.0 || bb.max_lon != 1.0
+            || bb.min_lat != 2.0 || bb.max_lat != 2.0 || bb.coord_sum != 3.0) {
+            fprintf(stderr, "FAIL J02 mixed ring trailing numbers: rc=%u cnt=%llu lon=[%.17g,%.17g] lat=[%.17g,%.17g] sum=%.17g\n",
+                    rc, (unsigned long long)bb.coord_count, bb.min_lon, bb.max_lon, bb.min_lat, bb.max_lat, bb.coord_sum);
+            return 1;
+        }
+        const char *geo_mixed2 = "{\"coordinates\":[[1,2,0],3,4]}";
+        rc = rhn_json_pull_canada_bbox((const uint8_t *)geo_mixed2, strlen(geo_mixed2), &bb);
+        if (rc != 0 || bb.coord_count != 2 || bb.min_lon != 1.0 || bb.max_lon != 1.0
+            || bb.min_lat != 2.0 || bb.max_lat != 2.0 || bb.coord_sum != 3.0) {
+            fprintf(stderr, "FAIL J02 3D pos + trailing numbers: rc=%u cnt=%llu sum=%.17g\n",
+                    rc, (unsigned long long)bb.coord_count, bb.coord_sum);
+            return 1;
+        }
+        const char *geo_mixed3 = "{\"coordinates\":[[1,2],[3,4,5]]}";
+        rc = rhn_json_pull_canada_bbox((const uint8_t *)geo_mixed3, strlen(geo_mixed3), &bb);
+        if (rc != 0 || bb.coord_count != 4 || bb.min_lon != 1.0 || bb.max_lon != 3.0
+            || bb.min_lat != 2.0 || bb.max_lat != 4.0 || bb.coord_sum != 10.0) {
+            fprintf(stderr, "FAIL J02 2D pair then 3D pos: rc=%u cnt=%llu sum=%.17g\n",
+                    rc, (unsigned long long)bb.coord_count, bb.coord_sum);
+            return 1;
+        }
     }
     return 0;
 }

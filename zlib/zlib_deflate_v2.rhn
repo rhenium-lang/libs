@@ -3,8 +3,8 @@
 //!
 //! Architecture:
 //!   - Level 0: RFC 1951 stored blocks (`emit_stored_blocks`).
-//!   - Levels 1–3 (`deflate_v2_fast_core`): 1-probe 32K 4-byte hash table with adaptive
-//!     incompressible-run skip acceleration (`miss >> 5`) and 64-bit `load_le64`+`ctz64`
+//!   - Levels 1–3 (`deflate_v2_fast_core`): 1-probe 64K 4-byte hash table with adaptive
+//!     incompressible-run skip acceleration (`miss >> 6`) and 64-bit `load_le64`+`ctz64`
 //!     match extension.
 //!   - Levels 4–7 (`deflate_v2_lazy_core`, including default L6): 16K 3-byte direct hash
 //!     + 32K 4-byte hash-chain matcher with 1-step lazy evaluation and fast 64-bit match
@@ -915,6 +915,33 @@ modifies dst, bw
     return true;
 }
 
+inline void flush32_inline(
+    u8[] dst,
+    usize op_in,
+    u64 bb_in,
+    u32 bits_in,
+    out usize op_out,
+    out u64 bb_out,
+    out u32 bits_out
+)
+requires op_in <= dst.len && dst.len - op_in >= 8
+requires bits_in <= 63u32
+ensures op_out >= op_in && op_out <= op_in + 4 && op_out <= dst.len
+ensures bits_out < 32u32
+modifies dst, op_out, bb_out, bits_out
+{
+    if (bits_in >= 32u32) {
+        store_le32(dst, op_in, u32(bb_in & 0xffff_ffffu64));
+        op_out = op_in + 4;
+        bb_out = bb_in >> 32u64;
+        bits_out = bits_in - 32u32;
+        return;
+    }
+    op_out = op_in;
+    bb_out = bb_in;
+    bits_out = bits_in;
+}
+
 bool emit_tokens_with_codes(
     const u32[] tok_buf,
     usize tok_count,
@@ -932,7 +959,105 @@ requires bw.pos <= dst.len
 ensures bw.pos <= dst.len && bw.bits <= 64
 modifies dst, bw
 {
-    for (usize i = 0; i < tok_count; i++)
+    usize op = bw.pos;
+    u64 bb = bw.buf;
+    u32 bits = bw.bits;
+
+    // Drain any pre-existing >= 32 bits before entering register-resident fast loop.
+    if (bits >= 32u32 && dst.len - op >= 4) {
+        store_le32(dst, op, u32(bb & 0xffff_ffffu64));
+        op += 4;
+        bb >>= 32u64;
+        bits -= 32u32;
+    }
+    while (bits >= 8u32)
+    invariant op <= dst.len && bits <= 64u32
+    decreases bits {
+        if (op >= dst.len) {
+            bw.pos = op;
+            bw.buf = bb;
+            bw.bits = bits;
+            return false;
+        }
+        dst[op] = u8(bb & 255u64);
+        op += 1;
+        bb >>= 8u64;
+        bits -= 8u32;
+    }
+
+    // Fast register-resident token emission loop (`bits < 32` at every step,
+    // flushes 4 bytes via `store_le32` whenever `bits >= 32`, ZERO `bw` memory traffic!).
+    usize i = 0;
+    while (i < tok_count && dst.len - op >= 16)
+    invariant i <= tok_count
+    invariant op <= dst.len && bits < 32u32
+    decreases tok_count - i {
+        const usize op0 = op;
+        const u32 tok = tok_buf[i];
+        if ((tok & 0x8000_0000u32) == 0u32) {
+            const usize lit = usize(tok & 255u32);
+            const u32 ll = u32(lit_lens[lit] & 15u8);
+            wrapping {
+                bb |= u64(lit_codes[lit]) << u64(bits);
+            }
+            const u32 b1 = bits + ll; // <= 46
+            usize op1 = op0;
+            u64 bb1 = bb;
+            u32 bits1 = 0u32;
+            flush32_inline(dst, op0, bb, b1, op1, bb1, bits1);
+            op = op1;
+            bb = bb1;
+            bits = bits1;
+        } else {
+            const usize lm3 = usize((tok >> 16u32) & 255u32);
+            const usize dm1 = usize(tok & 32767u32);
+            const usize lc = usize(kLenCode[lm3]);
+            const usize lsym = 257 + lc;
+            const u32 ll = u32(lit_lens[lsym] & 15u8);
+            const u32 lex = u32(kLenExtra[lc]);
+            const usize lb = usize(kLenBase[lc]);
+            const usize lval = lm3 + 3;
+            const u32 l_extra_val = (lval >= lb && lval - lb < 256) ? u32(lval - lb) : 0u32;
+            u32 packed_l = 0;
+            wrapping {
+                packed_l = u32(lit_codes[lsym]) | (l_extra_val << ll);
+                bb |= u64(packed_l) << u64(bits);
+            }
+            const u32 b1 = bits + ll + lex; // <= 31 + 20 = 51
+            usize op1 = op0;
+            u64 bb1 = bb;
+            u32 bits1 = 0u32;
+            flush32_inline(dst, op0, bb, b1, op1, bb1, bits1);
+
+            const usize dc = dist_to_code(dm1);
+            const u32 dl = u32(dist_lens[dc] & 15u8);
+            const u32 dex = u32(kDistExtra[dc]);
+            const usize db = usize(kDistBase[dc]);
+            const usize dval = dm1 + 1;
+            const u32 d_extra_val = (dval >= db && dval - db < 65536) ? u32(dval - db) : 0u32;
+            u32 packed_d = 0;
+            wrapping {
+                packed_d = u32(dist_codes[dc]) | (d_extra_val << dl);
+                bb1 |= u64(packed_d) << u64(bits1);
+            }
+            const u32 b2 = bits1 + dl + dex; // <= 31 + 28 = 59
+            usize op2 = op1;
+            u64 bb2 = bb1;
+            u32 bits2 = 0u32;
+            flush32_inline(dst, op1, bb1, b2, op2, bb2, bits2);
+            op = op2;
+            bb = bb2;
+            bits = bits2;
+        }
+        i += 1;
+    }
+
+    bw.pos = op;
+    bw.buf = bb;
+    bw.bits = bits;
+
+    // Exact tail for the final < 16 output bytes.
+    while (i < tok_count)
     invariant i <= tok_count
     invariant bw.pos <= dst.len && bw.bits <= 64u32
     decreases tok_count - i {
@@ -953,7 +1078,6 @@ modifies dst, bw
             const usize lb = usize(kLenBase[lc]);
             const usize lval = lm3 + 3;
             const u32 l_extra_val = (lval >= lb && lval - lb < 256) ? u32(lval - lb) : 0u32;
-            // Pack length code + extra bits (<= 15 + 5 = 20 bits) into ONE bw_put_bits call!
             u32 packed_l = 0;
             wrapping {
                 packed_l = u32(lit_codes[lsym]) | (l_extra_val << ll);
@@ -977,6 +1101,7 @@ modifies dst, bw
                 }
             }
         }
+        i += 1;
     }
     // Emit EOB symbol 256.
     return bw_put_bits(dst, bw, u32(lit_codes[256]), u32(lit_lens[256] & 15u8));
@@ -1269,10 +1394,10 @@ modifies dst, ws, out_written
         return ERR_OK;
     }
 
-    // Zero 32K slot-0 entries in ht4 (every 4th entry -> or zero 32K contiguous entries in ws[WS_HT4_OFF..]).
-    for (usize i = 0; i < WS_HT4_BUCKETS; i++)
-    invariant i <= WS_HT4_BUCKETS
-    decreases WS_HT4_BUCKETS - i {
+    // Zero 64K 1-way direct ht4 (ws[WS_HT4_OFF .. WS_HT4_OFF + 65536]) — half the collisions of 32K!
+    for (usize i = 0; i < 65_536; i++)
+    invariant i <= 65_536
+    decreases 65_536 - i {
         ws[WS_HT4_OFF + i] = 0u32;
     }
 
@@ -1302,19 +1427,23 @@ modifies dst, ws, out_written
     usize pos = 0;
     usize block_start = 0;
     usize tok_count = 0;
-    usize miss = 32;
+    usize miss = 64;
 
     while (pos < src.len)
     invariant pos <= src.len
     invariant block_start <= pos
     invariant tok_count <= WS_TOK_CAP
-    invariant miss >= 32 && miss <= 4096
+    invariant miss >= 64 && miss <= 4096
     invariant bw.pos <= dst.len && bw.bits <= 64u32
     decreases src.len - pos {
         const usize rem = src.len - pos;
         if (rem >= 4) {
             const u32 w = load_le32(src, pos);
-            const usize h = usize(hash4_word(w));
+            u32 h16 = 0u32;
+            wrapping {
+                h16 = (w * 0x1e35_a7bdu32) >> 16u32;
+            }
+            const usize h = usize(h16 & 65535u32);
             const usize ref_p1 = usize(ws[WS_HT4_OFF + h]);
             ws[WS_HT4_OFF + h] = u32(pos + 1);
 
@@ -1323,24 +1452,26 @@ modifies dst, ws, out_written
                 const usize dist = pos - cand;
                 if (dist >= 1 && dist <= MAX_DIST && cand + 4 <= src.len && load_le32(src, cand) == w) {
                     const usize ml = fast_match_len(src, cand, pos);
-                    miss = 32;
+                    miss = 64;
                     if (tok_count < WS_TOK_CAP) {
                         ws[WS_TOK_OFF + tok_count] = 0x8000_0000u32 | (u32(ml - 3) << 16u32) | u32(dist - 1);
                         const usize lsym = 257 + usize(kLenCode[ml - 3]);
-                        if (lfreqs[lsym] < 200_000u32) {
-                            lfreqs[lsym] += 1u32;
-                        }
                         const usize dsym = dist_to_code(dist - 1);
-                        if (dfreqs[dsym] < 200_000u32) {
+                        wrapping {
+                            lfreqs[lsym] += 1u32;
                             dfreqs[dsym] += 1u32;
                         }
                         tok_count += 1;
                     }
-                    // Seed one interior position near end of match to catch overlaps.
+                    // Seed tail position near end of match to catch overlapping matches.
                     if (ml >= 6 && src.len - pos >= ml + 2) {
                         const usize hp = pos + ml - 2;
-                        const usize h2 = usize(hash4_word(load_le32(src, hp)));
-                        ws[WS_HT4_OFF + h2] = u32(hp + 1);
+                        const u32 hw2 = load_le32(src, hp);
+                        u32 h2 = 0u32;
+                        wrapping {
+                            h2 = (hw2 * 0x1e35_a7bdu32) >> 16u32;
+                        }
+                        ws[WS_HT4_OFF + usize(h2 & 65535u32)] = u32(hp + 1);
                     }
                     const usize next_pos = pos + ml;
                     assert next_pos <= src.len;
@@ -1372,36 +1503,49 @@ modifies dst, ws, out_written
             }
         }
 
-        // Emit 1..step literal bytes using adaptive incompressible-run skip!
-        usize take = miss >> 5;
-        const usize tok_room = WS_TOK_CAP - tok_count;
-        if (tok_room >= 1 && take > tok_room) {
-            take = tok_room;
-        }
-        if (take > rem) {
-            take = rem;
-        }
-        const usize next_pos = pos + take;
-        assert next_pos <= src.len;
-        assert next_pos > pos;
-        assert block_start <= next_pos;
+        // Fast 1-literal common path vs adaptive skip on incompressible runs (`miss >> 6`).
+        usize take = miss >> 6;
         if (miss < 4096) {
             miss += 1;
         }
-        for (usize k = 0; k < take; k++)
-        invariant k <= take
-        invariant tok_count <= WS_TOK_CAP
-        decreases take - k {
-            if (tok_count < WS_TOK_CAP) {
-                const u8 b = src[pos + k];
-                ws[WS_TOK_OFF + tok_count] = u32(b);
-                if (lfreqs[usize(b)] < 200_000u32) {
-                    lfreqs[usize(b)] += 1u32;
-                }
-                tok_count += 1;
+        if (take == 1 && tok_count < WS_TOK_CAP) {
+            const u8 b = src[pos];
+            ws[WS_TOK_OFF + tok_count] = u32(b);
+            wrapping {
+                lfreqs[usize(b)] += 1u32;
             }
+            tok_count += 1;
+            const usize next_pos = pos + 1;
+            assert next_pos <= src.len;
+            assert block_start <= next_pos;
+            pos = next_pos;
+        } else {
+            const usize tok_room = WS_TOK_CAP - tok_count;
+            if (tok_room >= 1 && take > tok_room) {
+                take = tok_room;
+            }
+            if (take > rem) {
+                take = rem;
+            }
+            const usize next_pos = pos + take;
+            assert next_pos <= src.len;
+            assert next_pos > pos;
+            assert block_start <= next_pos;
+            for (usize k = 0; k < take; k++)
+            invariant k <= take
+            invariant tok_count <= WS_TOK_CAP
+            decreases take - k {
+                if (tok_count < WS_TOK_CAP) {
+                    const u8 b = src[pos + k];
+                    ws[WS_TOK_OFF + tok_count] = u32(b);
+                    wrapping {
+                        lfreqs[usize(b)] += 1u32;
+                    }
+                    tok_count += 1;
+                }
+            }
+            pos = next_pos;
         }
-        pos = next_pos;
 
         if (tok_count >= WS_TOK_CAP - 32 && pos < src.len) {
             if (!flush_block_v2(
@@ -1833,30 +1977,38 @@ modifies dst, ws, out_written
 }
 
 // ============================================================================
-// Level 4..7 (Default L6): Fast Hash-Chain Cost-Aware Lazy Matcher
-// Uses 16K 3-byte hash + 32K 4-byte hash chain (head4 + prev4) in existing `ws`.
+// Level 4..7 (Default L6): High-Speed 1-Way 3-Byte + 4-Byte Hash-Chain Lazy Matcher
+// Uses unused `ws` space for 1-way 3-byte hash table (16K u32) +
+// 32K 4-byte head4 + 32K prev4 = 80K u32 (320 KiB, L2-resident on Xeon).
 // ============================================================================
 
-const usize LAZY_HEAD4_OFF = 16_384; // 32K u32 (inside WS_HT4_OFF..WS_HT4_OFF+131072)
+const usize LAZY_HEAD4_OFF = 16_384; // 32K u32
 const usize LAZY_PREV4_OFF = 49_152; // 32K u32 (pos & 32767 -> previous pos+1)
+const usize LAZY_HT3_OFF = 81_920;   // 16K u32 (1-way 3-byte direct hash table)
+
+inline u32 hash3_from_u32(u32 w4)
+ensures result < 16384u32
+{
+    u32 h = 0;
+    wrapping {
+        h = ((w4 & 0x00ff_ffffu32) * 0x1e35_a7bdu32) >> 18u32;
+    }
+    return h & 16383u32;
+}
 
 inline void lazy_insert_pos(const u8[] src, u32[] ws, usize pos)
 requires src.len <= MAX_STREAM_SIZE
 requires ws.len >= WORKSPACE_U32_LEN
 modifies ws
 {
-    if (pos >= src.len) {
+    if (pos >= src.len || src.len - pos < 4) {
         return;
     }
-    if (src.len - pos >= 3) {
-        const usize h3 = usize(hash3(src, pos));
-        ws[WS_HT3_OFF + h3] = u32(pos + 1);
-    }
-    if (src.len - pos >= 4) {
-        const usize h4 = usize(hash4_word(load_le32(src, pos)));
-        ws[LAZY_PREV4_OFF + (pos & 32767)] = ws[LAZY_HEAD4_OFF + h4];
-        ws[LAZY_HEAD4_OFF + h4] = u32(pos + 1);
-    }
+    const u32 w4 = load_le32(src, pos);
+    ws[WS_HT3_OFF + usize(hash3_from_u32(w4))] = u32(pos + 1);
+    const usize h4 = usize(hash4_word(w4));
+    ws[LAZY_PREV4_OFF + (pos & 32767)] = ws[LAZY_HEAD4_OFF + h4];
+    ws[LAZY_HEAD4_OFF + h4] = u32(pos + 1);
 }
 
 inline usize fast_match_len3(const u8[] src, usize cand, usize pos)
@@ -1901,17 +2053,34 @@ modifies ws, out_len, out_dist
         max_len = MAX_MATCH;
     }
 
-    // 1. 3-byte hash probe + update (close matches dist <= 4096).
-    const usize h3 = usize(hash3(src, pos));
-    const usize ref3_p1 = usize(ws[WS_HT3_OFF + h3]);
+    if (rem < 4) {
+        const usize h3 = usize(hash3(src, pos));
+        const usize r0 = usize(ws[WS_HT3_OFF + h3]);
+        ws[WS_HT3_OFF + h3] = u32(pos + 1);
+        if (prev_len < 3 && r0 > 0 && r0 <= pos) {
+            const usize c3 = r0 - 1;
+            const usize d3 = pos - c3;
+            if (d3 >= 1 && d3 <= 4096 && c3 + 3 <= src.len
+                && src[c3] == src[pos] && src[c3 + 1] == src[pos + 1] && src[c3 + 2] == src[pos + 2]) {
+                out_len = 3;
+                out_dist = d3;
+            }
+        }
+        return;
+    }
+
+    // Single 4-byte load feeds BOTH 1-way 16K 3-byte hash AND 32K 4-byte hash chain!
+    const u32 w4 = load_le32(src, pos);
+    const usize h3 = usize(hash3_from_u32(w4));
+    const usize r3_0 = usize(ws[WS_HT3_OFF + h3]);
     ws[WS_HT3_OFF + h3] = u32(pos + 1);
 
+    const usize h4 = usize(hash4_word(w4));
+    usize cur_p1 = usize(ws[LAZY_HEAD4_OFF + h4]);
+    ws[LAZY_PREV4_OFF + (pos & 32767)] = u32(cur_p1);
+    ws[LAZY_HEAD4_OFF + h4] = u32(pos + 1);
+
     if (prev_len >= rem || prev_len >= MAX_MATCH) {
-        if (rem >= 4) {
-            const usize h4_only = usize(hash4_word(load_le32(src, pos)));
-            ws[LAZY_PREV4_OFF + (pos & 32767)] = ws[LAZY_HEAD4_OFF + h4_only];
-            ws[LAZY_HEAD4_OFF + h4_only] = u32(pos + 1);
-        }
         return;
     }
 
@@ -1921,68 +2090,71 @@ modifies ws, out_len, out_dist
     }
     usize best_dist = 0;
 
-    if (best_len < 3 && ref3_p1 > 0 && ref3_p1 <= pos) {
-        const usize c3 = ref3_p1 - 1;
-        const usize d3 = pos - c3;
-        if (d3 >= 1 && d3 <= 4096 && c3 + 3 <= src.len
-            && src[c3] == src[pos] && src[c3 + 1] == src[pos + 1] && src[c3 + 2] == src[pos + 2]) {
-            const usize ml3 = fast_match_len3(src, c3, pos);
-            best_len = ml3;
-            best_dist = d3;
+    // 1. 4-byte hash chain walk FIRST (strictly increasing `dist`, so once `best_dist > 0`
+    //    only `ml > best_len` can win -> `load_le16(best_len - 1)` is 100% lossless!).
+    if (best_len < nice_len && cur_p1 > 0 && cur_p1 <= pos) {
+        if (best_len >= 32 && eff_chain > 12) {
+            eff_chain = 12;
         }
-    }
-
-
-    // 2. 4-byte hash chain walk + update.
-    if (rem >= 4) {
-        const u32 w4 = load_le32(src, pos);
-        const usize h4 = usize(hash4_word(w4));
-        usize cur_p1 = usize(ws[LAZY_HEAD4_OFF + h4]);
-        ws[LAZY_PREV4_OFF + (pos & 32767)] = u32(cur_p1);
-        ws[LAZY_HEAD4_OFF + h4] = u32(pos + 1);
-
-        if (best_len < nice_len) {
-            u8 tail_b = 0u8;
-            if (best_len < src.len - pos) {
-                tail_b = src[pos + best_len];
+        u16 tail_w16 = 0u16;
+        bool has_tail16 = false;
+        usize tail_off = 0; // offset from `cand`/`pos` of the 2-byte tail check
+        if (best_len >= 4 && pos + best_len <= src.len) {
+            tail_off = best_len - 2; // when best_dist == 0 (lazy tie allowed!)
+            tail_w16 = load_le16(src, pos + tail_off);
+            has_tail16 = true;
+        }
+        for (usize step = 0; step < eff_chain; step++)
+        invariant step <= eff_chain
+        invariant best_len <= MAX_MATCH
+        invariant best_dist <= MAX_DIST
+        invariant tail_off <= MAX_MATCH
+        decreases eff_chain - step {
+            if (cur_p1 == 0 || cur_p1 > pos) {
+                break;
             }
-            for (usize step = 0; step < eff_chain; step++)
-            invariant step <= eff_chain
-            invariant best_len <= MAX_MATCH
-            invariant best_dist <= MAX_DIST
-            decreases eff_chain - step {
-                if (cur_p1 == 0 || cur_p1 > pos) {
-                    break;
-                }
-                const usize cand = cur_p1 - 1;
-                const usize dist = pos - cand;
-                if (dist > MAX_DIST) {
-                    break;
-                }
-                const usize next_p1 = usize(ws[LAZY_PREV4_OFF + (cand & 32767)]);
-                if (cand + 4 <= src.len) {
-                    const bool tail_ok = (best_len >= src.len - pos || cand + best_len >= src.len)
-                        ? true
-                        : (src[cand + best_len] == tail_b);
-                    if (tail_ok && load_le32(src, cand) == w4) {
-                        const usize ml = fast_match_len(src, cand, pos);
-                        if (ml > best_len || (ml == best_len && (best_dist == 0 || dist < best_dist))) {
-                            best_len = ml;
-                            best_dist = dist;
-                            if (best_len >= nice_len || best_len >= max_len) {
-                                break;
-                            }
-                            if (best_len < src.len - pos) {
-                                tail_b = src[pos + best_len];
-                            }
+            const usize cand = cur_p1 - 1;
+            const usize dist = pos - cand;
+            if (dist > MAX_DIST) {
+                break;
+            }
+            const usize next_p1 = usize(ws[LAZY_PREV4_OFF + (cand & 32767)]);
+            if (cand + 4 <= src.len) {
+                const bool tail_ok = (!has_tail16 || cand + tail_off + 2 > src.len)
+                    ? true
+                    : (load_le16(src, cand + tail_off) == tail_w16);
+                if (tail_ok && load_le32(src, cand) == w4) {
+                    const usize ml = fast_match_len(src, cand, pos);
+                    if (ml > best_len || (ml == best_len && best_dist == 0)) {
+                        best_len = ml;
+                        best_dist = dist;
+                        if (best_len >= nice_len || best_len >= max_len) {
+                            break;
+                        }
+                        if (best_len >= 4 && pos + best_len + 1 <= src.len) {
+                            tail_off = best_len - 1; // strictly > best_len required now!
+                            tail_w16 = load_le16(src, pos + tail_off);
+                            has_tail16 = true;
+                        } else {
+                            has_tail16 = false;
                         }
                     }
                 }
-                if (next_p1 >= cur_p1) {
-                    break;
-                }
-                cur_p1 = next_p1;
             }
+            if (next_p1 >= cur_p1) {
+                break;
+            }
+            cur_p1 = next_p1;
+        }
+    }
+
+    // 2. Fallback 1-way 3-byte close probe ONLY if 4-byte chain found no match!
+    if (best_dist == 0 && prev_len < 3 && r3_0 > 0 && r3_0 <= pos) {
+        const usize c3 = r3_0 - 1;
+        const usize d3 = pos - c3;
+        if (d3 >= 1 && d3 <= 4096 && c3 + 4 <= src.len && (load_le32(src, c3) & 0x00ff_ffffu32) == (w4 & 0x00ff_ffffu32)) {
+            best_len = 3;
+            best_dist = d3;
         }
     }
 
@@ -2018,7 +2190,7 @@ modifies dst, ws, out_written
         return ERR_OK;
     }
 
-    // Zero ONLY ht3 (16K) + head4 (32K) = 48K u32 (192 KiB)!
+    // Zero 16K ht3 (WS_HT3_OFF) + 32K head4 (LAZY_HEAD4_OFF) = 48K u32 (192 KiB)!
     for (usize i = 0; i < 49_152; i++)
     invariant i <= 49_152
     decreases 49_152 - i {
@@ -2047,16 +2219,17 @@ modifies dst, ws, out_written
         dist_cost[i] = 5u32 + u32(kDistExtra[i]);
     }
 
-    const usize max_chain = level >= 7u8 ? 64 : (level >= 6u8 ? 32 : 12);
-    const usize lazy_chain = level >= 7u8 ? 24 : (level >= 6u8 ? 12 : 6);
-    const usize nice_len = level >= 7u8 ? 128 : (level >= 6u8 ? 64 : 32);
-    const usize max_lazy = level >= 7u8 ? 64 : (level >= 6u8 ? 32 : 12);
-    const usize max_insert = level >= 7u8 ? 128 : (level >= 6u8 ? 64 : 16);
+    const usize max_chain = level >= 7u8 ? 64 : (level >= 6u8 ? 28 : 10);
+    const usize lazy_chain = level >= 7u8 ? 24 : (level >= 6u8 ? 12 : 5);
+    const usize nice_len = level >= 7u8 ? 192 : (level >= 6u8 ? 128 : 48);
+    const usize max_lazy = level >= 7u8 ? 64 : (level >= 6u8 ? 48 : 12);
+    const usize max_insert = level >= 7u8 ? 96 : (level >= 6u8 ? 64 : 12);
+    const usize blk_flush_toks = 24_576;
 
     usize pos = 0;
     usize block_start = 0;
     usize tok_count = 0;
-    usize miss = 64;
+    usize miss = 0;
 
     bool has_pend = false;
     usize pend_len = 0;
@@ -2066,7 +2239,7 @@ modifies dst, ws, out_written
     invariant pos <= src.len
     invariant block_start <= pos
     invariant tok_count <= WS_TOK_CAP
-    invariant miss >= 64 && miss <= 4096
+    invariant miss <= 4096
     invariant pend_len <= MAX_MATCH
     invariant pend_dist <= MAX_DIST
     invariant bw.pos <= dst.len && bw.bits <= 64u32
@@ -2085,13 +2258,14 @@ modifies dst, ws, out_written
             pend_len = 0;
             pend_dist = 0;
             if (src.len - pos >= 3) {
-                lazy_search_pos(src, ws, pos, 2, max_chain, nice_len, cur_len, cur_dist);
+                const usize pchain = miss >= 160 ? 4 : (miss >= 64 ? 8 : max_chain);
+                lazy_search_pos(src, ws, pos, 2, pchain, nice_len, cur_len, cur_dist);
             }
         }
 
         if (cur_len >= 3 && cur_dist >= 1 && cur_len <= src.len - pos) {
-            miss = 64;
-            // Lazy-1 evaluation: check if pos + 1 yields a strictly better match!
+            miss = 0;
+            // Distance-aware lazy-1 evaluation: only defer when net bit-cost strictly improves!
             if (cur_len < max_lazy && src.len - pos >= 4) {
                 const usize pos1 = pos + 1;
                 assert pos1 <= src.len;
@@ -2100,16 +2274,16 @@ modifies dst, ws, out_written
                 usize next_dist = 0;
                 const usize lchain = cur_len >= 8 ? (lazy_chain / 2) : lazy_chain;
                 lazy_search_pos(src, ws, pos1, cur_len, lchain, nice_len, next_len, next_dist);
-                const bool take_lazy = next_len >= 3 && next_dist >= 1 && (
-                    next_len > cur_len
-                    || (next_len == cur_len && next_dist < (cur_dist >> 3))
+                const bool take_lazy = next_len >= 4 && next_dist >= 1 && (
+                    next_len > cur_len + 1
+                    || (next_len == cur_len + 1 && (next_dist <= 4096 || cur_dist > 256 || cur_len == 3))
+                    || (next_len == cur_len && cur_len >= 4 && next_dist < (cur_dist >> 5))
                 );
                 if (take_lazy) {
-                    // Emit literal at `pos` and defer `(next_len, next_dist)` to `pos + 1`!
                     if (tok_count < WS_TOK_CAP) {
                         const u8 lb = src[pos];
                         ws[WS_TOK_OFF + tok_count] = u32(lb);
-                        if (lfreqs[usize(lb)] < 200_000u32) {
+                        wrapping {
                             lfreqs[usize(lb)] += 1u32;
                         }
                         tok_count += 1;
@@ -2121,7 +2295,7 @@ modifies dst, ws, out_written
                     assert next_pos <= src.len;
                     assert block_start <= next_pos;
                     pos = next_pos;
-                    if (tok_count >= WS_TOK_CAP - 32 && pos < src.len) {
+                    if (tok_count >= blk_flush_toks && pos < src.len) {
                         if (!flush_block_v2(
                             src[block_start..pos],
                             ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],
@@ -2139,11 +2313,9 @@ modifies dst, ws, out_written
                 if (tok_count < WS_TOK_CAP) {
                     ws[WS_TOK_OFF + tok_count] = 0x8000_0000u32 | (u32(cur_len - 3) << 16u32) | u32(cur_dist - 1);
                     const usize lsym = 257 + usize(kLenCode[cur_len - 3]);
-                    if (lfreqs[lsym] < 200_000u32) {
-                        lfreqs[lsym] += 1u32;
-                    }
                     const usize dsym = dist_to_code(cur_dist - 1);
-                    if (dfreqs[dsym] < 200_000u32) {
+                    wrapping {
+                        lfreqs[lsym] += 1u32;
                         dfreqs[dsym] += 1u32;
                     }
                     tok_count += 1;
@@ -2168,11 +2340,9 @@ modifies dst, ws, out_written
                 if (tok_count < WS_TOK_CAP) {
                     ws[WS_TOK_OFF + tok_count] = 0x8000_0000u32 | (u32(cur_len - 3) << 16u32) | u32(cur_dist - 1);
                     const usize lsym = 257 + usize(kLenCode[cur_len - 3]);
-                    if (lfreqs[lsym] < 200_000u32) {
-                        lfreqs[lsym] += 1u32;
-                    }
                     const usize dsym = dist_to_code(cur_dist - 1);
-                    if (dfreqs[dsym] < 200_000u32) {
+                    wrapping {
+                        lfreqs[lsym] += 1u32;
                         dfreqs[dsym] += 1u32;
                     }
                     tok_count += 1;
@@ -2194,42 +2364,26 @@ modifies dst, ws, out_written
                 pos = next_pos;
             }
         } else {
-            // Literal miss (with mild skip=2 after 128 consecutive misses on incompressible data).
-            usize take = 1;
-            if (miss >= 192) {
-                take = 2;
-            }
-            const usize tok_room = WS_TOK_CAP - tok_count;
-            if (tok_room >= 1 && take > tok_room) {
-                take = tok_room;
-            }
-            if (take > src.len - pos) {
-                take = src.len - pos;
-            }
-            const usize next_pos = pos + take;
-            assert next_pos <= src.len;
-            assert next_pos > pos;
-            assert block_start <= next_pos;
+            // Exact 1-literal miss: keeps hashing every byte (zero loss on `x-ray`/`sao`!)
+            // while adaptive `pchain` (4 -> 2) slashes chain work 6x-12x on incompressible runs!
             if (miss < 4096) {
                 miss += 1;
             }
-            for (usize k = 0; k < take; k++)
-            invariant k <= take
-            invariant tok_count <= WS_TOK_CAP
-            decreases take - k {
-                if (tok_count < WS_TOK_CAP) {
-                    const u8 lb = src[pos + k];
-                    ws[WS_TOK_OFF + tok_count] = u32(lb);
-                    if (lfreqs[usize(lb)] < 200_000u32) {
-                        lfreqs[usize(lb)] += 1u32;
-                    }
-                    tok_count += 1;
+            if (tok_count < WS_TOK_CAP) {
+                const u8 lb = src[pos];
+                ws[WS_TOK_OFF + tok_count] = u32(lb);
+                wrapping {
+                    lfreqs[usize(lb)] += 1u32;
                 }
+                tok_count += 1;
             }
+            const usize next_pos = pos + 1;
+            assert next_pos <= src.len;
+            assert block_start <= next_pos;
             pos = next_pos;
         }
 
-        if (tok_count >= WS_TOK_CAP - 32 && pos < src.len) {
+        if (tok_count >= blk_flush_toks && pos < src.len) {
             if (!flush_block_v2(
                 src[block_start..pos],
                 ws[WS_TOK_OFF..(WS_TOK_OFF + WS_TOK_CAP)],

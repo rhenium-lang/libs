@@ -2,11 +2,12 @@
 //! Clean-room verified LZ4 block compressor and decompressor.
 //!
 //! Features:
-//!   - 16 KiB L1-resident hash table (`u32[4096]`) with optional caller-provided workspace
-//!     (`rhn_lz4_compress_block_ws`) and zero-heap convenience wrapper (`rhn_lz4_compress_block`).
-//!   - 64-bit `load_le64` + `ctz64` match extension and 16-byte SIMD `vload`/`vstore`
-//!     wild-copy literal and match paths.
-//!   - Adaptive incompressible-run step acceleration (`miss >> 6`).
+//!   - 16 KiB L1-resident hash table: 8192-entry `u16` table for blocks `<= 64 KiB`
+//!     (zero `MAX_DISTANCE` check, half the hash collisions) and caller-provided 4096-entry
+//!     `u32` workspace (`rhn_lz4_compress_block_ws`) for blocks up to 256 MiB.
+//!   - Zero-call, zero-spill inner compression & decompression fast loops using 16-byte
+//!     SIMD wild-overrun `vload`/`vstore` copies and 64-bit `load_le64` + `ctz64` match
+//!     extension, with out-of-line exact tail handling.
 //!   - Strict LZ4 Block end-of-block conformance across fast and tail paths (per
 //!     `lz4_Block_format.md`): rejects empty input (`0x00` encodes an empty block),
 //!     rejects blocks ending in a match, requires >= 5 final literals AND last match
@@ -44,7 +45,7 @@ ensures result >= src_len + 16
     return src_len + extra + 16;
 }
 
-inline u32 lz4_hash4(u32 v)
+inline u32 lz4_hash4_12(u32 v)
 ensures result < 4096
 {
     u32 h = 0;
@@ -54,7 +55,93 @@ ensures result < 4096
     return h & 4095u32;
 }
 
-inline void copy_nonoverlap(noalias const u8[] src, usize src_off, noalias u8[] dst, usize dst_off, usize n)
+inline u32 lz4_hash4_13(u32 v)
+ensures result < 8192
+{
+    u32 h = 0;
+    wrapping {
+        h = (v * HASH_PRIME) >> 19u32;
+    }
+    return h & 8191u32;
+}
+
+// Single-IV 64-bit XOR + ctz64 forward match extender (proves cleanly & avoids 5-IV spills!).
+inline usize extend_match_lz4(const u8[] src, usize ref_base, usize m_ip, usize max_m)
+requires src.len <= MAX_BLOCK_SIZE
+requires ref_base < m_ip && m_ip <= src.len
+requires max_m >= MINMATCH && max_m <= MAX_BLOCK_SIZE && m_ip + max_m <= src.len
+ensures result >= MINMATCH && result <= max_m
+{
+    usize m = MINMATCH;
+    while (m + 8 <= max_m)
+    invariant m >= MINMATCH && m <= max_m
+    decreases max_m - m {
+        const usize sp = m_ip + m;
+        const usize rp = ref_base + m;
+        assert sp + 8 <= src.len;
+        assert rp + 8 <= src.len;
+        const u64 diff = load_le64(src, sp) ^ load_le64(src, rp);
+        if (diff != 0u64) {
+            const usize eq_b = usize(ctz64(diff) >> 3u32);
+            if (eq_b <= 8 && m + eq_b <= max_m) {
+                return m + eq_b;
+            }
+            return m;
+        }
+        m += 8;
+    }
+    while (m < max_m)
+    invariant m >= MINMATCH && m <= max_m
+    decreases max_m - m {
+        if (src[m_ip + m] != src[ref_base + m]) {
+            return m;
+        }
+        m += 1;
+    }
+    return m;
+}
+
+// Backwards-overlapping 16-byte SIMD copy: exact `[0..n)` coverage for `n >= 16` (16B wild
+// only for `1..15`), negative stride so LLVM LoopIdiomRecognize NEVER emits `callq memcpy`!
+inline void wild_copy16_nonoverlap(
+    noalias const u8[] src,
+    usize src_off,
+    noalias u8[] dst,
+    usize dst_off,
+    usize n
+)
+requires src.len <= MAX_BLOCK_SIZE && dst.len <= MAX_BLOCK_SIZE
+requires src_off <= src.len && dst_off <= dst.len
+requires n <= MAX_BLOCK_SIZE
+requires src_off + n + 16 <= src.len
+requires dst_off + n + 16 <= dst.len
+modifies dst
+{
+    if (n == 0) {
+        return;
+    }
+    vstore(dst, dst_off, vload(u8x16, src, src_off));
+    if (n <= 16) {
+        return;
+    }
+    usize k = n - 16;
+    while (k > 0)
+    invariant k <= n - 16
+    decreases k {
+        const usize r = src_off + k;
+        const usize w = dst_off + k;
+        assert r + 16 <= src.len;
+        assert w + 16 <= dst.len;
+        vstore(dst, w, vload(u8x16, src, r));
+        if (k <= 16) {
+            break;
+        }
+        k -= 16;
+    }
+}
+
+// Exact copy helper (used only in final-literal / tail code outside hot loops).
+void copy_nonoverlap(noalias const u8[] src, usize src_off, noalias u8[] dst, usize dst_off, usize n)
 requires src_off <= src.len && n <= src.len - src_off
 requires dst_off <= dst.len && n <= dst.len - dst_off
 modifies dst
@@ -88,130 +175,92 @@ modifies dst
     }
 }
 
-inline void copy_match_general(u8[] dst, usize out_pos, usize match_start, usize match_len, usize offset)
+void copy_match_general(u8[] dst, usize out_pos, usize match_start, usize match_len, usize offset)
 requires out_pos <= dst.len
 requires match_start < out_pos
 requires match_len <= dst.len - out_pos
 requires offset >= 1 && offset <= 65535
 modifies dst
 {
-    if (offset >= 16 && match_len >= 16) {
-        usize k = 0;
-        while (match_len - k >= 16)
-        invariant k <= match_len
-        decreases match_len - k {
-            const usize r = match_start + k;
-            const usize w = out_pos + k;
-            assert w + 16 <= dst.len;
-            assert r + 16 <= dst.len;
-            vstore(dst, w, vload(u8x16, dst, r));
-            k += 16;
-        }
-        while (k < match_len)
-        invariant k <= match_len
-        decreases match_len - k {
-            const usize r = match_start + k;
-            const usize w = out_pos + k;
-            assert w < dst.len;
-            assert r < dst.len;
-            dst[w] = dst[r];
-            k += 1;
+    const usize slack = (dst.len - out_pos) - match_len;
+    if (offset >= 16 && slack >= 16) {
+        assert match_start + 16 <= dst.len;
+        assert out_pos + 16 <= dst.len;
+        vstore(dst, out_pos, vload(u8x16, dst, match_start));
+        if (match_len > 16) {
+            usize k = 16;
+            while (k < match_len)
+            invariant k <= match_len + 16
+            decreases match_len + 16 - k {
+                const usize r = match_start + k;
+                const usize w = out_pos + k;
+                assert w + 16 <= dst.len;
+                assert r + 16 <= dst.len;
+                vstore(dst, w, vload(u8x16, dst, r));
+                k += 16;
+            }
         }
         return;
     }
-    if (offset >= 8 && match_len >= 8) {
-        usize k = 0;
-        while (match_len - k >= 8)
-        invariant k <= match_len
-        decreases match_len - k {
-            const usize r = match_start + k;
-            const usize w = out_pos + k;
-            assert w + 8 <= dst.len;
-            assert r + 8 <= dst.len;
-            store_le64(dst, w, load_le64(dst, r));
-            k += 8;
-        }
-        while (k < match_len)
-        invariant k <= match_len
-        decreases match_len - k {
-            const usize r = match_start + k;
-            const usize w = out_pos + k;
-            assert w < dst.len;
-            assert r < dst.len;
-            dst[w] = dst[r];
-            k += 1;
+    if (offset >= 8 && slack >= 8) {
+        assert match_start + 8 <= dst.len;
+        assert out_pos + 8 <= dst.len;
+        store_le64(dst, out_pos, load_le64(dst, match_start));
+        if (match_len > 8) {
+            usize k = 8;
+            while (k < match_len)
+            invariant k <= match_len + 8
+            decreases match_len + 8 - k {
+                const usize r = match_start + k;
+                const usize w = out_pos + k;
+                assert w + 8 <= dst.len;
+                assert r + 8 <= dst.len;
+                store_le64(dst, w, load_le64(dst, r));
+                k += 8;
+            }
         }
         return;
     }
-    if (offset == 1) {
-        const u8 b = dst[match_start];
-        const u8x16 vec = u8x16(b);
+    if (offset == 1 && slack >= 16) {
+        const u8x16 vec = u8x16(dst[match_start]);
         usize k = 0;
-        while (match_len - k >= 16)
-        invariant k <= match_len
-        decreases match_len - k {
+        while (k < match_len)
+        invariant k <= match_len + 16
+        decreases match_len + 16 - k {
             const usize w = out_pos + k;
             assert w + 16 <= dst.len;
             vstore(dst, w, vec);
             k += 16;
         }
+        return;
+    }
+    if (offset == 2 && slack >= 8) {
+        u64 p = u64(load_le16(dst, match_start));
+        wrapping {
+            p = p * 0x0001_0001_0001_0001u64;
+        }
+        usize k = 0;
         while (k < match_len)
-        invariant k <= match_len
-        decreases match_len - k {
-            dst[out_pos + k] = b;
-            k += 1;
+        invariant k <= match_len + 8
+        decreases match_len + 8 - k {
+            const usize w = out_pos + k;
+            assert w + 8 <= dst.len;
+            store_le64(dst, w, p);
+            k += 8;
         }
         return;
     }
-    if (offset == 2 && match_len >= 16) {
-        const u8 b0 = dst[match_start];
-        const u8 b1 = dst[match_start + 1];
-        const u8x16 pat = u8x16{ b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1 };
+    if (offset == 4 && slack >= 8) {
+        const u64 p32 = u64(load_le32(dst, match_start));
+        const u64 p = p32 | (p32 << 32u64);
         usize k = 0;
-        while (match_len - k >= 16)
-        invariant k <= match_len
-        decreases match_len - k {
-            const usize w = out_pos + k;
-            assert w + 16 <= dst.len;
-            vstore(dst, w, pat);
-            k += 16;
-        }
         while (k < match_len)
-        invariant k <= match_len
-        decreases match_len - k {
-            const usize r = match_start + k;
+        invariant k <= match_len + 8
+        decreases match_len + 8 - k {
             const usize w = out_pos + k;
-            assert w < dst.len;
-            assert r < dst.len;
-            dst[w] = dst[r];
-            k += 1;
-        }
-        return;
-    }
-    if (offset == 4 && match_len >= 16) {
-        const u8 b0 = dst[match_start];
-        const u8 b1 = dst[match_start + 1];
-        const u8 b2 = dst[match_start + 2];
-        const u8 b3 = dst[match_start + 3];
-        const u8x16 pat = u8x16{ b0, b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3 };
-        usize k = 0;
-        while (match_len - k >= 16)
-        invariant k <= match_len
-        decreases match_len - k {
-            const usize w = out_pos + k;
-            assert w + 16 <= dst.len;
-            vstore(dst, w, pat);
-            k += 16;
-        }
-        while (k < match_len)
-        invariant k <= match_len
-        decreases match_len - k {
-            const usize r = match_start + k;
-            const usize w = out_pos + k;
-            assert w < dst.len;
-            assert r < dst.len;
-            dst[w] = dst[r];
-            k += 1;
+            assert w + 8 <= dst.len;
+            store_le64(dst, w, p);
+            k += 8;
         }
         return;
     }
@@ -256,203 +305,104 @@ modifies dst, op_out
     return true;
 }
 
-/// Compresses `src` into an LZ4 raw block in `dst` using caller-provided 4096-entry
-/// `u32` workspace `hash_tbl`. Returns `ERR_OK` and sets `out_written` on success.
-pub u32 compress_block_ws(
+// Leaf sequence emitter (uses wild 16B copy whenever headroom allows -> ZERO `callq memcpy`!).
+inline bool emit_seq_leaf(
     noalias const u8[] src,
     noalias u8[] dst,
-    noalias u32[] hash_tbl,
+    usize op_in,
+    usize anchor,
+    usize lit_len,
+    usize offset,
+    usize ml_code,
+    out usize op_out
+)
+requires src.len <= MAX_BLOCK_SIZE
+requires op_in <= dst.len
+requires anchor <= src.len && lit_len <= src.len - anchor
+requires offset >= 1 && offset <= MAX_DISTANCE
+requires ml_code <= MAX_BLOCK_SIZE
+ensures op_out <= dst.len
+modifies dst, op_out
+{
+    op_out = op_in;
+    if (lit_len < 15 && ml_code < 15 && dst.len - op_in >= 24 && src.len - anchor >= 16) {
+        dst[op_in] = (u8(lit_len) << 4u8) | u8(ml_code);
+        const usize op1 = op_in + 1;
+        assert op1 <= dst.len - 23;
+        vstore(dst, op1, vload(u8x16, src, anchor));
+        const usize off_pos = op1 + lit_len;
+        assert off_pos <= dst.len - 9;
+        store_le16(dst, off_pos, u16(offset));
+        op_out = off_pos + 2;
+        return true;
+    }
+
+    usize op = op_in;
+    if (op >= dst.len) {
+        return false;
+    }
+    const u8 hi_nib = lit_len >= 15 ? 15u8 : u8(lit_len);
+    const u8 lo_nib = ml_code >= 15 ? 15u8 : u8(ml_code);
+    dst[op] = (hi_nib << 4u8) | lo_nib;
+    op += 1;
+
+    if (lit_len >= 15) {
+        usize next_op = op;
+        if (!write_len_ext(dst, op, lit_len - 15, next_op)) {
+            return false;
+        }
+        op = next_op;
+    }
+
+    if (lit_len > dst.len - op) {
+        return false;
+    }
+    if (lit_len > 0) {
+        if (dst.len <= MAX_BLOCK_SIZE && anchor + lit_len + 16 <= src.len && op + lit_len + 16 <= dst.len) {
+            wild_copy16_nonoverlap(src, anchor, dst, op, lit_len);
+        } else {
+            for (usize k = 0; k < lit_len; k++)
+            invariant k <= lit_len
+            decreases lit_len - k {
+                dst[op + k] = src[anchor + k];
+            }
+        }
+        op += lit_len;
+    }
+
+    if (dst.len - op < 2) {
+        return false;
+    }
+    store_le16(dst, op, u16(offset));
+    op += 2;
+
+    if (ml_code >= 15) {
+        usize next_op = op;
+        if (!write_len_ext(dst, op, ml_code - 15, next_op)) {
+            return false;
+        }
+        op = next_op;
+    }
+
+    op_out = op;
+    return true;
+}
+
+inline u32 emit_final_literals(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    usize anchor,
+    usize op_in,
     out usize out_written
 )
 requires src.len <= MAX_BLOCK_SIZE
-requires hash_tbl.len >= HASH_SIZE
+requires anchor <= src.len
+requires op_in <= dst.len
 ensures out_written <= dst.len
-modifies dst, hash_tbl, out_written
+modifies dst, out_written
 {
     out_written = 0;
-    if (src.len == 0) {
-        if (dst.len < 1) {
-            return ERR_OUTPUT_TOO_SMALL;
-        }
-        dst[0] = 0u8;
-        out_written = 1;
-        return ERR_OK;
-    }
-
-    for (usize i = 0; i < HASH_SIZE; i++)
-    invariant i <= HASH_SIZE
-    decreases HASH_SIZE - i {
-        hash_tbl[i] = 0u32;
-    }
-
-    usize op = 0;
-    usize anchor = 0;
-
-    if (src.len >= MFLIMIT + 1) {
-        const usize mflimit = src.len - MFLIMIT;
-        const usize matchlimit = src.len - LASTLITERALS;
-
-        // Seed position 0 in hash table (stored as pos + 1 so 0 means empty).
-        const u32 h0 = lz4_hash4(load_le32(src, 0));
-        hash_tbl[usize(h0)] = 1u32;
-
-        usize ip = 1;
-        usize miss = 64;
-
-        while (ip <= mflimit)
-        invariant anchor <= ip && anchor <= src.len && ip <= src.len
-        invariant op <= dst.len
-        invariant miss >= 64 && miss <= 16384
-        decreases src.len - ip {
-            const usize iter_ip = ip;
-            const u32 cur_word = load_le32(src, ip);
-            const u32 h = lz4_hash4(cur_word);
-            const usize ref_plus1 = usize(hash_tbl[usize(h)]);
-            hash_tbl[usize(h)] = u32(ip + 1);
-
-            if (ref_plus1 == 0 || ref_plus1 > ip) {
-                const usize step = miss >> 6;
-                assert step >= 1;
-                if (miss < 16384) {
-                    miss += 1;
-                }
-                if (step > mflimit - ip) {
-                    break;
-                }
-                const usize next_ip = ip + step;
-                assert next_ip <= mflimit;
-                assert next_ip > iter_ip;
-                ip = next_ip;
-                continue;
-            }
-            const usize cand = ref_plus1 - 1;
-            const usize offset = ip - cand;
-            if (offset > MAX_DISTANCE || cand + 4 > src.len || load_le32(src, cand) != cur_word) {
-                const usize step = miss >> 6;
-                assert step >= 1;
-                if (miss < 16384) {
-                    miss += 1;
-                }
-                if (step > mflimit - ip) {
-                    break;
-                }
-                const usize next_ip = ip + step;
-                assert next_ip <= mflimit;
-                assert next_ip > iter_ip;
-                ip = next_ip;
-                continue;
-            }
-
-            // Reset miss accelerator on match hit.
-            miss = 64;
-
-            // Backward extension while matching bytes precede both m_ip and m_ip - offset.
-            usize m_ip = ip;
-            while (m_ip > anchor && m_ip > offset)
-            invariant anchor <= m_ip && m_ip <= ip
-            invariant m_ip >= offset
-            decreases m_ip {
-                if (src[m_ip - 1] != src[m_ip - offset - 1]) {
-                    break;
-                }
-                m_ip -= 1;
-            }
-
-            const usize lit_len = m_ip - anchor;
-            usize p_cur = m_ip + MINMATCH;
-            while (p_cur + 8 <= matchlimit)
-            invariant p_cur >= m_ip + MINMATCH && p_cur <= matchlimit
-            invariant p_cur >= offset
-            decreases matchlimit - p_cur {
-                const usize p_ref = p_cur - offset;
-                assert p_ref + 8 <= src.len;
-                const u64 diff = load_le64(src, p_cur) ^ load_le64(src, p_ref);
-                if (diff != 0u64) {
-                    const usize eq_bytes = usize(ctz64(diff) >> 3u32);
-                    if (eq_bytes <= 8 && p_cur + eq_bytes <= matchlimit) {
-                        p_cur = p_cur + eq_bytes;
-                    }
-                    break;
-                }
-                p_cur += 8;
-            }
-            while (p_cur < matchlimit)
-            invariant p_cur >= m_ip + MINMATCH && p_cur <= matchlimit
-            invariant p_cur >= offset
-            decreases matchlimit - p_cur {
-                const usize p_ref = p_cur - offset;
-                if (src[p_cur] != src[p_ref]) {
-                    break;
-                }
-                p_cur += 1;
-            }
-
-            const usize ml_code = p_cur - m_ip - MINMATCH;
-
-            // Emit token byte.
-            if (op >= dst.len) {
-                return ERR_OUTPUT_TOO_SMALL;
-            }
-            const usize tok_pos = op;
-            op += 1;
-
-            const u8 hi_nib = lit_len >= 15 ? 15u8 : u8(lit_len);
-            const u8 lo_nib = ml_code >= 15 ? 15u8 : u8(ml_code);
-            dst[tok_pos] = (hi_nib << 4u8) | lo_nib;
-
-            if (lit_len >= 15) {
-                usize next_op = op;
-                if (!write_len_ext(dst, op, lit_len - 15, next_op)) {
-                    return ERR_OUTPUT_TOO_SMALL;
-                }
-                op = next_op;
-            }
-
-            // Copy literals (fast 16-byte SIMD wild copy when headroom permits!).
-            if (lit_len > dst.len - op) {
-                return ERR_OUTPUT_TOO_SMALL;
-            }
-            if (lit_len <= 16 && anchor <= src.len && src.len - anchor >= 16 && op <= dst.len && dst.len - op >= 16) {
-                const usize a_end = anchor + 16;
-                const usize o_end = op + 16;
-                assert a_end <= src.len;
-                assert o_end <= dst.len;
-                vstore(dst, op, vload(u8x16, src, anchor));
-            } else if (lit_len > 0) {
-                copy_nonoverlap(src, anchor, dst, op, lit_len);
-            }
-            op += lit_len;
-
-            // Emit 2-byte little-endian offset.
-            if (dst.len - op < 2) {
-                return ERR_OUTPUT_TOO_SMALL;
-            }
-            store_le16(dst, op, u16(offset));
-            op += 2;
-
-            // Emit match length extension bytes.
-            if (ml_code >= 15) {
-                usize next_op = op;
-                if (!write_len_ext(dst, op, ml_code - 15, next_op)) {
-                    return ERR_OUTPUT_TOO_SMALL;
-                }
-                op = next_op;
-            }
-
-            anchor = p_cur;
-            if (p_cur > mflimit || p_cur <= iter_ip) {
-                break;
-            }
-
-            // Populate hash table at p_cur - 2 to catch overlapping matches cleanly.
-            const usize h_pos = p_cur - 2;
-            const u32 h_prev = lz4_hash4(load_le32(src, h_pos));
-            hash_tbl[usize(h_prev)] = u32(h_pos + 1);
-            ip = p_cur;
-        }
-    }
-
-    // Emit mandatory final literal-only sequence (`src[anchor..src.len]`).
+    usize op = op_in;
     const usize last_lit = src.len - anchor;
     if (op >= dst.len) {
         return ERR_OUTPUT_TOO_SMALL;
@@ -479,19 +429,293 @@ modifies dst, hash_tbl, out_written
     return ERR_OK;
 }
 
+// Fast 13-bit (8192-entry u16 = 16 KiB L1-resident) block compressor for `src.len <= 65536`:
+// ZERO `offset > MAX_DISTANCE` check, half the hash collisions, ZERO `callq memcpy` spills!
+u32 compress_block_small16(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    out usize out_written
+)
+requires src.len >= MFLIMIT + 1 && src.len <= 65536
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    u16[8192] ht16;
+    for (usize i = 0; i < 8192; i++)
+    invariant i <= 8192
+    decreases 8192 - i {
+        ht16[i] = 0u16;
+    }
+
+    usize op = 0;
+    usize anchor = 0;
+    const usize mflimit = src.len - MFLIMIT;
+    const usize matchlimit = src.len - LASTLITERALS;
+
+    // Seed position 0 (stored as u16(pos); pos 0 -> 0, so we check `cand < cur_ip` AND match word).
+    ht16[usize(lz4_hash4_13(load_le32(src, 0)))] = 0u16;
+
+    usize ip = 1;
+    while (ip <= mflimit)
+    invariant anchor <= ip && anchor <= src.len && ip <= src.len
+    invariant op <= dst.len
+    decreases src.len - ip {
+        const usize outer_ip = ip;
+        usize cur_ip = ip;
+        usize miss = 64;
+        usize cand = 0;
+        bool found = false;
+
+        // Ultra-tight leaf inner search loop: 13-bit hash, NO MAX_DISTANCE check, NO spills!
+        while (cur_ip <= mflimit)
+        invariant cur_ip >= outer_ip && cur_ip <= mflimit
+        invariant miss >= 64 && miss <= 65600
+        invariant cand < src.len
+        decreases mflimit - cur_ip {
+            const u32 cur_word = load_le32(src, cur_ip);
+            const u32 h = lz4_hash4_13(cur_word);
+            const usize c = usize(ht16[usize(h)]);
+            ht16[usize(h)] = u16(cur_ip);
+
+            if (c < cur_ip) {
+                assert c + 4 <= src.len;
+                if (load_le32(src, c) == cur_word) {
+                    cand = c;
+                    found = true;
+                    break;
+                }
+            }
+            const usize step = miss >> 6;
+            assert step >= 1;
+            if (miss < 65600) {
+                miss += 1;
+            }
+            if (step > mflimit - cur_ip) {
+                break;
+            }
+            const usize next_cur = cur_ip + step;
+            assert next_cur > cur_ip && next_cur <= mflimit;
+            cur_ip = next_cur;
+        }
+
+        if (!found) {
+            break;
+        }
+        if (cand >= cur_ip) {
+            break;
+        }
+        const usize offset = cur_ip - cand;
+        assert offset >= 1 && offset <= MAX_DISTANCE;
+
+        usize m_ip = cur_ip;
+        while (m_ip > anchor)
+        invariant anchor <= m_ip && m_ip <= cur_ip && m_ip <= mflimit
+        invariant m_ip >= offset
+        decreases m_ip - anchor {
+            if (m_ip <= offset) {
+                break;
+            }
+            if (src[m_ip - 1] != src[m_ip - offset - 1]) {
+                break;
+            }
+            m_ip -= 1;
+        }
+
+        const usize lit_len = m_ip - anchor;
+        const usize ref_base = m_ip - offset;
+        const usize max_m = matchlimit - m_ip;
+        assert ref_base < m_ip;
+        assert max_m >= MINMATCH && max_m <= MAX_BLOCK_SIZE;
+        assert m_ip + max_m <= src.len;
+        const usize m = extend_match_lz4(src, ref_base, m_ip, max_m);
+        const usize ml_code = m - MINMATCH;
+        const usize p_cur = m_ip + m;
+        assert p_cur <= src.len;
+        usize next_op = op;
+        if (!emit_seq_leaf(src, dst, op, anchor, lit_len, offset, ml_code, next_op)) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        op = next_op;
+        anchor = p_cur;
+
+        if (p_cur > mflimit || p_cur <= outer_ip) {
+            break;
+        }
+
+        const usize h_pos = p_cur - 2;
+        ht16[usize(lz4_hash4_13(load_le32(src, h_pos)))] = u16(h_pos);
+        ip = p_cur;
+    }
+
+    return emit_final_literals(src, dst, anchor, op, out_written);
+}
+
+/// Compresses `src` into an LZ4 raw block in `dst` using caller-provided 4096-entry
+/// `u32` workspace `hash_tbl`. Returns `ERR_OK` and sets `out_written` on success.
+pub u32 compress_block_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] hash_tbl,
+    out usize out_written
+)
+requires src.len <= MAX_BLOCK_SIZE
+requires hash_tbl.len >= HASH_SIZE
+ensures out_written <= dst.len
+modifies dst, hash_tbl, out_written
+{
+    out_written = 0;
+    if (src.len == 0) {
+        if (dst.len < 1) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        dst[0] = 0u8;
+        out_written = 1;
+        return ERR_OK;
+    }
+    if (src.len < MFLIMIT + 1) {
+        return emit_final_literals(src, dst, 0, 0, out_written);
+    }
+    if (src.len <= 65536) {
+        return compress_block_small16(src, dst, out_written);
+    }
+
+    for (usize i = 0; i < HASH_SIZE; i++)
+    invariant i <= HASH_SIZE
+    decreases HASH_SIZE - i {
+        hash_tbl[i] = 0u32;
+    }
+
+    usize op = 0;
+    usize anchor = 0;
+    const usize mflimit = src.len - MFLIMIT;
+    const usize matchlimit = src.len - LASTLITERALS;
+
+    hash_tbl[usize(lz4_hash4_12(load_le32(src, 0)))] = 1u32;
+    usize ip = 1;
+
+    while (ip <= mflimit)
+    invariant anchor <= ip && anchor <= src.len && ip <= src.len
+    invariant op <= dst.len
+    decreases src.len - ip {
+        const usize outer_ip = ip;
+        usize cur_ip = ip;
+        usize miss = 64;
+        usize cand = 0;
+        bool found = false;
+
+        while (cur_ip <= mflimit)
+        invariant cur_ip >= outer_ip && cur_ip <= mflimit
+        invariant miss >= 64 && miss <= 16384
+        invariant cand < src.len
+        decreases mflimit - cur_ip {
+            const u32 cur_word = load_le32(src, cur_ip);
+            const u32 h = lz4_hash4_12(cur_word);
+            const usize ref_plus1 = usize(hash_tbl[usize(h)]);
+            hash_tbl[usize(h)] = u32(cur_ip + 1);
+
+            if (ref_plus1 > 0 && ref_plus1 <= cur_ip) {
+                const usize c = ref_plus1 - 1;
+                assert c + 4 <= src.len;
+                if (cur_ip - c <= MAX_DISTANCE && load_le32(src, c) == cur_word) {
+                    cand = c;
+                    found = true;
+                    break;
+                }
+            }
+            const usize step = miss >> 6;
+            assert step >= 1;
+            if (miss < 16384) {
+                miss += 1;
+            }
+            if (step > mflimit - cur_ip) {
+                break;
+            }
+            const usize next_cur = cur_ip + step;
+            assert next_cur > cur_ip && next_cur <= mflimit;
+            cur_ip = next_cur;
+        }
+
+        if (!found) {
+            break;
+        }
+        if (cand >= cur_ip) {
+            break;
+        }
+        const usize offset = cur_ip - cand;
+        if (offset > MAX_DISTANCE) {
+            break;
+        }
+
+        usize m_ip = cur_ip;
+        while (m_ip > anchor)
+        invariant anchor <= m_ip && m_ip <= cur_ip && m_ip <= mflimit
+        invariant m_ip >= offset
+        decreases m_ip - anchor {
+            if (m_ip <= offset) {
+                break;
+            }
+            if (src[m_ip - 1] != src[m_ip - offset - 1]) {
+                break;
+            }
+            m_ip -= 1;
+        }
+
+        const usize lit_len = m_ip - anchor;
+        const usize ref_base = m_ip - offset;
+        const usize max_m = matchlimit - m_ip;
+        assert ref_base < m_ip;
+        assert max_m >= MINMATCH && max_m <= MAX_BLOCK_SIZE;
+        assert m_ip + max_m <= src.len;
+        const usize m = extend_match_lz4(src, ref_base, m_ip, max_m);
+        const usize ml_code = m - MINMATCH;
+        const usize p_cur = m_ip + m;
+        assert p_cur <= src.len;
+        usize next_op = op;
+        if (!emit_seq_leaf(src, dst, op, anchor, lit_len, offset, ml_code, next_op)) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        op = next_op;
+        anchor = p_cur;
+
+        if (p_cur > mflimit || p_cur <= outer_ip) {
+            break;
+        }
+
+        const usize h_pos = p_cur - 2;
+        hash_tbl[usize(lz4_hash4_12(load_le32(src, h_pos)))] = u32(h_pos + 1);
+        ip = p_cur;
+    }
+
+    return emit_final_literals(src, dst, anchor, op, out_written);
+}
+
 /// Zero-heap convenience LZ4 block compressor (uses a 16 KiB stack hash table).
 pub u32 compress_block(noalias const u8[] src, noalias u8[] dst, out usize out_written)
 requires src.len <= MAX_BLOCK_SIZE
 ensures out_written <= dst.len
 modifies dst, out_written
 {
+    if (src.len == 0) {
+        if (dst.len < 1) {
+            out_written = 0;
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        dst[0] = 0u8;
+        out_written = 1;
+        return ERR_OK;
+    }
+    if (src.len < MFLIMIT + 1) {
+        return emit_final_literals(src, dst, 0, 0, out_written);
+    }
+    if (src.len <= 65536) {
+        return compress_block_small16(src, dst, out_written);
+    }
     u32[4096] hash_tbl;
     return compress_block_ws(src, dst, hash_tbl, out_written);
 }
 
-// Reads LZ4 literal length extension bytes (255 continuation), checking input truncation
-// BEFORE output capacity so truncated inputs return `ERR_TRUNCATED` (never `ERR_OUTPUT_TOO_SMALL`).
-inline u32 read_lit_len_ext(
+u32 read_lit_len_ext(
     const u8[] src,
     usize ip_in,
     usize dst_rem,
@@ -539,8 +763,7 @@ modifies ip_out, len_out
     return ERR_TRUNCATED;
 }
 
-// Reads LZ4 match length extension bytes (255 continuation), checking overflow and remaining limit.
-inline u32 read_len_ext(
+u32 read_len_ext(
     const u8[] src,
     usize ip_in,
     usize base_len,
@@ -579,153 +802,28 @@ modifies ip_out, len_out
     return ERR_TRUNCATED;
 }
 
-/// Decompresses an LZ4 raw block from `src` into `dst[start_out..]`, allowing optional
-/// prefix history in `dst[0..start_out]` (for LZ4 linked-block frames).
-/// Writes the number of bytes produced by THIS block to `out_written`.
-pub u32 decompress_block_at(
+// Separate exact safe tail decoder (called ONLY once after the leaf fast loop exits!).
+u32 decompress_block_tail(
     noalias const u8[] src,
     noalias u8[] dst,
     usize start_out,
+    usize ip_in,
+    usize op_in,
+    bool saw_match_in,
+    usize last_ms_in,
     out usize out_written
 )
-requires start_out <= dst.len
+requires ip_in <= src.len
+requires start_out <= op_in && op_in <= dst.len
 ensures out_written <= dst.len - start_out
 modifies dst, out_written
 {
     out_written = 0;
-    if (src.len == 0) {
-        return ERR_TRUNCATED;
-    }
+    usize ip = ip_in;
+    usize op = op_in;
+    bool saw_match = saw_match_in;
+    usize last_match_start = last_ms_in;
 
-    usize ip = 0;
-    usize op = start_out;
-    bool saw_match = false;
-    usize last_match_start = start_out;
-
-    // ========================================================================
-    // FAST INNER LOOP: while >= 24 input bytes and >= 48 output bytes remain,
-    // short literals (<15B) and short matches (<=18B, offset>=16) execute via
-    // 1-2 `vload(u8x16)` / `vstore(u8x16)` wild copies with ZERO byte loops!
-    // ========================================================================
-    while (src.len - ip >= 24 && dst.len - op >= 48)
-    invariant ip <= src.len
-    invariant op >= start_out && op <= dst.len
-    decreases src.len - ip {
-        const usize iter_ip = ip;
-        const u8 token = src[ip];
-        ip += 1;
-
-        const usize lit_nib = usize(token >> 4u8);
-        if (lit_nib < 15) {
-            // Fast wild 16-byte SIMD literal copy (src rem >= 23, dst rem >= 48).
-            assert ip + 16 <= src.len;
-            assert op + 16 <= dst.len;
-            vstore(dst, op, vload(u8x16, src, ip));
-            ip += lit_nib;
-            op += lit_nib;
-        } else {
-            usize next_ip = ip;
-            usize lit_len = 0;
-            const u32 lrc = read_lit_len_ext(src, ip, dst.len - op, next_ip, lit_len);
-            if (lrc != ERR_OK) {
-                return lrc;
-            }
-            assert next_ip > iter_ip;
-            ip = next_ip;
-            assert lit_len <= src.len - ip;
-            assert lit_len <= dst.len - op;
-            copy_nonoverlap(src, ip, dst, op, lit_len);
-            ip += lit_len;
-            op += lit_len;
-            if (ip == src.len) {
-                if (saw_match && (lit_len < LASTLITERALS || op < last_match_start || op - last_match_start < MFLIMIT)) {
-                    return ERR_CORRUPT;
-                }
-                out_written = op - start_out;
-                return ERR_OK;
-            }
-        }
-
-        if (ip <= iter_ip || ip > src.len || op > dst.len || op < start_out) {
-            return ERR_CORRUPT;
-        }
-        if (src.len - ip < 2) {
-            return ERR_TRUNCATED;
-        }
-        const usize offset = usize(load_le16(src, ip));
-        ip += 2;
-        if (offset == 0 || offset > op) {
-            return ERR_INVALID_OFFSET;
-        }
-        const usize match_start = op - offset;
-
-        const usize ml_nib = usize(token & 15u8);
-        if (ml_nib < 15 && dst.len - op >= 32) {
-            const usize match_len = ml_nib + MINMATCH; // 4..18
-            if (offset >= 16) {
-                assert match_start + 16 <= dst.len;
-                assert op + 16 <= dst.len;
-                vstore(dst, op, vload(u8x16, dst, match_start));
-                if (match_len > 16) {
-                    assert match_start + 32 <= dst.len;
-                    assert op + 32 <= dst.len;
-                    vstore(dst, op + 16, vload(u8x16, dst, match_start + 16));
-                }
-            } else if (offset >= 8) {
-                assert match_start + 8 <= dst.len;
-                assert op + 8 <= dst.len;
-                store_le64(dst, op, load_le64(dst, match_start));
-                store_le64(dst, op + 8, load_le64(dst, match_start + 8));
-                if (match_len > 16) {
-                    store_le64(dst, op + 16, load_le64(dst, match_start + 16));
-                }
-            } else {
-                copy_match_general(dst, op, match_start, match_len, offset);
-            }
-            const usize next_op = op + match_len;
-            assert next_op <= dst.len;
-            assert next_op >= start_out;
-            last_match_start = op;
-            op = next_op;
-        } else {
-            usize match_len = ml_nib + MINMATCH;
-            if (ml_nib == 15) {
-                if (ip >= src.len) {
-                    return ERR_TRUNCATED;
-                }
-                if (dst.len - op < 19) {
-                    return ERR_OUTPUT_TOO_SMALL;
-                }
-                usize next_ip = ip;
-                usize total_ml = 19;
-                const u32 mrc = read_len_ext(src, ip, 19, dst.len - op, next_ip, total_ml);
-                if (mrc != ERR_OK) {
-                    return mrc;
-                }
-                assert next_ip > iter_ip;
-                ip = next_ip;
-                match_len = total_ml;
-            }
-            if (match_len > dst.len - op) {
-                return ERR_OUTPUT_TOO_SMALL;
-            }
-            copy_match_general(dst, op, match_start, match_len, offset);
-            last_match_start = op;
-            op += match_len;
-        }
-        saw_match = true;
-        // LZ4 block format forbids ending immediately after a match (last sequence must be literals-only).
-        if (ip == src.len) {
-            return ERR_CORRUPT;
-        }
-        if (ip <= iter_ip) {
-            return ERR_CORRUPT;
-        }
-    }
-
-    // ========================================================================
-    // EXACT SAFE TAIL LOOP (handles final sequences with zero overrun reads/writes)
-    // ========================================================================
     while (ip < src.len)
     invariant ip <= src.len
     invariant op >= start_out && op <= dst.len
@@ -812,6 +910,167 @@ modifies dst, out_written
     }
 
     return ERR_CORRUPT;
+}
+
+// Inline literal decoder with tight postconditions (`out_ip + 17 <= src.len`, `out_op + 34 <= dst.len`,
+// `out_ip > iter_ip`, `out_op >= iter_op`): eliminates phi-join loss after `if (lit_nib < 15) / else`,
+// removing 8 redundant runtime bounds checks and 6 stack spills from `decompress_block_at`'s hot loop!
+// Returns: ERR_OK (proceed to match), 255 (near end of block -> break to tail), or ERR_* (error).
+inline u32 decode_lits_inline(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    usize iter_ip,
+    usize iter_op,
+    usize lit_nib,
+    out usize out_ip,
+    out usize out_op
+)
+requires src.len <= MAX_BLOCK_SIZE && dst.len <= MAX_BLOCK_SIZE
+requires iter_ip <= src.len && src.len - iter_ip >= 32
+requires iter_op <= dst.len && dst.len - iter_op >= 48
+requires lit_nib <= 15
+ensures out_ip > iter_ip && out_ip + 17 <= src.len
+ensures out_op >= iter_op && out_op + 34 <= dst.len
+modifies dst, out_ip, out_op
+{
+    const usize ip1 = iter_ip + 1;
+    if (lit_nib < 15) {
+        assert ip1 + 16 <= src.len;
+        assert iter_op + 16 <= dst.len;
+        vstore(dst, iter_op, vload(u8x16, src, ip1));
+        out_ip = ip1 + lit_nib;
+        out_op = iter_op + lit_nib;
+        return ERR_OK;
+    }
+    usize lit_ip = ip1;
+    usize lit_len = 0;
+    const u32 lrc = read_lit_len_ext(src, ip1, dst.len - iter_op, lit_ip, lit_len);
+    if (lrc != ERR_OK) {
+        out_ip = ip1;
+        out_op = iter_op;
+        return lrc;
+    }
+    if (lit_ip + lit_len + 18 > src.len || iter_op + lit_len + 34 > dst.len) {
+        out_ip = ip1;
+        out_op = iter_op;
+        return 255u32;
+    }
+    if (lit_len <= 32 && lit_ip + 32 <= src.len && iter_op + 32 <= dst.len) {
+        vstore(dst, iter_op, vload(u8x16, src, lit_ip));
+        vstore(dst, iter_op + 16, vload(u8x16, src, lit_ip + 16));
+    } else {
+        copy_nonoverlap(src, lit_ip, dst, iter_op, lit_len);
+    }
+    out_ip = lit_ip + lit_len;
+    out_op = iter_op + lit_len;
+    return ERR_OK;
+}
+
+/// Decompresses an LZ4 raw block from `src` into `dst[start_out..]`, allowing optional
+/// prefix history in `dst[0..start_out]` (for LZ4 linked-block frames).
+/// Writes the number of bytes produced by THIS block to `out_written`.
+///
+/// Straight-through single-loop overrun SIMD decoder (ZERO duplicate branches, ZERO ping-pong):
+///   - `lit_nib < 15`: single 16B `vload`/`vstore` overrun copy.
+///   - `lit_nib == 15 && lit_len <= 32`: two 16B `vload`/`vstore` overrun copies (zero `memcpy`!).
+///   - `lit_len > 32`: `copy_nonoverlap`.
+///   - Match copy: inline 16B/8B overrun for `ml_nib < 15`, out-of-line `copy_match_general`
+///     for `ml_nib == 15` / `offset < 8`!
+pub u32 decompress_block_at(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    usize start_out,
+    out usize out_written
+)
+requires start_out <= dst.len
+ensures out_written <= dst.len - start_out
+modifies dst, out_written
+{
+    out_written = 0;
+    if (src.len == 0) {
+        return ERR_TRUNCATED;
+    }
+
+    usize ip = 0;
+    usize op = start_out;
+    usize last_match_start = start_out;
+
+    while (src.len <= MAX_BLOCK_SIZE && dst.len <= MAX_BLOCK_SIZE
+           && src.len - ip >= 32 && dst.len - op >= 48)
+    invariant ip <= src.len
+    invariant op >= start_out && op <= dst.len
+    decreases src.len - ip {
+        const usize iter_ip = ip;
+        const usize iter_op = op;
+        const u8 token = src[iter_ip];
+        const usize lit_nib = usize(token >> 4u8);
+        const usize ml_nib = usize(token & 15u8);
+
+        // 1. Literals via tight-contract `decode_lits_inline` (eliminates 8 checks + 6 spills!).
+        usize cur_ip = iter_ip;
+        usize cur_op = iter_op;
+        const u32 lrc = decode_lits_inline(src, dst, iter_ip, iter_op, lit_nib, cur_ip, cur_op);
+        if (lrc == 255u32) {
+            break;
+        }
+        if (lrc != ERR_OK) {
+            return lrc;
+        }
+
+        // 2. Match offset + match length (`cur_ip + 17 <= src.len` and `cur_op + 34 <= dst.len` proved!).
+        const usize offset = usize(load_le16(src, cur_ip));
+        cur_ip += 2;
+        if (offset == 0 || offset > cur_op) {
+            return ERR_INVALID_OFFSET;
+        }
+        const usize match_start = cur_op - offset;
+        if (ml_nib < 15) {
+            const usize match_len = ml_nib + MINMATCH; // 4..18
+            if (offset >= 16) {
+                assert match_start + 16 <= dst.len;
+                assert cur_op + 16 <= dst.len;
+                vstore(dst, cur_op, vload(u8x16, dst, match_start));
+                if (match_len > 16) {
+                    assert match_start + 32 <= dst.len;
+                    assert cur_op + 32 <= dst.len;
+                    vstore(dst, cur_op + 16, vload(u8x16, dst, match_start + 16));
+                }
+            } else if (offset >= 8) {
+                assert match_start + 8 <= dst.len;
+                assert cur_op + 24 <= dst.len;
+                store_le64(dst, cur_op, load_le64(dst, match_start));
+                store_le64(dst, cur_op + 8, load_le64(dst, match_start + 8));
+                if (match_len > 16) {
+                    store_le64(dst, cur_op + 16, load_le64(dst, match_start + 16));
+                }
+            } else {
+                copy_match_general(dst, cur_op, match_start, match_len, offset);
+            }
+            assert cur_ip > iter_ip && cur_ip <= src.len;
+            last_match_start = cur_op;
+            ip = cur_ip;
+            op = cur_op + match_len;
+            continue;
+        }
+
+        usize nip = cur_ip;
+        usize total_ml = 19;
+        const u32 mrc = read_len_ext(src, cur_ip, 19, dst.len - cur_op, nip, total_ml);
+        if (mrc != ERR_OK) {
+            return mrc;
+        }
+        if (nip >= src.len) {
+            return ERR_CORRUPT;
+        }
+        copy_match_general(dst, cur_op, match_start, total_ml, offset);
+        assert nip > iter_ip && nip <= src.len;
+        last_match_start = cur_op;
+        ip = nip;
+        op = cur_op + total_ml;
+    }
+
+    const bool saw_match = ip > 0;
+    return decompress_block_tail(src, dst, start_out, ip, op, saw_match, last_match_start, out_written);
 }
 
 /// Decompresses an LZ4 raw block from `src` into `dst`.

@@ -1,6 +1,6 @@
 # Verified SIMD Streaming JSON Pull Parser (`json.pull`)
 
-Clean-room, zero-`unsafe`, zero-allocation RFC 8259 streaming pull parser written in Rhenium, decoding numbers directly to IEEE-754 `float64` via `libs/decimal` (`decimal.f64`) and certified under `--minimal-tcb --no-abort-alloc --verify-translation` (**532/532** elementary proof obligations, `domain_step=0`).
+Clean-room, zero-`unsafe`, zero-allocation RFC 8259 streaming pull parser written in Rhenium, decoding numbers directly to IEEE-754 `float64` via `libs/decimal` (`decimal.f64`) and certified under `--minimal-tcb --no-abort-alloc --verify-translation` (**850/850** elementary proof obligations, `domain_step=0`).
 
 ## Architecture & Contract
 

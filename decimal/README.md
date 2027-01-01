@@ -1,6 +1,6 @@
 # Verified Decimal-to-`float64` Parser (`decimal.f64`)
 
-Clean-room, zero-`unsafe`, zero-allocation IEEE-754 binary64 decimal parser written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation` (**666/666** elementary proof obligations, `domain_step=0`).
+Clean-room, zero-`unsafe`, zero-allocation IEEE-754 binary64 decimal parser written in Rhenium and certified under `--minimal-tcb --no-abort-alloc --verify-translation` (**905/905** elementary proof obligations, `domain_step=0`).
 
 ## Architecture
 
