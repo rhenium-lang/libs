@@ -1,0 +1,1219 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room verified strict RFC 3986 URI / URI-Reference parser, strict IPv4 & IPv6
+//! address parsers, RFC 3986 §5.2.4 `remove_dot_segments` path normalizer, and
+//! RFC 3986 §2.1 percent-encoding / decoding utilities.
+//!
+//! Architecture & Contracts:
+//!   - Zero-allocation span-based `ParsedUri` returning exact byte spans (`start`, `len`)
+//!     for `scheme`, `userinfo`, `host`, `port`, `path`, `query`, and `fragment`, plus
+//!     explicit presence flags (`has_scheme`, `has_authority`, `has_userinfo`, `has_port`,
+//!     `has_port_num`, `has_query`, `has_fragment`), parsed `port_num` (`0..=65535`), and
+//!     classified `host_kind` (`HOST_NONE`, `HOST_REG_NAME`, `HOST_IPV4`, `HOST_IPV6`,
+//!     `HOST_IPVFUTURE`).
+//!   - For `HOST_IPV6` and `HOST_IPVFUTURE`, the `host` span matches the exact RFC 3986
+//!     `IP-literal` production including enclosing `[` and `]` brackets; the inner literal
+//!     is `src[host.start + 1 .. host.start + host.len - 1]`.
+//!   - Strict IPv4 parser (`parse_ipv4`) enforces RFC 3986 `dec-octet` (rejecting leading
+//!     zeros, octal/hex notation, overflow > 255, and trailing garbage).
+//!   - Strict IPv6 parser (`parse_ipv6`) enforces RFC 3986 §3.2.2 `IPv6address` grammar:
+//!     1..4 hex digits per hextet, at most one `::` compressing >= 1 zero group
+//!     (`left + right <= 7`), exact 8 groups without `::`, and optional trailing embedded
+//!     strict IPv4 (`ls32`).
+//!   - Exact RFC 3986 §5.2.4 `remove_dot_segments` normalizer operating into a caller
+//!     buffer without mutating input or allocating heap memory.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
+module uri.rfc3986;
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_EMPTY = -1;
+pub const i32 ERR_INVALID_SCHEME = -2;
+pub const i32 ERR_INVALID_USERINFO = -3;
+pub const i32 ERR_INVALID_HOST = -4;
+pub const i32 ERR_INVALID_PORT = -5;
+pub const i32 ERR_INVALID_PATH = -6;
+pub const i32 ERR_INVALID_QUERY = -7;
+pub const i32 ERR_INVALID_FRAGMENT = -8;
+pub const i32 ERR_INVALID_PERCENT = -9;
+pub const i32 ERR_INVALID_IPV4 = -10;
+pub const i32 ERR_INVALID_IPV6 = -11;
+pub const i32 ERR_BUFFER_TOO_SMALL = -12;
+pub const i32 ERR_INVALID_ARG = -13;
+pub const u32 HOST_NONE = 0u32;
+pub const u32 HOST_REG_NAME = 1u32;
+pub const u32 HOST_IPV4 = 2u32;
+pub const u32 HOST_IPV6 = 3u32;
+pub const u32 HOST_IPVFUTURE = 4u32;
+pub const usize MAX_INPUT_SIZE = 268_435_456; // 256 MiB
+pub struct UriSpan {
+    usize start;
+    usize len;
+}
+
+pub struct ParsedUri {
+    UriSpan scheme;
+    UriSpan userinfo;
+    UriSpan host;
+    UriSpan port;
+    UriSpan path;
+    UriSpan query;
+    UriSpan fragment;
+    u32 host_kind;
+    u32 port_num;
+    u8 has_scheme;
+    u8 has_authority;
+    u8 has_userinfo;
+    u8 has_port;
+    u8 has_port_num;
+    u8 has_query;
+    u8 has_fragment;
+    u8 pad0;
+}
+
+// Bit flags for RFC 3986 ASCII character classification.
+const u8 CF_ALPHA = 1u8; // A-Z, a-z
+const u8 CF_DIGIT = 2u8; // 0-9
+const u8 CF_HEX = 4u8; // 0-9, A-F, a-f
+const u8 CF_UNRESERVED = 8u8; // ALPHA / DIGIT / "-" / "." / "_" / "~"
+const u8 CF_SUBDELIM = 16u8; // "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "="
+const u8 CF_SCHEME = 32u8; // ALPHA / DIGIT / "+" / "-" / "."
+// 256-byte RFC 3986 lookup table (only printable ASCII subset has non-zero entries).
+const u8[256] CHAR_FLAGS = {
+    // 0x00..0x1F (controls)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x20 ' ' .. 0x2F '/'
+    0u8, // 0x20 ' '
+    16u8, // 0x21 '!' sub-delim
+    0u8, // 0x22 '"'
+    0u8, // 0x23 '#'
+    16u8, // 0x24 '$' sub-delim
+    0u8, // 0x25 '%'
+    16u8, // 0x26 '&' sub-delim
+    16u8, // 0x27 '\'' sub-delim
+    16u8, // 0x28 '(' sub-delim
+    16u8, // 0x29 ')' sub-delim
+    16u8, // 0x2A '*' sub-delim
+    48u8, // 0x2B '+' sub-delim | scheme
+    16u8, // 0x2C ',' sub-delim
+    40u8, // 0x2D '-' unreserved | scheme
+    40u8, // 0x2E '.' unreserved | scheme
+    0u8, // 0x2F '/'
+    // 0x30 '0' .. 0x39 '9' (DIGIT|HEX|UNRESERVED|SCHEME = 2|4|8|32 = 46)
+    46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 0u8, // 0x3A ':'
+    16u8, // 0x3B ';' sub-delim
+    0u8, // 0x3C '<'
+    16u8, // 0x3D '=' sub-delim
+    0u8, // 0x3E '>'
+    0u8, // 0x3F '?'
+    // 0x40 '@' .. 0x4F 'O'
+    0u8, // 0x40 '@'
+    45u8, 45u8, 45u8, 45u8, 45u8, 45u8, // 'A'..'F' (ALPHA|HEX|UNRESERVED|SCHEME = 1|4|8|32 = 45)
+    41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, // 'G'..'O' (ALPHA|UNRESERVED|SCHEME = 41)
+    // 0x50 'P' .. 0x5F '_'
+    41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, // 'P'..'Z'
+    0u8, // 0x5B '['
+    0u8, // 0x5C '\\'
+    0u8, // 0x5D ']'
+    0u8, // 0x5E '^'
+    8u8, // 0x5F '_' unreserved
+    // 0x60 '`' .. 0x6F 'o'
+    0u8, // 0x60 '`'
+    45u8, 45u8, 45u8, 45u8, 45u8, 45u8, // 'a'..'f'
+    41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, // 'g'..'o'
+    // 0x70 'p' .. 0x7F DEL
+    41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, // 'p'..'z'
+    0u8, // 0x7B '{'
+    0u8, // 0x7C '|'
+    0u8, // 0x7D '}'
+    8u8, // 0x7E '~' unreserved
+    0u8, // 0x7F DEL
+    // 0x80..0xFF (non-ASCII: forbidden in RFC 3986 URI)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+};
+const u8[16] HEX_UPPER = {
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F'
+};
+inline bool is_alpha(u8 c) {
+    return (CHAR_FLAGS[usize(c)] & CF_ALPHA) != 0u8;
+}
+
+inline bool is_digit(u8 c) {
+    return c >= b'0' && c <= b'9';
+}
+
+inline bool is_hex(u8 c) {
+    return (CHAR_FLAGS[usize(c)] & CF_HEX) != 0u8;
+}
+
+inline u8 hex_val(u8 c)
+ensures result <= 15u8
+{
+    if (c >= b'0' && c <= b'9') {
+        return c - b'0';
+    }
+    if (c >= b'a' && c <= b'f') {
+        return (c - b'a') + 10u8;
+    }
+    if (c >= b'A' && c <= b'F') {
+        return (c - b'A') + 10u8;
+    }
+    return 0u8;
+}
+
+inline bool is_scheme_cont(u8 c) {
+    return (CHAR_FLAGS[usize(c)] & CF_SCHEME) != 0u8;
+}
+
+inline bool is_unreserved_or_subdelim(u8 c) {
+    return (CHAR_FLAGS[usize(c)] & (CF_UNRESERVED | CF_SUBDELIM)) != 0u8;
+}
+
+inline bool is_unreserved(u8 c) {
+    return (CHAR_FLAGS[usize(c)] & CF_UNRESERVED) != 0u8;
+}
+
+inline bool is_pchar_plain(u8 c) {
+    return is_unreserved_or_subdelim(c) || c == b':' || c == b'@';
+}
+
+// ============================================================================
+// Strict RFC 3986 IPv4 Address Parser (rejects leading zeros / octal / >255)
+// ============================================================================
+/// Parse a strict RFC 3986 `IPv4address` over `src[start..end]` into `out4[0..4]`.
+i32 parse_ipv4_range(const u8[] src, usize start, usize end, u8[] out4)
+requires start <= end && end <= src.len
+requires out4.len == 4
+modifies out4
+{
+    const usize n = end - start;
+    if (n < 7 || n > 15) {
+        return ERR_INVALID_IPV4;
+    }
+    u8[4] tmp = { 0u8, 0u8, 0u8, 0u8 };
+    usize pos = start;
+    for (usize oct = 0; oct < 4; oct++)
+    invariant oct <= 4
+    invariant pos >= start && pos <= end
+    decreases 4 - oct {
+        if (oct > 0) {
+            if (pos >= end || src[pos] != b'.') {
+                return ERR_INVALID_IPV4;
+            }
+            pos += 1;
+        }
+        if (pos >= end) {
+            return ERR_INVALID_IPV4;
+        }
+        const u8 d0 = src[pos];
+        if (d0 < b'0' || d0 > b'9') {
+            return ERR_INVALID_IPV4;
+        }
+        u32 val = u32(d0 - b'0');
+        pos += 1;
+        if (d0 == b'0') {
+            // Strict RFC 3986 dec-octet: NO leading zeros (e.g., "00", "01").
+            if (pos < end && src[pos] >= b'0' && src[pos] <= b'9') {
+                return ERR_INVALID_IPV4;
+            }
+            tmp[oct] = 0u8;
+        } else {
+            // 1..3 digits (first digit is '1'..'9').
+            if (pos < end) {
+                const u8 d1 = src[pos];
+                if (d1 >= b'0' && d1 <= b'9') {
+                    val = val * 10u32 + u32(d1 - b'0');
+                    pos += 1;
+                    if (pos < end) {
+                        const u8 d2 = src[pos];
+                        if (d2 >= b'0' && d2 <= b'9') {
+                            val = val * 10u32 + u32(d2 - b'0');
+                            pos += 1;
+                            if (pos < end && src[pos] >= b'0' && src[pos] <= b'9') {
+                                return ERR_INVALID_IPV4;
+                            }
+                        }
+                    }
+                }
+            }
+            if (val > 255u32) {
+                return ERR_INVALID_IPV4;
+            }
+            tmp[oct] = u8(val);
+        }
+    }
+    if (pos != end) {
+        return ERR_INVALID_IPV4;
+    }
+    out4[0] = tmp[0];
+    out4[1] = tmp[1];
+    out4[2] = tmp[2];
+    out4[3] = tmp[3];
+    return ERR_OK;
+}
+
+/// Parse a strict RFC 3986 IPv4 dotted-quad address into 4 bytes (`out4`).
+pub i32 parse_ipv4(const u8[] src, u8[] out4)
+requires src.len <= MAX_INPUT_SIZE
+requires out4.len == 4
+modifies out4
+{
+    return parse_ipv4_range(src, 0, src.len, out4);
+}
+
+// ============================================================================
+// Strict RFC 3986 §3.2.2 IPv6 Address Parser (:: compression + embedded IPv4)
+// ============================================================================
+// Check whether `src[pos..end]` has a `.` before the next `:` (indicating trailing IPv4).
+inline bool has_dot_before_colon(const u8[] src, usize pos, usize end)
+requires pos <= end && end <= src.len
+{
+    usize i = pos;
+    while (i < end && i - pos < 16)
+    invariant i >= pos && i <= end
+    decreases end - i {
+        const u8 c = src[i];
+        if (c == b'.') {
+            return true;
+        }
+        if (c == b':') {
+            return false;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Parse a strict RFC 3986 §3.2.2 `IPv6address` over `src[start..end]` into `out16[0..16]`.
+i32 parse_ipv6_range(const u8[] src, usize start, usize end, u8[] out16)
+requires start <= end && end <= src.len
+requires out16.len == 16
+modifies out16
+{
+    const usize n = end - start;
+    // Shortest valid IPv6 is "::" (2 bytes); longest is 6*5 + 15 = 45 bytes.
+    if (n < 2 || n > 45) {
+        return ERR_INVALID_IPV6;
+    }
+    u16[8] left_g = { 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16 };
+    u16[8] right_g = { 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16 };
+    usize left_n = 0;
+    usize right_n = 0;
+    bool seen_dcolon = false;
+    usize pos = start;
+    if (src[start] == b':') {
+        // Must start with "::"; a single leading ":" is invalid.
+        if (src[start + 1] != b':') {
+            return ERR_INVALID_IPV6;
+        }
+        seen_dcolon = true;
+        pos = start + 2;
+        if (pos >= end) {
+            for (usize i = 0; i < 16; i++)
+            invariant i <= 16
+            decreases 16 - i {
+                out16[i] = 0u8;
+            }
+            return ERR_OK;
+        }
+        if (src[pos] == b':') {
+            return ERR_INVALID_IPV6;
+        }
+    } else {
+        pos = start;
+    }
+    if (pos < start || pos > end) {
+        return ERR_INVALID_IPV6;
+    }
+    while (pos < end)
+    invariant pos >= start && pos <= end
+    invariant left_n <= 8 && right_n <= 8 && left_n + right_n <= 8
+    decreases end - pos {
+        if (has_dot_before_colon(src, pos, end)) {
+            // Trailing embedded IPv4 (`ls32` = 2 16-bit groups).
+            if (left_n + right_n > 6) {
+                return ERR_INVALID_IPV6;
+            }
+            u8[4] v4 = { 0u8, 0u8, 0u8, 0u8 };
+            if (parse_ipv4_range(src, pos, end, v4) != ERR_OK) {
+                return ERR_INVALID_IPV6;
+            }
+            const u16 hi16 = (u16(v4[0]) << 8u16) | u16(v4[1]);
+            const u16 lo16 = (u16(v4[2]) << 8u16) | u16(v4[3]);
+            if (seen_dcolon) {
+                right_g[right_n] = hi16;
+                right_g[right_n + 1] = lo16;
+                right_n += 2;
+            } else {
+                left_g[left_n] = hi16;
+                left_g[left_n + 1] = lo16;
+                left_n += 2;
+            }
+            pos = end;
+            break;
+        }
+        if (left_n + right_n >= 8) {
+            return ERR_INVALID_IPV6;
+        }
+        // Parse 1..4 hex digits (`h16`) without inner loop.
+        if (!is_hex(src[pos])) {
+            return ERR_INVALID_IPV6;
+        }
+        u32 val = u32(hex_val(src[pos]));
+        pos += 1;
+        if (pos < end && is_hex(src[pos])) {
+            val = val * 16u32 + u32(hex_val(src[pos]));
+            pos += 1;
+            if (pos < end && is_hex(src[pos])) {
+                val = val * 16u32 + u32(hex_val(src[pos]));
+                pos += 1;
+                if (pos < end && is_hex(src[pos])) {
+                    val = val * 16u32 + u32(hex_val(src[pos]));
+                    pos += 1;
+                    if (pos < end && is_hex(src[pos])) {
+                        return ERR_INVALID_IPV6;
+                    }
+                }
+            }
+        }
+        assert val <= 0xffffu32;
+        if (seen_dcolon) {
+            right_g[right_n] = u16(val);
+            right_n += 1;
+            if (pos == end) {
+                break;
+            }
+            if (src[pos] != b':') {
+                return ERR_INVALID_IPV6;
+            }
+            pos += 1;
+            if (pos == end || src[pos] == b':') {
+                return ERR_INVALID_IPV6;
+            }
+            continue;
+        }
+        left_g[left_n] = u16(val);
+        left_n += 1;
+        if (pos == end) {
+            break;
+        }
+        if (src[pos] != b':') {
+            return ERR_INVALID_IPV6;
+        }
+        pos += 1;
+        if (pos == end) {
+            return ERR_INVALID_IPV6;
+        }
+        if (src[pos] == b':') {
+            seen_dcolon = true;
+            pos += 1;
+            if (pos == end) {
+                break;
+            }
+            if (src[pos] == b':') {
+                return ERR_INVALID_IPV6;
+            }
+        }
+    }
+    if (seen_dcolon) {
+        // RFC 3986 §3.2.2: "::" must elide at least one 16-bit zero group.
+        if (left_n + right_n > 7) {
+            return ERR_INVALID_IPV6;
+        }
+    } else {
+        if (left_n != 8 || right_n != 0) {
+            return ERR_INVALID_IPV6;
+        }
+    }
+    if (left_n + right_n > 8) {
+        return ERR_INVALID_IPV6;
+    }
+    const usize zero_n = 8 - (left_n + right_n);
+    const usize right_base = 8 - right_n;
+    for (usize i = 0; i < left_n; i++)
+    invariant i <= left_n && left_n <= 8
+    decreases left_n - i {
+        assert i * 2 + 2 <= 16;
+        store_be16(out16, i * 2, left_g[i]);
+    }
+    for (usize i = 0; i < zero_n; i++)
+    invariant i <= zero_n && left_n + zero_n <= 8
+    decreases zero_n - i {
+        const usize gidx = left_n + i;
+        assert gidx * 2 + 2 <= 16;
+        store_be16(out16, gidx * 2, 0u16);
+    }
+    for (usize i = 0; i < right_n; i++)
+    invariant i <= right_n && right_base + right_n == 8
+    decreases right_n - i {
+        const usize gidx = right_base + i;
+        assert gidx * 2 + 2 <= 16;
+        store_be16(out16, gidx * 2, right_g[i]);
+    }
+    return ERR_OK;
+}
+
+/// Parse a strict RFC 3986 IPv6 address into 16 network-order bytes (`out16`).
+pub i32 parse_ipv6(const u8[] src, u8[] out16)
+requires src.len <= MAX_INPUT_SIZE
+requires out16.len == 16
+modifies out16
+{
+    return parse_ipv6_range(src, 0, src.len, out16);
+}
+
+// ============================================================================
+// Strict RFC 3986 URI & URI-Reference Component Validators
+// ============================================================================
+i32 validate_userinfo_range(const u8[] src, usize start, usize end)
+requires start <= end && end <= src.len
+{
+    usize pos = start;
+    while (pos < end)
+    invariant pos >= start && pos <= end
+    decreases end - pos {
+        const u8 c = src[pos];
+        if (c == b'%') {
+            if (end - pos < 3) {
+                return ERR_INVALID_PERCENT;
+            }
+            if (!is_hex(src[pos + 1]) || !is_hex(src[pos + 2])) {
+                return ERR_INVALID_PERCENT;
+            }
+            pos += 3;
+            continue;
+        }
+        if (is_unreserved_or_subdelim(c) || c == b':') {
+            pos += 1;
+            continue;
+        }
+        return ERR_INVALID_USERINFO;
+    }
+    return ERR_OK;
+}
+
+i32 validate_reg_name_range(const u8[] src, usize start, usize end)
+requires start <= end && end <= src.len
+{
+    usize pos = start;
+    while (pos < end)
+    invariant pos >= start && pos <= end
+    decreases end - pos {
+        const u8 c = src[pos];
+        if (c == b'%') {
+            if (end - pos < 3) {
+                return ERR_INVALID_PERCENT;
+            }
+            if (!is_hex(src[pos + 1]) || !is_hex(src[pos + 2])) {
+                return ERR_INVALID_PERCENT;
+            }
+            pos += 3;
+            continue;
+        }
+        if (is_unreserved_or_subdelim(c)) {
+            pos += 1;
+            continue;
+        }
+        return ERR_INVALID_HOST;
+    }
+    return ERR_OK;
+}
+
+// RFC 3986 §3.2.2: IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )
+i32 validate_ipvfuture_range(const u8[] src, usize start, usize end)
+requires start <= end && end <= src.len
+{
+    if (end - start < 4) {
+        return ERR_INVALID_HOST;
+    }
+    const u8 c0 = src[start];
+    if (c0 != b'v' && c0 != b'V') {
+        return ERR_INVALID_HOST;
+    }
+    usize pos = start + 1;
+    usize hex_cnt = 0;
+    while (pos < end && is_hex(src[pos]))
+    invariant pos >= start + 1 && pos <= end
+    invariant hex_cnt <= pos - start
+    decreases end - pos {
+        hex_cnt += 1;
+        pos += 1;
+    }
+    if (hex_cnt == 0 || pos >= end || src[pos] != b'.') {
+        return ERR_INVALID_HOST;
+    }
+    pos += 1;
+    if (pos == end) {
+        return ERR_INVALID_HOST;
+    }
+    while (pos < end)
+    invariant pos >= start && pos <= end
+    decreases end - pos {
+        const u8 c = src[pos];
+        if (!is_unreserved_or_subdelim(c) && c != b':') {
+            return ERR_INVALID_HOST;
+        }
+        pos += 1;
+    }
+    return ERR_OK;
+}
+
+i32 parse_port_range(const u8[] src, usize start, usize end, out u32 out_port, out u8 out_has_num)
+requires start <= end && end <= src.len
+ensures out_port <= 65535u32
+modifies out_port, out_has_num
+{
+    out_port = 0u32;
+    out_has_num = 0u8;
+    if (start == end) {
+        // RFC 3986 §3.2.3: `port = *DIGIT` permits empty port after `:`.
+        return ERR_OK;
+    }
+    u32 val = 0u32;
+    usize pos = start;
+    while (pos < end)
+    invariant pos >= start && pos <= end
+    invariant val <= 65535u32
+    decreases end - pos {
+        const u8 c = src[pos];
+        if (c < b'0' || c > b'9') {
+            return ERR_INVALID_PORT;
+        }
+        const u32 next_val = val * 10u32 + u32(c - b'0');
+        if (next_val > 65535u32) {
+            return ERR_INVALID_PORT;
+        }
+        val = next_val;
+        pos += 1;
+    }
+    out_port = val;
+    out_has_num = 1u8;
+    return ERR_OK;
+}
+
+i32 validate_path_range(const u8[] src, usize start, usize end, bool forbid_first_colon)
+requires start <= end && end <= src.len
+{
+    usize pos = start;
+    bool in_first_seg = forbid_first_colon;
+    while (pos < end)
+    invariant pos >= start && pos <= end
+    decreases end - pos {
+        const u8 c = src[pos];
+        if (c == b'%') {
+            if (end - pos < 3) {
+                return ERR_INVALID_PERCENT;
+            }
+            if (!is_hex(src[pos + 1]) || !is_hex(src[pos + 2])) {
+                return ERR_INVALID_PERCENT;
+            }
+            pos += 3;
+            continue;
+        }
+        if (c == b'/') {
+            in_first_seg = false;
+            pos += 1;
+            continue;
+        }
+        if (c == b':' && in_first_seg) {
+            return ERR_INVALID_PATH;
+        }
+        if (is_pchar_plain(c)) {
+            pos += 1;
+            continue;
+        }
+        return ERR_INVALID_PATH;
+    }
+    return ERR_OK;
+}
+
+i32 validate_query_or_frag_range(const u8[] src, usize start, usize end, i32 err_code)
+requires start <= end && end <= src.len
+{
+    usize pos = start;
+    while (pos < end)
+    invariant pos >= start && pos <= end
+    decreases end - pos {
+        const u8 c = src[pos];
+        if (c == b'%') {
+            if (end - pos < 3) {
+                return ERR_INVALID_PERCENT;
+            }
+            if (!is_hex(src[pos + 1]) || !is_hex(src[pos + 2])) {
+                return ERR_INVALID_PERCENT;
+            }
+            pos += 3;
+            continue;
+        }
+        if (is_pchar_plain(c) || c == b'/' || c == b'?') {
+            pos += 1;
+            continue;
+        }
+        return err_code;
+    }
+    return ERR_OK;
+}
+
+inline void reset_parsed_uri(out ParsedUri u)
+modifies u
+{
+    const UriSpan empty = { .start = 0, .len = 0 };
+    u = {
+        .scheme = empty, .userinfo = empty, .host = empty, .port = empty, .path = empty, .query = empty, .fragment = empty,
+        .host_kind = HOST_NONE, .port_num = 0u32, .has_scheme = 0u8, .has_authority = 0u8, .has_userinfo = 0u8, .has_port = 0u8,
+        .has_port_num = 0u8, .has_query = 0u8, .has_fragment = 0u8, .pad0 = 0u8,
+    };
+}
+
+i32 parse_authority_range(const u8[] src, usize start, usize end, out ParsedUri u)
+requires start <= end && end <= src.len
+modifies u
+{
+    u.has_authority = 1u8;
+    // Locate optional `userinfo "@"` delimiter.
+    usize host_start = start;
+    usize scan = start;
+    while (scan < end && src[scan] != b'@')
+    invariant scan >= start && scan <= end
+    decreases end - scan {
+        scan += 1;
+    }
+    if (scan < end) {
+        const i32 urc = validate_userinfo_range(src, start, scan);
+        if (urc != ERR_OK) {
+            return urc;
+        }
+        u.has_userinfo = 1u8;
+        u.userinfo = { .start = start, .len = scan - start };
+        host_start = scan + 1;
+    }
+    // Parse `host [ ":" port ]`.
+    if (host_start < end && src[host_start] == b'[') {
+        // IP-literal: "[" ( IPv6address / IPvFuture ) "]"
+        usize close = host_start + 1;
+        while (close < end && src[close] != b']')
+        invariant close >= host_start + 1 && close <= end
+        decreases end - close {
+            close += 1;
+        }
+        if (close >= end) {
+            return ERR_INVALID_HOST;
+        }
+        const usize inner_start = host_start + 1;
+        if (inner_start >= close) {
+            return ERR_INVALID_HOST;
+        }
+        const u8 first_inner = src[inner_start];
+        if (first_inner == b'v' || first_inner == b'V') {
+            if (validate_ipvfuture_range(src, inner_start, close) != ERR_OK) {
+                return ERR_INVALID_HOST;
+            }
+            u.host_kind = HOST_IPVFUTURE;
+        } else {
+            u8[16] tmp6 = {
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+            };
+            if (parse_ipv6_range(src, inner_start, close, tmp6) != ERR_OK) {
+                return ERR_INVALID_HOST;
+            }
+            u.host_kind = HOST_IPV6;
+        }
+        u.host = { .start = host_start, .len = (close - host_start) + 1 };
+        const usize after_host = close + 1;
+        if (after_host < end) {
+            if (src[after_host] != b':') {
+                return ERR_INVALID_HOST;
+            }
+            const usize port_start = after_host + 1;
+            u32 pnum = 0u32;
+            u8 has_pnum = 0u8;
+            const i32 prc = parse_port_range(src, port_start, end, pnum, has_pnum);
+            if (prc != ERR_OK) {
+                return prc;
+            }
+            u.has_port = 1u8;
+            u.has_port_num = has_pnum;
+            u.port_num = pnum;
+            u.port = { .start = port_start, .len = end - port_start };
+        }
+        return ERR_OK;
+    }
+    // Non-bracketed host: IPv4address / reg-name, terminated by ":" or end.
+    usize host_end = host_start;
+    while (host_end < end && src[host_end] != b':')
+    invariant host_end >= host_start && host_end <= end
+    decreases end - host_end {
+        host_end += 1;
+    }
+    u8[4] tmp4 = { 0u8, 0u8, 0u8, 0u8 };
+    if (parse_ipv4_range(src, host_start, host_end, tmp4) == ERR_OK) {
+        u.host_kind = HOST_IPV4;
+    } else {
+        const i32 rrc = validate_reg_name_range(src, host_start, host_end);
+        if (rrc != ERR_OK) {
+            return rrc;
+        }
+        u.host_kind = HOST_REG_NAME;
+    }
+    u.host = { .start = host_start, .len = host_end - host_start };
+    if (host_end < end) {
+        const usize port_start = host_end + 1;
+        u32 pnum = 0u32;
+        u8 has_pnum = 0u8;
+        const i32 prc = parse_port_range(src, port_start, end, pnum, has_pnum);
+        if (prc != ERR_OK) {
+            return prc;
+        }
+        u.has_port = 1u8;
+        u.has_port_num = has_pnum;
+        u.port_num = pnum;
+        u.port = { .start = port_start, .len = end - port_start };
+    }
+    return ERR_OK;
+}
+
+// Helper: detect RFC 3986 scheme at start of `src`.
+// Returns scheme length (`0` if absent); guarantees `out_pos <= src.len`.
+usize detect_scheme(const u8[] src, out usize out_pos)
+ensures out_pos <= src.len
+ensures result <= out_pos
+modifies out_pos
+{
+    out_pos = 0;
+    if (src.len == 0 || !is_alpha(src[0])) {
+        return 0;
+    }
+    usize s_end = 1;
+    while (s_end < src.len && is_scheme_cont(src[s_end]))
+    invariant s_end >= 1 && s_end <= src.len
+    decreases src.len - s_end {
+        s_end += 1;
+    }
+    if (s_end < src.len) {
+        if (src[s_end] == b':') {
+            out_pos = s_end + 1;
+            return s_end;
+        }
+    }
+    return 0;
+}
+
+i32 parse_uri_impl(const u8[] src, bool require_scheme, out ParsedUri out_uri)
+requires src.len <= MAX_INPUT_SIZE
+modifies out_uri
+{
+    reset_parsed_uri(out_uri);
+    if (require_scheme && src.len == 0) {
+        return ERR_EMPTY;
+    }
+    usize pos = 0;
+    // 1. Scheme detection: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`
+    const usize scheme_len = detect_scheme(src, pos);
+    if (scheme_len > 0) {
+        out_uri.has_scheme = 1u8;
+        out_uri.scheme = { .start = 0, .len = scheme_len };
+    } else if (require_scheme) {
+        return ERR_INVALID_SCHEME;
+    }
+    // 2. Optional authority (`//` followed by authority until `/`, `?`, `#`, or EOF)
+    if (src.len - pos >= 2 && src[pos] == b'/' && src[pos + 1] == b'/') {
+        const usize auth_start = pos + 2;
+        usize auth_end = auth_start;
+        while (auth_end < src.len && src[auth_end] != b'/' && src[auth_end] != b'?' && src[auth_end] != b'#')
+        invariant auth_end >= auth_start && auth_end <= src.len
+        decreases src.len - auth_end {
+            auth_end += 1;
+        }
+        const i32 arc = parse_authority_range(src, auth_start, auth_end, out_uri);
+        if (arc != ERR_OK) {
+            reset_parsed_uri(out_uri);
+            return arc;
+        }
+        pos = auth_end;
+    }
+    // 3. Path (up to `?`, `#`, or EOF)
+    const usize path_start = pos;
+    while (pos < src.len && src[pos] != b'?' && src[pos] != b'#')
+    invariant pos >= path_start && pos <= src.len
+    decreases src.len - pos {
+        pos += 1;
+    }
+    // RFC 3986 §3.3: relative-ref without authority and without leading `/` uses `path-noscheme`
+    // (first segment may not contain `:`).
+    const bool forbid_first_colon = (
+        out_uri.has_scheme == 0u8 && out_uri.has_authority == 0u8 && (pos == path_start || src[path_start] != b'/')
+    );
+    const i32 path_rc = validate_path_range(src, path_start, pos, forbid_first_colon);
+    if (path_rc != ERR_OK) {
+        reset_parsed_uri(out_uri);
+        return path_rc;
+    }
+    out_uri.path = { .start = path_start, .len = pos - path_start };
+    // 4. Optional query (`?` up to `#` or EOF)
+    if (pos < src.len && src[pos] == b'?') {
+        pos += 1;
+        const usize q_start = pos;
+        while (pos < src.len && src[pos] != b'#')
+        invariant pos >= q_start && pos <= src.len
+        decreases src.len - pos {
+            pos += 1;
+        }
+        const i32 qrc = validate_query_or_frag_range(src, q_start, pos, ERR_INVALID_QUERY);
+        if (qrc != ERR_OK) {
+            reset_parsed_uri(out_uri);
+            return qrc;
+        }
+        out_uri.has_query = 1u8;
+        out_uri.query = { .start = q_start, .len = pos - q_start };
+    }
+    // 5. Optional fragment (`#` up to EOF)
+    if (pos < src.len && src[pos] == b'#') {
+        pos += 1;
+        const usize f_start = pos;
+        const i32 frc = validate_query_or_frag_range(src, f_start, src.len, ERR_INVALID_FRAGMENT);
+        if (frc != ERR_OK) {
+            reset_parsed_uri(out_uri);
+            return frc;
+        }
+        out_uri.has_fragment = 1u8;
+        out_uri.fragment = { .start = f_start, .len = src.len - f_start };
+    }
+    return ERR_OK;
+}
+
+/// Strictly parse an RFC 3986 `URI` (scheme required).
+pub i32 parse_uri(const u8[] src, out ParsedUri out_uri)
+requires src.len <= MAX_INPUT_SIZE
+modifies out_uri
+{
+    return parse_uri_impl(src, true, out_uri);
+}
+
+/// Strictly parse an RFC 3986 `URI-reference` (`URI / relative-ref`).
+pub i32 parse_uri_reference(const u8[] src, out ParsedUri out_uri)
+requires src.len <= MAX_INPUT_SIZE
+modifies out_uri
+{
+    return parse_uri_impl(src, false, out_uri);
+}
+
+// ============================================================================
+// RFC 3986 §5.2.4 `remove_dot_segments` Path Normalizer (Zero-Alloc)
+// ============================================================================
+inline usize pop_last_segment(const u8[] dst, usize wp)
+requires wp <= dst.len
+ensures result <= wp
+{
+    usize p = wp;
+    while (p > 0 && dst[p - 1] != b'/')
+    invariant p <= wp
+    decreases p {
+        p -= 1;
+    }
+    if (p > 0 && dst[p - 1] == b'/') {
+        p -= 1;
+    }
+    return p;
+}
+
+/// Normalize a URI path per RFC 3986 §5.2.4 (`remove_dot_segments`) into `dst`.
+/// Never mutates `src`; returns `ERR_BUFFER_TOO_SMALL` if `dst` is insufficient.
+pub i32 remove_dot_segments(const u8[] src, noalias u8[] dst, out usize out_len)
+requires src.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    usize pos = 0;
+    usize wp = 0;
+    // phase 0 = normal segment boundary; phase 1 = copying segment tail up to '/';
+    // phase 2 = virtual leading '/' injected by RFC 3986 §5.2.4 Rules 2B / 2C.
+    usize phase = 0;
+    // Exact termination bound: (src.len - pos) * 3 + phase starts at src.len * 3
+    // and strictly decreases by >= 1 on every iteration, so <= src.len * 3 iterations suffice.
+    const usize max_steps = src.len * 3 + 1;
+    usize step = 0;
+    while (step < max_steps)
+    invariant step <= max_steps
+    invariant pos <= src.len
+    invariant wp <= dst.len
+    invariant phase <= 2
+    decreases max_steps - step {
+        if (phase == 0 && pos >= src.len) {
+            break;
+        }
+        step += 1;
+        if (phase == 1) {
+            if (pos < src.len && src[pos] != b'/') {
+                if (wp >= dst.len) {
+                    return ERR_BUFFER_TOO_SMALL;
+                }
+                dst[wp] = src[pos];
+                wp += 1;
+                pos += 1;
+                continue;
+            }
+            phase = 0;
+            continue;
+        }
+        const usize rem = src.len - pos;
+        if (phase == 2) {
+            // Rule 2B with virtual leading '/': "/./" or "/."
+            if (rem >= 2 && src[pos] == b'.' && src[pos + 1] == b'/') {
+                pos += 2;
+                continue;
+            }
+            if (rem == 1 && src[pos] == b'.') {
+                pos += 1;
+                continue;
+            }
+            // Rule 2C with virtual leading '/': "/../" or "/.."
+            if (rem >= 3 && src[pos] == b'.' && src[pos + 1] == b'.' && src[pos + 2] == b'/') {
+                pos += 3;
+                wp = pop_last_segment(dst, wp);
+                continue;
+            }
+            if (rem == 2 && src[pos] == b'.' && src[pos + 1] == b'.') {
+                pos += 2;
+                wp = pop_last_segment(dst, wp);
+                continue;
+            }
+            // Rule 2E with virtual leading '/': emit '/' and copy segment body.
+            if (wp >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = b'/';
+            wp += 1;
+            phase = 1;
+            continue;
+        }
+        // phase == 0: normal boundary.
+        if (pos >= src.len) {
+            break;
+        }
+        // Rule 2A: If input begins with "../" or "./", remove that prefix.
+        if (rem >= 3 && src[pos] == b'.' && src[pos + 1] == b'.' && src[pos + 2] == b'/') {
+            pos += 3;
+            continue;
+        }
+        if (rem >= 2 && src[pos] == b'.' && src[pos + 1] == b'/') {
+            pos += 2;
+            continue;
+        }
+        // Rule 2B: If input begins with "/./" or is "/.", replace prefix with virtual "/".
+        if (rem >= 2 && src[pos] == b'/' && src[pos + 1] == b'.') {
+            if (rem >= 3 && src[pos + 2] == b'/') {
+                pos += 3;
+                phase = 2;
+                continue;
+            }
+            if (rem == 2) {
+                pos += 2;
+                phase = 2;
+                continue;
+            }
+        }
+        // Rule 2C: If input begins with "/../" or is "/..", replace prefix with virtual "/"
+        // and remove the last segment and its preceding "/" (if any) from output.
+        if (rem >= 3 && src[pos] == b'/' && src[pos + 1] == b'.' && src[pos + 2] == b'.') {
+            if (rem >= 4 && src[pos + 3] == b'/') {
+                pos += 4;
+                phase = 2;
+                wp = pop_last_segment(dst, wp);
+                continue;
+            }
+            if (rem == 3) {
+                pos += 3;
+                phase = 2;
+                wp = pop_last_segment(dst, wp);
+                continue;
+            }
+        }
+        // Rule 2D: If input consists only of "." or "..", remove it.
+        if (rem == 1 && src[pos] == b'.') {
+            pos += 1;
+            continue;
+        }
+        if (rem == 2 && src[pos] == b'.' && src[pos + 1] == b'.') {
+            pos += 2;
+            continue;
+        }
+        // Rule 2E: Move initial "/" (if any) or first segment char, then copy segment tail.
+        if (wp >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = src[pos];
+        wp += 1;
+        pos += 1;
+        phase = 1;
+    }
+    out_len = wp;
+    return ERR_OK;
+}
+
+// ============================================================================
+// RFC 3986 §2.1 Percent-Decoding & Percent-Encoding Helpers
+// ============================================================================
+/// Strictly percent-decode `src` into `dst`, rejecting any malformed `%` escape.
+pub i32 percent_decode(const u8[] src, noalias u8[] dst, out usize out_len)
+requires src.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    usize pos = 0;
+    usize wp = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant wp <= dst.len
+    decreases src.len - pos {
+        const u8 c = src[pos];
+        if (c == b'%') {
+            if (src.len - pos < 3) {
+                return ERR_INVALID_PERCENT;
+            }
+            if (!is_hex(src[pos + 1]) || !is_hex(src[pos + 2])) {
+                return ERR_INVALID_PERCENT;
+            }
+            if (wp >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            const u8 hi = hex_val(src[pos + 1]);
+            const u8 lo = hex_val(src[pos + 2]);
+            dst[wp] = hi * 16u8 + lo;
+            wp += 1;
+            pos += 3;
+            continue;
+        }
+        if (wp >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = c;
+        wp += 1;
+        pos += 1;
+    }
+    out_len = wp;
+    return ERR_OK;
+}
+
+/// Percent-encode all bytes not in RFC 3986 `unreserved` using uppercase hex (`%XX`).
+pub i32 percent_encode_unreserved(const u8[] src, noalias u8[] dst, out usize out_len)
+requires src.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    usize pos = 0;
+    usize wp = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant wp <= dst.len
+    decreases src.len - pos {
+        const u8 c = src[pos];
+        if (is_unreserved(c)) {
+            if (wp >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = c;
+            wp += 1;
+        } else {
+            if (dst.len - wp < 3) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = b'%';
+            dst[wp + 1] = HEX_UPPER[usize(c >> 4u8)];
+            dst[wp + 2] = HEX_UPPER[usize(c & 0x0fu8)];
+            wp += 3;
+        }
+        pos += 1;
+    }
+    out_len = wp;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Drop-in C ABI Exports (Defensive Runtime Validation + `--checked-exports`)
+// ============================================================================
+/// C ABI: Strictly parse an RFC 3986 `URI` (scheme required).
+export c i32 rhn_uri_parse(noalias const u8[] src, out ParsedUri out_uri)
+modifies out_uri
+{
+    reset_parsed_uri(out_uri);
+    if (src.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return parse_uri(src, out_uri);
+}
+
+/// C ABI: Strictly parse an RFC 3986 `URI-reference` (`URI / relative-ref`).
+export c i32 rhn_uri_parse_reference(noalias const u8[] src, out ParsedUri out_uri)
+modifies out_uri
+{
+    reset_parsed_uri(out_uri);
+    if (src.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return parse_uri_reference(src, out_uri);
+}
+
+/// C ABI: Parse a strict RFC 3986 IPv4 address into 4 bytes (`out4.len == 4`).
+export c i32 rhn_uri_parse_ipv4(noalias const u8[] src, noalias u8[] out4)
+modifies out4
+{
+    if (src.len > MAX_INPUT_SIZE || out4.len != 4) {
+        return ERR_INVALID_ARG;
+    }
+    return parse_ipv4(src, out4);
+}
+
+/// C ABI: Parse a strict RFC 3986 IPv6 address into 16 network-order bytes (`out16.len == 16`).
+export c i32 rhn_uri_parse_ipv6(noalias const u8[] src, noalias u8[] out16)
+modifies out16
+{
+    if (src.len > MAX_INPUT_SIZE || out16.len != 16) {
+        return ERR_INVALID_ARG;
+    }
+    return parse_ipv6(src, out16);
+}
+
+/// C ABI: RFC 3986 §5.2.4 `remove_dot_segments` into caller buffer `dst`.
+export c i32 rhn_uri_remove_dot_segments(noalias const u8[] src, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    out_len = 0;
+    if (src.len > MAX_INPUT_SIZE || dst.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return remove_dot_segments(src, dst, out_len);
+}
+
+/// C ABI: Strict RFC 3986 percent-decoding into caller buffer `dst`.
+export c i32 rhn_uri_percent_decode(noalias const u8[] src, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    out_len = 0;
+    if (src.len > MAX_INPUT_SIZE || dst.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return percent_decode(src, dst, out_len);
+}
+
+/// C ABI: RFC 3986 percent-encoding of non-unreserved bytes into caller buffer `dst`.
+export c i32 rhn_uri_percent_encode(noalias const u8[] src, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    out_len = 0;
+    if (src.len > MAX_INPUT_SIZE || dst.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return percent_encode_unreserved(src, dst, out_len);
+}

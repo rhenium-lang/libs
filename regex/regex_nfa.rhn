@@ -1,0 +1,2008 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room verified linear-time O(n * m) ReDoS-proof Thompson NFA / PikeVM regex engine.
+//!
+//! Architecture & Complexity Guarantee:
+//!   - Iterative, zero-recursion regex compiler targeting a compact Thompson NFA bytecode
+//!     in caller-owned `RegexProg` (up to `MAX_STATES = 512` states, `MAX_CLASSES = 64`
+//!     256-bit byte classes, `MAX_GROUPS = 9` capture groups [group 0 + 8 captures]).
+//!   - Supported syntax:
+//!     - Literals and escapes (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`, `\xHH`, `\n`, `\r`,
+//!       `\t`, `\f`, `\v`, `\0`, and escaped metacharacters)
+//!     - Wildcard `.` (non-`\n` by default, all bytes with `FLAG_DOTALL`)
+//!     - Character classes `[a-z0-9_-]` and negated `[^...]` with escapes and ranges
+//!     - Alternation `|`, capturing groups `(...)`, non-capturing groups `(?:...)`
+//!     - Greedy and lazy quantifiers `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}` (with `?`)
+//!     - Start/end anchors `^` and `$`, plus ASCII case-insensitive `FLAG_ICASE`
+//!   - Lockstep Thompson NFA (`is_match`) and PikeVM (`find_first`, `find_captures`)
+//!     using caller-owned `RegexWork` with an iterative undo-log DFS epsilon closure
+//!     and generation-stamped state deduplication (`visited_gen[pc] == gen`).
+//!   - **Zero backtracking:** every NFA state is visited at most once per input byte,
+//!     guaranteeing strict worst-case O(n * m) time even on exponential ReDoS patterns
+//!     such as `(a+)+b`, `(a|aa)+b`, and `(a*)*c`.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
+module regex.nfa;
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_NO_MATCH = 1;
+pub const i32 ERR_INVALID_PATTERN = -1;
+pub const i32 ERR_WORKSPACE_TOO_SMALL = -2;
+pub const i32 ERR_INVALID_ARG = -3;
+pub const i32 ERR_UNCLOSED_GROUP = -4;
+pub const i32 ERR_UNMATCHED_PAREN = -5;
+pub const i32 ERR_UNCLOSED_CLASS = -6;
+pub const i32 ERR_INVALID_QUANTIFIER = -7;
+pub const i32 ERR_INVALID_ESCAPE = -8;
+pub const i32 ERR_TOO_MANY_GROUPS = -9;
+pub const i32 ERR_NESTING_TOO_DEEP = -10;
+pub const u32 FLAG_DOTALL = 1u32;
+pub const u32 FLAG_ICASE = 2u32;
+pub const usize MAX_STATES = 512;
+pub const usize MAX_CLASSES = 64;
+pub const usize MAX_GROUPS = 9; // Group 0 (full match) + groups 1..8
+pub const usize MAX_SLOTS = 18; // 2 slots (start, end) per group
+pub const usize MAX_DEPTH = 32;
+pub const usize MAX_REPEAT = 256;
+pub const usize MAX_INPUT_SIZE = 268_435_456; // 256 MiB
+pub const u32 NO_CAPTURE = 0xffff_ffffu32;
+const u16 NO_PC = 0xffffu16;
+const usize MAX_EPS_STACK = 1028; // >= 2 * MAX_STATES + 4
+// NFA opcodes
+const u8 OP_CHAR = 1u8;
+const u8 OP_ANY = 2u8;
+const u8 OP_CLASS = 3u8;
+const u8 OP_SPLIT = 4u8;
+const u8 OP_JMP = 5u8;
+const u8 OP_SAVE = 6u8;
+const u8 OP_BOL = 7u8;
+const u8 OP_EOL = 8u8;
+const u8 OP_MATCH = 9u8;
+const u8 OP_CHAR_ICASE = 10u8;
+// Iterative epsilon-closure stack actions
+const u8 ACT_VISIT = 0u8;
+const u8 ACT_RESTORE = 1u8;
+/// Caller-owned compiled Thompson NFA bytecode program (~5.2 KiB, zero heap alloc).
+pub struct RegexProg {
+    u8[512] op;
+    u8[512] arg;
+    u16[512] out1;
+    u16[512] out2;
+    u64[256] classes; // 64 classes x 4 u64 words (256-bit bitmap per class)
+    u32 num_states;
+    u32 num_classes;
+    u32 num_groups;
+    u32 start_state;
+    u32 flags;
+    u32 valid;
+}
+
+/// Caller-owned PikeVM / Thompson NFA execution scratchpad (~83 KiB, reusable, zero heap alloc).
+pub struct RegexWork {
+    u16[1024] pc_buf; // 2 ping-pong banks x 512 states
+    u32[18432] slot_buf; // 2 ping-pong banks x 512 states x 18 slots
+    u32[512] visited_gen;
+    u8[1028] eps_kind;
+    u16[1028] eps_val;
+    u32[1028] eps_old;
+}
+
+/// Simple leftmost-first match span `[start, end)`.
+pub struct RegexMatch {
+    usize start;
+    usize end;
+    u8 matched;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+/// Full leftmost-first match with up to 9 capture groups (`start[g]`, `end[g]`, `present[g]`).
+/// Group 0 is the full match; groups `1..num_groups-1` are parenthesized captures.
+pub struct RegexCaptures {
+    usize[9] start;
+    usize[9] end;
+    u8[9] present;
+    u8 matched;
+    u16 pad0;
+    u32 num_groups;
+}
+
+// ============================================================================
+// Character & Bitmap Helpers
+// ============================================================================
+inline bool is_hex(u8 c) {
+    return (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F');
+}
+
+inline u8 hex_val(u8 c)
+ensures result <= 15u8
+{
+    if (c >= b'0' && c <= b'9') {
+        return c - b'0';
+    }
+    if (c >= b'a' && c <= b'f') {
+        return (c - b'a') + 10u8;
+    }
+    if (c >= b'A' && c <= b'F') {
+        return (c - b'A') + 10u8;
+    }
+    return 0u8;
+}
+
+inline bool is_ascii_alpha(u8 c) {
+    return (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z');
+}
+
+inline u8 to_ascii_lower(u8 c) {
+    if (c >= b'A' && c <= b'Z') {
+        return c + 32u8;
+    }
+    return c;
+}
+
+inline bool is_digit(u8 c) {
+    return c >= b'0' && c <= b'9';
+}
+
+inline bool is_word_char(u8 c) {
+    return is_ascii_alpha(c) || is_digit(c) || c == b'_';
+}
+
+inline bool is_space_char(u8 c) {
+    return c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0x0cu8 || c == 0x0bu8;
+}
+
+inline void class_clear(out RegexProg prog, usize cid)
+requires cid < MAX_CLASSES
+modifies prog
+{
+    const usize base = cid * 4;
+    prog.classes[base] = 0u64;
+    prog.classes[base + 1] = 0u64;
+    prog.classes[base + 2] = 0u64;
+    prog.classes[base + 3] = 0u64;
+}
+
+inline void class_set_bit(out RegexProg prog, usize cid, u8 b)
+requires cid < MAX_CLASSES
+modifies prog
+{
+    const usize word = usize(b >> 6u8);
+    const u64 bit = 1u64 << u64(b & 63u8);
+    assert word < 4;
+    prog.classes[cid * 4 + word] |= bit;
+}
+
+inline void class_add_byte(out RegexProg prog, usize cid, u8 b, bool icase)
+requires cid < MAX_CLASSES
+modifies prog
+{
+    class_set_bit(prog, cid, b);
+    if (icase) {
+        if (b >= b'a' && b <= b'z') {
+            class_set_bit(prog, cid, b - 32u8);
+        } else if (b >= b'A' && b <= b'Z') {
+            class_set_bit(prog, cid, b + 32u8);
+        }
+    }
+}
+
+inline void class_add_range(out RegexProg prog, usize cid, u8 lo, u8 hi, bool icase)
+requires cid < MAX_CLASSES
+requires lo <= hi
+modifies prog
+{
+    usize c = usize(lo);
+    const usize end = usize(hi);
+    while (c <= end)
+    invariant c >= usize(lo) && c <= end + 1 && end <= 255
+    decreases (end + 1) - c {
+        class_add_byte(prog, cid, u8(c), icase);
+        c += 1;
+    }
+}
+
+inline void class_add_shorthand(out RegexProg prog, usize cid, u8 kind)
+requires cid < MAX_CLASSES
+modifies prog
+{
+    for (usize c = 0; c < 256; c++)
+    invariant c <= 256
+    decreases 256 - c {
+        const u8 b = u8(c);
+        bool match_b = false;
+        if (kind == b'd') {
+            match_b = is_digit(b);
+        } else if (kind == b'D') {
+            match_b = !is_digit(b);
+        } else if (kind == b'w') {
+            match_b = is_word_char(b);
+        } else if (kind == b'W') {
+            match_b = !is_word_char(b);
+        } else if (kind == b's') {
+            match_b = is_space_char(b);
+        } else if (kind == b'S') {
+            match_b = !is_space_char(b);
+        }
+        if (match_b) {
+            class_set_bit(prog, cid, b);
+        }
+    }
+}
+
+inline void class_invert(out RegexProg prog, usize cid)
+requires cid < MAX_CLASSES
+modifies prog
+{
+    const usize base = cid * 4;
+    wrapping {
+        prog.classes[base] = ~prog.classes[base];
+        prog.classes[base + 1] = ~prog.classes[base + 1];
+        prog.classes[base + 2] = ~prog.classes[base + 2];
+        prog.classes[base + 3] = ~prog.classes[base + 3];
+    }
+}
+
+inline bool class_test(const u64[] classes, usize cid, u8 b)
+requires classes.len == 256
+requires cid < MAX_CLASSES
+{
+    const usize word = usize(b >> 6u8);
+    assert word < 4;
+    return ((classes[cid * 4 + word] >> u64(b & 63u8)) & 1u64) != 0u64;
+}
+
+// ============================================================================
+// Bytecode Emission & Fragment Manipulation (Contiguous-Slice Thompson NFA)
+// ============================================================================
+inline void init_empty_prog(out RegexProg prog, u32 flags)
+ensures prog.num_states == 0u32
+ensures prog.num_classes == 0u32
+ensures prog.num_groups == 1u32
+ensures prog.valid == 0u32
+modifies prog
+{
+    prog.num_states = 0u32;
+    prog.num_classes = 0u32;
+    prog.num_groups = 1u32;
+    prog.start_state = 0u32;
+    prog.flags = flags;
+    prog.valid = 0u32;
+}
+
+inline i32 emit_inst(out RegexProg prog, u32 max_states, u8 op, u8 arg, u16 out1, u16 out2)
+requires max_states <= u32(MAX_STATES)
+requires prog.num_states <= max_states
+ensures prog.num_states >= old(prog.num_states)
+ensures prog.num_states <= max_states
+ensures prog.num_classes == old(prog.num_classes)
+ensures prog.num_groups == old(prog.num_groups)
+modifies prog
+{
+    if (prog.num_states >= max_states) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    const usize pc = usize(prog.num_states);
+    assert pc < MAX_STATES;
+    prog.op[pc] = op;
+    prog.arg[pc] = arg;
+    prog.out1[pc] = out1;
+    prog.out2[pc] = out2;
+    prog.num_states += 1u32;
+    return ERR_OK;
+}
+
+// Shift instructions `[frag_start, frag_end)` right by 1 slot to `[frag_start+1, frag_end+1)`,
+// incrementing all internal out1/out2 targets by +1. Reserves slot `frag_start`.
+i32 shift_right_1(out RegexProg prog, u32 max_states, u32 frag_start, u32 frag_end)
+requires max_states <= u32(MAX_STATES)
+requires frag_start <= frag_end && frag_end == prog.num_states && frag_end <= max_states
+ensures prog.num_states >= old(prog.num_states)
+ensures prog.num_states <= max_states
+ensures prog.num_classes == old(prog.num_classes)
+ensures prog.num_groups == old(prog.num_groups)
+modifies prog
+{
+    if (prog.num_states >= max_states) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    usize i = usize(frag_end);
+    const usize s = usize(frag_start);
+    while (i > s)
+    invariant i >= s && i <= usize(frag_end) && usize(frag_end) < MAX_STATES
+    decreases i - s {
+        const usize src_i = i - 1;
+        prog.op[i] = prog.op[src_i];
+        prog.arg[i] = prog.arg[src_i];
+        const u16 o1 = prog.out1[src_i];
+        const u16 o2 = prog.out2[src_i];
+        if (o1 < u16(MAX_STATES)) {
+            prog.out1[i] = o1 + 1u16;
+        } else {
+            prog.out1[i] = o1;
+        }
+        if (prog.op[i] == OP_SPLIT && o2 < u16(MAX_STATES)) {
+            prog.out2[i] = o2 + 1u16;
+        } else {
+            prog.out2[i] = o2;
+        }
+        i -= 1;
+    }
+    prog.num_states += 1u32;
+    return ERR_OK;
+}
+
+// Copy self-contained fragment `[src_start, src_end)` to end of `prog`, adjusting jump targets
+// by `+delta` (`delta = prog.num_states - src_start`).
+i32 copy_fragment(out RegexProg prog, u32 max_states, u32 src_start, u32 src_end)
+requires max_states <= u32(MAX_STATES)
+requires src_start <= src_end && src_end <= prog.num_states && prog.num_states <= max_states
+ensures prog.num_states >= old(prog.num_states)
+ensures prog.num_states <= max_states
+ensures prog.num_classes == old(prog.num_classes)
+ensures prog.num_groups == old(prog.num_groups)
+modifies prog
+{
+    const u32 flen = src_end - src_start;
+    if (flen > max_states - prog.num_states) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    const u32 dst_start = prog.num_states;
+    const u32 new_ns = dst_start + flen;
+    assert new_ns >= dst_start && new_ns <= max_states;
+    const u32 delta = dst_start - src_start;
+    for (u32 k = 0u32; k < flen; k++)
+    invariant k <= flen
+    invariant usize(src_start) + usize(flen) <= MAX_STATES
+    invariant usize(dst_start) + usize(flen) <= MAX_STATES
+    decreases flen - k {
+        const usize si = usize(src_start + k);
+        const usize di = usize(dst_start + k);
+        prog.op[di] = prog.op[si];
+        prog.arg[di] = prog.arg[si];
+        const u16 o1 = prog.out1[si];
+        const u16 o2 = prog.out2[si];
+        if (o1 <= u16(MAX_STATES) && delta <= u32(MAX_STATES)) {
+            prog.out1[di] = o1 + u16(delta);
+        } else {
+            prog.out1[di] = o1;
+        }
+        if (prog.op[di] == OP_SPLIT && o2 <= u16(MAX_STATES) && delta <= u32(MAX_STATES)) {
+            prog.out2[di] = o2 + u16(delta);
+        } else {
+            prog.out2[di] = o2;
+        }
+    }
+    prog.num_states = new_ns;
+    return ERR_OK;
+}
+
+// Close all pending `|` branches in the current alternation frame, patching their exits to `end_pc`.
+void close_alternation(out RegexProg prog, u32 branch_start, u16 prev_split, u16 jmp_head)
+requires prog.num_states <= u32(MAX_STATES)
+requires branch_start <= prog.num_states
+ensures prog.num_states == old(prog.num_states)
+ensures prog.num_classes == old(prog.num_classes)
+ensures prog.num_groups == old(prog.num_groups)
+modifies prog
+{
+    if (prev_split == NO_PC) {
+        return;
+    }
+    const u32 ns = prog.num_states;
+    if (usize(prev_split) < usize(ns)) {
+        prog.out2[usize(prev_split)] = u16(branch_start);
+    }
+    u16 cur = jmp_head;
+    usize guard = 0;
+    while (cur != NO_PC && guard < MAX_STATES)
+    invariant guard <= MAX_STATES
+    decreases MAX_STATES - guard {
+        if (usize(cur) >= usize(ns)) {
+            break;
+        }
+        const u16 next_j = prog.out1[usize(cur)];
+        prog.out1[usize(cur)] = u16(ns);
+        cur = next_j;
+        guard += 1;
+    }
+}
+
+// ============================================================================
+// Escape & Character-Class Parsers
+// ============================================================================
+// Parse escape sequence starting AFTER `\` at `pat[pos]`.
+// Returns:
+//   `out_kind == 0`: single literal byte in `out_byte`
+//   `out_kind == 1`: shorthand class code (`'d'`, `'D'`, `'w'`, `'W'`, `'s'`, `'S'`) in `out_byte`
+i32 parse_escape(const u8[] pat, usize pos, out u8 out_kind, out u8 out_byte, out usize out_next_pos)
+requires pos <= pat.len
+ensures out_next_pos >= pos && out_next_pos <= pat.len
+modifies out_kind, out_byte, out_next_pos
+{
+    out_kind = 0u8;
+    out_byte = 0u8;
+    out_next_pos = pos;
+    if (pos >= pat.len) {
+        return ERR_INVALID_ESCAPE;
+    }
+    const u8 c = pat[pos];
+    if (c == b'd' || c == b'D' || c == b'w' || c == b'W' || c == b's' || c == b'S') {
+        out_kind = 1u8;
+        out_byte = c;
+        out_next_pos = pos + 1;
+        return ERR_OK;
+    }
+    if (c == b'x') {
+        if (pat.len - pos < 3) {
+            return ERR_INVALID_ESCAPE;
+        }
+        if (!is_hex(pat[pos + 1]) || !is_hex(pat[pos + 2])) {
+            return ERR_INVALID_ESCAPE;
+        }
+        out_kind = 0u8;
+        out_byte = hex_val(pat[pos + 1]) * 16u8 + hex_val(pat[pos + 2]);
+        out_next_pos = pos + 3;
+        return ERR_OK;
+    }
+    if (c == b'n') {
+        out_byte = b'\n';
+        out_next_pos = pos + 1;
+        return ERR_OK;
+    }
+    if (c == b'r') {
+        out_byte = b'\r';
+        out_next_pos = pos + 1;
+        return ERR_OK;
+    }
+    if (c == b't') {
+        out_byte = b'\t';
+        out_next_pos = pos + 1;
+        return ERR_OK;
+    }
+    if (c == b'f') {
+        out_byte = 0x0cu8;
+        out_next_pos = pos + 1;
+        return ERR_OK;
+    }
+    if (c == b'v') {
+        out_byte = 0x0bu8;
+        out_next_pos = pos + 1;
+        return ERR_OK;
+    }
+    if (c == b'0') {
+        // Reject octal-like `\00`..`\07` to prevent silent NUL + literal digit misparsing.
+        if (pat.len - pos >= 2 && pat[pos + 1] >= b'0' && pat[pos + 1] <= b'7') {
+            return ERR_INVALID_ESCAPE;
+        }
+        out_byte = 0u8;
+        out_next_pos = pos + 1;
+        return ERR_OK;
+    }
+    // Escaped ASCII punctuation / metacharacters.
+    if (
+        c == b'\\' || c == b'.' || c == b'*' || c == b'+' || c == b'?' || c == b'(' || c == b')' || c == b'[' || c == b']' || c == b'{' || c == b'}' || c == b'|' || c == b'^' || c == b'$' || c == b'-' || c == b'/' || c == b':' || c == b'!' || c == b'=' || c == b',' || c == b'_' || c == b'<' || c == b'>' || c == b'"' || c == b'\'' || c == b'#' || c == b' ' || c == b'&' || c == b'@' || c == b'%' || c == b'~' || c == b'`' || c == b';'
+    ) {
+        out_byte = c;
+        out_next_pos = pos + 1;
+        return ERR_OK;
+    }
+    return ERR_INVALID_ESCAPE;
+}
+
+// Parse one atom inside `[...]` at `pat[pos]` (either `\...` escape or literal byte).
+i32 parse_class_atom(const u8[] pat, usize pos, out u8 out_kind, out u8 out_byte, out usize out_next_pos)
+requires pos < pat.len
+ensures out_next_pos >= pos && out_next_pos <= pat.len
+modifies out_kind, out_byte, out_next_pos
+{
+    out_kind = 0u8;
+    out_byte = 0u8;
+    out_next_pos = pos;
+    const u8 c = pat[pos];
+    if (c == b'\\') {
+        const usize esc_s = pos + 1;
+        usize np = esc_s;
+        const i32 erc = parse_escape(pat, esc_s, out_kind, out_byte, np);
+        if (erc != ERR_OK) {
+            return erc;
+        }
+        if (np <= esc_s) {
+            return ERR_INVALID_ESCAPE;
+        }
+        out_next_pos = np;
+        return ERR_OK;
+    }
+    if (c >= 0x80u8) {
+        // Byte-oriented classes reject raw UTF-8 lead/continuation bytes to avoid splitting
+        // multi-byte characters; use `\xHH` escapes for explicit raw byte ranges.
+        return ERR_INVALID_PATTERN;
+    }
+    out_kind = 0u8;
+    out_byte = c;
+    out_next_pos = pos + 1;
+    return ERR_OK;
+}
+
+// Parse a bracket character class `[...]` starting AFTER `[` at `pat[start]`.
+i32 parse_char_class(
+    const u8[] pat,
+    usize start,
+    out RegexProg prog,
+    u32 max_states,
+    bool icase,
+    out usize out_next_pos
+)
+requires start <= pat.len
+requires max_states <= u32(MAX_STATES)
+requires prog.num_states <= max_states
+requires prog.num_classes <= u32(MAX_CLASSES)
+ensures prog.num_states <= max_states
+ensures prog.num_classes <= u32(MAX_CLASSES)
+ensures prog.num_groups == old(prog.num_groups)
+ensures out_next_pos >= start && out_next_pos <= pat.len
+modifies prog, out_next_pos
+{
+    out_next_pos = start;
+    if (prog.num_classes >= u32(MAX_CLASSES)) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    const usize cid = usize(prog.num_classes);
+    class_clear(prog, cid);
+    usize pos = start;
+    bool negate = false;
+    if (pos < pat.len && pat[pos] == b'^') {
+        negate = true;
+        pos += 1;
+    }
+    if (pos < start) {
+        return ERR_INVALID_PATTERN;
+    }
+    bool first_item = true;
+    bool closed = false;
+    u8 k1 = 0u8;
+    u8 b1 = 0u8;
+    u8 k2 = 0u8;
+    u8 b2 = 0u8;
+    while (pos < pat.len)
+    invariant pos >= start && pos <= pat.len
+    decreases pat.len - pos {
+        if (pat[pos] == b']' && !first_item) {
+            pos += 1;
+            closed = true;
+            break;
+        }
+        first_item = false;
+        // Reject unsupported POSIX bracket expressions (`[:alpha:]`, `[.ch.]`, `[=a=]`)
+        // instead of silently misparsing them as literal character sets.
+        if (pat[pos] == b'[' && pat.len - pos >= 2) {
+            const u8 pnext = pat[pos + 1];
+            if (pnext == b':' || pnext == b'.' || pnext == b'=') {
+                return ERR_INVALID_PATTERN;
+            }
+        }
+        usize p1 = pos;
+        const i32 rc1 = parse_class_atom(pat, pos, k1, b1, p1);
+        if (rc1 != ERR_OK) {
+            return rc1;
+        }
+        if (p1 <= pos) {
+            return ERR_INVALID_PATTERN;
+        }
+        // Check for range `lo-hi` followed by a non-`]` endpoint.
+        if (pat.len - p1 >= 2 && pat[p1] == b'-' && pat[p1 + 1] != b']') {
+            if (k1 == 1u8) {
+                return ERR_INVALID_PATTERN;
+            }
+            const usize hi_s = p1 + 1;
+            usize p2 = hi_s;
+            const i32 rc2 = parse_class_atom(pat, hi_s, k2, b2, p2);
+            if (rc2 != ERR_OK) {
+                return rc2;
+            }
+            if (p2 <= hi_s) {
+                return ERR_INVALID_PATTERN;
+            }
+            if (k2 == 1u8) {
+                return ERR_INVALID_PATTERN;
+            }
+            if (b1 > b2) {
+                return ERR_INVALID_PATTERN;
+            }
+            class_add_range(prog, cid, b1, b2, icase);
+            pos = p2;
+            continue;
+        }
+        if (k1 == 1u8) {
+            class_add_shorthand(prog, cid, b1);
+        } else {
+            class_add_byte(prog, cid, b1, icase);
+        }
+        pos = p1;
+    }
+    if (!closed) {
+        return ERR_UNCLOSED_CLASS;
+    }
+    if (negate) {
+        class_invert(prog, cid);
+    }
+    prog.num_classes += 1u32;
+    const u16 next_pc = u16(prog.num_states) + 1u16;
+    const i32 emit_rc = emit_inst(prog, max_states, OP_CLASS, u8(cid), next_pc, 0u16);
+    if (emit_rc != ERR_OK) {
+        return emit_rc;
+    }
+    out_next_pos = pos;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Bounded Quantifier Parser `{m}`, `{m,}`, `{m,n}` + Applicator
+// ============================================================================
+i32 parse_repeat_bounds(
+    const u8[] pat,
+    usize start,
+    out u32 out_min,
+    out u32 out_max,
+    out bool out_unbounded,
+    out usize out_next_pos
+)
+requires start <= pat.len
+ensures out_min <= u32(MAX_REPEAT)
+ensures out_max <= u32(MAX_REPEAT)
+ensures out_next_pos >= start && out_next_pos <= pat.len
+modifies out_min, out_max, out_unbounded, out_next_pos
+{
+    out_min = 0u32;
+    out_max = 0u32;
+    out_unbounded = false;
+    out_next_pos = start;
+    usize pos = start;
+    if (pos >= pat.len || !is_digit(pat[pos])) {
+        return ERR_INVALID_QUANTIFIER;
+    }
+    u32 m = 0u32;
+    while (pos < pat.len && is_digit(pat[pos]))
+    invariant pos >= start && pos <= pat.len
+    invariant m <= u32(MAX_REPEAT)
+    decreases pat.len - pos {
+        const u8 d = pat[pos];
+        if (d < b'0' || d > b'9') {
+            break;
+        }
+        const u32 nm = m * 10u32 + u32(d - b'0');
+        if (nm > u32(MAX_REPEAT)) {
+            return ERR_WORKSPACE_TOO_SMALL;
+        }
+        m = nm;
+        pos += 1;
+    }
+    if (pos >= pat.len) {
+        return ERR_INVALID_QUANTIFIER;
+    }
+    if (pat[pos] == b'}') {
+        out_min = m;
+        out_max = m;
+        out_unbounded = false;
+        out_next_pos = pos + 1;
+        return ERR_OK;
+    }
+    if (pat[pos] != b',') {
+        return ERR_INVALID_QUANTIFIER;
+    }
+    pos += 1;
+    if (pos >= pat.len) {
+        return ERR_INVALID_QUANTIFIER;
+    }
+    if (pat[pos] == b'}') {
+        out_min = m;
+        out_max = m;
+        out_unbounded = true;
+        out_next_pos = pos + 1;
+        return ERR_OK;
+    }
+    if (!is_digit(pat[pos])) {
+        return ERR_INVALID_QUANTIFIER;
+    }
+    u32 n = 0u32;
+    while (pos < pat.len && is_digit(pat[pos]))
+    invariant pos >= start && pos <= pat.len
+    invariant n <= u32(MAX_REPEAT)
+    decreases pat.len - pos {
+        const u8 d = pat[pos];
+        if (d < b'0' || d > b'9') {
+            break;
+        }
+        const u32 nn = n * 10u32 + u32(d - b'0');
+        if (nn > u32(MAX_REPEAT)) {
+            return ERR_WORKSPACE_TOO_SMALL;
+        }
+        n = nn;
+        pos += 1;
+    }
+    if (pos >= pat.len || pat[pos] != b'}') {
+        return ERR_INVALID_QUANTIFIER;
+    }
+    if (n < m) {
+        return ERR_INVALID_QUANTIFIER;
+    }
+    out_min = m;
+    out_max = n;
+    out_unbounded = false;
+    out_next_pos = pos + 1;
+    return ERR_OK;
+}
+
+i32 apply_optional(out RegexProg prog, u32 max_states, u32 atom_start, bool lazy)
+requires max_states <= u32(MAX_STATES)
+requires atom_start <= prog.num_states && prog.num_states <= max_states
+ensures prog.num_states <= max_states
+ensures prog.num_classes == old(prog.num_classes)
+ensures prog.num_groups == old(prog.num_groups)
+modifies prog
+{
+    const u32 atom_end = prog.num_states;
+    if (atom_start == atom_end) {
+        return ERR_OK;
+    }
+    const i32 rc = shift_right_1(prog, max_states, atom_start, atom_end);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    const u16 body_s = u16(atom_start + 1u32);
+    const u16 after_e = u16(prog.num_states);
+    prog.op[usize(atom_start)] = OP_SPLIT;
+    prog.arg[usize(atom_start)] = 0u8;
+    if (lazy) {
+        prog.out1[usize(atom_start)] = after_e;
+        prog.out2[usize(atom_start)] = body_s;
+    } else {
+        prog.out1[usize(atom_start)] = body_s;
+        prog.out2[usize(atom_start)] = after_e;
+    }
+    return ERR_OK;
+}
+
+i32 apply_plus(out RegexProg prog, u32 max_states, u32 atom_start, bool lazy)
+requires max_states <= u32(MAX_STATES)
+requires atom_start <= prog.num_states && prog.num_states <= max_states
+ensures prog.num_states <= max_states
+ensures prog.num_classes == old(prog.num_classes)
+ensures prog.num_groups == old(prog.num_groups)
+modifies prog
+{
+    const u32 atom_end = prog.num_states;
+    if (atom_start == atom_end) {
+        return ERR_OK;
+    }
+    const u16 loop_s = u16(atom_start);
+    const u16 exit_pc = u16(atom_end) + 1u16;
+    if (lazy) {
+        return emit_inst(prog, max_states, OP_SPLIT, 0u8, exit_pc, loop_s);
+    }
+    return emit_inst(prog, max_states, OP_SPLIT, 0u8, loop_s, exit_pc);
+}
+
+i32 apply_star(out RegexProg prog, u32 max_states, u32 atom_start, bool lazy)
+requires max_states <= u32(MAX_STATES)
+requires atom_start <= prog.num_states && prog.num_states <= max_states
+ensures prog.num_states <= max_states
+ensures prog.num_classes == old(prog.num_classes)
+ensures prog.num_groups == old(prog.num_groups)
+modifies prog
+{
+    const u32 atom_end = prog.num_states;
+    if (atom_start == atom_end) {
+        return ERR_OK;
+    }
+    if (max_states - prog.num_states < 2u32) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    // Compile `x*` as `(x+)?` (same 2 instructions) so nullable bodies (`(?:|a)*`,
+    // `(a*)*`, `()*`) reach the exit via `+`'s post-body split on empty first match.
+    const i32 rc = apply_plus(prog, max_states, atom_start, lazy);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (atom_start > prog.num_states) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    return apply_optional(prog, max_states, atom_start, lazy);
+}
+
+i32 apply_repeat(
+    out RegexProg prog,
+    u32 max_states,
+    u32 atom_start,
+    u32 min_rep,
+    u32 max_rep,
+    bool unbounded,
+    bool lazy
+)
+requires max_states <= u32(MAX_STATES)
+requires atom_start <= prog.num_states && prog.num_states <= max_states
+requires min_rep <= u32(MAX_REPEAT) && max_rep <= u32(MAX_REPEAT)
+ensures prog.num_states <= max_states
+ensures prog.num_classes == old(prog.num_classes)
+ensures prog.num_groups == old(prog.num_groups)
+modifies prog
+{
+    if (!unbounded && min_rep > max_rep) {
+        return ERR_INVALID_QUANTIFIER;
+    }
+    const u32 orig_end = prog.num_states;
+    const u32 flen = orig_end - atom_start;
+    if (flen == 0u32) {
+        return ERR_OK;
+    }
+    if (min_rep == 0u32 && unbounded) {
+        return apply_star(prog, max_states, atom_start, lazy);
+    }
+    if (min_rep == 1u32 && unbounded) {
+        return apply_plus(prog, max_states, atom_start, lazy);
+    }
+    if (min_rep == 0u32) {
+        if (max_rep == 0u32) {
+            prog.num_states = atom_start;
+            return ERR_OK;
+        }
+        // Bounded `{0, max_rep}` with `max_rep >= 1`.
+        const i32 rc0 = apply_optional(prog, max_states, atom_start, lazy);
+        if (rc0 != ERR_OK) {
+            return rc0;
+        }
+        const u32 copy_s = atom_start + 1u32;
+        const u32 copy_e = copy_s + flen;
+        if (copy_e > prog.num_states) {
+            return ERR_WORKSPACE_TOO_SMALL;
+        }
+        for (u32 k = 1u32; k < max_rep; k++)
+        invariant k >= 1u32 && k <= max_rep
+        invariant prog.num_states <= max_states
+        decreases max_rep - k {
+            if (max_states - prog.num_states < flen + 1u32) {
+                return ERR_WORKSPACE_TOO_SMALL;
+            }
+            const u16 split_pc = u16(prog.num_states);
+            const u16 body_pc = split_pc + 1u16;
+            const u16 after_pc = body_pc + u16(flen);
+            const u16 o1 = lazy ? after_pc : body_pc;
+            const u16 o2 = lazy ? body_pc : after_pc;
+            const i32 src = emit_inst(prog, max_states, OP_SPLIT, 0u8, o1, o2);
+            if (src != ERR_OK) {
+                return src;
+            }
+            if (copy_e > prog.num_states) {
+                return ERR_WORKSPACE_TOO_SMALL;
+            }
+            const i32 crc = copy_fragment(prog, max_states, copy_s, copy_e);
+            if (crc != ERR_OK) {
+                return crc;
+            }
+        }
+        // Patch every optional split's skip edge to the final end of `{0, max_rep}` so
+        // nested priority `(?:x(?:x)??)??` holds identically for greedy and lazy modes.
+        const u16 final_end0 = u16(prog.num_states);
+        const usize stride0 = usize(flen) + 1;
+        usize sp0 = usize(atom_start);
+        for (u32 k = 0u32; k < max_rep; k++)
+        invariant k <= max_rep
+        decreases max_rep - k {
+            if (sp0 >= usize(prog.num_states)) {
+                break;
+            }
+            if (lazy) {
+                prog.out1[sp0] = final_end0;
+            } else {
+                prog.out2[sp0] = final_end0;
+            }
+            if (stride0 <= MAX_STATES && sp0 <= MAX_STATES - stride0) {
+                sp0 += stride0;
+            } else {
+                break;
+            }
+        }
+        return ERR_OK;
+    }
+    // `min_rep >= 1`: emit `min_rep - 1` mandatory copies.
+    u32 last_start = atom_start;
+    for (u32 k = 1u32; k < min_rep; k++)
+    invariant k >= 1u32 && k <= min_rep
+    invariant prog.num_states <= max_states
+    decreases min_rep - k {
+        if (orig_end > prog.num_states) {
+            return ERR_WORKSPACE_TOO_SMALL;
+        }
+        last_start = prog.num_states;
+        const i32 crc = copy_fragment(prog, max_states, atom_start, orig_end);
+        if (crc != ERR_OK) {
+            return crc;
+        }
+    }
+    if (unbounded) {
+        if (last_start > prog.num_states) {
+            return ERR_WORKSPACE_TOO_SMALL;
+        }
+        return apply_plus(prog, max_states, last_start, lazy);
+    }
+    if (max_rep < min_rep) {
+        return ERR_INVALID_QUANTIFIER;
+    }
+    const u32 opt_n = max_rep - min_rep;
+    const usize opt_base = usize(prog.num_states);
+    for (u32 k = 0u32; k < opt_n; k++)
+    invariant k <= opt_n
+    invariant prog.num_states <= max_states
+    decreases opt_n - k {
+        if (max_states - prog.num_states < flen + 1u32) {
+            return ERR_WORKSPACE_TOO_SMALL;
+        }
+        const u16 split_pc = u16(prog.num_states);
+        const u16 body_pc = split_pc + 1u16;
+        const u16 after_pc = body_pc + u16(flen);
+        const u16 o1 = lazy ? after_pc : body_pc;
+        const u16 o2 = lazy ? body_pc : after_pc;
+        const i32 src = emit_inst(prog, max_states, OP_SPLIT, 0u8, o1, o2);
+        if (src != ERR_OK) {
+            return src;
+        }
+        if (orig_end > prog.num_states) {
+            return ERR_WORKSPACE_TOO_SMALL;
+        }
+        const i32 crc = copy_fragment(prog, max_states, atom_start, orig_end);
+        if (crc != ERR_OK) {
+            return crc;
+        }
+    }
+    // Patch every optional split's skip edge to the final end of `{min_rep, max_rep}`.
+    const u16 final_end1 = u16(prog.num_states);
+    const usize stride1 = usize(flen) + 1;
+    usize sp1 = opt_base;
+    for (u32 k = 0u32; k < opt_n; k++)
+    invariant k <= opt_n
+    decreases opt_n - k {
+        if (sp1 >= usize(prog.num_states)) {
+            break;
+        }
+        if (lazy) {
+            prog.out1[sp1] = final_end1;
+        } else {
+            prog.out2[sp1] = final_end1;
+        }
+        if (stride1 <= MAX_STATES && sp1 <= MAX_STATES - stride1) {
+            sp1 += stride1;
+        } else {
+            break;
+        }
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Iterative Zero-Recursion Regex Compiler
+// ============================================================================
+/// Compile regex `pat` into caller-owned `prog` within a state budget `max_states` (`<= 512`).
+pub i32 compile_budget(const u8[] pat, u32 flags, u32 max_states, out RegexProg prog)
+requires pat.len <= MAX_INPUT_SIZE
+modifies prog
+{
+    init_empty_prog(prog, flags);
+    if ((flags & ~(FLAG_DOTALL | FLAG_ICASE)) != 0u32) {
+        return ERR_INVALID_ARG;
+    }
+    if (max_states < 3u32 || max_states > u32(MAX_STATES)) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    const bool icase = (flags & FLAG_ICASE) != 0u32;
+    // Emit opening whole-match capture save `OP_SAVE(0)`.
+    const i32 r0 = emit_inst(prog, max_states, OP_SAVE, 0u8, 1u16, 0u16);
+    if (r0 != ERR_OK) {
+        return r0;
+    }
+    u32[32] f_open_pc;
+    u32[32] f_branch_start;
+    u16[32] f_prev_split;
+    u16[32] f_jmp_head;
+    u32[32] f_last_atom;
+    u8[32] f_group_id;
+    u8[32] f_has_atom;
+    for (usize i = 0; i < MAX_DEPTH; i++)
+    invariant i <= MAX_DEPTH
+    decreases MAX_DEPTH - i {
+        f_open_pc[i] = 0u32;
+        f_branch_start[i] = 0u32;
+        f_prev_split[i] = NO_PC;
+        f_jmp_head[i] = NO_PC;
+        f_last_atom[i] = 0u32;
+        f_group_id[i] = 0u8;
+        f_has_atom[i] = 0u8;
+    }
+    usize depth = 0;
+    f_open_pc[0] = 0u32;
+    f_branch_start[0] = 1u32;
+    usize pos = 0;
+    u8 ekind = 0u8;
+    u8 ebyte = 0u8;
+    usize next_p = 0;
+    while (pos < pat.len)
+    invariant pos <= pat.len
+    invariant depth < MAX_DEPTH
+    invariant prog.num_states <= max_states
+    invariant prog.num_classes <= u32(MAX_CLASSES)
+    invariant prog.num_groups >= 1u32 && prog.num_groups <= u32(MAX_GROUPS)
+    decreases pat.len - pos {
+        const u8 c = pat[pos];
+        // 1. Group open `(` or `(?:`
+        if (c == b'(') {
+            u8 gid = 0u8;
+            if (pat.len - pos >= 2 && pat[pos + 1] == b'?') {
+                if (pat.len - pos >= 3 && pat[pos + 2] == b':') {
+                    pos += 3;
+                } else {
+                    return ERR_INVALID_PATTERN;
+                }
+            } else {
+                if (prog.num_groups >= u32(MAX_GROUPS)) {
+                    return ERR_TOO_MANY_GROUPS;
+                }
+                gid = u8(prog.num_groups);
+                prog.num_groups += 1u32;
+                pos += 1;
+            }
+            if (depth + 1 >= MAX_DEPTH) {
+                return ERR_NESTING_TOO_DEEP;
+            }
+            const u32 open_pc = prog.num_states;
+            if (gid > 0u8) {
+                const u8 save_slot = gid * 2u8;
+                const u16 next_pc = u16(prog.num_states) + 1u16;
+                const i32 src = emit_inst(prog, max_states, OP_SAVE, save_slot, next_pc, 0u16);
+                if (src != ERR_OK) {
+                    return src;
+                }
+            }
+            depth += 1;
+            f_open_pc[depth] = open_pc;
+            f_branch_start[depth] = prog.num_states;
+            f_prev_split[depth] = NO_PC;
+            f_jmp_head[depth] = NO_PC;
+            f_last_atom[depth] = prog.num_states;
+            f_group_id[depth] = gid;
+            f_has_atom[depth] = 0u8;
+            continue;
+        }
+        // 2. Group close `)`
+        if (c == b')') {
+            if (depth == 0) {
+                return ERR_UNMATCHED_PAREN;
+            }
+            const u32 bs = f_branch_start[depth];
+            if (bs > prog.num_states) {
+                return ERR_INVALID_PATTERN;
+            }
+            close_alternation(prog, bs, f_prev_split[depth], f_jmp_head[depth]);
+            const u8 gid = f_group_id[depth];
+            if (gid > 0u8 && gid < u8(MAX_GROUPS)) {
+                const u8 close_slot = gid * 2u8 + 1u8;
+                const u16 next_pc = u16(prog.num_states) + 1u16;
+                const i32 src = emit_inst(prog, max_states, OP_SAVE, close_slot, next_pc, 0u16);
+                if (src != ERR_OK) {
+                    return src;
+                }
+            }
+            const u32 grp_start = f_open_pc[depth];
+            depth -= 1;
+            f_last_atom[depth] = grp_start;
+            f_has_atom[depth] = 1u8;
+            pos += 1;
+            continue;
+        }
+        // 3. Alternation `|`
+        if (c == b'|') {
+            const u32 bs = f_branch_start[depth];
+            const u32 be = prog.num_states;
+            if (bs > be) {
+                return ERR_INVALID_PATTERN;
+            }
+            if (max_states - prog.num_states < 2u32) {
+                return ERR_WORKSPACE_TOO_SMALL;
+            }
+            const i32 s_rc = shift_right_1(prog, max_states, bs, be);
+            if (s_rc != ERR_OK) {
+                return s_rc;
+            }
+            assert usize(bs) < MAX_STATES;
+            prog.op[usize(bs)] = OP_SPLIT;
+            prog.arg[usize(bs)] = 0u8;
+            prog.out1[usize(bs)] = u16(bs + 1u32);
+            prog.out2[usize(bs)] = NO_PC;
+            const u16 prev_sp = f_prev_split[depth];
+            if (prev_sp != NO_PC && usize(prev_sp) < usize(prog.num_states)) {
+                prog.out2[usize(prev_sp)] = u16(bs);
+            }
+            const u16 jmp_pc = u16(prog.num_states);
+            const i32 j_rc = emit_inst(prog, max_states, OP_JMP, 0u8, f_jmp_head[depth], 0u16);
+            if (j_rc != ERR_OK) {
+                return j_rc;
+            }
+            f_prev_split[depth] = u16(bs);
+            f_jmp_head[depth] = jmp_pc;
+            f_branch_start[depth] = prog.num_states;
+            f_has_atom[depth] = 0u8;
+            pos += 1;
+            continue;
+        }
+        // 4. Quantifiers `*`, `+`, `?`, `{m,n}` (greedy and lazy `*?`, `+?`, `??`, `{m,n}?`)
+        if (c == b'*' || c == b'+' || c == b'?') {
+            if (f_has_atom[depth] == 0u8) {
+                return ERR_INVALID_QUANTIFIER;
+            }
+            const u32 atom_s = f_last_atom[depth];
+            if (atom_s > prog.num_states) {
+                return ERR_INVALID_PATTERN;
+            }
+            pos += 1;
+            bool lazy = false;
+            if (pos < pat.len && pat[pos] == b'?') {
+                lazy = true;
+                pos += 1;
+            }
+            i32 qrc = ERR_OK;
+            if (c == b'*') {
+                qrc = apply_star(prog, max_states, atom_s, lazy);
+            } else if (c == b'+') {
+                qrc = apply_plus(prog, max_states, atom_s, lazy);
+            } else {
+                qrc = apply_optional(prog, max_states, atom_s, lazy);
+            }
+            if (qrc != ERR_OK) {
+                return qrc;
+            }
+            f_has_atom[depth] = 0u8;
+            continue;
+        }
+        if (c == b'{') {
+            if (f_has_atom[depth] == 0u8) {
+                return ERR_INVALID_QUANTIFIER;
+            }
+            const u32 atom_s = f_last_atom[depth];
+            if (atom_s > prog.num_states) {
+                return ERR_INVALID_PATTERN;
+            }
+            const usize rep_s = pos + 1;
+            u32 rmin = 0u32;
+            u32 rmax = 0u32;
+            bool runb = false;
+            const i32 prc = parse_repeat_bounds(pat, rep_s, rmin, rmax, runb, next_p);
+            if (prc != ERR_OK) {
+                return prc;
+            }
+            if (next_p <= rep_s) {
+                return ERR_INVALID_QUANTIFIER;
+            }
+            pos = next_p;
+            bool lazy = false;
+            if (pos < pat.len && pat[pos] == b'?') {
+                lazy = true;
+                pos += 1;
+            }
+            if (!runb && rmin > rmax) {
+                return ERR_INVALID_QUANTIFIER;
+            }
+            const i32 arc = apply_repeat(prog, max_states, atom_s, rmin, rmax, runb, lazy);
+            if (arc != ERR_OK) {
+                return arc;
+            }
+            f_has_atom[depth] = 0u8;
+            continue;
+        }
+        // 5. Anchors `^`, `$`
+        if (c == b'^') {
+            const u16 next_pc = u16(prog.num_states) + 1u16;
+            const i32 arc = emit_inst(prog, max_states, OP_BOL, 0u8, next_pc, 0u16);
+            if (arc != ERR_OK) {
+                return arc;
+            }
+            f_has_atom[depth] = 0u8;
+            pos += 1;
+            continue;
+        }
+        if (c == b'$') {
+            const u16 next_pc = u16(prog.num_states) + 1u16;
+            const i32 arc = emit_inst(prog, max_states, OP_EOL, 0u8, next_pc, 0u16);
+            if (arc != ERR_OK) {
+                return arc;
+            }
+            f_has_atom[depth] = 0u8;
+            pos += 1;
+            continue;
+        }
+        // 6. Wildcard `.`
+        if (c == b'.') {
+            const u32 atom_s = prog.num_states;
+            const u16 next_pc = u16(prog.num_states) + 1u16;
+            const i32 wrc = emit_inst(prog, max_states, OP_ANY, 0u8, next_pc, 0u16);
+            if (wrc != ERR_OK) {
+                return wrc;
+            }
+            f_last_atom[depth] = atom_s;
+            f_has_atom[depth] = 1u8;
+            pos += 1;
+            continue;
+        }
+        // 7. Character class `[...]`
+        if (c == b'[') {
+            const u32 atom_s = prog.num_states;
+            const usize cls_s = pos + 1;
+            const i32 crc = parse_char_class(pat, cls_s, prog, max_states, icase, next_p);
+            if (crc != ERR_OK) {
+                return crc;
+            }
+            if (next_p <= cls_s) {
+                return ERR_UNCLOSED_CLASS;
+            }
+            pos = next_p;
+            f_last_atom[depth] = atom_s;
+            f_has_atom[depth] = 1u8;
+            continue;
+        }
+        // 8. Escape `\...`
+        if (c == b'\\') {
+            const u32 atom_s = prog.num_states;
+            const usize esc_s = pos + 1;
+            const i32 erc = parse_escape(pat, esc_s, ekind, ebyte, next_p);
+            if (erc != ERR_OK) {
+                return erc;
+            }
+            if (next_p <= esc_s) {
+                return ERR_INVALID_ESCAPE;
+            }
+            pos = next_p;
+            if (ekind == 1u8) {
+                if (prog.num_classes >= u32(MAX_CLASSES)) {
+                    return ERR_WORKSPACE_TOO_SMALL;
+                }
+                const usize cid = usize(prog.num_classes);
+                class_clear(prog, cid);
+                class_add_shorthand(prog, cid, ebyte);
+                prog.num_classes += 1u32;
+                const u16 next_pc = u16(prog.num_states) + 1u16;
+                const i32 crc = emit_inst(prog, max_states, OP_CLASS, u8(cid), next_pc, 0u16);
+                if (crc != ERR_OK) {
+                    return crc;
+                }
+            } else {
+                const u16 next_pc = u16(prog.num_states) + 1u16;
+                if (icase && is_ascii_alpha(ebyte)) {
+                    const i32 lrc = emit_inst(
+                        prog,
+                        max_states,
+                        OP_CHAR_ICASE,
+                        to_ascii_lower(ebyte),
+                        next_pc,
+                        0u16
+                    );
+                    if (lrc != ERR_OK) {
+                        return lrc;
+                    }
+                } else {
+                    const i32 lrc = emit_inst(prog, max_states, OP_CHAR, ebyte, next_pc, 0u16);
+                    if (lrc != ERR_OK) {
+                        return lrc;
+                    }
+                }
+            }
+            f_last_atom[depth] = atom_s;
+            f_has_atom[depth] = 1u8;
+            continue;
+        }
+        // 9. Unescaped literal byte
+        const u32 atom_s = prog.num_states;
+        const u16 next_pc = u16(prog.num_states) + 1u16;
+        if (icase && is_ascii_alpha(c)) {
+            const i32 lrc = emit_inst(prog, max_states, OP_CHAR_ICASE, to_ascii_lower(c), next_pc, 0u16);
+            if (lrc != ERR_OK) {
+                return lrc;
+            }
+        } else {
+            const i32 lrc = emit_inst(prog, max_states, OP_CHAR, c, next_pc, 0u16);
+            if (lrc != ERR_OK) {
+                return lrc;
+            }
+        }
+        f_last_atom[depth] = atom_s;
+        f_has_atom[depth] = 1u8;
+        pos += 1;
+    }
+    if (depth != 0) {
+        return ERR_UNCLOSED_GROUP;
+    }
+    const u32 bs0 = f_branch_start[0];
+    if (bs0 > prog.num_states) {
+        return ERR_INVALID_PATTERN;
+    }
+    close_alternation(prog, bs0, f_prev_split[0], f_jmp_head[0]);
+    // Emit closing whole-match save `OP_SAVE(1)` and final `OP_MATCH`.
+    if (max_states - prog.num_states < 2u32) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    const u16 match_pc = u16(prog.num_states) + 1u16;
+    const i32 r1 = emit_inst(prog, max_states, OP_SAVE, 1u8, match_pc, 0u16);
+    if (r1 != ERR_OK) {
+        return r1;
+    }
+    const i32 r2 = emit_inst(prog, max_states, OP_MATCH, 0u8, 0u16, 0u16);
+    if (r2 != ERR_OK) {
+        return r2;
+    }
+    prog.start_state = 0u32;
+    prog.valid = 1u32;
+    return ERR_OK;
+}
+
+/// Compile regex `pat` using the full 512-state workspace in `prog`.
+pub i32 compile(const u8[] pat, u32 flags, out RegexProg prog)
+requires pat.len <= MAX_INPUT_SIZE
+modifies prog
+{
+    return compile_budget(pat, flags, u32(MAX_STATES), prog);
+}
+
+// ============================================================================
+// Runtime Integrity Validation of Caller-Supplied `RegexProg`
+// ============================================================================
+bool validate_prog_arrays(
+    const u8[] ops,
+    const u8[] args,
+    const u16[] out1s,
+    const u16[] out2s,
+    u32 valid,
+    u32 num_states,
+    u32 num_classes,
+    u32 num_groups,
+    u32 start_state
+)
+requires ops.len == MAX_STATES && args.len == MAX_STATES
+requires out1s.len == MAX_STATES && out2s.len == MAX_STATES
+{
+    if (valid != 1u32) {
+        return false;
+    }
+    if (num_states == 0u32 || num_states > u32(MAX_STATES)) {
+        return false;
+    }
+    if (num_classes > u32(MAX_CLASSES)) {
+        return false;
+    }
+    if (num_groups == 0u32 || num_groups > u32(MAX_GROUPS)) {
+        return false;
+    }
+    if (start_state >= num_states) {
+        return false;
+    }
+    const usize ns = usize(num_states);
+    for (usize i = 0; i < ns; i++)
+    invariant i <= ns && ns <= MAX_STATES
+    decreases ns - i {
+        const u8 op = ops[i];
+        const u16 o1 = out1s[i];
+        const u16 o2 = out2s[i];
+        if (op == OP_MATCH) {
+            continue;
+        }
+        if (usize(o1) >= ns) {
+            return false;
+        }
+        if (op == OP_SPLIT) {
+            if (usize(o2) >= ns) {
+                return false;
+            }
+        } else if (op == OP_CLASS) {
+            if (u32(args[i]) >= num_classes) {
+                return false;
+            }
+        } else if (op == OP_SAVE) {
+            if (usize(args[i]) >= MAX_SLOTS) {
+                return false;
+            }
+        } else if (op != OP_CHAR && op != OP_ANY && op != OP_JMP && op != OP_BOL && op != OP_EOL && op != OP_CHAR_ICASE) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool inst_matches_byte(
+    const u8[] ops,
+    const u8[] args,
+    const u64[] classes,
+    u32 flags,
+    usize pc,
+    u8 b
+)
+requires ops.len == MAX_STATES && args.len == MAX_STATES && classes.len == 256
+requires pc < MAX_STATES
+{
+    const u8 op = ops[pc];
+    if (op == OP_CHAR) {
+        return b == args[pc];
+    }
+    if (op == OP_CHAR_ICASE) {
+        const u8 lo = args[pc];
+        return b == lo || (b >= b'A' && b <= b'Z' && b + 32u8 == lo);
+    }
+    if (op == OP_ANY) {
+        if ((flags & FLAG_DOTALL) != 0u32) {
+            return true;
+        }
+        return b != b'\n';
+    }
+    if (op == OP_CLASS) {
+        const usize cid = usize(args[pc]);
+        if (cid < MAX_CLASSES) {
+            return class_test(classes, cid, b);
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// Linear-Time O(n * m) Thompson NFA Boolean Matcher (`is_match`)
+// ============================================================================
+void nfa_add_state(
+    out RegexProg prog,
+    out RegexWork work,
+    usize bank_off,
+    out usize list_len,
+    u16 start_pc,
+    usize at_pos,
+    usize input_len,
+    u32 gen,
+    out bool out_matched
+)
+requires prog.num_states <= u32(MAX_STATES)
+requires bank_off <= MAX_STATES
+requires list_len <= MAX_STATES
+ensures list_len <= MAX_STATES
+modifies work, list_len, out_matched
+{
+    const usize ns = usize(prog.num_states);
+    if (usize(start_pc) >= ns) {
+        return;
+    }
+    usize sp = 0;
+    work.eps_val[0] = start_pc;
+    sp = 1;
+    // Each of the <= 512 states is expanded at most once per `gen`, pushing at most 2 edges.
+    usize steps = 0;
+    while (sp > 0 && steps < MAX_EPS_STACK)
+    invariant sp <= MAX_EPS_STACK
+    invariant steps <= MAX_EPS_STACK
+    invariant list_len <= MAX_STATES
+    decreases MAX_EPS_STACK - steps {
+        sp -= 1;
+        steps += 1;
+        const u16 pc_u16 = work.eps_val[sp];
+        const usize pc = usize(pc_u16);
+        if (pc >= ns) {
+            continue;
+        }
+        if (work.visited_gen[pc] == gen) {
+            continue;
+        }
+        work.visited_gen[pc] = gen;
+        const u8 op = prog.op[pc];
+        if (op == OP_MATCH) {
+            out_matched = true;
+            return;
+        }
+        if (op == OP_SPLIT) {
+            if (sp + 2 <= MAX_EPS_STACK) {
+                work.eps_val[sp] = prog.out2[pc];
+                work.eps_val[sp + 1] = prog.out1[pc];
+                sp += 2;
+            }
+            continue;
+        }
+        if (op == OP_JMP || op == OP_SAVE) {
+            if (sp < MAX_EPS_STACK) {
+                work.eps_val[sp] = prog.out1[pc];
+                sp += 1;
+            }
+            continue;
+        }
+        if (op == OP_BOL) {
+            if (at_pos == 0 && sp < MAX_EPS_STACK) {
+                work.eps_val[sp] = prog.out1[pc];
+                sp += 1;
+            }
+            continue;
+        }
+        if (op == OP_EOL) {
+            if (at_pos == input_len && sp < MAX_EPS_STACK) {
+                work.eps_val[sp] = prog.out1[pc];
+                sp += 1;
+            }
+            continue;
+        }
+        // Consuming state (`OP_CHAR`, `OP_CHAR_ICASE`, `OP_ANY`, `OP_CLASS`).
+        if (list_len < MAX_STATES) {
+            work.pc_buf[bank_off + list_len] = pc_u16;
+            list_len += 1;
+        }
+    }
+}
+
+/// Guaranteed linear-time O(n * m) Thompson NFA boolean match (zero backtracking).
+/// Returns `ERR_OK` (0) if matched, `ERR_NO_MATCH` (1) if not matched, or negative error.
+pub i32 exec_is_match(out RegexProg prog, const u8[] input, out RegexWork work)
+requires input.len <= MAX_INPUT_SIZE
+modifies work
+{
+    if (
+        !validate_prog_arrays(
+            prog.op,
+            prog.arg,
+            prog.out1,
+            prog.out2,
+            prog.valid,
+            prog.num_states,
+            prog.num_classes,
+            prog.num_groups,
+            prog.start_state
+        )
+    ) {
+        return ERR_INVALID_ARG;
+    }
+    if (prog.num_states == 0u32 || prog.num_states > u32(MAX_STATES) || prog.start_state >= prog.num_states) {
+        return ERR_INVALID_ARG;
+    }
+    const usize ns = usize(prog.num_states);
+    for (usize i = 0; i < ns; i++)
+    invariant i <= ns && ns <= MAX_STATES
+    decreases ns - i {
+        work.visited_gen[i] = 0u32;
+    }
+    const u16 start_pc = u16(prog.start_state);
+    usize curr_bank = 0;
+    usize curr_len = 0;
+    u32 curr_gen = 1u32;
+    bool matched = false;
+    usize pos = 0;
+    while (pos <= input.len)
+    invariant pos <= input.len + 1
+    invariant curr_bank <= 1
+    invariant curr_len <= MAX_STATES
+    invariant curr_gen == u32(pos) + 1u32
+    decreases (input.len + 1) - pos {
+        const usize c_off = curr_bank * MAX_STATES;
+        const usize n_off = (1 - curr_bank) * MAX_STATES;
+        // Spawn a new start thread at `pos`.
+        nfa_add_state(prog, work, c_off, curr_len, start_pc, pos, input.len, curr_gen, matched);
+        if (matched) {
+            return ERR_OK;
+        }
+        if (pos >= input.len) {
+            break;
+        }
+        const u8 ch = input[pos];
+        const u32 next_gen = curr_gen + 1u32;
+        usize next_len = 0;
+        for (usize ti = 0; ti < curr_len; ti++)
+        invariant ti <= curr_len && curr_len <= MAX_STATES
+        invariant next_len <= MAX_STATES
+        decreases curr_len - ti {
+            const usize pc = usize(work.pc_buf[c_off + ti]);
+            if (pc < ns && inst_matches_byte(prog.op, prog.arg, prog.classes, prog.flags, pc, ch)) {
+                nfa_add_state(
+                    prog,
+                    work,
+                    n_off,
+                    next_len,
+                    prog.out1[pc],
+                    pos + 1,
+                    input.len,
+                    next_gen,
+                    matched
+                );
+                if (matched) {
+                    return ERR_OK;
+                }
+            }
+        }
+        curr_bank = 1 - curr_bank;
+        curr_len = next_len;
+        curr_gen += 1u32;
+        pos += 1;
+    }
+    return ERR_NO_MATCH;
+}
+
+// ============================================================================
+// Linear-Time O(n * m) PikeVM Leftmost-First Matcher with Capture Groups
+// ============================================================================
+// Iterative undo-log DFS epsilon closure preserving exact leftmost-first priority
+// and exact per-branch capture slot assignments (`cur_slots[0..18]`).
+void pike_add_thread(
+    out RegexProg prog,
+    out RegexWork work,
+    usize bank_off,
+    out usize list_len,
+    u16 start_pc,
+    u32[] cur_slots,
+    u32 at_pos,
+    u32 input_len,
+    u32 gen
+)
+requires prog.num_states <= u32(MAX_STATES)
+requires bank_off <= MAX_STATES
+requires list_len <= MAX_STATES
+requires cur_slots.len == MAX_SLOTS
+ensures list_len <= MAX_STATES
+modifies work, list_len, cur_slots
+{
+    const usize ns = usize(prog.num_states);
+    if (usize(start_pc) >= ns) {
+        return;
+    }
+    usize sp = 0;
+    work.eps_kind[0] = ACT_VISIT;
+    work.eps_val[0] = start_pc;
+    work.eps_old[0] = 0u32;
+    sp = 1;
+    usize steps = 0;
+    while (sp > 0 && steps < MAX_EPS_STACK)
+    invariant sp <= MAX_EPS_STACK
+    invariant steps <= MAX_EPS_STACK
+    invariant list_len <= MAX_STATES
+    decreases MAX_EPS_STACK - steps {
+        sp -= 1;
+        steps += 1;
+        const u8 kind = work.eps_kind[sp];
+        const u16 val = work.eps_val[sp];
+        const u32 old_v = work.eps_old[sp];
+        if (kind == ACT_RESTORE) {
+            const usize slot = usize(val);
+            if (slot < MAX_SLOTS) {
+                cur_slots[slot] = old_v;
+            }
+            continue;
+        }
+        const usize pc = usize(val);
+        if (pc >= ns) {
+            continue;
+        }
+        if (work.visited_gen[pc] == gen) {
+            continue;
+        }
+        work.visited_gen[pc] = gen;
+        const u8 op = prog.op[pc];
+        if (op == OP_SPLIT) {
+            if (sp + 2 <= MAX_EPS_STACK) {
+                // Push out2 first so out1 (higher priority) pops first!
+                work.eps_kind[sp] = ACT_VISIT;
+                work.eps_val[sp] = prog.out2[pc];
+                work.eps_old[sp] = 0u32;
+                work.eps_kind[sp + 1] = ACT_VISIT;
+                work.eps_val[sp + 1] = prog.out1[pc];
+                work.eps_old[sp + 1] = 0u32;
+                sp += 2;
+            }
+            continue;
+        }
+        if (op == OP_JMP) {
+            if (sp < MAX_EPS_STACK) {
+                work.eps_kind[sp] = ACT_VISIT;
+                work.eps_val[sp] = prog.out1[pc];
+                work.eps_old[sp] = 0u32;
+                sp += 1;
+            }
+            continue;
+        }
+        if (op == OP_SAVE) {
+            const usize slot = usize(prog.arg[pc]);
+            if (slot < MAX_SLOTS && sp + 2 <= MAX_EPS_STACK) {
+                const u32 prev = cur_slots[slot];
+                cur_slots[slot] = at_pos;
+                // Push restore marker first, then target PC so restore runs after subtree unwinds.
+                work.eps_kind[sp] = ACT_RESTORE;
+                work.eps_val[sp] = u16(slot);
+                work.eps_old[sp] = prev;
+                work.eps_kind[sp + 1] = ACT_VISIT;
+                work.eps_val[sp + 1] = prog.out1[pc];
+                work.eps_old[sp + 1] = 0u32;
+                sp += 2;
+            }
+            continue;
+        }
+        if (op == OP_BOL) {
+            if (at_pos == 0u32 && sp < MAX_EPS_STACK) {
+                work.eps_kind[sp] = ACT_VISIT;
+                work.eps_val[sp] = prog.out1[pc];
+                work.eps_old[sp] = 0u32;
+                sp += 1;
+            }
+            continue;
+        }
+        if (op == OP_EOL) {
+            if (at_pos == input_len && sp < MAX_EPS_STACK) {
+                work.eps_kind[sp] = ACT_VISIT;
+                work.eps_val[sp] = prog.out1[pc];
+                work.eps_old[sp] = 0u32;
+                sp += 1;
+            }
+            continue;
+        }
+        // Consuming state or `OP_MATCH`: enqueue thread with current capture slots.
+        if (list_len < MAX_STATES) {
+            const usize tidx = bank_off + list_len;
+            work.pc_buf[tidx] = val;
+            const usize sbase = tidx * MAX_SLOTS;
+            assert sbase + MAX_SLOTS <= 18432;
+            for (usize k = 0; k < MAX_SLOTS; k++)
+            invariant k <= MAX_SLOTS
+            decreases MAX_SLOTS - k {
+                work.slot_buf[sbase + k] = cur_slots[k];
+            }
+            list_len += 1;
+        }
+    }
+}
+
+inline void reset_captures(out RegexCaptures caps)
+modifies caps
+{
+    for (usize g = 0; g < MAX_GROUPS; g++)
+    invariant g <= MAX_GROUPS
+    decreases MAX_GROUPS - g {
+        caps.start[g] = 0;
+        caps.end[g] = 0;
+        caps.present[g] = 0u8;
+    }
+    caps.matched = 0u8;
+    caps.pad0 = 0u16;
+    caps.num_groups = 0u32;
+}
+
+/// Guaranteed linear-time O(n * m) PikeVM leftmost-first match starting search at `start_pos`.
+/// Populates `out_caps` with group 0 (full match) and up to 8 parenthesized captures.
+pub i32 exec_find_captures_from(
+    out RegexProg prog,
+    const u8[] input,
+    usize start_pos,
+    out RegexWork work,
+    out RegexCaptures out_caps
+)
+requires input.len <= MAX_INPUT_SIZE
+modifies work, out_caps
+{
+    reset_captures(out_caps);
+    if (
+        !validate_prog_arrays(
+            prog.op,
+            prog.arg,
+            prog.out1,
+            prog.out2,
+            prog.valid,
+            prog.num_states,
+            prog.num_classes,
+            prog.num_groups,
+            prog.start_state
+        ) || start_pos > input.len
+    ) {
+        return ERR_INVALID_ARG;
+    }
+    if (
+        prog.num_states == 0u32 || prog.num_states > u32(MAX_STATES) || prog.num_groups == 0u32 || prog.num_groups > u32(
+            MAX_GROUPS
+        ) || prog.start_state >= prog.num_states
+    ) {
+        return ERR_INVALID_ARG;
+    }
+    const usize ns = usize(prog.num_states);
+    for (usize i = 0; i < ns; i++)
+    invariant i <= ns && ns <= MAX_STATES
+    decreases ns - i {
+        work.visited_gen[i] = 0u32;
+    }
+    u32[18] best_slots;
+    u32[18] tmp_slots;
+    for (usize k = 0; k < MAX_SLOTS; k++)
+    invariant k <= MAX_SLOTS
+    decreases MAX_SLOTS - k {
+        best_slots[k] = NO_CAPTURE;
+        tmp_slots[k] = NO_CAPTURE;
+    }
+    const u16 start_pc = u16(prog.start_state);
+    const u32 ilen_u32 = u32(input.len);
+    usize curr_bank = 0;
+    usize curr_len = 0;
+    bool matched = false;
+    const usize total_steps = (input.len - start_pos) + 1;
+    for (usize step = 0; step < total_steps; step++)
+    invariant step <= total_steps
+    invariant curr_bank <= 1
+    invariant curr_len <= MAX_STATES
+    decreases total_steps - step {
+        const usize pos = start_pos + step;
+        const u32 curr_gen = u32(step) + 1u32;
+        const u32 next_gen = curr_gen + 1u32;
+        const usize c_off = curr_bank * MAX_STATES;
+        const usize n_off = (1 - curr_bank) * MAX_STATES;
+        // If no match has been found yet, spawn a new start thread at `pos` AFTER existing
+        // higher-priority (further-left) threads.
+        if (!matched) {
+            for (usize k = 0; k < MAX_SLOTS; k++)
+            invariant k <= MAX_SLOTS
+            decreases MAX_SLOTS - k {
+                tmp_slots[k] = NO_CAPTURE;
+            }
+            pike_add_thread(prog, work, c_off, curr_len, start_pc, tmp_slots, u32(pos), ilen_u32, curr_gen);
+        }
+        if (curr_len == 0 && matched) {
+            break;
+        }
+        usize next_len = 0;
+        for (usize ti = 0; ti < curr_len; ti++)
+        invariant ti <= curr_len && curr_len <= MAX_STATES
+        invariant next_len <= MAX_STATES
+        decreases curr_len - ti {
+            const usize tidx = c_off + ti;
+            const usize pc = usize(work.pc_buf[tidx]);
+            if (pc >= ns) {
+                continue;
+            }
+            const usize sbase = tidx * MAX_SLOTS;
+            assert sbase + MAX_SLOTS <= 18432;
+            if (prog.op[pc] == OP_MATCH) {
+                for (usize k = 0; k < MAX_SLOTS; k++)
+                invariant k <= MAX_SLOTS
+                decreases MAX_SLOTS - k {
+                    best_slots[k] = work.slot_buf[sbase + k];
+                }
+                matched = true;
+                // Lower-priority threads after this match can never win; drop them immediately!
+                break;
+            }
+            if (
+                pos < input.len && inst_matches_byte(
+                    prog.op,
+                    prog.arg,
+                    prog.classes,
+                    prog.flags,
+                    pc,
+                    input[pos]
+                )
+            ) {
+                for (usize k = 0; k < MAX_SLOTS; k++)
+                invariant k <= MAX_SLOTS
+                decreases MAX_SLOTS - k {
+                    tmp_slots[k] = work.slot_buf[sbase + k];
+                }
+                pike_add_thread(
+                    prog,
+                    work,
+                    n_off,
+                    next_len,
+                    prog.out1[pc],
+                    tmp_slots,
+                    u32(pos + 1),
+                    ilen_u32,
+                    next_gen
+                );
+            }
+        }
+        curr_bank = 1 - curr_bank;
+        curr_len = next_len;
+    }
+    if (!matched) {
+        return ERR_NO_MATCH;
+    }
+    out_caps.matched = 1u8;
+    out_caps.num_groups = prog.num_groups;
+    const usize ng = usize(prog.num_groups);
+    for (usize g = 0; g < ng; g++)
+    invariant g <= ng && ng <= MAX_GROUPS
+    decreases ng - g {
+        const u32 s = best_slots[g * 2];
+        const u32 e = best_slots[g * 2 + 1];
+        if (s != NO_CAPTURE && e != NO_CAPTURE && s <= e && usize(e) <= input.len) {
+            out_caps.start[g] = usize(s);
+            out_caps.end[g] = usize(e);
+            out_caps.present[g] = 1u8;
+        }
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// Drop-in C ABI Exports (Defensive Runtime Validation + `--checked-exports`)
+// ============================================================================
+/// C ABI: Compile a regex pattern into caller-owned `RegexProg` (512-state budget).
+export c i32 rhn_regex_compile(noalias const u8[] pattern, u32 flags, out RegexProg prog)
+modifies prog
+{
+    init_empty_prog(prog, 0u32);
+    if (pattern.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return compile(pattern, flags, prog);
+}
+
+/// C ABI: Compile a regex pattern with an explicit caller state limit (`3..=512`).
+export c i32 rhn_regex_compile_budget(noalias const u8[] pattern, u32 flags, u32 max_states, out RegexProg prog)
+modifies prog
+{
+    init_empty_prog(prog, 0u32);
+    if (pattern.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return compile_budget(pattern, flags, max_states, prog);
+}
+
+/// C ABI: Guaranteed linear-time O(n * m) boolean match.
+/// Returns `ERR_OK` (0) on match, `ERR_NO_MATCH` (1) on no match, or negative error.
+export c i32 rhn_regex_is_match(out RegexProg prog, noalias const u8[] input, out RegexWork work)
+modifies work
+{
+    if (input.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return exec_is_match(prog, input, work);
+}
+
+/// C ABI: Guaranteed linear-time O(n * m) leftmost-first match returning span `[start, end)`.
+export c i32 rhn_regex_find_first(
+    out RegexProg prog,
+    noalias const u8[] input,
+    out RegexWork work,
+    out RegexMatch out_match
+)
+modifies work, out_match
+{
+    out_match = { .start = 0, .end = 0, .matched = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    if (input.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    RegexCaptures caps;
+    const i32 rc = exec_find_captures_from(prog, input, 0, work, caps);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    out_match = { .start = caps.start[0], .end = caps.end[0], .matched = caps.present[0], .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32, };
+    return ERR_OK;
+}
+
+/// C ABI: Guaranteed linear-time O(n * m) leftmost-first match with up to 8 capture groups.
+export c i32 rhn_regex_find_captures(
+    out RegexProg prog,
+    noalias const u8[] input,
+    out RegexWork work,
+    out RegexCaptures out_caps
+)
+modifies work, out_caps
+{
+    reset_captures(out_caps);
+    if (input.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return exec_find_captures_from(prog, input, 0, work, out_caps);
+}
+
+/// C ABI: Leftmost-first capture match searching from byte offset `start_pos`.
+export c i32 rhn_regex_find_captures_from(
+    out RegexProg prog,
+    noalias const u8[] input,
+    usize start_pos,
+    out RegexWork work,
+    out RegexCaptures out_caps
+)
+modifies work, out_caps
+{
+    reset_captures(out_caps);
+    if (input.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return exec_find_captures_from(prog, input, start_pos, work, out_caps);
+}

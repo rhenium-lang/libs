@@ -1,0 +1,795 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room verified RFC 4180 streaming zero-allocation CSV pull parser (`CsvReader`),
+//! quoted-field unescaper (`unescape_field`), and escaping CSV writer (`CsvWriter`).
+//!
+//! Features:
+//!   - Caller-owned 24-byte `CsvReader` with sticky error state emitting `TOK_FIELD`,
+//!     `TOK_RECORD_END`, and `TOK_EOF` tokens with zero-copy byte spans (`span_start`,
+//!     `span_len`) and flags (`FLAG_QUOTED`, `FLAG_HAS_ESCAPED_QUOTE`).
+//!   - SIMD delimiter / quote / newline scanning (32-byte AVX2 runtime-dispatched via
+//!     `cpu_has("avx2")` + portable 16-byte `u8x16` SSE2/NEON) for both unquoted fields
+//!     and quoted fields.
+//!   - Configurable field delimiter (rejecting `"`, `\r`, `\n`), optional strict CRLF
+//!     mode (`OPT_STRICT_CRLF`), and strict RFC 4180 malformed-quote / bare-CR error
+//!     reporting (`ERR_UNCLOSED_QUOTE`, `ERR_UNEXPECTED_QUOTE`, `ERR_BARE_CR`).
+//!   - Strict `unescape_field` (`""` -> `"`) with SIMD quote scanning and lone-quote
+//!     rejection.
+//!   - Atomic-checking escaping `CsvWriter` writing directly into caller-provided buffers
+//!     with SIMD quote-necessity detection.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
+module csv.pull;
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_EOF = 1;
+pub const i32 ERR_UNCLOSED_QUOTE = -1;
+pub const i32 ERR_UNEXPECTED_QUOTE = -2;
+pub const i32 ERR_BARE_CR = -3;
+pub const i32 ERR_INVALID_ARG = -4;
+pub const i32 ERR_BUFFER_TOO_SMALL = -5;
+pub const i32 ERR_BARE_LF = -6;
+pub const u32 TOK_EOF = 0u32;
+pub const u32 TOK_FIELD = 1u32;
+pub const u32 TOK_RECORD_END = 2u32;
+pub const u32 FLAG_QUOTED = 1u32;
+pub const u32 FLAG_HAS_ESCAPED_QUOTE = 2u32;
+pub const u32 OPT_DEFAULT = 0u32;
+pub const u32 OPT_STRICT_CRLF = 1u32;
+pub const u32 OPT_PORTABLE_SIMD = 2u32;
+pub const usize MAX_INPUT_SIZE = 268_435_456; // 256 MiB
+// Internal CsvReader states.
+const u8 ST_RECORD_START = 0u8;
+const u8 ST_AFTER_DELIM = 1u8;
+const u8 ST_PENDING_REC_END = 2u8;
+const u8 ST_EOF = 3u8;
+const u8 ST_ERROR = 4u8;
+/// Caller-owned streaming RFC 4180 CSV pull parser cursor (zero heap allocation).
+pub struct CsvReader {
+    usize pos;
+    i32 err;
+    u32 opts;
+    u8 delimiter;
+    u8 state;
+    u8 initialized;
+    u8 pad0;
+}
+
+/// Zero-copy token emitted by `CsvReader`.
+/// For `TOK_FIELD` with `FLAG_QUOTED`, `span_start..span_start+span_len` denotes the
+/// inner bytes between the enclosing `"` delimiters.
+pub struct CsvToken {
+    u32 kind;
+    u32 flags;
+    usize span_start;
+    usize span_len;
+}
+
+/// Caller-owned escaping RFC 4180 CSV writer writing into a caller buffer.
+pub struct CsvWriter {
+    usize pos;
+    u8 delimiter;
+    u8 use_crlf;
+    u8 at_record_start;
+    u8 initialized;
+    u32 pad0;
+}
+
+inline bool is_valid_delimiter(u8 d) {
+    return d != b'"' && d != b'\r' && d != b'\n';
+}
+
+inline void reset_token(out CsvToken tok)
+modifies tok
+{
+    tok = { .kind = TOK_EOF, .flags = 0u32, .span_start = 0, .span_len = 0, };
+}
+
+// ============================================================================
+// SIMD Structural Scanners (32-Byte AVX2 + Portable 16-Byte SSE2/NEON)
+// ============================================================================
+target_feature("avx2") usize scan_unquoted_avx2(const u8[] src, usize start, u8 delim)
+requires start <= src.len
+ensures result >= start && result <= src.len
+{
+    usize p = start;
+    const u8x32 vd = u8x32(delim);
+    const u8x32 vq = u8x32(b'"');
+    const u8x32 vlf = u8x32(b'\n');
+    const u8x32 vcr = u8x32(b'\r');
+    while (src.len - p >= 32)
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        const u8x32 v = vload(u8x32, src, p);
+        const mask32 hit = (v == vd) | (v == vq) | (v == vlf) | (v == vcr);
+        const u32 bits = u32(vmovemask(hit));
+        if (bits != 0u32) {
+            const u32 off = ctz32(bits);
+            if (off < 32u32) {
+                return p + usize(off);
+            }
+            return p;
+        }
+        p += 32;
+    }
+    while (p < src.len)
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == delim || c == b'"' || c == b'\n' || c == b'\r') {
+            return p;
+        }
+        p += 1;
+    }
+    return p;
+}
+
+usize scan_unquoted_simd16(const u8[] src, usize start, u8 delim)
+requires start <= src.len
+ensures result >= start && result <= src.len
+{
+    usize p = start;
+    const u8x16 vd = u8x16(delim);
+    const u8x16 vq = u8x16(b'"');
+    const u8x16 vlf = u8x16(b'\n');
+    const u8x16 vcr = u8x16(b'\r');
+    while (src.len - p >= 16)
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        const u8x16 v = vload(u8x16, src, p);
+        const mask16 hit = (v == vd) | (v == vq) | (v == vlf) | (v == vcr);
+        const u32 bits = u32(vmovemask(hit));
+        if (bits != 0u32) {
+            const u32 off = ctz32(bits);
+            if (off < 16u32) {
+                return p + usize(off);
+            }
+            return p;
+        }
+        p += 16;
+    }
+    while (p < src.len)
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == delim || c == b'"' || c == b'\n' || c == b'\r') {
+            return p;
+        }
+        p += 1;
+    }
+    return p;
+}
+
+inline usize scan_unquoted(const u8[] src, usize start, u8 delim, bool force_portable)
+requires start <= src.len
+ensures result >= start && result <= src.len
+{
+    if (!force_portable && src.len - start >= 32 && cpu_has("avx2")) {
+        return scan_unquoted_avx2(src, start, delim);
+    }
+    return scan_unquoted_simd16(src, start, delim);
+}
+
+target_feature("avx2") usize find_quote_avx2(const u8[] src, usize start)
+requires start <= src.len
+ensures result >= start && result <= src.len
+{
+    usize p = start;
+    const u8x32 vq = u8x32(b'"');
+    while (src.len - p >= 32)
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        const u8x32 v = vload(u8x32, src, p);
+        const u32 bits = u32(vmovemask(v == vq));
+        if (bits != 0u32) {
+            const u32 off = ctz32(bits);
+            if (off < 32u32) {
+                return p + usize(off);
+            }
+            return p;
+        }
+        p += 32;
+    }
+    while (p < src.len && src[p] != b'"')
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        p += 1;
+    }
+    return p;
+}
+
+usize find_quote_simd16(const u8[] src, usize start)
+requires start <= src.len
+ensures result >= start && result <= src.len
+{
+    usize p = start;
+    const u8x16 vq = u8x16(b'"');
+    while (src.len - p >= 16)
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        const u8x16 v = vload(u8x16, src, p);
+        const u32 bits = u32(vmovemask(v == vq));
+        if (bits != 0u32) {
+            const u32 off = ctz32(bits);
+            if (off < 16u32) {
+                return p + usize(off);
+            }
+            return p;
+        }
+        p += 16;
+    }
+    while (p < src.len && src[p] != b'"')
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        p += 1;
+    }
+    return p;
+}
+
+inline usize find_quote(const u8[] src, usize start, bool force_portable)
+requires start <= src.len
+ensures result >= start && result <= src.len
+{
+    if (!force_portable && src.len - start >= 32 && cpu_has("avx2")) {
+        return find_quote_avx2(src, start);
+    }
+    return find_quote_simd16(src, start);
+}
+
+// ============================================================================
+// Streaming RFC 4180 CSV Pull Parser (`CsvReader`)
+// ============================================================================
+/// Initialize a `CsvReader` with configurable `delimiter` (e.g. `,`, `\t`, `;`)
+/// and option flags (`OPT_DEFAULT` or `OPT_STRICT_CRLF`).
+pub i32 reader_init(out CsvReader r, u8 delimiter, u32 opts)
+modifies r
+{
+    r = { .pos = 0, .err = ERR_OK, .opts = 0u32, .delimiter = b',', .state = ST_EOF, .initialized = 0u8, .pad0 = 0u8, };
+    if (!is_valid_delimiter(delimiter)) {
+        return ERR_INVALID_ARG;
+    }
+    if ((opts & ~(OPT_STRICT_CRLF | OPT_PORTABLE_SIMD)) != 0u32) {
+        return ERR_INVALID_ARG;
+    }
+    r = { .pos = 0, .err = ERR_OK, .opts = opts, .delimiter = delimiter, .state = ST_RECORD_START, .initialized = 1u8, .pad0 = 0u8, };
+    return ERR_OK;
+}
+
+inline i32 fail_reader(out CsvReader r, i32 err_code, usize err_pos, out CsvToken tok)
+ensures r.pos == err_pos
+modifies r, tok
+{
+    reset_token(tok);
+    r.pos = err_pos;
+    r.err = err_code;
+    r.state = ST_ERROR;
+    return err_code;
+}
+
+/// Pull the next token (`TOK_FIELD`, `TOK_RECORD_END`, or `TOK_EOF`) from `src`.
+/// Returns `ERR_OK` (0) on `TOK_FIELD` / `TOK_RECORD_END`, `ERR_EOF` (1) on `TOK_EOF`,
+/// or a sticky negative `ERR_*` code on malformed RFC 4180 syntax.
+pub i32 reader_next(const u8[] src, out CsvReader r, out CsvToken tok)
+requires src.len <= MAX_INPUT_SIZE
+requires r.pos <= src.len
+ensures r.pos <= src.len
+modifies r, tok
+{
+    reset_token(tok);
+    if (r.initialized != 1u8 || !is_valid_delimiter(r.delimiter) || r.state > ST_ERROR) {
+        return ERR_INVALID_ARG;
+    }
+    if (r.state == ST_ERROR) {
+        return r.err;
+    }
+    if (r.state == ST_EOF) {
+        return ERR_EOF;
+    }
+    const u8 delim = r.delimiter;
+    const bool strict_crlf = (r.opts & OPT_STRICT_CRLF) != 0u32;
+    const bool force_portable = (r.opts & OPT_PORTABLE_SIMD) != 0u32;
+    // Emit pending RECORD_END and consume line terminator (if present).
+    if (r.state == ST_PENDING_REC_END) {
+        const usize p = r.pos;
+        if (p < src.len) {
+            const u8 c = src[p];
+            if (c == b'\r') {
+                if (src.len - p >= 2 && src[p + 1] == b'\n') {
+                    r.pos = p + 2;
+                    r.state = ST_RECORD_START;
+                    tok = { .kind = TOK_RECORD_END, .flags = 0u32, .span_start = p, .span_len = 2 };
+                    return ERR_OK;
+                }
+                return fail_reader(r, ERR_BARE_CR, p, tok);
+            }
+            if (c == b'\n') {
+                if (strict_crlf) {
+                    return fail_reader(r, ERR_BARE_LF, p, tok);
+                }
+                r.pos = p + 1;
+                r.state = ST_RECORD_START;
+                tok = { .kind = TOK_RECORD_END, .flags = 0u32, .span_start = p, .span_len = 1 };
+                return ERR_OK;
+            }
+            // Buffer was mutated or grew after EOF: fail explicitly rather than silently dropping data.
+            return fail_reader(r, ERR_INVALID_ARG, p, tok);
+        }
+        // EOF without trailing newline: close final record, next call yields EOF.
+        r.state = ST_EOF;
+        tok = { .kind = TOK_RECORD_END, .flags = 0u32, .span_start = p, .span_len = 0 };
+        return ERR_OK;
+    }
+    // ST_RECORD_START at EOF => clean EOF with zero trailing phantom record.
+    if (r.state == ST_RECORD_START && r.pos == src.len) {
+        r.state = ST_EOF;
+        return ERR_EOF;
+    }
+    // ST_AFTER_DELIM at EOF => trailing empty field, then pending RECORD_END.
+    if (r.pos == src.len) {
+        r.state = ST_PENDING_REC_END;
+        tok = { .kind = TOK_FIELD, .flags = 0u32, .span_start = r.pos, .span_len = 0 };
+        return ERR_OK;
+    }
+    const usize field_start = r.pos;
+    const u8 first = src[field_start];
+    // Quoted field (`"..."` with `""` escaped quotes).
+    if (first == b'"') {
+        const usize inner_start = field_start + 1;
+        usize p = inner_start;
+        u32 flags = FLAG_QUOTED;
+        while (p < src.len)
+        invariant p >= inner_start && p <= src.len
+        decreases src.len - p {
+            const usize q = find_quote(src, p, force_portable);
+            if (q >= src.len) {
+                return fail_reader(r, ERR_UNCLOSED_QUOTE, field_start, tok);
+            }
+            const usize after_q = q + 1;
+            if (after_q < src.len && src[after_q] == b'"') {
+                // Escaped quote `""` inside quoted field.
+                flags |= FLAG_HAS_ESCAPED_QUOTE;
+                p = after_q + 1;
+                continue;
+            }
+            // Closing quote found at `q`. Verify next byte is delimiter, line break, or EOF.
+            if (after_q >= src.len) {
+                r.pos = src.len;
+                r.state = ST_PENDING_REC_END;
+                tok = { .kind = TOK_FIELD, .flags = flags, .span_start = inner_start, .span_len = q - inner_start, };
+                return ERR_OK;
+            }
+            const u8 next_b = src[after_q];
+            if (next_b == delim) {
+                r.pos = after_q + 1;
+                r.state = ST_AFTER_DELIM;
+                tok = { .kind = TOK_FIELD, .flags = flags, .span_start = inner_start, .span_len = q - inner_start, };
+                return ERR_OK;
+            }
+            if (next_b == b'\r') {
+                if (src.len - after_q < 2 || src[after_q + 1] != b'\n') {
+                    return fail_reader(r, ERR_BARE_CR, after_q, tok);
+                }
+                r.pos = after_q;
+                r.state = ST_PENDING_REC_END;
+                tok = { .kind = TOK_FIELD, .flags = flags, .span_start = inner_start, .span_len = q - inner_start, };
+                return ERR_OK;
+            }
+            if (next_b == b'\n') {
+                if (strict_crlf) {
+                    return fail_reader(r, ERR_BARE_LF, after_q, tok);
+                }
+                r.pos = after_q;
+                r.state = ST_PENDING_REC_END;
+                tok = { .kind = TOK_FIELD, .flags = flags, .span_start = inner_start, .span_len = q - inner_start, };
+                return ERR_OK;
+            }
+            return fail_reader(r, ERR_UNEXPECTED_QUOTE, after_q, tok);
+        }
+        // Reached EOF right after opening `"` or after `""` without closing `"`.
+        return fail_reader(r, ERR_UNCLOSED_QUOTE, field_start, tok);
+    }
+    // Unquoted field: SIMD scan to delimiter, quote, CR, LF, or EOF.
+    const usize end = scan_unquoted(src, field_start, delim, force_portable);
+    if (end >= src.len) {
+        r.pos = src.len;
+        r.state = ST_PENDING_REC_END;
+        tok = { .kind = TOK_FIELD, .flags = 0u32, .span_start = field_start, .span_len = src.len - field_start, };
+        return ERR_OK;
+    }
+    const u8 stop = src[end];
+    if (stop == b'"') {
+        return fail_reader(r, ERR_UNEXPECTED_QUOTE, end, tok);
+    }
+    if (stop == delim) {
+        r.pos = end + 1;
+        r.state = ST_AFTER_DELIM;
+        tok = { .kind = TOK_FIELD, .flags = 0u32, .span_start = field_start, .span_len = end - field_start, };
+        return ERR_OK;
+    }
+    if (stop == b'\r') {
+        if (src.len - end < 2 || src[end + 1] != b'\n') {
+            return fail_reader(r, ERR_BARE_CR, end, tok);
+        }
+        r.pos = end;
+        r.state = ST_PENDING_REC_END;
+        tok = { .kind = TOK_FIELD, .flags = 0u32, .span_start = field_start, .span_len = end - field_start, };
+        return ERR_OK;
+    }
+    // stop == '\n'
+    if (strict_crlf) {
+        return fail_reader(r, ERR_BARE_LF, end, tok);
+    }
+    r.pos = end;
+    r.state = ST_PENDING_REC_END;
+    tok = { .kind = TOK_FIELD, .flags = 0u32, .span_start = field_start, .span_len = end - field_start, };
+    return ERR_OK;
+}
+
+// ============================================================================
+// Quoted-Field Unescaper (`""` -> `"`)
+// ============================================================================
+/// Unescape the inner span of an RFC 4180 quoted field (`""` -> `"`) into `dst`.
+/// Rejects any lone unescaped `"` with `ERR_UNEXPECTED_QUOTE`.
+pub i32 unescape_field(const u8[] src, noalias u8[] dst, out usize out_written)
+requires src.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    usize pos = 0;
+    usize wp = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant wp <= dst.len
+    decreases src.len - pos {
+        const usize q = find_quote(src, pos, false);
+        const usize run = q - pos;
+        if (run > dst.len - wp) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        const usize next_wp = wp + run;
+        assert next_wp <= dst.len;
+        for (usize i = 0; i < run; i++)
+        invariant i <= run
+        decreases run - i {
+            assert pos + i < src.len && wp + i < dst.len;
+            dst[wp + i] = src[pos + i];
+        }
+        wp = next_wp;
+        pos = q;
+        if (pos >= src.len) {
+            break;
+        }
+        // Must be doubled `""`.
+        if (src.len - pos < 2) {
+            return ERR_UNEXPECTED_QUOTE;
+        }
+        if (src[pos + 1] != b'"') {
+            return ERR_UNEXPECTED_QUOTE;
+        }
+        if (wp >= dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = b'"';
+        wp += 1;
+        pos += 2;
+    }
+    out_written = wp;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Escaping RFC 4180 CSV Writer (`CsvWriter`)
+// ============================================================================
+/// Initialize a `CsvWriter` targeting a caller-provided buffer.
+pub i32 writer_init(out CsvWriter w, u8 delimiter, bool use_crlf)
+modifies w
+{
+    w = { .pos = 0, .delimiter = b',', .use_crlf = 1u8, .at_record_start = 1u8, .initialized = 0u8, .pad0 = 0u32, };
+    if (!is_valid_delimiter(delimiter)) {
+        return ERR_INVALID_ARG;
+    }
+    w = { .pos = 0, .delimiter = delimiter, .use_crlf = use_crlf ? 1u8 : 0u8, .at_record_start = 1u8, .initialized = 1u8, .pad0 = 0u32, };
+    return ERR_OK;
+}
+
+// Scan `field` to determine whether quoting is needed and how many `"` quotes occur.
+void analyze_field_escape(const u8[] field, u8 delim, out bool out_needs_quote, out usize out_quote_count)
+requires field.len <= MAX_INPUT_SIZE
+ensures out_quote_count <= field.len
+modifies out_needs_quote, out_quote_count
+{
+    bool needs = false;
+    usize quotes = 0;
+    usize p = 0;
+    // Fast 16-byte SIMD scan while no special characters have been seen yet.
+    const u8x16 vd = u8x16(delim);
+    const u8x16 vq = u8x16(b'"');
+    const u8x16 vlf = u8x16(b'\n');
+    const u8x16 vcr = u8x16(b'\r');
+    while (!needs && field.len - p >= 16)
+    invariant p <= field.len
+    decreases field.len - p {
+        const u8x16 v = vload(u8x16, field, p);
+        const mask16 hit = (v == vd) | (v == vq) | (v == vlf) | (v == vcr);
+        if (vany(hit)) {
+            needs = true;
+            break;
+        }
+        p += 16;
+    }
+    while (p < field.len)
+    invariant p <= field.len
+    invariant quotes <= p
+    decreases field.len - p {
+        const u8 c = field[p];
+        if (c == b'"') {
+            needs = true;
+            quotes += 1;
+            p += 1;
+            continue;
+        }
+        if (c == delim || c == b'\r' || c == b'\n') {
+            needs = true;
+        }
+        p += 1;
+    }
+    out_needs_quote = needs;
+    out_quote_count = quotes;
+}
+
+/// Escape one field into `dst` (quoting and doubling `"` only when required by RFC 4180).
+pub i32 escape_field(const u8[] field, u8 delim, noalias u8[] dst, out usize out_written)
+requires field.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    if (!is_valid_delimiter(delim)) {
+        return ERR_INVALID_ARG;
+    }
+    bool needs_quote = false;
+    usize quote_count = 0;
+    analyze_field_escape(field, delim, needs_quote, quote_count);
+    if (!needs_quote) {
+        if (field.len > dst.len) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        for (usize i = 0; i < field.len; i++)
+        invariant i <= field.len
+        decreases field.len - i {
+            dst[i] = field[i];
+        }
+        out_written = field.len;
+        return ERR_OK;
+    }
+    const usize total = field.len + quote_count + 2;
+    if (total > dst.len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    usize wp = 0;
+    dst[wp] = b'"';
+    wp += 1;
+    for (usize i = 0; i < field.len; i++)
+    invariant i <= field.len
+    invariant wp <= dst.len
+    decreases field.len - i {
+        const u8 c = field[i];
+        if (c == b'"') {
+            if (dst.len - wp < 2) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = b'"';
+            dst[wp + 1] = b'"';
+            wp += 2;
+        } else {
+            if (wp >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = c;
+            wp += 1;
+        }
+    }
+    if (wp >= dst.len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[wp] = b'"';
+    wp += 1;
+    out_written = wp;
+    return ERR_OK;
+}
+
+/// Write a field into `dst` using `CsvWriter`, automatically prefixing a delimiter
+/// when not at record start and quoting/escaping when needed. Atomic on buffer-too-small.
+pub i32 writer_write_field(out CsvWriter w, noalias u8[] dst, const u8[] field)
+requires field.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE
+requires w.pos <= dst.len
+ensures w.pos <= dst.len
+modifies w, dst
+{
+    if (w.initialized != 1u8 || !is_valid_delimiter(w.delimiter) || w.at_record_start > 1u8) {
+        return ERR_INVALID_ARG;
+    }
+    const usize prefix_len = w.at_record_start == 0u8 ? 1 : 0;
+    bool needs_quote = false;
+    usize quote_count = 0;
+    analyze_field_escape(field, w.delimiter, needs_quote, quote_count);
+    // Quote an empty first field (`""`) so 1-column empty records are never lost at EOF
+    // or confused with blank lines across RFC 4180 / Python csv parsers.
+    if (w.at_record_start == 1u8 && field.len == 0) {
+        needs_quote = true;
+    }
+    if (!needs_quote) {
+        const usize needed = prefix_len + field.len;
+        if (needed > dst.len - w.pos) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        if (prefix_len == 1) {
+            dst[w.pos] = w.delimiter;
+        }
+        const usize wp = w.pos + prefix_len;
+        const usize final_wp = wp + field.len;
+        assert final_wp <= dst.len;
+        for (usize i = 0; i < field.len; i++)
+        invariant i <= field.len
+        decreases field.len - i {
+            assert wp + i < dst.len;
+            dst[wp + i] = field[i];
+        }
+        w.pos = final_wp;
+        w.at_record_start = 0u8;
+        return ERR_OK;
+    }
+    const usize needed = prefix_len + field.len + quote_count + 2;
+    if (needed > dst.len - w.pos) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    if (prefix_len == 1) {
+        dst[w.pos] = w.delimiter;
+    }
+    usize wp = w.pos + prefix_len;
+    if (wp >= dst.len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[wp] = b'"';
+    wp += 1;
+    for (usize i = 0; i < field.len; i++)
+    invariant i <= field.len
+    invariant wp <= dst.len
+    decreases field.len - i {
+        const u8 c = field[i];
+        if (c == b'"') {
+            if (dst.len - wp < 2) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = b'"';
+            dst[wp + 1] = b'"';
+            wp += 2;
+        } else {
+            if (wp >= dst.len) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = c;
+            wp += 1;
+        }
+    }
+    if (wp >= dst.len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[wp] = b'"';
+    wp += 1;
+    w.pos = wp;
+    w.at_record_start = 0u8;
+    return ERR_OK;
+}
+
+/// Write an RFC 4180 record terminator (`\r\n` if `use_crlf != 0`, else `\n`).
+pub i32 writer_end_record(out CsvWriter w, noalias u8[] dst)
+requires dst.len <= MAX_INPUT_SIZE
+requires w.pos <= dst.len
+ensures w.pos <= dst.len
+modifies w, dst
+{
+    if (w.initialized != 1u8 || !is_valid_delimiter(w.delimiter) || w.use_crlf > 1u8) {
+        return ERR_INVALID_ARG;
+    }
+    // RFC 4180 records always contain at least one field; reject 0-field record terminators.
+    if (w.at_record_start != 0u8) {
+        return ERR_INVALID_ARG;
+    }
+    const usize wp = w.pos;
+    if (w.use_crlf == 1u8) {
+        if (dst.len - wp < 2) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = b'\r';
+        dst[wp + 1] = b'\n';
+        w.pos = wp + 2;
+    } else {
+        if (dst.len - wp < 1) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[wp] = b'\n';
+        w.pos = wp + 1;
+    }
+    w.at_record_start = 1u8;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Drop-in C ABI Exports (Defensive Runtime Validation + `--checked-exports`)
+// ============================================================================
+/// C ABI: Initialize a `CsvReader`.
+export c i32 rhn_csv_reader_init(out CsvReader r, u8 delimiter, u32 opts)
+modifies r
+{
+    return reader_init(r, delimiter, opts);
+}
+
+/// C ABI: Pull next RFC 4180 CSV token (`TOK_FIELD`, `TOK_RECORD_END`, `TOK_EOF`).
+export c i32 rhn_csv_reader_next(noalias const u8[] src, out CsvReader r, out CsvToken tok)
+modifies r, tok
+{
+    reset_token(tok);
+    if (src.len > MAX_INPUT_SIZE || r.pos > src.len) {
+        return ERR_INVALID_ARG;
+    }
+    return reader_next(src, r, tok);
+}
+
+/// C ABI: Unescape inner span of a quoted CSV field (`""` -> `"`) into `dst`.
+export c i32 rhn_csv_unescape_field(noalias const u8[] src, noalias u8[] dst, out usize out_written)
+modifies dst, out_written
+{
+    out_written = 0;
+    if (src.len > MAX_INPUT_SIZE || dst.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return unescape_field(src, dst, out_written);
+}
+
+/// C ABI: Escape a single field per RFC 4180 into `dst`.
+export c i32 rhn_csv_escape_field(
+    noalias const u8[] field,
+    u8 delimiter,
+    noalias u8[] dst,
+    out usize out_written
+)
+modifies dst, out_written
+{
+    out_written = 0;
+    if (field.len > MAX_INPUT_SIZE || dst.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return escape_field(field, delimiter, dst, out_written);
+}
+
+/// C ABI: Initialize a `CsvWriter`.
+export c i32 rhn_csv_writer_init(out CsvWriter w, u8 delimiter, bool use_crlf)
+modifies w
+{
+    return writer_init(w, delimiter, use_crlf);
+}
+
+/// C ABI: Write one field via `CsvWriter` into `dst`.
+export c i32 rhn_csv_writer_write_field(out CsvWriter w, noalias u8[] dst, noalias const u8[] field)
+modifies w, dst
+{
+    if (dst.len > MAX_INPUT_SIZE || field.len > MAX_INPUT_SIZE || w.pos > dst.len) {
+        return ERR_INVALID_ARG;
+    }
+    return writer_write_field(w, dst, field);
+}
+
+/// C ABI: Write record terminator (`\r\n` or `\n`) via `CsvWriter` into `dst`.
+export c i32 rhn_csv_writer_end_record(out CsvWriter w, noalias u8[] dst)
+modifies w, dst
+{
+    if (dst.len > MAX_INPUT_SIZE || w.pos > dst.len) {
+        return ERR_INVALID_ARG;
+    }
+    return writer_end_record(w, dst);
+}

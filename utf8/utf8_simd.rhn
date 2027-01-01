@@ -1,0 +1,1312 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room verified SIMD RFC 3629 UTF-8 validator, codepoint iterator,
+//! continuation-masked codepoint counter, and UTF-8 <-> UTF-16LE/BE transcoders.
+//!
+//! Architecture:
+//!   - Pure RFC 3629 validation rejecting overlong 2/3/4-byte forms, UTF-16 surrogates
+//!     (`U+D800..U+DFFF`), values above `U+10FFFF`, stray continuation bytes, invalid
+//!     lead bytes (`0xC0..0xC1`, `0xF5..0xFF`), and truncated sequences.
+//!   - High-speed 128-byte (4x32-byte AVX2) / 64-byte (4x16-byte portable SIMD) ASCII
+//!     fast path with runtime `cpu_has("avx2")` dispatch.
+//!   - Vectorized 32-byte AVX2 and 16-byte portable SIMD multi-byte validation using
+//!     exact local continuation-structure and two-byte prefix laws, fused with SIMD
+//!     continuation-byte masking (`vmovemask` + `popcnt32`) for single-pass validated
+//!     codepoint counting.
+//!   - Exact failing-sequence offset reporting (`out_err_offset` equals the length of
+//!     the maximal valid prefix `src[0..out_err_offset]`).
+//!   - Streaming zero-alloc `Utf8Iter` codepoint iterator and SIMD-accelerated ASCII
+//!     fast-path UTF-8 <-> UTF-16LE / UTF-16BE transcoders with exact surrogate-pair
+//!     handling and strict unpaired-surrogate rejection.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (`domain_step=0`) and `--verify-translation` with `--checked-exports`.
+module utf8.simd;
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_EOF = 1;
+pub const i32 ERR_TOO_SHORT = -1;
+pub const i32 ERR_OVERLONG = -2;
+pub const i32 ERR_SURROGATE = -3;
+pub const i32 ERR_TOO_LARGE = -4;
+pub const i32 ERR_INVALID_CONTINUATION = -5;
+pub const i32 ERR_UNPAIRED_SURROGATE = -6;
+pub const i32 ERR_BUFFER_TOO_SMALL = -7;
+pub const i32 ERR_INVALID_CODEPOINT = -8;
+pub const i32 ERR_INVALID_ARG = -9;
+pub const usize MAX_INPUT_SIZE = 268_435_456; // 256 MiB
+/// Streaming zero-allocation UTF-8 codepoint iterator.
+pub struct Utf8Iter {
+    usize pos;
+}
+
+// ============================================================================
+// Scalar Exact RFC 3629 Single-Codepoint Decoder & Validator
+// ============================================================================
+/// Decode one RFC 3629 UTF-8 codepoint at `src[pos]`.
+/// On success returns `ERR_OK`, sets `out_cp` to a valid Unicode scalar value,
+/// and advances `out_next` by 1..4 bytes.
+/// On error returns a negative `ERR_*` code and leaves `out_next == pos`.
+pub i32 decode_one(const u8[] src, usize pos, out u32 out_cp, out usize out_next)
+requires pos < src.len
+ensures out_next >= pos && out_next <= src.len
+ensures out_cp <= 0x10ffffu32
+ensures out_cp < 0xd800u32 || out_cp > 0xdfffu32
+modifies out_cp, out_next
+{
+    out_cp = 0u32;
+    out_next = pos;
+    const u8 b0 = src[pos];
+    if (b0 < 0x80u8) {
+        out_cp = u32(b0);
+        out_next = pos + 1;
+        return ERR_OK;
+    }
+    if (b0 < 0xc0u8) {
+        return ERR_INVALID_CONTINUATION;
+    }
+    if (b0 < 0xc2u8) {
+        return ERR_OVERLONG;
+    }
+    const usize rem = src.len - pos;
+    if (b0 <= 0xdfu8) {
+        if (rem < 2) {
+            return ERR_TOO_SHORT;
+        }
+        const u8 b1 = src[pos + 1];
+        if (b1 < 0x80u8 || b1 > 0xbfu8) {
+            return ERR_INVALID_CONTINUATION;
+        }
+        const u32 cp = u32(b0 - 0xc0u8) * 64u32 + u32(b1 - 0x80u8);
+        assert cp >= 0x80u32 && cp <= 0x7ffu32;
+        out_cp = cp;
+        out_next = pos + 2;
+        return ERR_OK;
+    }
+    if (b0 <= 0xefu8) {
+        if (rem < 2) {
+            return ERR_TOO_SHORT;
+        }
+        const u8 b1 = src[pos + 1];
+        if (b1 < 0x80u8 || b1 > 0xbfu8) {
+            return ERR_INVALID_CONTINUATION;
+        }
+        if (b0 == 0xe0u8) {
+            if (b1 < 0xa0u8) {
+                return ERR_OVERLONG;
+            }
+            if (rem < 3) {
+                return ERR_TOO_SHORT;
+            }
+            const u8 b2 = src[pos + 2];
+            if (b2 < 0x80u8 || b2 > 0xbfu8) {
+                return ERR_INVALID_CONTINUATION;
+            }
+            const u32 cp = u32(b1 - 0x80u8) * 64u32 + u32(b2 - 0x80u8);
+            assert cp >= 0x800u32 && cp <= 0xfffu32;
+            out_cp = cp;
+            out_next = pos + 3;
+            return ERR_OK;
+        }
+        if (b0 == 0xedu8) {
+            if (b1 >= 0xa0u8) {
+                return ERR_SURROGATE;
+            }
+            if (rem < 3) {
+                return ERR_TOO_SHORT;
+            }
+            const u8 b2 = src[pos + 2];
+            if (b2 < 0x80u8 || b2 > 0xbfu8) {
+                return ERR_INVALID_CONTINUATION;
+            }
+            const u32 cp = 0xd000u32 + u32(b1 - 0x80u8) * 64u32 + u32(b2 - 0x80u8);
+            assert cp >= 0xd000u32 && cp <= 0xd7ffu32;
+            out_cp = cp;
+            out_next = pos + 3;
+            return ERR_OK;
+        }
+        if (rem < 3) {
+            return ERR_TOO_SHORT;
+        }
+        const u8 b2 = src[pos + 2];
+        if (b2 < 0x80u8 || b2 > 0xbfu8) {
+            return ERR_INVALID_CONTINUATION;
+        }
+        if (b0 >= 0xeeu8) {
+            const u32 cp = u32(b0 - 0xe0u8) * 4096u32 + u32(b1 - 0x80u8) * 64u32 + u32(b2 - 0x80u8);
+            assert cp >= 0xe000u32 && cp <= 0xffffu32;
+            out_cp = cp;
+            out_next = pos + 3;
+            return ERR_OK;
+        }
+        assert b0 >= 0xe1u8 && b0 <= 0xecu8;
+        const u32 cp = u32(b0 - 0xe0u8) * 4096u32 + u32(b1 - 0x80u8) * 64u32 + u32(b2 - 0x80u8);
+        assert cp >= 0x1000u32 && cp <= 0xcfffu32;
+        out_cp = cp;
+        out_next = pos + 3;
+        return ERR_OK;
+    }
+    if (b0 <= 0xf4u8) {
+        if (rem < 2) {
+            return ERR_TOO_SHORT;
+        }
+        const u8 b1 = src[pos + 1];
+        if (b1 < 0x80u8 || b1 > 0xbfu8) {
+            return ERR_INVALID_CONTINUATION;
+        }
+        if (b0 == 0xf0u8) {
+            if (b1 < 0x90u8) {
+                return ERR_OVERLONG;
+            }
+            if (rem < 3) {
+                return ERR_TOO_SHORT;
+            }
+            const u8 b2 = src[pos + 2];
+            if (b2 < 0x80u8 || b2 > 0xbfu8) {
+                return ERR_INVALID_CONTINUATION;
+            }
+            if (rem < 4) {
+                return ERR_TOO_SHORT;
+            }
+            const u8 b3 = src[pos + 3];
+            if (b3 < 0x80u8 || b3 > 0xbfu8) {
+                return ERR_INVALID_CONTINUATION;
+            }
+            const u32 cp = u32(b1 - 0x80u8) * 4096u32 + u32(b2 - 0x80u8) * 64u32 + u32(b3 - 0x80u8);
+            assert cp >= 0x10000u32 && cp <= 0x3ffffu32;
+            out_cp = cp;
+            out_next = pos + 4;
+            return ERR_OK;
+        }
+        if (b0 == 0xf4u8) {
+            if (b1 >= 0x90u8) {
+                return ERR_TOO_LARGE;
+            }
+            if (rem < 3) {
+                return ERR_TOO_SHORT;
+            }
+            const u8 b2 = src[pos + 2];
+            if (b2 < 0x80u8 || b2 > 0xbfu8) {
+                return ERR_INVALID_CONTINUATION;
+            }
+            if (rem < 4) {
+                return ERR_TOO_SHORT;
+            }
+            const u8 b3 = src[pos + 3];
+            if (b3 < 0x80u8 || b3 > 0xbfu8) {
+                return ERR_INVALID_CONTINUATION;
+            }
+            const u32 cp = 0x100000u32 + u32(b1 - 0x80u8) * 4096u32 + u32(b2 - 0x80u8) * 64u32 + u32(b3 - 0x80u8);
+            assert cp >= 0x100000u32 && cp <= 0x10ffffu32;
+            out_cp = cp;
+            out_next = pos + 4;
+            return ERR_OK;
+        }
+        if (rem < 3) {
+            return ERR_TOO_SHORT;
+        }
+        const u8 b2 = src[pos + 2];
+        if (b2 < 0x80u8 || b2 > 0xbfu8) {
+            return ERR_INVALID_CONTINUATION;
+        }
+        if (rem < 4) {
+            return ERR_TOO_SHORT;
+        }
+        const u8 b3 = src[pos + 3];
+        if (b3 < 0x80u8 || b3 > 0xbfu8) {
+            return ERR_INVALID_CONTINUATION;
+        }
+        assert b0 >= 0xf1u8 && b0 <= 0xf3u8;
+        const u32 cp = u32(b0 - 0xf0u8) * 262144u32 + u32(b1 - 0x80u8) * 4096u32 + u32(b2 - 0x80u8) * 64u32 + u32(
+            b3 - 0x80u8
+        );
+        assert cp >= 0x40000u32 && cp <= 0xfffffu32;
+        out_cp = cp;
+        out_next = pos + 4;
+        return ERR_OK;
+    }
+    return ERR_TOO_LARGE;
+}
+
+/// Encode a single Unicode scalar value (`0..=0x10FFFF`, excluding `0xD800..0xDFFF`)
+/// into `dst[off..]`. Returns `ERR_OK` and sets `out_written` to 1..4 on success.
+pub i32 encode_one(u32 cp, u8[] dst, usize off, out usize out_written)
+requires off <= dst.len
+ensures out_written <= 4 && off + out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    if (cp > 0x10ffffu32) {
+        return ERR_INVALID_CODEPOINT;
+    }
+    if (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+        return ERR_SURROGATE;
+    }
+    const usize rem = dst.len - off;
+    if (cp < 0x80u32) {
+        if (rem < 1) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[off] = u8(cp);
+        out_written = 1;
+        return ERR_OK;
+    }
+    if (cp < 0x800u32) {
+        if (rem < 2) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[off] = u8(0xc0u32 | (cp >> 6u32));
+        dst[off + 1] = u8(0x80u32 | (cp & 0x3fu32));
+        out_written = 2;
+        return ERR_OK;
+    }
+    if (cp < 0x10000u32) {
+        if (rem < 3) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        dst[off] = u8(0xe0u32 | (cp >> 12u32));
+        dst[off + 1] = u8(0x80u32 | ((cp >> 6u32) & 0x3fu32));
+        dst[off + 2] = u8(0x80u32 | (cp & 0x3fu32));
+        out_written = 3;
+        return ERR_OK;
+    }
+    if (rem < 4) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    dst[off] = u8(0xf0u32 | (cp >> 18u32));
+    dst[off + 1] = u8(0x80u32 | ((cp >> 12u32) & 0x3fu32));
+    dst[off + 2] = u8(0x80u32 | ((cp >> 6u32) & 0x3fu32));
+    dst[off + 3] = u8(0x80u32 | (cp & 0x3fu32));
+    out_written = 4;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Scalar Tail Validator & Codepoint Counter (exact error offset + code)
+// ============================================================================
+i32 validate_scalar_from(
+    const u8[] src,
+    usize start_pos,
+    usize base_count,
+    out usize out_err_offset,
+    out usize out_count
+)
+requires start_pos <= src.len
+requires base_count <= start_pos
+ensures out_err_offset <= src.len
+ensures out_count <= src.len
+modifies out_err_offset, out_count
+{
+    usize pos = start_pos;
+    usize count = base_count;
+    u32 cp = 0u32;
+    usize next_pos = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant count <= pos
+    decreases src.len - pos {
+        const u8 b0 = src[pos];
+        if (b0 < 0x80u8) {
+            pos += 1;
+            count += 1;
+        } else {
+            const i32 rc = decode_one(src, pos, cp, next_pos);
+            if (rc != ERR_OK) {
+                out_err_offset = pos;
+                out_count = count;
+                return rc;
+            }
+            if (next_pos <= pos) {
+                out_err_offset = pos;
+                out_count = count;
+                return ERR_INVALID_CONTINUATION;
+            }
+            pos = next_pos;
+            count += 1;
+        }
+    }
+    out_err_offset = src.len;
+    out_count = count;
+    return ERR_OK;
+}
+
+// Back up `pos` to the start of any valid incomplete multi-byte sequence
+// straddling `pos`, returning how many bytes we stepped back (0..3).
+inline usize backup_straddling_lead(const u8[] src, usize pos)
+requires pos <= src.len
+ensures result <= 3 && result <= pos
+{
+    if (pos >= 1 && src[pos - 1] >= 0xc0u8) {
+        return 1;
+    }
+    if (pos >= 2 && src[pos - 2] >= 0xe0u8) {
+        return 2;
+    }
+    if (pos >= 3 && src[pos - 3] >= 0xf0u8) {
+        return 3;
+    }
+    return 0;
+}
+
+// ============================================================================
+// Portable 16-Byte SIMD UTF-8 Validator + Codepoint Counter (SSE2 / NEON)
+// ============================================================================
+inline mask16 check_utf8_block_16(u8x16 prev, u8x16 curr, out mask16 out_is_cont)
+modifies out_is_cont
+{
+    const u8x16 prev1 = vshuffle(
+        prev,
+        curr,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30
+    );
+    const u8x16 prev2 = vshuffle(
+        prev,
+        curr,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29
+    );
+    const u8x16 prev3 = vshuffle(
+        prev,
+        curr,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28
+    );
+    const mask16 is_c = (curr & u8x16(0xc0u8)) == u8x16(0x80u8);
+    out_is_cont = is_c;
+    const mask16 expect_c = (prev1 >= u8x16(0xc0u8)) | (prev2 >= u8x16(0xe0u8)) | (prev3 >= u8x16(0xf0u8));
+    const mask16 err_cont = is_c != expect_c;
+    const mask16 err_lead = (curr == u8x16(0xc0u8)) | (curr == u8x16(0xc1u8)) | (curr >= u8x16(0xf5u8));
+    const mask16 err_e0 = (prev1 == u8x16(0xe0u8)) & (curr < u8x16(0xa0u8));
+    const mask16 err_ed = (prev1 == u8x16(0xedu8)) & (curr >= u8x16(0xa0u8));
+    const mask16 err_f0 = (prev1 == u8x16(0xf0u8)) & (curr < u8x16(0x90u8));
+    const mask16 err_f4 = (prev1 == u8x16(0xf4u8)) & (curr >= u8x16(0x90u8));
+    return err_cont | err_lead | err_e0 | err_ed | err_f0 | err_f4;
+}
+
+pub i32 validate_utf8_simd16(const u8[] src, out usize out_err_offset, out usize out_count)
+ensures out_err_offset <= src.len
+ensures out_count <= src.len
+modifies out_err_offset, out_count
+{
+    usize pos = 0;
+    usize count = 0;
+    u8x16 prev = u8x16(0u8);
+    bool prev_clean = true;
+    mask16 is_c = (prev == u8x16(1u8));
+    while (src.len - pos >= 16)
+    invariant pos <= src.len
+    invariant count <= pos
+    decreases src.len - pos {
+        if (prev_clean && src.len - pos >= 64) {
+            const u8x16 v0 = vload(u8x16, src, pos);
+            const u8x16 v1 = vload(u8x16, src, pos + 16);
+            const u8x16 v2 = vload(u8x16, src, pos + 32);
+            const u8x16 v3 = vload(u8x16, src, pos + 48);
+            const u8x16 comb = (v0 | v1) | (v2 | v3);
+            if (vmovemask(comb >= u8x16(0x80u8)) == 0u64) {
+                pos += 64;
+                count += 64;
+                continue;
+            }
+        }
+        const u8x16 curr = vload(u8x16, src, pos);
+        if (prev_clean && vmovemask(curr >= u8x16(0x80u8)) == 0u64) {
+            pos += 16;
+            count += 16;
+            continue;
+        }
+        const mask16 err = check_utf8_block_16(prev, curr, is_c);
+        if (vany(err)) {
+            break;
+        }
+        const u32 c_bits = u32(vmovemask(is_c));
+        const u32 cont_n = popcnt32(c_bits);
+        usize add_n = 0;
+        if (cont_n <= 16u32) {
+            add_n = usize(16u32 - cont_n);
+        }
+        assert add_n <= 16;
+        count += add_n;
+        pos += 16;
+        assert pos >= 16 && pos <= src.len;
+        if (src[pos - 1] < 0xc0u8 && src[pos - 2] < 0xe0u8 && src[pos - 3] < 0xf0u8) {
+            prev = u8x16(0u8);
+            prev_clean = true;
+        } else {
+            prev = curr;
+            prev_clean = false;
+        }
+    }
+    const usize back = backup_straddling_lead(src, pos);
+    const usize resume_pos = pos - back;
+    usize resume_count = count;
+    if (back > 0 && resume_count > 0) {
+        resume_count -= 1;
+    }
+    if (resume_count > resume_pos) {
+        resume_count = resume_pos;
+    }
+    return validate_scalar_from(src, resume_pos, resume_count, out_err_offset, out_count);
+}
+
+// ============================================================================
+// AVX2 32-Byte SIMD UTF-8 Validator + Codepoint Counter (Runtime Dispatched)
+// ============================================================================
+inline target_feature("avx2") mask32 check_utf8_block_32(u8x32 prev, u8x32 curr, out mask32 out_is_cont)
+modifies out_is_cont
+{
+    const u8x32 prev1 = vshuffle(
+        prev,
+        curr,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62
+    );
+    const u8x32 prev2 = vshuffle(
+        prev,
+        curr,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61
+    );
+    const u8x32 prev3 = vshuffle(
+        prev,
+        curr,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60
+    );
+    const mask32 is_c = (curr & u8x32(0xc0u8)) == u8x32(0x80u8);
+    out_is_cont = is_c;
+    const mask32 expect_c = (prev1 >= u8x32(0xc0u8)) | (prev2 >= u8x32(0xe0u8)) | (prev3 >= u8x32(0xf0u8));
+    const mask32 err_cont = is_c != expect_c;
+    const mask32 err_lead = (curr == u8x32(0xc0u8)) | (curr == u8x32(0xc1u8)) | (curr >= u8x32(0xf5u8));
+    const mask32 err_e0 = (prev1 == u8x32(0xe0u8)) & (curr < u8x32(0xa0u8));
+    const mask32 err_ed = (prev1 == u8x32(0xedu8)) & (curr >= u8x32(0xa0u8));
+    const mask32 err_f0 = (prev1 == u8x32(0xf0u8)) & (curr < u8x32(0x90u8));
+    const mask32 err_f4 = (prev1 == u8x32(0xf4u8)) & (curr >= u8x32(0x90u8));
+    return err_cont | err_lead | err_e0 | err_ed | err_f0 | err_f4;
+}
+
+target_feature("avx2") i32 validate_utf8_avx2(const u8[] src, out usize out_err_offset, out usize out_count)
+ensures out_err_offset <= src.len
+ensures out_count <= src.len
+modifies out_err_offset, out_count
+{
+    usize pos = 0;
+    usize count = 0;
+    u8x32 prev = u8x32(0u8);
+    bool prev_clean = true;
+    mask32 is_c = (prev == u8x32(1u8));
+    while (src.len - pos >= 32)
+    invariant pos <= src.len
+    invariant count <= pos
+    decreases src.len - pos {
+        if (prev_clean && src.len - pos >= 128) {
+            const u8x32 v0 = vload(u8x32, src, pos);
+            const u8x32 v1 = vload(u8x32, src, pos + 32);
+            const u8x32 v2 = vload(u8x32, src, pos + 64);
+            const u8x32 v3 = vload(u8x32, src, pos + 96);
+            const u8x32 comb = (v0 | v1) | (v2 | v3);
+            if (vmovemask(comb >= u8x32(0x80u8)) == 0u64) {
+                pos += 128;
+                count += 128;
+                continue;
+            }
+        }
+        const u8x32 curr = vload(u8x32, src, pos);
+        if (prev_clean && vmovemask(curr >= u8x32(0x80u8)) == 0u64) {
+            pos += 32;
+            count += 32;
+            continue;
+        }
+        const mask32 err = check_utf8_block_32(prev, curr, is_c);
+        if (vany(err)) {
+            break;
+        }
+        const u32 c_bits = u32(vmovemask(is_c));
+        const u32 cont_n = popcnt32(c_bits);
+        assert cont_n <= 32u32;
+        count += usize(32u32 - cont_n);
+        pos += 32;
+        assert pos >= 32 && pos <= src.len;
+        if (src[pos - 1] < 0xc0u8 && src[pos - 2] < 0xe0u8 && src[pos - 3] < 0xf0u8) {
+            prev = u8x32(0u8);
+            prev_clean = true;
+        } else {
+            prev = curr;
+            prev_clean = false;
+        }
+    }
+    const usize back = backup_straddling_lead(src, pos);
+    const usize resume_pos = pos - back;
+    usize resume_count = count;
+    if (back > 0 && resume_count > 0) {
+        resume_count -= 1;
+    }
+    if (resume_count > resume_pos) {
+        resume_count = resume_pos;
+    }
+    return validate_scalar_from(src, resume_pos, resume_count, out_err_offset, out_count);
+}
+
+// ============================================================================
+// Public Native Rhenium Validation, Counting, and Iterator API
+// ============================================================================
+/// Validate RFC 3629 UTF-8 and report exact failing sequence offset (`out_err_offset`)
+/// and codepoint count (`out_count`, valid when returning `ERR_OK`).
+pub i32 validate_utf8_with_count(const u8[] src, out usize out_err_offset, out usize out_count)
+ensures out_err_offset <= src.len
+ensures out_count <= src.len
+modifies out_err_offset, out_count
+{
+    if (src.len >= 32 && cpu_has("avx2")) {
+        return validate_utf8_avx2(src, out_err_offset, out_count);
+    }
+    return validate_utf8_simd16(src, out_err_offset, out_count);
+}
+
+/// Validate RFC 3629 UTF-8 and return `ERR_OK` (0) or negative `ERR_*` with exact
+/// failing byte offset in `out_err_offset` (`src.len` on success).
+pub i32 validate_utf8_with_error_offset(const u8[] src, out usize out_err_offset)
+ensures out_err_offset <= src.len
+modifies out_err_offset
+{
+    usize cnt = 0;
+    return validate_utf8_with_count(src, out_err_offset, cnt);
+}
+
+/// Fast RFC 3629 UTF-8 boolean check.
+pub bool is_valid_utf8(const u8[] src) {
+    usize err_off = 0;
+    usize cnt = 0;
+    return validate_utf8_with_count(src, err_off, cnt) == ERR_OK;
+}
+
+/// Validate RFC 3629 UTF-8 and count Unicode scalar values in a single SIMD pass.
+pub i32 count_codepoints(const u8[] src, out usize out_count)
+ensures out_count <= src.len
+modifies out_count
+{
+    usize err_off = 0;
+    return validate_utf8_with_count(src, err_off, out_count);
+}
+
+/// Initialize a `Utf8Iter` at byte offset 0.
+pub void iter_init(out Utf8Iter it)
+ensures it.pos == 0
+modifies it
+{
+    it.pos = 0;
+}
+
+/// Advance a `Utf8Iter` by one RFC 3629 Unicode scalar value.
+/// Returns `ERR_OK` (0) with codepoint in `out_cp`, `ERR_EOF` (1) at end of input,
+/// or a negative `ERR_*` code without advancing past the failing sequence.
+pub i32 iter_next(const u8[] src, out Utf8Iter it, out u32 out_cp)
+requires it.pos <= src.len
+ensures it.pos <= src.len
+modifies it, out_cp
+{
+    out_cp = 0u32;
+    if (it.pos == src.len) {
+        return ERR_EOF;
+    }
+    usize next_pos = it.pos;
+    const i32 rc = decode_one(src, it.pos, out_cp, next_pos);
+    if (rc == ERR_OK) {
+        it.pos = next_pos;
+    }
+    return rc;
+}
+
+// ============================================================================
+// UTF-8 -> UTF-16LE / UTF-16BE Transcoders (with SIMD ASCII Fast Path)
+// ============================================================================
+inline void store_utf16_unit(u8[] dst, usize off, u16 val, bool big_endian)
+requires dst.len >= 2 && off <= dst.len - 2
+modifies dst
+{
+    if (big_endian) {
+        store_be16(dst, off, val);
+    } else {
+        store_le16(dst, off, val);
+    }
+}
+
+inline u16 load_utf16_unit(const u8[] src, usize off, bool big_endian)
+requires src.len >= 2 && off <= src.len - 2
+{
+    if (big_endian) {
+        return load_be16(src, off);
+    }
+    return load_le16(src, off);
+}
+
+/// Compute exact UTF-16 byte length required for `src` while validating UTF-8.
+pub i32 utf8_to_utf16_bytes_len(const u8[] src, out usize out_bytes, out usize out_err_offset)
+requires src.len <= MAX_INPUT_SIZE
+ensures out_err_offset <= src.len
+modifies out_bytes, out_err_offset
+{
+    out_bytes = 0;
+    out_err_offset = 0;
+    usize pos = 0;
+    usize bytes = 0;
+    u32 cp = 0u32;
+    usize next_pos = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant bytes <= pos * 2
+    decreases src.len - pos {
+        if (src.len - pos >= 16) {
+            const u8x16 v = vload(u8x16, src, pos);
+            if (vmovemask(v >= u8x16(0x80u8)) == 0u64) {
+                pos += 16;
+                bytes += 32;
+                assert bytes <= pos * 2;
+                continue;
+            }
+        }
+        const u8 b0 = src[pos];
+        if (b0 < 0x80u8) {
+            pos += 1;
+            bytes += 2;
+            continue;
+        }
+        const i32 rc = decode_one(src, pos, cp, next_pos);
+        if (rc != ERR_OK) {
+            out_err_offset = pos;
+            return rc;
+        }
+        if (next_pos <= pos) {
+            out_err_offset = pos;
+            return ERR_INVALID_CONTINUATION;
+        }
+        if (cp >= 0x10000u32) {
+            if (next_pos - pos != 4) {
+                out_err_offset = pos;
+                return ERR_INVALID_CONTINUATION;
+            }
+            pos += 4;
+            bytes += 4;
+            continue;
+        }
+        if (next_pos - pos == 2) {
+            pos += 2;
+            bytes += 2;
+            continue;
+        }
+        if (next_pos - pos == 3) {
+            pos += 3;
+            bytes += 2;
+            continue;
+        }
+        out_err_offset = pos;
+        return ERR_INVALID_CONTINUATION;
+    }
+    out_bytes = bytes;
+    out_err_offset = src.len;
+    return ERR_OK;
+}
+
+// Byte-swap 8 little-endian UTF-16 code units in `u8x16` to big-endian.
+const u8x16 BSWAP16_MASK = u8x16 {
+    1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8, 9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8
+};
+i32 utf8_to_utf16_impl(
+    const u8[] src,
+    noalias u8[] dst,
+    bool big_endian,
+    out usize out_written,
+    out usize out_err_offset
+)
+requires src.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE * 2
+ensures out_written <= dst.len
+ensures out_err_offset <= src.len
+modifies dst, out_written, out_err_offset
+{
+    out_written = 0;
+    out_err_offset = 0;
+    usize pos = 0;
+    usize wp = 0;
+    u32 cp = 0u32;
+    usize next_pos = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant wp <= dst.len
+    decreases src.len - pos {
+        // 16-byte SIMD ASCII -> 32-byte UTF-16LE/BE fast path.
+        if (src.len - pos >= 16 && dst.len - wp >= 32) {
+            const u8x16 v = vload(u8x16, src, pos);
+            if (vmovemask(v >= u8x16(0x80u8)) == 0u64) {
+                const u16x8 lo16 = vwiden_lo(v);
+                const u16x8 hi16 = vwiden_hi(v);
+                if (big_endian) {
+                    const u8x16 lo_be = vpshufb(vbitcast(u8x16, lo16), BSWAP16_MASK);
+                    const u8x16 hi_be = vpshufb(vbitcast(u8x16, hi16), BSWAP16_MASK);
+                    vstore_bytes(dst, wp, lo_be);
+                    vstore_bytes(dst, wp + 16, hi_be);
+                } else {
+                    vstore_bytes(dst, wp, lo16);
+                    vstore_bytes(dst, wp + 16, hi16);
+                }
+                pos += 16;
+                wp += 32;
+                continue;
+            }
+        }
+        const u8 b0 = src[pos];
+        if (b0 < 0x80u8) {
+            if (dst.len - wp < 2) {
+                out_written = wp;
+                out_err_offset = pos;
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            store_utf16_unit(dst, wp, u16(b0), big_endian);
+            pos += 1;
+            wp += 2;
+        } else {
+            const i32 rc = decode_one(src, pos, cp, next_pos);
+            if (rc != ERR_OK) {
+                out_written = wp;
+                out_err_offset = pos;
+                return rc;
+            }
+            if (next_pos <= pos) {
+                out_written = wp;
+                out_err_offset = pos;
+                return ERR_INVALID_CONTINUATION;
+            }
+            if (cp < 0x10000u32) {
+                if (dst.len - wp < 2) {
+                    out_written = wp;
+                    out_err_offset = pos;
+                    return ERR_BUFFER_TOO_SMALL;
+                }
+                store_utf16_unit(dst, wp, u16(cp), big_endian);
+                wp += 2;
+            } else {
+                if (dst.len - wp < 4) {
+                    out_written = wp;
+                    out_err_offset = pos;
+                    return ERR_BUFFER_TOO_SMALL;
+                }
+                const u32 u = cp - 0x10000u32;
+                assert u <= 0xfffffu32;
+                const u16 hi = u16(0xd800u32 + (u >> 10u32));
+                const u16 lo = u16(0xdc00u32 + (u & 0x3ffu32));
+                store_utf16_unit(dst, wp, hi, big_endian);
+                store_utf16_unit(dst, wp + 2, lo, big_endian);
+                wp += 4;
+            }
+            pos = next_pos;
+        }
+    }
+    out_written = wp;
+    out_err_offset = src.len;
+    return ERR_OK;
+}
+
+/// Transcode RFC 3629 UTF-8 into UTF-16LE bytes (`dst`).
+pub i32 utf8_to_utf16le(const u8[] src, noalias u8[] dst, out usize out_written, out usize out_err_offset)
+requires src.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE * 2
+ensures out_written <= dst.len
+ensures out_err_offset <= src.len
+modifies dst, out_written, out_err_offset
+{
+    return utf8_to_utf16_impl(src, dst, false, out_written, out_err_offset);
+}
+
+/// Transcode RFC 3629 UTF-8 into UTF-16BE bytes (`dst`).
+pub i32 utf8_to_utf16be(const u8[] src, noalias u8[] dst, out usize out_written, out usize out_err_offset)
+requires src.len <= MAX_INPUT_SIZE
+requires dst.len <= MAX_INPUT_SIZE * 2
+ensures out_written <= dst.len
+ensures out_err_offset <= src.len
+modifies dst, out_written, out_err_offset
+{
+    return utf8_to_utf16_impl(src, dst, true, out_written, out_err_offset);
+}
+
+// ============================================================================
+// UTF-16LE / UTF-16BE -> UTF-8 Transcoders (with SIMD ASCII Fast Path)
+// ============================================================================
+/// Compute exact UTF-8 byte length required for UTF-16LE/BE `src` while validating
+/// surrogate pairs and rejecting unpaired surrogates or trailing odd bytes.
+pub i32 utf16_to_utf8_bytes_len(const u8[] src, bool big_endian, out usize out_bytes, out usize out_err_offset)
+requires src.len <= MAX_INPUT_SIZE * 2
+ensures out_err_offset <= src.len
+modifies out_bytes, out_err_offset
+{
+    out_bytes = 0;
+    out_err_offset = 0;
+    usize pos = 0;
+    usize bytes = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant bytes <= pos * 2
+    decreases src.len - pos {
+        if (src.len - pos < 2) {
+            out_err_offset = pos;
+            return ERR_TOO_SHORT;
+        }
+        const u16 w1 = load_utf16_unit(src, pos, big_endian);
+        if (w1 < 0x80u16) {
+            pos += 2;
+            bytes += 1;
+            continue;
+        }
+        if (w1 < 0x800u16) {
+            pos += 2;
+            bytes += 2;
+            continue;
+        }
+        if (w1 >= 0xd800u16 && w1 <= 0xdbffu16) {
+            if (src.len - pos < 4) {
+                out_err_offset = pos;
+                return ERR_UNPAIRED_SURROGATE;
+            }
+            const u16 w2 = load_utf16_unit(src, pos + 2, big_endian);
+            if (w2 < 0xdc00u16 || w2 > 0xdfffu16) {
+                out_err_offset = pos;
+                return ERR_UNPAIRED_SURROGATE;
+            }
+            pos += 4;
+            bytes += 4;
+            continue;
+        }
+        if (w1 >= 0xdc00u16 && w1 <= 0xdfffu16) {
+            out_err_offset = pos;
+            return ERR_UNPAIRED_SURROGATE;
+        }
+        pos += 2;
+        bytes += 3;
+    }
+    out_bytes = bytes;
+    out_err_offset = src.len;
+    return ERR_OK;
+}
+
+i32 utf16_to_utf8_impl(
+    const u8[] src,
+    noalias u8[] dst,
+    bool big_endian,
+    out usize out_written,
+    out usize out_err_offset
+)
+requires src.len <= MAX_INPUT_SIZE * 2
+requires dst.len <= MAX_INPUT_SIZE * 3
+ensures out_written <= dst.len
+ensures out_err_offset <= src.len
+modifies dst, out_written, out_err_offset
+{
+    out_written = 0;
+    out_err_offset = 0;
+    usize pos = 0;
+    usize wp = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant wp <= dst.len
+    decreases src.len - pos {
+        // 32-byte (16 UTF-16 code units) SIMD ASCII -> 16-byte UTF-8 fast path.
+        if (src.len - pos >= 32 && dst.len - wp >= 16) {
+            u16x8 lo16 = vload_bytes(u16x8, src, pos);
+            u16x8 hi16 = vload_bytes(u16x8, src, pos + 16);
+            if (big_endian) {
+                lo16 = vbitcast(u16x8, vpshufb(vbitcast(u8x16, lo16), BSWAP16_MASK));
+                hi16 = vbitcast(u16x8, vpshufb(vbitcast(u8x16, hi16), BSWAP16_MASK));
+            }
+            const u16x8 comb = lo16 | hi16;
+            if (!vany(comb >= u16x8(0x80u16))) {
+                const u8x16 packed = vnarrow_trunc(lo16, hi16);
+                vstore(dst, wp, packed);
+                pos += 32;
+                wp += 16;
+                continue;
+            }
+        }
+        if (src.len - pos < 2) {
+            out_written = wp;
+            out_err_offset = pos;
+            return ERR_TOO_SHORT;
+        }
+        const u16 w1 = load_utf16_unit(src, pos, big_endian);
+        if (w1 < 0x80u16) {
+            if (dst.len - wp < 1) {
+                out_written = wp;
+                out_err_offset = pos;
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = u8(w1);
+            wp += 1;
+            pos += 2;
+        } else if (w1 < 0x800u16) {
+            if (dst.len - wp < 2) {
+                out_written = wp;
+                out_err_offset = pos;
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = u8(0xc0u16 | (w1 >> 6u16));
+            dst[wp + 1] = u8(0x80u16 | (w1 & 0x3fu16));
+            wp += 2;
+            pos += 2;
+        } else if (w1 >= 0xd800u16 && w1 <= 0xdbffu16) {
+            if (src.len - pos < 4) {
+                out_written = wp;
+                out_err_offset = pos;
+                return ERR_UNPAIRED_SURROGATE;
+            }
+            const u16 w2 = load_utf16_unit(src, pos + 2, big_endian);
+            if (w2 < 0xdc00u16 || w2 > 0xdfffu16) {
+                out_written = wp;
+                out_err_offset = pos;
+                return ERR_UNPAIRED_SURROGATE;
+            }
+            if (dst.len - wp < 4) {
+                out_written = wp;
+                out_err_offset = pos;
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            const u32 cp = 0x10000u32 + (u32(w1 - 0xd800u16) << 10u32) + u32(w2 - 0xdc00u16);
+            assert cp >= 0x10000u32 && cp <= 0x10ffffu32;
+            dst[wp] = u8(0xf0u32 | (cp >> 18u32));
+            dst[wp + 1] = u8(0x80u32 | ((cp >> 12u32) & 0x3fu32));
+            dst[wp + 2] = u8(0x80u32 | ((cp >> 6u32) & 0x3fu32));
+            dst[wp + 3] = u8(0x80u32 | (cp & 0x3fu32));
+            wp += 4;
+            pos += 4;
+        } else if (w1 >= 0xdc00u16 && w1 <= 0xdfffu16) {
+            out_written = wp;
+            out_err_offset = pos;
+            return ERR_UNPAIRED_SURROGATE;
+        } else {
+            if (dst.len - wp < 3) {
+                out_written = wp;
+                out_err_offset = pos;
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            dst[wp] = u8(0xe0u16 | (w1 >> 12u16));
+            dst[wp + 1] = u8(0x80u16 | ((w1 >> 6u16) & 0x3fu16));
+            dst[wp + 2] = u8(0x80u16 | (w1 & 0x3fu16));
+            wp += 3;
+            pos += 2;
+        }
+    }
+    out_written = wp;
+    out_err_offset = src.len;
+    return ERR_OK;
+}
+
+/// Transcode UTF-16LE bytes (`src`) into RFC 3629 UTF-8 (`dst`).
+pub i32 utf16le_to_utf8(const u8[] src, noalias u8[] dst, out usize out_written, out usize out_err_offset)
+requires src.len <= MAX_INPUT_SIZE * 2
+requires dst.len <= MAX_INPUT_SIZE * 3
+ensures out_written <= dst.len
+ensures out_err_offset <= src.len
+modifies dst, out_written, out_err_offset
+{
+    return utf16_to_utf8_impl(src, dst, false, out_written, out_err_offset);
+}
+
+/// Transcode UTF-16BE bytes (`src`) into RFC 3629 UTF-8 (`dst`).
+pub i32 utf16be_to_utf8(const u8[] src, noalias u8[] dst, out usize out_written, out usize out_err_offset)
+requires src.len <= MAX_INPUT_SIZE * 2
+requires dst.len <= MAX_INPUT_SIZE * 3
+ensures out_written <= dst.len
+ensures out_err_offset <= src.len
+modifies dst, out_written, out_err_offset
+{
+    return utf16_to_utf8_impl(src, dst, true, out_written, out_err_offset);
+}
+
+// ============================================================================
+// Drop-in C ABI Exports (Defensive Runtime Validation + `--checked-exports`)
+// ============================================================================
+/// C ABI: Return `true` iff `src` is valid RFC 3629 UTF-8 (arbitrarily large slices).
+export c bool rhn_utf8_is_valid(noalias const u8[] src) {
+    return is_valid_utf8(src);
+}
+
+/// C ABI: Validate RFC 3629 UTF-8, reporting `ERR_OK` (0) or negative `ERR_*`
+/// and exact maximal-valid-prefix offset in `out_err_offset`.
+export c i32 rhn_utf8_validate(noalias const u8[] src, out usize out_err_offset)
+modifies out_err_offset
+{
+    return validate_utf8_with_error_offset(src, out_err_offset);
+}
+
+/// C ABI: Validate RFC 3629 UTF-8 and count codepoints using the portable 16-byte SIMD
+/// kernel directly (allows deterministic portable-path testing on AVX2 hosts).
+export c i32 rhn_utf8_validate_simd16(noalias const u8[] src, out usize out_err_offset, out usize out_count)
+modifies out_err_offset, out_count
+{
+    return validate_utf8_simd16(src, out_err_offset, out_count);
+}
+
+/// C ABI: Validate RFC 3629 UTF-8 and count Unicode scalar values in one SIMD pass.
+export c i32 rhn_utf8_count_codepoints(noalias const u8[] src, out usize out_count)
+modifies out_count
+{
+    return count_codepoints(src, out_count);
+}
+
+/// C ABI: Initialize a `Utf8Iter` to offset 0.
+export c void rhn_utf8_iter_init(out Utf8Iter it)
+modifies it
+{
+    iter_init(it);
+}
+
+/// C ABI: Decode next Unicode scalar value from `src` at `it.pos`.
+export c i32 rhn_utf8_iter_next(noalias const u8[] src, out Utf8Iter it, out u32 out_cp)
+modifies it, out_cp
+{
+    out_cp = 0u32;
+    if (it.pos > src.len) {
+        return ERR_INVALID_ARG;
+    }
+    return iter_next(src, it, out_cp);
+}
+
+/// C ABI: Encode one Unicode scalar value into `dst` (up to 4 bytes).
+export c i32 rhn_utf8_encode_one(u32 cp, noalias u8[] dst, out usize out_written)
+modifies dst, out_written
+{
+    return encode_one(cp, dst, 0, out_written);
+}
+
+/// C ABI: Compute exact UTF-16 byte length of `src` while validating UTF-8.
+export c i32 rhn_utf8_utf16_bytes_len(noalias const u8[] src, out usize out_bytes, out usize out_err_offset)
+modifies out_bytes, out_err_offset
+{
+    out_bytes = 0;
+    out_err_offset = 0;
+    if (src.len > MAX_INPUT_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return utf8_to_utf16_bytes_len(src, out_bytes, out_err_offset);
+}
+
+/// C ABI: Transcode UTF-8 -> UTF-16LE bytes.
+export c i32 rhn_utf8_to_utf16le(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    out usize out_written,
+    out usize out_err_offset
+)
+modifies dst, out_written, out_err_offset
+{
+    out_written = 0;
+    out_err_offset = 0;
+    if (src.len > MAX_INPUT_SIZE || dst.len > MAX_INPUT_SIZE * 2) {
+        return ERR_INVALID_ARG;
+    }
+    return utf8_to_utf16le(src, dst, out_written, out_err_offset);
+}
+
+/// C ABI: Transcode UTF-8 -> UTF-16BE bytes.
+export c i32 rhn_utf8_to_utf16be(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    out usize out_written,
+    out usize out_err_offset
+)
+modifies dst, out_written, out_err_offset
+{
+    out_written = 0;
+    out_err_offset = 0;
+    if (src.len > MAX_INPUT_SIZE || dst.len > MAX_INPUT_SIZE * 2) {
+        return ERR_INVALID_ARG;
+    }
+    return utf8_to_utf16be(src, dst, out_written, out_err_offset);
+}
+
+/// C ABI: Compute exact UTF-8 byte length of UTF-16LE `src` (up to 512 MiB for full round-trip closure).
+export c i32 rhn_utf16le_utf8_bytes_len(noalias const u8[] src, out usize out_bytes, out usize out_err_offset)
+modifies out_bytes, out_err_offset
+{
+    out_bytes = 0;
+    out_err_offset = 0;
+    if (src.len > MAX_INPUT_SIZE * 2) {
+        return ERR_INVALID_ARG;
+    }
+    return utf16_to_utf8_bytes_len(src, false, out_bytes, out_err_offset);
+}
+
+/// C ABI: Compute exact UTF-8 byte length of UTF-16BE `src` (up to 512 MiB for full round-trip closure).
+export c i32 rhn_utf16be_utf8_bytes_len(noalias const u8[] src, out usize out_bytes, out usize out_err_offset)
+modifies out_bytes, out_err_offset
+{
+    out_bytes = 0;
+    out_err_offset = 0;
+    if (src.len > MAX_INPUT_SIZE * 2) {
+        return ERR_INVALID_ARG;
+    }
+    return utf16_to_utf8_bytes_len(src, true, out_bytes, out_err_offset);
+}
+
+/// C ABI: Transcode UTF-16LE bytes -> UTF-8.
+export c i32 rhn_utf16le_to_utf8(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    out usize out_written,
+    out usize out_err_offset
+)
+modifies dst, out_written, out_err_offset
+{
+    out_written = 0;
+    out_err_offset = 0;
+    if (src.len > MAX_INPUT_SIZE * 2 || dst.len > MAX_INPUT_SIZE * 3) {
+        return ERR_INVALID_ARG;
+    }
+    return utf16le_to_utf8(src, dst, out_written, out_err_offset);
+}
+
+/// C ABI: Transcode UTF-16BE bytes -> UTF-8.
+export c i32 rhn_utf16be_to_utf8(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    out usize out_written,
+    out usize out_err_offset
+)
+modifies dst, out_written, out_err_offset
+{
+    out_written = 0;
+    out_err_offset = 0;
+    if (src.len > MAX_INPUT_SIZE * 2 || dst.len > MAX_INPUT_SIZE * 3) {
+        return ERR_INVALID_ARG;
+    }
+    return utf16be_to_utf8(src, dst, out_written, out_err_offset);
+}
