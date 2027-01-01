@@ -1,0 +1,93 @@
+//! Native Rhenium `.rhi` client composition test for `zip.reader`.
+//! Verifies that `zip_validate_archive`, `zip_entry_iter_*`, `zip_entry_is_safe_path`,
+//! `zip_entry_is_symlink`, `zip_extract_entry`, and statically proved zero-copy
+//! filename slicing compose cleanly under `--check --minimal-tcb` via `zip.reader.rhi`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module zip.pos_zip_client;
+
+import zip.reader as zr;
+
+pub struct ZipClientStats {
+    u64 total_name_bytes;
+    u64 total_extracted_bytes;
+    u32 safe_entries;
+    u32 extracted_entries;
+}
+
+pub u32 inspect_and_extract_native(
+    noalias const u8[] archive_bytes,
+    noalias u8[] scratch_dst,
+    noalias u32[] inflate_ws,
+    out ZipClientStats stats
+)
+requires inflate_ws.len >= zr.INFLATE_WORKSPACE_U32_LEN
+modifies scratch_dst, inflate_ws, stats
+{
+    stats = {
+        .total_name_bytes = 0u64,
+        .total_extracted_bytes = 0u64,
+        .safe_entries = 0u32,
+        .extracted_entries = 0u32,
+    };
+
+    zr.ZipLimits lim;
+    zr.zip_default_limits(lim);
+
+    zr.ZipArchive arc;
+    zr.ZipValidationSummary sum;
+    const u32 vrc = zr.zip_validate_archive(archive_bytes, lim, arc, sum);
+    if (vrc != zr.ERR_OK) {
+        return vrc;
+    }
+
+    zr.ZipEntryIter it;
+    const u32 irc = zr.zip_entry_iter_init(archive_bytes, arc, it);
+    if (irc != zr.ERR_OK) {
+        return irc;
+    }
+
+    const u32 n = arc.entry_count;
+    for (u32 i = 0u32; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        zr.ZipEntry e;
+        const u32 nrc = zr.zip_entry_iter_next(archive_bytes, it, e);
+        if (nrc != zr.ERR_OK) {
+            return nrc;
+        }
+        // Statically proved zero-copy filename slicing via `zip.reader.rhi`!
+        const u8[] ename = archive_bytes[e.name_offset..e.name_offset + e.name_len];
+        wrapping {
+            stats.total_name_bytes += u64(ename.len);
+        }
+        if (zr.zip_entry_is_symlink(e) || !zr.zip_entry_is_safe_path(archive_bytes, e)) {
+            return zr.ERR_UNSAFE_PATH;
+        }
+        if (stats.safe_entries < u32.max) {
+            stats.safe_entries += 1u32;
+        }
+        if (usize(e.uncompressed_size) > scratch_dst.len) {
+            return zr.ERR_OUTPUT_TOO_SMALL;
+        }
+        usize written = 0;
+        const u32 xrc = zr.zip_extract_entry(archive_bytes, e, lim, scratch_dst, inflate_ws, written);
+        if (xrc != zr.ERR_OK) {
+            return xrc;
+        }
+        const u8[] extracted = scratch_dst[0..written];
+        wrapping {
+            stats.total_extracted_bytes += u64(extracted.len);
+        }
+        if (stats.extracted_entries < u32.max) {
+            stats.extracted_entries += 1u32;
+        }
+    }
+
+    zr.ZipEntry eof_e;
+    const u32 eof_rc = zr.zip_entry_iter_next(archive_bytes, it, eof_e);
+    if (eof_rc != zr.ERR_EOF) {
+        return eof_rc;
+    }
+    return zr.ERR_OK;
+}

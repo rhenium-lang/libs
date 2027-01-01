@@ -1,0 +1,1849 @@
+//! Hardened zero-allocation PKWARE ZIP archive validator & extractor (`zip.reader`).
+//!
+//! Integrates `zlib.inflate_v2` (RFC 1951 Deflate) and `zlib.checksum` (SIMD IEEE CRC-32)
+//! via `-I ../zlib/ifaces` with parser-differential and CVE hardening:
+//!   - **Unambiguous EOCD Locator (`zip_open`):** Scans the full trailing `<= 65,557`
+//!     byte window for `0x06054b50`, requires exact comment closure, rejects multiple
+//!     matching EOCDs or any `PK\x05\x06` inside the archive comment, enforces exact CD
+//!     adjacency (`cd_offset + cd_size == eocd_offset`), and rejects multi-disk and ZIP64
+//!     archives fail-closed.
+//!   - **Central Directory Iterator (`ZipEntryIter`) & Strict CD <-> LFH Cross-Validation:**
+//!     Enforces exact `entry_count` and byte closure, validates strict TLV extra fields
+//!     (rejecting ZIP64 `0x0001`, Info-ZIP Unicode Path/Comment override `0x7075`/`0x6375`,
+//!     and Unix symlink/device extras `0x000d`/`0x756e`), rejects encrypted/masked/patched/
+//!     reserved GP flag bits, rejects Stored + bit 3 Data Descriptor, validates RFC 3629
+//!     UTF-8 when bit 11 is set, and strictly cross-validates every Local File Header
+//!     (`0x04034b50`) and Data Descriptor.
+//!   - **Zip-Slip & Symlink Defense (`zip_is_safe_path`, `zip_entry_is_safe_path`,
+//!     `zip_entry_is_symlink`):** Rejects empty names, leading `/`, `..`/`.`/`//`, backslashes,
+//!     colons (drive letters & Windows ADS), control characters (`< 0x20` / `0x7f`), trailing
+//!     spaces/dots on path components, and non-regular/non-directory Unix modes (symlinks,
+//!     devices, FIFOs, sockets) under `ZIP_FLAG_REQUIRE_SAFE_PATHS` (enabled by default in
+//!     `zip_default_limits`).
+//!   - **Anti-Differential, Zip-Bomb & Overlap Protection (`zip_validate_archive`):**
+//!     Rejects duplicate filenames (`ERR_DUPLICATE_NAME`), prepended data / orphan LFHs
+//!     (`total_span_bytes != cd_offset` -> `ERR_UNREFERENCED_DATA`, opt-out via
+//!     `ZIP_FLAG_ALLOW_GAPS`), overlapping entry spans (`ERR_OVERLAPPING_ENTRIES`), and
+//!     configurable size/ratio/entry caps using O(1)-per-entry header scans and a
+//!     deterministic comparison budget (zero quadratic CPU DoS).
+//!   - **Authenticated Extraction (`zip_extract_entry`):** Re-authenticates `ZipEntry`
+//!     against its CD + LFH headers, supports Stored (`0`) and Deflate (`8`), enforces exact
+//!     `uncompressed_size`, exact Deflate `compressed_size` consumption, and exact IEEE
+//!     CRC-32, and zeroes both `out_written` and `dst[0..uncomp]` on any extraction failure.
+//!
+//! Security & Verification Properties:
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`).
+//!   - Object `nm -u` imports ONLY `zlib.checksum.crc32`, `zlib.inflate_v2.deflate_decompress_v2_ws`,
+//!     and freestanding LLVM `memcpy`/`memset` intrinsics.
+//!   - Certified under `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and
+//!     `--checked-exports`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module zip.reader;
+
+import zlib.checksum as zcrc;
+import zlib.inflate_v2 as zinf;
+
+// ============================================================================
+// Status / Error Codes
+// ============================================================================
+
+pub const u32 ERR_OK = 0;
+pub const u32 ERR_EOF = 1;
+pub const u32 ERR_TRUNCATED = 2;
+pub const u32 ERR_INVALID_EOCD = 3;
+pub const u32 ERR_UNSUPPORTED_MULTIDISK = 4;
+pub const u32 ERR_UNSUPPORTED_ZIP64 = 5;
+pub const u32 ERR_INVALID_CD = 6;
+pub const u32 ERR_INVALID_LFH = 7;
+pub const u32 ERR_CD_LFH_MISMATCH = 8;
+pub const u32 ERR_UNSUPPORTED_ENCRYPTION = 9;
+pub const u32 ERR_UNSUPPORTED_METHOD = 10;
+pub const u32 ERR_INVALID_DATA_DESC = 11;
+pub const u32 ERR_DEFLATE_ERROR = 12;
+pub const u32 ERR_SIZE_MISMATCH = 13;
+pub const u32 ERR_CRC32_MISMATCH = 14;
+pub const u32 ERR_OUTPUT_TOO_SMALL = 15;
+pub const u32 ERR_WORKSPACE_TOO_SMALL = 16;
+pub const u32 ERR_BOMB_LIMIT_EXCEEDED = 17;
+pub const u32 ERR_OVERLAPPING_ENTRIES = 18;
+pub const u32 ERR_UNSAFE_PATH = 19;
+pub const u32 ERR_INVALID_STATE = 20;
+pub const u32 ERR_INVALID_FLAGS = 21;
+pub const u32 ERR_INVALID_UTF8 = 22;
+pub const u32 ERR_NOT_FOUND = 23;
+pub const u32 ERR_DUPLICATE_NAME = 24;
+pub const u32 ERR_UNREFERENCED_DATA = 25;
+
+// ============================================================================
+// PKWARE ZIP Constants & Policy Defaults
+// ============================================================================
+
+pub const u32 ZIP_FLAG_DEFAULT = 0;
+pub const u32 ZIP_FLAG_REQUIRE_SAFE_PATHS = 1;
+pub const u32 ZIP_FLAG_STRICT_MONOTONIC = 2;
+pub const u32 ZIP_FLAG_DISABLE_RATIO_CHECK = 4;
+pub const u32 ZIP_FLAG_ALLOW_GAPS = 8;
+const u32 ZIP_VALID_FLAGS_MASK = 15;
+
+pub const u16 METHOD_STORED = 0;
+pub const u16 METHOD_DEFLATE = 8;
+const u16 METHOD_AES_WINZIP = 99;
+
+pub const u16 GP_FLAG_ENCRYPTED = 0x0001u16;
+pub const u16 GP_FLAG_DATA_DESC = 0x0008u16;
+pub const u16 GP_FLAG_STRONG_ENC = 0x0040u16;
+pub const u16 GP_FLAG_UTF8 = 0x0800u16;
+pub const u16 GP_FLAG_CD_MASKED = 0x2000u16;
+const u16 GP_FLAG_ENC_MASK = 0x2041u16;      // bits 0, 6, 13 (traditional, strong, masked CD)
+const u16 GP_FLAG_ALLOWED_MASK = 0x080eu16;  // bits 1..2 (deflate hint), 3 (DD), 11 (UTF-8)
+const u16 GP_FLAG_CRITICAL_MASK = 0xfff9u16; // all bits except Deflate level hint bits 1..2
+
+const u32 SIG_LFH = 0x0403_4b50u32;
+const u32 SIG_DATA_DESC = 0x0807_4b50u32;
+const u32 SIG_CD_HEADER = 0x0201_4b50u32;
+const u32 SIG_EOCD = 0x0605_4b50u32;
+const u32 SIG_ZIP64_LOCATOR = 0x0706_4b50u32;
+
+const u16 EXTRA_ID_ZIP64 = 0x0001u16;
+const u16 EXTRA_ID_PKWARE_UNIX = 0x000du16;
+const u16 EXTRA_ID_UNICODE_COMMENT = 0x6375u16;
+const u16 EXTRA_ID_UNICODE_PATH = 0x7075u16;
+const u16 EXTRA_ID_ASI_UNIX = 0x756eu16;
+
+const usize EOCD_MIN_LEN = 22;
+const usize EOCD_MAX_SEARCH = 65557; // 22 + 65535 max comment
+const usize CD_FIXED_LEN = 46;
+const usize LFH_FIXED_LEN = 30;
+const u32 MAX_PAIRWISE_ENTRIES = 4096;
+const u64 MAX_DUP_COMPARE_BUDGET = 67_108_864u64; // deterministic CPU DoS cap
+
+pub const usize INFLATE_WORKSPACE_U32_LEN = 6144; // zinf.WORKSPACE_U32_LEN
+pub const u64 DEFAULT_MAX_ENTRY_BYTES = 67_108_864u64;     // 64 MiB
+pub const u64 DEFAULT_MAX_TOTAL_BYTES = 268_435_456u64;    // 256 MiB
+pub const u32 DEFAULT_MAX_RATIO = 100u32;
+pub const u32 DEFAULT_MAX_ENTRIES = 4096u32;
+pub const usize HARD_MAX_STREAM_BYTES = 536_870_912;       // 512 MiB (zinf.MAX_STREAM_SIZE)
+
+// ============================================================================
+// Public Data Structures (Zero Implicit Padding, C-ABI Compatible)
+// ============================================================================
+
+/// Validated ZIP archive End-of-Central-Directory and Central Directory bounds.
+/// `valid == 1` after `zip_open`; `valid == 2` after full `zip_validate_archive`.
+pub struct ZipArchive {
+    usize cd_offset;
+    usize cd_size;
+    usize eocd_offset;
+    usize comment_offset;
+    usize comment_len;
+    u32 entry_count;
+    u8 valid;
+    u8 pad0;
+    u16 pad1;
+}
+
+/// Validated Central Directory + cross-verified Local File Header entry descriptor.
+pub struct ZipEntry {
+    usize name_offset;
+    usize name_len;
+    usize extra_offset;
+    usize extra_len;
+    usize comment_offset;
+    usize comment_len;
+    usize lfh_offset;
+    usize data_offset;
+    usize span_end;
+    u32 crc32;
+    u32 compressed_size;
+    u32 uncompressed_size;
+    u32 external_attr;
+    u16 method;
+    u16 gp_flags;
+    u16 mod_time;
+    u16 mod_date;
+    u16 version_made_by;
+    u16 version_needed;
+    u16 internal_attr;
+    u8 has_data_desc;
+    u8 pad0;
+}
+
+/// Streaming Central Directory entry iterator.
+pub struct ZipEntryIter {
+    usize pos;
+    usize end;
+    usize cd_offset;
+    u32 remaining;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+}
+
+/// Configurable Zip-Bomb and path-safety limits.
+/// `zip_default_limits` enables `ZIP_FLAG_REQUIRE_SAFE_PATHS` by default.
+/// Zero numeric fields resolve to safe defaults (`64 MiB` entry, `256 MiB` total,
+/// `100:1` ratio, `4096` entries); `pad0` must be `0`.
+pub struct ZipLimits {
+    u64 max_uncompressed_size;
+    u64 max_total_uncompressed;
+    u32 max_compression_ratio;
+    u32 max_entries;
+    u32 flags;
+    u32 pad0;
+}
+
+/// Summary produced by `zip_validate_archive`.
+pub struct ZipValidationSummary {
+    u64 total_compressed;
+    u64 total_uncompressed;
+    u32 entry_count;
+    u32 stored_count;
+    u32 deflate_count;
+    u32 unsafe_path_count;
+    u8 is_monotonic;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+// ============================================================================
+// Internal Zero-Init, Copy, Zeroize, UTF-8 & Extra-Field Helpers
+// ============================================================================
+
+inline ZipValidationSummary zero_summary() {
+    return {
+        .total_compressed = 0u64,
+        .total_uncompressed = 0u64,
+        .entry_count = 0u32,
+        .stored_count = 0u32,
+        .deflate_count = 0u32,
+        .unsafe_path_count = 0u32,
+        .is_monotonic = 0u8,
+        .pad0 = 0u8,
+        .pad1 = 0u16,
+        .pad2 = 0u32,
+    };
+}
+
+inline bool valid_limits_struct(ZipLimits lim) {
+    return ((lim.flags & ~ZIP_VALID_FLAGS_MASK) == 0u32) && (lim.pad0 == 0u32);
+}
+
+inline u64 effective_max_entry(ZipLimits lim) {
+    const u64 cap = u64(HARD_MAX_STREAM_BYTES);
+    if (lim.max_uncompressed_size == 0u64) {
+        return DEFAULT_MAX_ENTRY_BYTES;
+    }
+    if (lim.max_uncompressed_size > cap) {
+        return cap;
+    }
+    return lim.max_uncompressed_size;
+}
+
+inline u64 effective_max_total(ZipLimits lim) {
+    if (lim.max_total_uncompressed == 0u64) {
+        return DEFAULT_MAX_TOTAL_BYTES;
+    }
+    return lim.max_total_uncompressed;
+}
+
+inline u32 effective_max_ratio(ZipLimits lim) {
+    if (lim.max_compression_ratio == 0u32) {
+        return DEFAULT_MAX_RATIO;
+    }
+    return lim.max_compression_ratio;
+}
+
+inline u32 effective_max_entries(ZipLimits lim)
+ensures result <= MAX_PAIRWISE_ENTRIES
+{
+    if (lim.max_entries == 0u32) {
+        return DEFAULT_MAX_ENTRIES;
+    }
+    if (lim.max_entries > MAX_PAIRWISE_ENTRIES) {
+        return MAX_PAIRWISE_ENTRIES;
+    }
+    return lim.max_entries;
+}
+
+inline void copy_bytes(u8[] dst, const u8[] src, usize src_off, usize len)
+requires src_off <= src.len
+requires len <= src.len - src_off
+requires len <= dst.len
+modifies dst
+{
+    usize i = 0;
+    while (len - i >= 16)
+    invariant i <= len
+    decreases len - i {
+        assert src_off + i + 16 <= src.len;
+        assert i + 16 <= dst.len;
+        vstore_bytes(dst, i, vload_bytes(u8x16, src, src_off + i));
+        i += 16;
+    }
+    while (i < len)
+    invariant i <= len
+    decreases len - i {
+        assert src_off + i < src.len;
+        assert i < dst.len;
+        dst[i] = src[src_off + i];
+        i += 1;
+    }
+}
+
+inline void zero_bytes(u8[] dst, usize len)
+requires len <= dst.len
+modifies dst
+{
+    for (usize i = 0; i < len; i++)
+    invariant i <= len
+    decreases len - i {
+        dst[i] = 0u8;
+    }
+}
+
+/// Strict RFC 3629 UTF-8 validation over `buf[start..end)`.
+bool validate_utf8_slice(const u8[] buf, usize start, usize end)
+requires start <= end && end <= buf.len
+{
+    usize p = start;
+    while (p < end)
+    invariant p >= start
+    invariant p <= end
+    decreases end - p {
+        const u8 b0 = buf[p];
+        if (b0 < 0x80u8) {
+            p += 1;
+            continue;
+        }
+        if (b0 >= 0xc2u8 && b0 <= 0xdfu8) {
+            if (end - p < 2) {
+                return false;
+            }
+            const u8 b1 = buf[p + 1];
+            if (b1 < 0x80u8 || b1 > 0xbfu8) {
+                return false;
+            }
+            p += 2;
+            continue;
+        }
+        if (b0 >= 0xe0u8 && b0 <= 0xefu8) {
+            if (end - p < 3) {
+                return false;
+            }
+            const u8 b1 = buf[p + 1];
+            const u8 b2 = buf[p + 2];
+            if (b2 < 0x80u8 || b2 > 0xbfu8) {
+                return false;
+            }
+            if (b0 == 0xe0u8) {
+                if (b1 < 0xa0u8 || b1 > 0xbfu8) {
+                    return false;
+                }
+            } else if (b0 == 0xedu8) {
+                if (b1 < 0x80u8 || b1 > 0x9fu8) {
+                    return false;
+                }
+            } else {
+                if (b1 < 0x80u8 || b1 > 0xbfu8) {
+                    return false;
+                }
+            }
+            p += 3;
+            continue;
+        }
+        if (b0 >= 0xf0u8 && b0 <= 0xf4u8) {
+            if (end - p < 4) {
+                return false;
+            }
+            const u8 b1 = buf[p + 1];
+            const u8 b2 = buf[p + 2];
+            const u8 b3 = buf[p + 3];
+            if (b2 < 0x80u8 || b2 > 0xbfu8 || b3 < 0x80u8 || b3 > 0xbfu8) {
+                return false;
+            }
+            if (b0 == 0xf0u8) {
+                if (b1 < 0x90u8 || b1 > 0xbfu8) {
+                    return false;
+                }
+            } else if (b0 == 0xf4u8) {
+                if (b1 < 0x80u8 || b1 > 0x8fu8) {
+                    return false;
+                }
+            } else {
+                if (b1 < 0x80u8 || b1 > 0xbfu8) {
+                    return false;
+                }
+            }
+            p += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/// Strictly validate TLV extra-field records inside `file[start..end)`.
+/// Fails closed on truncated/oversized TLVs (`malformed_err`), ZIP64 (`0x0001`),
+/// Info-ZIP Unicode Path/Comment overrides (`0x7075`/`0x6375`), and PKWARE/ASi Unix
+/// symlink/device extra fields (`0x000d`/`0x756e`).
+u32 validate_extra_field(const u8[] file, usize start, usize end, u32 malformed_err)
+requires start <= end && end <= file.len
+{
+    usize p = start;
+    while (p < end)
+    invariant p >= start && p <= end
+    decreases end - p {
+        if (end - p < 4) {
+            return malformed_err;
+        }
+        const u16 hdr_id = load_le16(file, p);
+        const u16 data_sz = load_le16(file, p + 2);
+        p += 4;
+        const usize dsz = usize(data_sz);
+        if (dsz > end - p) {
+            return malformed_err;
+        }
+        if (hdr_id == EXTRA_ID_ZIP64) {
+            return ERR_UNSUPPORTED_ZIP64;
+        }
+        if (hdr_id == EXTRA_ID_UNICODE_PATH || hdr_id == EXTRA_ID_UNICODE_COMMENT) {
+            return ERR_CD_LFH_MISMATCH;
+        }
+        if (hdr_id == EXTRA_ID_PKWARE_UNIX || hdr_id == EXTRA_ID_ASI_UNIX) {
+            return ERR_UNSAFE_PATH;
+        }
+        p += dsz;
+    }
+    return ERR_OK;
+}
+
+/// Validate general-purpose bit flags and compression method fail-closed.
+u32 check_gp_flags_and_method(u16 gp_flags, u16 method) {
+    if ((gp_flags & GP_FLAG_ENC_MASK) != 0u16 || method == METHOD_AES_WINZIP) {
+        return ERR_UNSUPPORTED_ENCRYPTION;
+    }
+    if ((gp_flags & ~GP_FLAG_ALLOWED_MASK) != 0u16) {
+        return ERR_UNSUPPORTED_METHOD;
+    }
+    if (method != METHOD_STORED && method != METHOD_DEFLATE) {
+        return ERR_UNSUPPORTED_METHOD;
+    }
+    if (method == METHOD_STORED && (gp_flags & GP_FLAG_DATA_DESC) != 0u16) {
+        return ERR_INVALID_DATA_DESC;
+    }
+    return ERR_OK;
+}
+
+/// Check per-entry Zip-Bomb limits (uncompressed size & compression ratio).
+u32 check_entry_bomb_limits(u32 comp_size, u32 uncomp_size, ZipLimits lim) {
+    if (!valid_limits_struct(lim)) {
+        return ERR_INVALID_FLAGS;
+    }
+    if (comp_size == 0u32 && uncomp_size > 0u32) {
+        return ERR_SIZE_MISMATCH;
+    }
+    const u64 max_entry = effective_max_entry(lim);
+    if (u64(uncomp_size) > max_entry) {
+        return ERR_BOMB_LIMIT_EXCEEDED;
+    }
+    if ((lim.flags & ZIP_FLAG_DISABLE_RATIO_CHECK) == 0u32 && uncomp_size > 0u32) {
+        const u32 max_ratio = effective_max_ratio(lim);
+        // u32 * u32 in u64 is strictly <= 0xffff_fffe_0000_0001 (provably overflow-free).
+        const u64 max_allowed = u64(comp_size) * u64(max_ratio);
+        if (u64(uncomp_size) > max_allowed) {
+            return ERR_BOMB_LIMIT_EXCEEDED;
+        }
+    }
+    return ERR_OK;
+}
+
+// ============================================================================
+// 1. Policy Defaults, Symlink Helper & Zip-Slip Path Sanitizer
+// ============================================================================
+
+/// Populate `out_limits` with recommended safe defaults (`64 MiB` entry,
+/// `256 MiB` total, `100:1` ratio, `4096` entries, `ZIP_FLAG_REQUIRE_SAFE_PATHS`).
+pub void zip_default_limits(out ZipLimits out_limits)
+modifies out_limits
+{
+    out_limits = {
+        .max_uncompressed_size = DEFAULT_MAX_ENTRY_BYTES,
+        .max_total_uncompressed = DEFAULT_MAX_TOTAL_BYTES,
+        .max_compression_ratio = DEFAULT_MAX_RATIO,
+        .max_entries = DEFAULT_MAX_ENTRIES,
+        .flags = ZIP_FLAG_REQUIRE_SAFE_PATHS,
+        .pad0 = 0u32,
+    };
+}
+
+/// Return true if Unix file-type bits in `entry.external_attr` indicate a symlink (`S_IFLNK`).
+pub bool zip_entry_is_symlink(ZipEntry entry) {
+    const u32 ftype = (entry.external_attr >> 16u32) & 0xf000u32;
+    return ftype == 0xa000u32;
+}
+
+/// Return true iff Unix file-type bits in `external_attr` are unset (`0`),
+/// regular file (`0x8000` / `S_IFREG`), or directory (`0x4000` / `S_IFDIR`).
+/// Rejects symlinks (`0xa000`), block/char devices, FIFOs, and sockets regardless of host OS byte.
+inline bool is_safe_entry_mode(u32 external_attr) {
+    const u32 ftype = (external_attr >> 16u32) & 0xf000u32;
+    return ftype == 0u32 || ftype == 0x8000u32 || ftype == 0x4000u32;
+}
+
+/// Core Zip-Slip loop over normalized range `[start..eff_end)` (no trailing slash).
+bool is_safe_path_range(const u8[] buf, usize start, usize eff_end)
+requires start < eff_end && eff_end <= buf.len
+{
+    usize comp_start = start;
+    usize i = start;
+    while (i < eff_end)
+    invariant i >= start && i <= eff_end
+    invariant comp_start >= start && comp_start <= i
+    decreases eff_end - i {
+        const u8 c = buf[i];
+        // Reject ASCII control chars (NUL, \r, \n, \t, DEL), backslashes, and colons (drive/ADS).
+        if (c < 0x20u8 || c == 0x7fu8 || c == b'\\' || c == b':') {
+            return false;
+        }
+        if (c == b'/') {
+            const usize clen = i - comp_start;
+            if (clen == 0) {
+                return false;
+            }
+            if (clen == 1 && buf[comp_start] == b'.') {
+                return false;
+            }
+            if (clen == 2 && buf[comp_start] == b'.' && buf[comp_start + 1] == b'.') {
+                return false;
+            }
+            // Reject trailing space or dot on any component (Windows traversal/device quirk).
+            const u8 last_c = buf[i - 1];
+            if (last_c == b' ' || last_c == b'.') {
+                return false;
+            }
+            i += 1;
+            comp_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    const usize last_len = eff_end - comp_start;
+    if (last_len == 0) {
+        return false;
+    }
+    if (last_len == 1 && buf[comp_start] == b'.') {
+        return false;
+    }
+    if (last_len == 2 && buf[comp_start] == b'.' && buf[comp_start + 1] == b'.') {
+        return false;
+    }
+    const u8 final_c = buf[eff_end - 1];
+    if (final_c == b' ' || final_c == b'.') {
+        return false;
+    }
+    return true;
+}
+
+/// Zip-Slip path sanitizer over a slice `[start..end)` of `buf`.
+/// Rejects: empty paths, leading `/`, backslashes `\`, colons `:` (drive prefixes & ADS),
+/// ASCII control chars (`< 0x20`, `0x7f`), `.` and `..` components, empty `//` components,
+/// and trailing spaces or dots on any component. Permits a single trailing `/` on directories.
+bool is_safe_path_slice(const u8[] buf, usize start, usize end)
+requires start <= end && end <= buf.len
+{
+    const usize n = end - start;
+    if (n == 0) {
+        return false;
+    }
+    if (buf[start] == b'/') {
+        return false;
+    }
+    if (buf[end - 1] == b'/') {
+        if (n < 2) {
+            return false;
+        }
+        const usize eff_end = end - 1;
+        if (buf[eff_end - 1] == b'/') {
+            return false;
+        }
+        return is_safe_path_range(buf, start, eff_end);
+    }
+    return is_safe_path_range(buf, start, end);
+}
+
+/// Zip-Slip path sanitizer on a standalone byte slice.
+pub bool zip_is_safe_path(const u8[] path) {
+    return is_safe_path_slice(path, 0, path.len);
+}
+
+/// Zip-Slip + special-file/symlink check on a parsed `ZipEntry` inside `file`.
+pub bool zip_entry_is_safe_path(const u8[] file, ZipEntry entry) {
+    if (!is_safe_entry_mode(entry.external_attr)) {
+        return false;
+    }
+    if (entry.name_offset > file.len || entry.name_len > file.len - entry.name_offset) {
+        return false;
+    }
+    return is_safe_path_slice(file, entry.name_offset, entry.name_offset + entry.name_len);
+}
+
+// ============================================================================
+// 2. Strict Unambiguous EOCD Locator (`zip_open`)
+// ============================================================================
+
+/// Locate and strictly validate the ZIP End-of-Central-Directory record (`0x06054b50`).
+/// Scans the entire trailing `<= 65,557`-byte window, requires a UNIQUE exact-closing
+/// EOCD with ZERO `PK\x05\x06` signatures inside its archive comment (closes EOCD
+/// comment-spoofing differentials), enforces exact CD adjacency (`cd_offset + cd_size
+/// == eocd_offset`), and rejects multi-disk and ZIP64 archives fail-closed.
+pub u32 zip_open(const u8[] file, out ZipArchive out_arc)
+modifies out_arc
+ensures out_arc.cd_offset <= file.len
+ensures out_arc.cd_size <= file.len - out_arc.cd_offset
+ensures out_arc.eocd_offset <= file.len
+ensures out_arc.comment_offset <= file.len
+ensures out_arc.comment_len <= file.len - out_arc.comment_offset
+{
+    out_arc = {
+        .cd_offset = 0,
+        .cd_size = 0,
+        .eocd_offset = 0,
+        .comment_offset = 0,
+        .comment_len = 0,
+        .entry_count = 0u32,
+        .valid = 0u8,
+        .pad0 = 0u8,
+        .pad1 = 0u16,
+    };
+    if (file.len < EOCD_MIN_LEN) {
+        return ERR_TRUNCATED;
+    }
+    const usize start_pos = file.len - EOCD_MIN_LEN;
+    const usize min_pos = (file.len > EOCD_MAX_SEARCH) ? (file.len - EOCD_MAX_SEARCH) : 0;
+    const usize num_steps = (start_pos - min_pos) + 1;
+
+    u32 match_count = 0u32;
+    usize eocd_pos = 0;
+    usize comm_len = 0;
+    for (usize step = 0; step < num_steps; step++)
+    invariant step <= num_steps
+    invariant eocd_pos <= start_pos
+    invariant comm_len <= 65535
+    decreases num_steps - step {
+        const usize pos = start_pos - step;
+        if (load_le32(file, pos) == SIG_EOCD) {
+            const usize cl = usize(load_le16(file, pos + 20));
+            if (cl == file.len - (pos + EOCD_MIN_LEN)) {
+                if (match_count > 0u32) {
+                    // Multiple EOCDs close exactly -> ambiguous parser differential!
+                    return ERR_INVALID_EOCD;
+                }
+                match_count = 1u32;
+                eocd_pos = pos;
+                comm_len = cl;
+            }
+        }
+    }
+
+    if (match_count != 1u32) {
+        return ERR_INVALID_EOCD;
+    }
+
+    const usize comm_off = eocd_pos + EOCD_MIN_LEN;
+    if (comm_len != file.len - comm_off) {
+        return ERR_INVALID_EOCD;
+    }
+    // Reject any `PK\x05\x06` signature inside the archive comment (closes CPython/last-sig differential!).
+    if (comm_len >= 4) {
+        const usize scan_limit = comm_len - 3;
+        for (usize i = 0; i < scan_limit; i++)
+        invariant i <= scan_limit
+        decreases scan_limit - i {
+            assert comm_off + i + 4 <= file.len;
+            if (load_le32(file, comm_off + i) == SIG_EOCD) {
+                return ERR_INVALID_EOCD;
+            }
+        }
+    }
+
+    // Reject ZIP64 EOCD Locator immediately preceding EOCD.
+    if (eocd_pos >= 20 && load_le32(file, eocd_pos - 20) == SIG_ZIP64_LOCATOR) {
+        return ERR_UNSUPPORTED_ZIP64;
+    }
+
+    const u16 disk_num = load_le16(file, eocd_pos + 4);
+    const u16 cd_disk = load_le16(file, eocd_pos + 6);
+    const u16 entries_disk = load_le16(file, eocd_pos + 8);
+    const u16 entries_total = load_le16(file, eocd_pos + 10);
+    const u32 cd_size32 = load_le32(file, eocd_pos + 12);
+    const u32 cd_off32 = load_le32(file, eocd_pos + 16);
+
+    if (entries_disk == 0xffffu16 || entries_total == 0xffffu16 ||
+        cd_size32 == 0xffff_ffffu32 || cd_off32 == 0xffff_ffffu32) {
+        return ERR_UNSUPPORTED_ZIP64;
+    }
+    if (disk_num != 0u16 || cd_disk != 0u16 || entries_disk != entries_total) {
+        return ERR_UNSUPPORTED_MULTIDISK;
+    }
+
+    const usize cd_off = usize(cd_off32);
+    const usize cd_sz = usize(cd_size32);
+    // Strict CD adjacency: no hidden gap between Central Directory and EOCD!
+    if (cd_off > eocd_pos || cd_sz != eocd_pos - cd_off) {
+        return ERR_INVALID_CD;
+    }
+    // Each CD entry requires >= 46 bytes; catch impossible entry counts immediately.
+    if (u64(entries_total) * u64(CD_FIXED_LEN) > u64(cd_sz)) {
+        return ERR_INVALID_CD;
+    }
+    if (entries_total == 0u16 && cd_sz != 0) {
+        return ERR_INVALID_CD;
+    }
+
+    out_arc.cd_offset = cd_off;
+    out_arc.cd_size = cd_sz;
+    out_arc.eocd_offset = eocd_pos;
+    out_arc.comment_offset = comm_off;
+    out_arc.comment_len = comm_len;
+    out_arc.entry_count = u32(entries_total);
+    out_arc.valid = 1u8;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 3. Central Directory Iterator + Strict CD <-> LFH Cross-Validation
+// ============================================================================
+
+/// Cross-validate a Local File Header (`0x04034b50`) and optional Data Descriptor
+/// (bit 3, 16-byte signed or 12-byte unsigned) against Central Directory fields.
+u32 verify_lfh_and_data_desc(
+    const u8[] file,
+    usize cd_offset,
+    usize cd_name_off,
+    usize cd_name_len,
+    u16 cd_ver_need,
+    u16 cd_method,
+    u16 cd_flags,
+    u32 cd_crc,
+    u32 cd_comp,
+    u32 cd_uncomp,
+    usize lfh_off,
+    out usize out_data_off,
+    out usize out_span_end
+)
+requires cd_offset <= file.len
+requires cd_name_off <= file.len && cd_name_len <= file.len - cd_name_off
+modifies out_data_off, out_span_end
+ensures out_data_off <= file.len
+ensures out_span_end <= file.len
+{
+    out_data_off = 0;
+    out_span_end = 0;
+
+    if (lfh_off > cd_offset || cd_offset - lfh_off < LFH_FIXED_LEN) {
+        return ERR_INVALID_LFH;
+    }
+    if (load_le32(file, lfh_off) != SIG_LFH) {
+        return ERR_INVALID_LFH;
+    }
+
+    const u16 lfh_ver_need = load_le16(file, lfh_off + 4);
+    const u16 lfh_flags = load_le16(file, lfh_off + 6);
+    const u16 lfh_method = load_le16(file, lfh_off + 8);
+    const u32 lfh_crc = load_le32(file, lfh_off + 14);
+    const u32 lfh_comp = load_le32(file, lfh_off + 18);
+    const u32 lfh_uncomp = load_le32(file, lfh_off + 22);
+    const u16 lfh_name_len16 = load_le16(file, lfh_off + 26);
+    const u16 lfh_extra_len16 = load_le16(file, lfh_off + 28);
+
+    const u32 fmc = check_gp_flags_and_method(lfh_flags, lfh_method);
+    if (fmc != ERR_OK) {
+        return fmc;
+    }
+    if (lfh_comp == 0xffff_ffffu32 || lfh_uncomp == 0xffff_ffffu32) {
+        return ERR_UNSUPPORTED_ZIP64;
+    }
+
+    const usize lfh_name_off = lfh_off + LFH_FIXED_LEN;
+    const usize lfh_name_len = usize(lfh_name_len16);
+    if (lfh_name_len > cd_offset - lfh_name_off) {
+        return ERR_INVALID_LFH;
+    }
+    const usize lfh_extra_off = lfh_name_off + lfh_name_len;
+    const usize lfh_extra_len = usize(lfh_extra_len16);
+    if (lfh_extra_len > cd_offset - lfh_extra_off) {
+        return ERR_INVALID_LFH;
+    }
+    const u32 lerc = validate_extra_field(file, lfh_extra_off, lfh_extra_off + lfh_extra_len, ERR_INVALID_LFH);
+    if (lerc != ERR_OK) {
+        return lerc;
+    }
+    const usize data_off = lfh_extra_off + lfh_extra_len;
+    const usize comp_len = usize(cd_comp);
+    if (comp_len > cd_offset - data_off) {
+        return ERR_INVALID_LFH;
+    }
+
+    // CD <-> LFH parser-differential smuggling checks!
+    if (lfh_ver_need != cd_ver_need) {
+        return ERR_CD_LFH_MISMATCH;
+    }
+    if (lfh_method != cd_method) {
+        return ERR_CD_LFH_MISMATCH;
+    }
+    if ((lfh_flags & GP_FLAG_CRITICAL_MASK) != (cd_flags & GP_FLAG_CRITICAL_MASK)) {
+        return ERR_CD_LFH_MISMATCH;
+    }
+    if (lfh_name_len != cd_name_len) {
+        return ERR_CD_LFH_MISMATCH;
+    }
+    for (usize i = 0; i < cd_name_len; i++)
+    invariant i <= cd_name_len
+    decreases cd_name_len - i {
+        assert cd_name_off + i < file.len;
+        assert lfh_name_off + i < cd_offset;
+        if (file[cd_name_off + i] != file[lfh_name_off + i]) {
+            return ERR_CD_LFH_MISMATCH;
+        }
+    }
+
+    const bool has_dd = (cd_flags & GP_FLAG_DATA_DESC) != 0u16;
+    if (!has_dd) {
+        if (lfh_crc != cd_crc || lfh_comp != cd_comp || lfh_uncomp != cd_uncomp) {
+            return ERR_CD_LFH_MISMATCH;
+        }
+        out_data_off = data_off;
+        out_span_end = data_off + comp_len;
+        return ERR_OK;
+    }
+
+    // With bit 3 (Data Descriptor), each LFH crc/comp/uncomp field must be either 0 (deferred)
+    // or equal to its exact CD & Data Descriptor value (e.g. Info-ZIP streaming sets lfh_uncomp
+    // from stat() while leaving lfh_crc == 0 and lfh_comp == 0).
+    if ((lfh_crc != 0u32 && lfh_crc != cd_crc) ||
+        (lfh_comp != 0u32 && lfh_comp != cd_comp) ||
+        (lfh_uncomp != 0u32 && lfh_uncomp != cd_uncomp)) {
+        return ERR_CD_LFH_MISMATCH;
+    }
+    const usize dd_off = data_off + comp_len;
+    if (cd_offset - dd_off >= 16) {
+        assert dd_off + 16 <= file.len;
+        const u32 d0 = load_le32(file, dd_off);
+        const u32 d1 = load_le32(file, dd_off + 4);
+        const u32 d2 = load_le32(file, dd_off + 8);
+        const u32 d3 = load_le32(file, dd_off + 12);
+        if (d0 == SIG_DATA_DESC && d1 == cd_crc && d2 == cd_comp && d3 == cd_uncomp) {
+            out_data_off = data_off;
+            out_span_end = dd_off + 16;
+            return ERR_OK;
+        }
+    }
+    if (cd_offset - dd_off >= 12) {
+        assert dd_off + 12 <= file.len;
+        const u32 d0 = load_le32(file, dd_off);
+        const u32 d1 = load_le32(file, dd_off + 4);
+        const u32 d2 = load_le32(file, dd_off + 8);
+        if (d0 == cd_crc && d1 == cd_comp && d2 == cd_uncomp) {
+            out_data_off = data_off;
+            out_span_end = dd_off + 12;
+            return ERR_OK;
+        }
+    }
+    return ERR_INVALID_DATA_DESC;
+}
+
+/// Decode one Central Directory header at `pos` inside `[pos..cd_end)` and strictly
+/// cross-validate its Local File Header (`0x04034b50`) and Data Descriptor (if bit 3 set).
+u32 decode_cd_and_lfh_entry(
+    const u8[] file,
+    usize pos,
+    usize cd_end,
+    usize cd_offset,
+    out ZipEntry out_entry,
+    out usize out_next_cd
+)
+requires pos <= cd_end && cd_end <= file.len
+requires cd_offset <= file.len
+modifies out_entry, out_next_cd
+ensures out_entry.name_offset <= file.len
+ensures out_entry.name_len <= file.len - out_entry.name_offset
+ensures out_entry.extra_offset <= file.len
+ensures out_entry.extra_len <= file.len - out_entry.extra_offset
+ensures out_entry.comment_offset <= file.len
+ensures out_entry.comment_len <= file.len - out_entry.comment_offset
+ensures out_entry.lfh_offset <= file.len
+ensures out_entry.data_offset <= file.len
+ensures out_entry.span_end <= file.len
+ensures out_next_cd >= pos
+ensures out_next_cd <= cd_end
+{
+    out_entry = {
+        .name_offset = 0,
+        .name_len = 0,
+        .extra_offset = 0,
+        .extra_len = 0,
+        .comment_offset = 0,
+        .comment_len = 0,
+        .lfh_offset = 0,
+        .data_offset = 0,
+        .span_end = 0,
+        .crc32 = 0u32,
+        .compressed_size = 0u32,
+        .uncompressed_size = 0u32,
+        .external_attr = 0u32,
+        .method = 0u16,
+        .gp_flags = 0u16,
+        .mod_time = 0u16,
+        .mod_date = 0u16,
+        .version_made_by = 0u16,
+        .version_needed = 0u16,
+        .internal_attr = 0u16,
+        .has_data_desc = 0u8,
+        .pad0 = 0u8,
+    };
+    out_next_cd = pos;
+
+    if (cd_end - pos < CD_FIXED_LEN) {
+        return ERR_TRUNCATED;
+    }
+    if (load_le32(file, pos) != SIG_CD_HEADER) {
+        return ERR_INVALID_CD;
+    }
+
+    const u16 ver_made = load_le16(file, pos + 4);
+    const u16 ver_need = load_le16(file, pos + 6);
+    const u16 gp_flags = load_le16(file, pos + 8);
+    const u16 method = load_le16(file, pos + 10);
+    const u16 mod_time = load_le16(file, pos + 12);
+    const u16 mod_date = load_le16(file, pos + 14);
+    const u32 crc32 = load_le32(file, pos + 16);
+    const u32 comp_size = load_le32(file, pos + 20);
+    const u32 uncomp_size = load_le32(file, pos + 24);
+    const u16 name_len16 = load_le16(file, pos + 28);
+    const u16 extra_len16 = load_le16(file, pos + 30);
+    const u16 comm_len16 = load_le16(file, pos + 32);
+    const u16 disk_start = load_le16(file, pos + 34);
+    const u16 int_attr = load_le16(file, pos + 36);
+    const u32 ext_attr = load_le32(file, pos + 38);
+    const u32 lfh_off32 = load_le32(file, pos + 42);
+
+    const usize name_len = usize(name_len16);
+    const usize extra_len = usize(extra_len16);
+    const usize comm_len = usize(comm_len16);
+
+    const usize name_off = pos + CD_FIXED_LEN;
+    if (name_len > cd_end - name_off) {
+        return ERR_TRUNCATED;
+    }
+    const usize extra_off = name_off + name_len;
+    if (extra_len > cd_end - extra_off) {
+        return ERR_TRUNCATED;
+    }
+    const usize comm_off = extra_off + extra_len;
+    if (comm_len > cd_end - comm_off) {
+        return ERR_TRUNCATED;
+    }
+    const usize next_cd = comm_off + comm_len;
+
+    if (disk_start != 0u16) {
+        return ERR_UNSUPPORTED_MULTIDISK;
+    }
+    if (comp_size == 0xffff_ffffu32 || uncomp_size == 0xffff_ffffu32 || lfh_off32 == 0xffff_ffffu32) {
+        return ERR_UNSUPPORTED_ZIP64;
+    }
+    const u32 erc = validate_extra_field(file, extra_off, extra_off + extra_len, ERR_INVALID_CD);
+    if (erc != ERR_OK) {
+        return erc;
+    }
+    const u32 fmc = check_gp_flags_and_method(gp_flags, method);
+    if (fmc != ERR_OK) {
+        return fmc;
+    }
+    if (method == METHOD_STORED && comp_size != uncomp_size) {
+        return ERR_SIZE_MISMATCH;
+    }
+    if (method == METHOD_DEFLATE && comp_size < 2u32) {
+        return ERR_DEFLATE_ERROR;
+    }
+    if (comp_size == 0u32 && uncomp_size > 0u32) {
+        return ERR_SIZE_MISMATCH;
+    }
+    if (uncomp_size == 0u32 && crc32 != 0u32) {
+        return ERR_CRC32_MISMATCH;
+    }
+    // Directory entry ending in `/` must not carry a payload (prevents file-vs-dir confusion).
+    if (name_len > 0 && file[name_off + name_len - 1] == b'/' && uncomp_size != 0u32) {
+        return ERR_INVALID_CD;
+    }
+
+    if ((gp_flags & GP_FLAG_UTF8) != 0u16) {
+        if (!validate_utf8_slice(file, name_off, name_off + name_len)) {
+            return ERR_INVALID_UTF8;
+        }
+        if (!validate_utf8_slice(file, comm_off, comm_off + comm_len)) {
+            return ERR_INVALID_UTF8;
+        }
+    }
+
+    const usize lfh_off = usize(lfh_off32);
+    if (lfh_off > cd_offset) {
+        return ERR_INVALID_LFH;
+    }
+    usize data_off = 0;
+    usize span_end = 0;
+    const u32 lrc = verify_lfh_and_data_desc(
+        file, cd_offset, name_off, name_len, ver_need,
+        method, gp_flags, crc32, comp_size, uncomp_size,
+        lfh_off, data_off, span_end
+    );
+    if (lrc != ERR_OK) {
+        return lrc;
+    }
+
+    const bool has_dd = (gp_flags & GP_FLAG_DATA_DESC) != 0u16;
+    out_entry.name_offset = name_off;
+    out_entry.name_len = name_len;
+    out_entry.extra_offset = extra_off;
+    out_entry.extra_len = extra_len;
+    out_entry.comment_offset = comm_off;
+    out_entry.comment_len = comm_len;
+    out_entry.lfh_offset = lfh_off;
+    out_entry.data_offset = data_off;
+    out_entry.span_end = span_end;
+    out_entry.crc32 = crc32;
+    out_entry.compressed_size = comp_size;
+    out_entry.uncompressed_size = uncomp_size;
+    out_entry.external_attr = ext_attr;
+    out_entry.method = method;
+    out_entry.gp_flags = gp_flags;
+    out_entry.mod_time = mod_time;
+    out_entry.mod_date = mod_date;
+    out_entry.version_made_by = ver_made;
+    out_entry.version_needed = ver_need;
+    out_entry.internal_attr = int_attr;
+    out_entry.has_data_desc = has_dd ? 1u8 : 0u8;
+    out_next_cd = next_cd;
+    return ERR_OK;
+}
+
+/// Initialize a Central Directory entry iterator from a validated `ZipArchive`.
+pub u32 zip_entry_iter_init(const u8[] file, ZipArchive arc, out ZipEntryIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .cd_offset = 0, .remaining = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16 };
+    if (arc.valid != 1u8 && arc.valid != 2u8) {
+        return ERR_INVALID_STATE;
+    }
+    if (arc.eocd_offset > file.len || arc.cd_offset > arc.eocd_offset ||
+        arc.cd_size != arc.eocd_offset - arc.cd_offset) {
+        return ERR_INVALID_STATE;
+    }
+    it = {
+        .pos = arc.cd_offset,
+        .end = arc.cd_offset + arc.cd_size,
+        .cd_offset = arc.cd_offset,
+        .remaining = arc.entry_count,
+        .active = 1u8,
+        .pad0 = 0u8,
+        .pad1 = 0u16,
+    };
+    return ERR_OK;
+}
+
+/// Advance the Central Directory iterator, strictly cross-validating CD <-> LFH
+/// on every entry and verifying exact byte closure (`pos == end`) at `ERR_EOF`.
+pub u32 zip_entry_iter_next(const u8[] file, out ZipEntryIter it, out ZipEntry out_entry)
+modifies it, out_entry
+ensures out_entry.name_offset <= file.len
+ensures out_entry.name_len <= file.len - out_entry.name_offset
+ensures out_entry.extra_offset <= file.len
+ensures out_entry.extra_len <= file.len - out_entry.extra_offset
+ensures out_entry.comment_offset <= file.len
+ensures out_entry.comment_len <= file.len - out_entry.comment_offset
+ensures out_entry.lfh_offset <= file.len
+ensures out_entry.data_offset <= file.len
+ensures out_entry.span_end <= file.len
+{
+    out_entry = {
+        .name_offset = 0,
+        .name_len = 0,
+        .extra_offset = 0,
+        .extra_len = 0,
+        .comment_offset = 0,
+        .comment_len = 0,
+        .lfh_offset = 0,
+        .data_offset = 0,
+        .span_end = 0,
+        .crc32 = 0u32,
+        .compressed_size = 0u32,
+        .uncompressed_size = 0u32,
+        .external_attr = 0u32,
+        .method = 0u16,
+        .gp_flags = 0u16,
+        .mod_time = 0u16,
+        .mod_date = 0u16,
+        .version_made_by = 0u16,
+        .version_needed = 0u16,
+        .internal_attr = 0u16,
+        .has_data_desc = 0u8,
+        .pad0 = 0u8,
+    };
+    if (it.active != 1u8 || it.end > file.len || it.pos > it.end || it.cd_offset > file.len) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_INVALID_CD;
+        }
+        return ERR_EOF;
+    }
+    usize next_cd = it.pos;
+    const u32 rc = decode_cd_and_lfh_entry(file, it.pos, it.end, it.cd_offset, out_entry, next_cd);
+    if (rc != ERR_OK) {
+        it.active = 0u8;
+        return rc;
+    }
+    it.pos = next_cd;
+    it.remaining -= 1u32;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 4. Full Zero-Allocation Archive Validator (Overlap + Dup + Gaps + Zip-Bomb)
+// ============================================================================
+
+/// O(1) fixed-header reader for already-validated CD entries (used in Pass 2 so
+/// pairwise overlap & duplicate checks NEVER redo UTF-8/extra/LFH-name scans!).
+u32 read_validated_cd_fast(
+    const u8[] file,
+    usize pos,
+    usize cd_end,
+    usize cd_offset,
+    out usize out_lfh_off,
+    out usize out_span_end,
+    out usize out_name_off,
+    out usize out_name_len,
+    out usize out_next_cd
+)
+requires pos <= cd_end && cd_end <= file.len
+requires cd_offset <= file.len
+modifies out_lfh_off, out_span_end, out_name_off, out_name_len, out_next_cd
+ensures out_name_off <= file.len
+ensures out_name_len <= file.len - out_name_off
+ensures out_name_len <= 65535
+ensures out_next_cd >= pos
+ensures out_next_cd <= cd_end
+{
+    out_lfh_off = 0;
+    out_span_end = 0;
+    out_name_off = 0;
+    out_name_len = 0;
+    out_next_cd = pos;
+
+    if (cd_end - pos < CD_FIXED_LEN) {
+        return ERR_INVALID_STATE;
+    }
+    const u16 gp_flags = load_le16(file, pos + 8);
+    const u32 crc32 = load_le32(file, pos + 16);
+    const u32 comp_size = load_le32(file, pos + 20);
+    const u32 uncomp_size = load_le32(file, pos + 24);
+    const usize name_len = usize(load_le16(file, pos + 28));
+    const usize extra_len = usize(load_le16(file, pos + 30));
+    const usize comm_len = usize(load_le16(file, pos + 32));
+    const usize lfh_off = usize(load_le32(file, pos + 42));
+
+    const usize name_off = pos + CD_FIXED_LEN;
+    if (name_len > cd_end - name_off) {
+        return ERR_INVALID_STATE;
+    }
+    const usize after_name = name_off + name_len;
+    if (extra_len > cd_end - after_name) {
+        return ERR_INVALID_STATE;
+    }
+    const usize after_extra = after_name + extra_len;
+    if (comm_len > cd_end - after_extra) {
+        return ERR_INVALID_STATE;
+    }
+    const usize next_cd = after_extra + comm_len;
+
+    if (lfh_off > cd_offset || cd_offset - lfh_off < LFH_FIXED_LEN) {
+        return ERR_INVALID_STATE;
+    }
+    const usize lfh_nlen = usize(load_le16(file, lfh_off + 26));
+    const usize lfh_xlen = usize(load_le16(file, lfh_off + 28));
+    const usize lfh_after_hdr = lfh_off + LFH_FIXED_LEN;
+    if (lfh_nlen > cd_offset - lfh_after_hdr) {
+        return ERR_INVALID_STATE;
+    }
+    const usize lfh_after_name = lfh_after_hdr + lfh_nlen;
+    if (lfh_xlen > cd_offset - lfh_after_name) {
+        return ERR_INVALID_STATE;
+    }
+    const usize data_off = lfh_after_name + lfh_xlen;
+    const usize comp_len = usize(comp_size);
+    if (comp_len > cd_offset - data_off) {
+        return ERR_INVALID_STATE;
+    }
+    usize span_end = data_off + comp_len;
+    if ((gp_flags & GP_FLAG_DATA_DESC) != 0u16) {
+        const usize dd_off = data_off + comp_len;
+        if (cd_offset - dd_off >= 16) {
+            assert dd_off + 16 <= file.len;
+            if (load_le32(file, dd_off) == SIG_DATA_DESC &&
+                load_le32(file, dd_off + 4) == crc32 &&
+                load_le32(file, dd_off + 8) == comp_size &&
+                load_le32(file, dd_off + 12) == uncomp_size) {
+                span_end = dd_off + 16;
+            } else if (cd_offset - dd_off >= 12) {
+                span_end = dd_off + 12;
+            } else {
+                return ERR_INVALID_DATA_DESC;
+            }
+        } else if (cd_offset - dd_off >= 12) {
+            span_end = dd_off + 12;
+        } else {
+            return ERR_INVALID_DATA_DESC;
+        }
+    }
+
+    out_lfh_off = lfh_off;
+    out_span_end = span_end;
+    out_name_off = name_off;
+    out_name_len = name_len;
+    out_next_cd = next_cd;
+    return ERR_OK;
+}
+
+/// Zero-allocation O(1)-per-pair overlap + exact duplicate-filename verifier with
+/// a deterministic byte-compare budget (eliminates both Master Key duplicates and
+/// quadratic CPU DoS).
+u32 verify_no_overlaps_and_dups_fast(
+    const u8[] file,
+    usize cd_offset,
+    usize cd_end,
+    u32 entry_count,
+    bool check_overlaps
+)
+requires cd_offset <= cd_end && cd_end <= file.len
+requires entry_count <= MAX_PAIRWISE_ENTRIES
+{
+    u64 budget = MAX_DUP_COMPARE_BUDGET;
+    usize pos_i = cd_offset;
+    for (u32 i = 0u32; i < entry_count; i++)
+    invariant i <= entry_count
+    invariant pos_i <= cd_end
+    decreases entry_count - i {
+        usize lfh_i = 0;
+        usize end_i = 0;
+        usize noff_i = 0;
+        usize nlen_i = 0;
+        usize next_i = pos_i;
+        const u32 rci = read_validated_cd_fast(
+            file, pos_i, cd_end, cd_offset, lfh_i, end_i, noff_i, nlen_i, next_i
+        );
+        if (rci != ERR_OK) {
+            return rci;
+        }
+
+        usize pos_j = next_i;
+        for (u32 j = i + 1u32; j < entry_count; j++)
+        invariant j >= i + 1u32 && j <= entry_count
+        invariant pos_j <= cd_end
+        decreases entry_count - j {
+            usize lfh_j = 0;
+            usize end_j = 0;
+            usize noff_j = 0;
+            usize nlen_j = 0;
+            usize next_j = pos_j;
+            const u32 rcj = read_validated_cd_fast(
+                file, pos_j, cd_end, cd_offset, lfh_j, end_j, noff_j, nlen_j, next_j
+            );
+            if (rcj != ERR_OK) {
+                return rcj;
+            }
+            if (check_overlaps && lfh_i < end_j && lfh_j < end_i) {
+                return ERR_OVERLAPPING_ENTRIES;
+            }
+            if (nlen_i == nlen_j) {
+                const u64 cost = u64(nlen_i) + 1u64;
+                if (cost > budget) {
+                    return ERR_BOMB_LIMIT_EXCEEDED;
+                }
+                budget -= cost;
+                bool eq = true;
+                for (usize k = 0; k < nlen_i; k++)
+                invariant k <= nlen_i
+                decreases nlen_i - k {
+                    assert noff_i + k < file.len;
+                    assert noff_j + k < file.len;
+                    if (file[noff_i + k] != file[noff_j + k]) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    return ERR_DUPLICATE_NAME;
+                }
+            }
+            pos_j = next_j;
+        }
+        pos_i = next_i;
+    }
+    return ERR_OK;
+}
+
+/// Complete zero-allocation archive validation:
+///   1. Unambiguous EOCD location (`zip_open`), exact CD adjacency, multi-disk & ZIP64 rejection.
+///   2. Full Central Directory scan with exact byte closure, strict TLV extra validation,
+///      and CD <-> LFH + Data Descriptor cross-validation on every entry.
+///   3. Zip-Bomb limits (`max_entries`, `max_uncompressed_size`, `max_total_uncompressed`,
+///      `max_compression_ratio`).
+///   4. Optional Zip-Slip & symlink/special-mode rejection (`ZIP_FLAG_REQUIRE_SAFE_PATHS`).
+///   5. Exact non-overlap + exact duplicate-filename verification (`ERR_OVERLAPPING_ENTRIES`,
+///      `ERR_DUPLICATE_NAME`) via O(1)-per-entry Pass 2 with a deterministic budget.
+///   6. Exact contiguity check (`total_span_bytes == cd_offset` -> rejects prepended DEX /
+///      Janus prefixes & orphan LFHs with `ERR_UNREFERENCED_DATA`, opt-out via `ZIP_FLAG_ALLOW_GAPS`).
+pub u32 zip_validate_archive(
+    const u8[] file,
+    ZipLimits limits,
+    out ZipArchive out_arc,
+    out ZipValidationSummary out_summary
+)
+modifies out_arc, out_summary
+ensures out_arc.cd_offset <= file.len
+ensures out_arc.cd_size <= file.len - out_arc.cd_offset
+ensures out_arc.eocd_offset <= file.len
+ensures out_arc.comment_offset <= file.len
+ensures out_arc.comment_len <= file.len - out_arc.comment_offset
+{
+    out_arc = {
+        .cd_offset = 0,
+        .cd_size = 0,
+        .eocd_offset = 0,
+        .comment_offset = 0,
+        .comment_len = 0,
+        .entry_count = 0u32,
+        .valid = 0u8,
+        .pad0 = 0u8,
+        .pad1 = 0u16,
+    };
+    out_summary = zero_summary();
+    if (!valid_limits_struct(limits)) {
+        return ERR_INVALID_FLAGS;
+    }
+
+    ZipArchive arc;
+    const u32 orc = zip_open(file, arc);
+    if (orc != ERR_OK) {
+        return orc;
+    }
+
+    const u32 max_entries = effective_max_entries(limits);
+    if (arc.entry_count > max_entries) {
+        return ERR_BOMB_LIMIT_EXCEEDED;
+    }
+
+    ZipEntryIter it;
+    const u32 irc = zip_entry_iter_init(file, arc, it);
+    if (irc != ERR_OK) {
+        return irc;
+    }
+
+    const u64 max_total = effective_max_total(limits);
+    const bool req_safe = (limits.flags & ZIP_FLAG_REQUIRE_SAFE_PATHS) != 0u32;
+    const bool strict_mono = (limits.flags & ZIP_FLAG_STRICT_MONOTONIC) != 0u32;
+    const bool allow_gaps = (limits.flags & ZIP_FLAG_ALLOW_GAPS) != 0u32;
+
+    ZipValidationSummary acc = zero_summary();
+    acc.entry_count = arc.entry_count;
+    acc.is_monotonic = 1u8;
+
+    usize prev_end = 0;
+    u64 total_span_bytes = 0u64;
+    const u32 n = arc.entry_count;
+
+    for (u32 i = 0u32; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        ZipEntry e;
+        const u32 nrc = zip_entry_iter_next(file, it, e);
+        if (nrc != ERR_OK) {
+            return nrc;
+        }
+
+        const u32 brc = check_entry_bomb_limits(e.compressed_size, e.uncompressed_size, limits);
+        if (brc != ERR_OK) {
+            return brc;
+        }
+
+        const u64 uc = u64(e.uncompressed_size);
+        if (uc > u64.max - acc.total_uncompressed) {
+            return ERR_BOMB_LIMIT_EXCEEDED;
+        }
+        acc.total_uncompressed += uc;
+        if (acc.total_uncompressed > max_total) {
+            return ERR_BOMB_LIMIT_EXCEEDED;
+        }
+
+        const u64 cc = u64(e.compressed_size);
+        if (cc <= u64.max - acc.total_compressed) {
+            acc.total_compressed += cc;
+        } else {
+            acc.total_compressed = u64.max;
+        }
+
+        if (e.method == METHOD_STORED) {
+            if (acc.stored_count < u32.max) {
+                acc.stored_count += 1u32;
+            }
+        } else {
+            if (acc.deflate_count < u32.max) {
+                acc.deflate_count += 1u32;
+            }
+        }
+
+        const bool path_ok = is_safe_entry_mode(e.external_attr) &&
+                             is_safe_path_slice(file, e.name_offset, e.name_offset + e.name_len);
+        if (!path_ok) {
+            if (req_safe) {
+                return ERR_UNSAFE_PATH;
+            }
+            if (acc.unsafe_path_count < u32.max) {
+                acc.unsafe_path_count += 1u32;
+            }
+        }
+
+        // Track monotonic non-overlapping order + pigeonhole total span sum.
+        if (e.span_end < e.lfh_offset) {
+            return ERR_INVALID_STATE;
+        }
+        const u64 span_len = u64(e.span_end - e.lfh_offset);
+        if (span_len > u64.max - total_span_bytes) {
+            return ERR_OVERLAPPING_ENTRIES;
+        }
+        total_span_bytes += span_len;
+        if (total_span_bytes > u64(arc.cd_offset)) {
+            return ERR_OVERLAPPING_ENTRIES;
+        }
+
+        if (e.lfh_offset < prev_end) {
+            acc.is_monotonic = 0u8;
+            if (strict_mono) {
+                return ERR_OVERLAPPING_ENTRIES;
+            }
+        } else {
+            prev_end = e.span_end;
+        }
+    }
+
+    // Verify exact Central Directory byte closure (rejects trailing garbage inside CD!).
+    ZipEntry eof_entry;
+    const u32 eof_rc = zip_entry_iter_next(file, it, eof_entry);
+    if (eof_rc != ERR_EOF) {
+        return eof_rc;
+    }
+
+    // Pass 2 (O(1) per entry): verify zero duplicate filenames AND (if out-of-order) zero overlaps.
+    if (n > 1u32) {
+        const u32 cd_end_rc = verify_no_overlaps_and_dups_fast(
+            file, arc.cd_offset, arc.cd_offset + arc.cd_size, n, acc.is_monotonic == 0u8
+        );
+        if (cd_end_rc != ERR_OK) {
+            return cd_end_rc;
+        }
+    }
+
+    // Now all entries are proven pairwise disjoint inside [0, cd_offset):
+    // `total_span_bytes == cd_offset` proves zero prepended data (Janus) and zero orphan LFHs!
+    if (!allow_gaps && total_span_bytes != u64(arc.cd_offset)) {
+        return ERR_UNREFERENCED_DATA;
+    }
+
+    out_arc.cd_offset = arc.cd_offset;
+    out_arc.cd_size = arc.cd_size;
+    out_arc.eocd_offset = arc.eocd_offset;
+    out_arc.comment_offset = arc.comment_offset;
+    out_arc.comment_len = arc.comment_len;
+    out_arc.entry_count = arc.entry_count;
+    out_arc.valid = 2u8; // fully validated!
+    out_summary = acc;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 5. Unambiguous Lookup (`zip_find_entry`) & Authenticated Extraction
+// ============================================================================
+
+/// Find the unique Central Directory entry whose filename matches `target_name`.
+/// Scans the entire Central Directory to exact `ERR_EOF` closure and rejects
+/// duplicate matching filenames with `ERR_DUPLICATE_NAME`.
+pub u32 zip_find_entry(
+    const u8[] file,
+    ZipArchive arc,
+    const u8[] target_name,
+    out ZipEntry out_entry
+)
+modifies out_entry
+ensures out_entry.name_offset <= file.len
+ensures out_entry.name_len <= file.len - out_entry.name_offset
+ensures out_entry.extra_offset <= file.len
+ensures out_entry.extra_len <= file.len - out_entry.extra_offset
+ensures out_entry.comment_offset <= file.len
+ensures out_entry.comment_len <= file.len - out_entry.comment_offset
+ensures out_entry.lfh_offset <= file.len
+ensures out_entry.data_offset <= file.len
+ensures out_entry.span_end <= file.len
+{
+    out_entry = {
+        .name_offset = 0,
+        .name_len = 0,
+        .extra_offset = 0,
+        .extra_len = 0,
+        .comment_offset = 0,
+        .comment_len = 0,
+        .lfh_offset = 0,
+        .data_offset = 0,
+        .span_end = 0,
+        .crc32 = 0u32,
+        .compressed_size = 0u32,
+        .uncompressed_size = 0u32,
+        .external_attr = 0u32,
+        .method = 0u16,
+        .gp_flags = 0u16,
+        .mod_time = 0u16,
+        .mod_date = 0u16,
+        .version_made_by = 0u16,
+        .version_needed = 0u16,
+        .internal_attr = 0u16,
+        .has_data_desc = 0u8,
+        .pad0 = 0u8,
+    };
+    if (arc.eocd_offset > file.len || arc.cd_offset > arc.eocd_offset ||
+        arc.cd_size != arc.eocd_offset - arc.cd_offset) {
+        return ERR_INVALID_STATE;
+    }
+    const usize cd_end = arc.cd_offset + arc.cd_size;
+
+    ZipEntryIter it;
+    const u32 irc = zip_entry_iter_init(file, arc, it);
+    if (irc != ERR_OK) {
+        return irc;
+    }
+    bool found = false;
+    usize matched_pos = arc.cd_offset;
+
+    const u32 n = arc.entry_count;
+    for (u32 i = 0u32; i < n; i++)
+    invariant i <= n
+    invariant matched_pos <= cd_end
+    decreases n - i {
+        const usize entry_pos = it.pos;
+        ZipEntry e;
+        const u32 nrc = zip_entry_iter_next(file, it, e);
+        if (nrc != ERR_OK) {
+            return nrc;
+        }
+        if (e.name_len == target_name.len) {
+            bool eq = true;
+            for (usize k = 0; k < target_name.len; k++)
+            invariant k <= target_name.len
+            decreases target_name.len - k {
+                assert e.name_offset + k < file.len;
+                if (file[e.name_offset + k] != target_name[k]) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) {
+                if (found) {
+                    return ERR_DUPLICATE_NAME;
+                }
+                if (entry_pos > cd_end) {
+                    return ERR_INVALID_STATE;
+                }
+                found = true;
+                matched_pos = entry_pos;
+            }
+        }
+    }
+    ZipEntry eof_e;
+    const u32 eof_rc = zip_entry_iter_next(file, it, eof_e);
+    if (eof_rc != ERR_EOF) {
+        return eof_rc;
+    }
+    if (!found) {
+        return ERR_NOT_FOUND;
+    }
+    usize dummy_next = matched_pos;
+    return decode_cd_and_lfh_entry(file, matched_pos, cd_end, arc.cd_offset, out_entry, dummy_next);
+}
+
+/// Re-authenticate a caller-supplied `ZipEntry` against its Central Directory header
+/// (`entry.name_offset - 46`) and Local File Header (`entry.lfh_offset`) inside `file`.
+u32 authenticate_entry_headers(const u8[] file, ZipEntry entry) {
+    if (entry.name_offset < CD_FIXED_LEN || entry.name_offset > file.len) {
+        return ERR_INVALID_STATE;
+    }
+    if (entry.name_len > file.len - entry.name_offset) {
+        return ERR_INVALID_STATE;
+    }
+    const usize cd_hdr = entry.name_offset - CD_FIXED_LEN;
+    if (load_le32(file, cd_hdr) != SIG_CD_HEADER) {
+        return ERR_INVALID_STATE;
+    }
+    if (load_le16(file, cd_hdr + 6) != entry.version_needed ||
+        load_le16(file, cd_hdr + 8) != entry.gp_flags ||
+        load_le16(file, cd_hdr + 10) != entry.method ||
+        load_le32(file, cd_hdr + 16) != entry.crc32 ||
+        load_le32(file, cd_hdr + 20) != entry.compressed_size ||
+        load_le32(file, cd_hdr + 24) != entry.uncompressed_size ||
+        usize(load_le16(file, cd_hdr + 28)) != entry.name_len ||
+        usize(load_le16(file, cd_hdr + 30)) != entry.extra_len ||
+        usize(load_le16(file, cd_hdr + 32)) != entry.comment_len ||
+        load_le32(file, cd_hdr + 38) != entry.external_attr ||
+        usize(load_le32(file, cd_hdr + 42)) != entry.lfh_offset) {
+        return ERR_INVALID_STATE;
+    }
+    if (entry.extra_offset != entry.name_offset + entry.name_len) {
+        return ERR_INVALID_STATE;
+    }
+    if (entry.extra_len > file.len - entry.extra_offset) {
+        return ERR_INVALID_STATE;
+    }
+    if (entry.comment_offset != entry.extra_offset + entry.extra_len) {
+        return ERR_INVALID_STATE;
+    }
+    if (entry.comment_len > file.len - entry.comment_offset) {
+        return ERR_INVALID_STATE;
+    }
+    if (entry.lfh_offset > cd_hdr || cd_hdr - entry.lfh_offset < LFH_FIXED_LEN) {
+        return ERR_INVALID_STATE;
+    }
+    if (load_le32(file, entry.lfh_offset) != SIG_LFH) {
+        return ERR_INVALID_LFH;
+    }
+    if (load_le16(file, entry.lfh_offset + 8) != entry.method ||
+        usize(load_le16(file, entry.lfh_offset + 26)) != entry.name_len) {
+        return ERR_CD_LFH_MISMATCH;
+    }
+    const usize lfh_nlen = usize(load_le16(file, entry.lfh_offset + 26));
+    const usize lfh_xlen = usize(load_le16(file, entry.lfh_offset + 28));
+    if (LFH_FIXED_LEN + lfh_nlen + lfh_xlen > cd_hdr - entry.lfh_offset) {
+        return ERR_INVALID_LFH;
+    }
+    if (entry.data_offset != entry.lfh_offset + LFH_FIXED_LEN + lfh_nlen + lfh_xlen) {
+        return ERR_INVALID_STATE;
+    }
+    const usize comp = usize(entry.compressed_size);
+    if (comp > cd_hdr - entry.data_offset) {
+        return ERR_INVALID_STATE;
+    }
+    if (entry.span_end > cd_hdr || entry.data_offset + comp > entry.span_end) {
+        return ERR_INVALID_STATE;
+    }
+    return ERR_OK;
+}
+
+/// Extract a validated `ZipEntry` (Stored `0` or Deflate `8`) into caller buffer `dst`
+/// using caller-supplied 24 KiB inflate workspace `ws` (`ws.len >= 6144` for Deflate).
+/// Re-authenticates `entry` against its CD + LFH headers, enforces Zip-Bomb limits,
+/// optional Zip-Slip & symlink checks, exact `uncompressed_size`, exact Deflate
+/// `compressed_size` consumption, and exact IEEE CRC-32.
+/// On any failure after writing to `dst`, zeroes `dst[0..uncomp]` and leaves `out_written == 0`.
+pub u32 zip_extract_entry(
+    noalias const u8[] file,
+    ZipEntry entry,
+    ZipLimits limits,
+    noalias u8[] dst,
+    noalias u32[] ws,
+    out usize out_written
+)
+modifies dst, ws, out_written
+ensures out_written <= dst.len
+{
+    out_written = 0;
+
+    if (!valid_limits_struct(limits)) {
+        return ERR_INVALID_FLAGS;
+    }
+
+    // Re-authenticate ZipEntry fields directly against CD & LFH headers inside `file`.
+    const u32 arc = authenticate_entry_headers(file, entry);
+    if (arc != ERR_OK) {
+        return arc;
+    }
+
+    // Revalidate Zip-Bomb limits on the entry.
+    const u32 brc = check_entry_bomb_limits(entry.compressed_size, entry.uncompressed_size, limits);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+
+    const u32 fmc = check_gp_flags_and_method(entry.gp_flags, entry.method);
+    if (fmc != ERR_OK) {
+        return fmc;
+    }
+    if (entry.name_offset > file.len || entry.name_len > file.len - entry.name_offset) {
+        return ERR_INVALID_STATE;
+    }
+    if ((limits.flags & ZIP_FLAG_REQUIRE_SAFE_PATHS) != 0u32) {
+        if (!is_safe_entry_mode(entry.external_attr) ||
+            !is_safe_path_slice(file, entry.name_offset, entry.name_offset + entry.name_len)) {
+            return ERR_UNSAFE_PATH;
+        }
+    }
+
+    const usize comp = usize(entry.compressed_size);
+    const usize uncomp = usize(entry.uncompressed_size);
+    if (entry.data_offset > file.len || comp > file.len - entry.data_offset) {
+        return ERR_INVALID_STATE;
+    }
+    if (comp > zinf.MAX_STREAM_SIZE || uncomp > zinf.MAX_STREAM_SIZE) {
+        return ERR_BOMB_LIMIT_EXCEEDED;
+    }
+    if (uncomp > dst.len) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    if (entry.method == METHOD_STORED) {
+        if (entry.compressed_size != entry.uncompressed_size) {
+            return ERR_SIZE_MISMATCH;
+        }
+        copy_bytes(dst, file, entry.data_offset, uncomp);
+        const u32 actual_crc = zcrc.crc32(dst[0..uncomp]);
+        if (actual_crc != entry.crc32) {
+            zero_bytes(dst, uncomp);
+            return ERR_CRC32_MISMATCH;
+        }
+        out_written = uncomp;
+        return ERR_OK;
+    }
+
+    // Method 8: RFC 1951 Deflate via `zlib.inflate_v2`.
+    if (comp < 2) {
+        return ERR_DEFLATE_ERROR;
+    }
+    if (ws.len < zinf.WORKSPACE_U32_LEN) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+
+    usize written = 0;
+    usize consumed = 0;
+    const u32 irc = zinf.deflate_decompress_v2_ws(
+        file[entry.data_offset..entry.data_offset + comp],
+        dst[0..uncomp],
+        ws,
+        written,
+        consumed
+    );
+    if (irc == zinf.ERR_OUTPUT_TOO_SMALL) {
+        zero_bytes(dst, uncomp);
+        return ERR_SIZE_MISMATCH;
+    }
+    if (irc != zinf.ERR_OK) {
+        zero_bytes(dst, uncomp);
+        return ERR_DEFLATE_ERROR;
+    }
+    if (written != uncomp || consumed != comp) {
+        zero_bytes(dst, uncomp);
+        return ERR_SIZE_MISMATCH;
+    }
+    const u32 actual_crc = zcrc.crc32(dst[0..uncomp]);
+    if (actual_crc != entry.crc32) {
+        zero_bytes(dst, uncomp);
+        return ERR_CRC32_MISMATCH;
+    }
+    out_written = uncomp;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Drop-in C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c void rhn_zip_default_limits(out ZipLimits out_limits)
+modifies out_limits
+{
+    zip_default_limits(out_limits);
+}
+
+export c usize rhn_zip_inflate_workspace_u32_len() {
+    return 6144;
+}
+
+export c bool rhn_zip_is_safe_path(const u8[] path) {
+    return zip_is_safe_path(path);
+}
+
+export c bool rhn_zip_entry_is_symlink(out ZipEntry entry) {
+    return zip_entry_is_symlink(entry);
+}
+
+export c bool rhn_zip_entry_is_safe_path(noalias const u8[] file, out ZipEntry entry) {
+    return zip_entry_is_safe_path(file, entry);
+}
+
+export c u32 rhn_zip_open(noalias const u8[] file, out ZipArchive out_arc)
+modifies out_arc
+{
+    return zip_open(file, out_arc);
+}
+
+export c u32 rhn_zip_entry_iter_init(
+    noalias const u8[] file,
+    out ZipArchive arc,
+    out ZipEntryIter it
+)
+modifies it
+{
+    return zip_entry_iter_init(file, arc, it);
+}
+
+export c u32 rhn_zip_entry_iter_next(
+    noalias const u8[] file,
+    out ZipEntryIter it,
+    out ZipEntry out_entry
+)
+modifies it, out_entry
+{
+    return zip_entry_iter_next(file, it, out_entry);
+}
+
+export c u32 rhn_zip_validate_archive(
+    noalias const u8[] file,
+    out ZipLimits limits,
+    out ZipArchive out_arc,
+    out ZipValidationSummary out_summary
+)
+modifies out_arc, out_summary
+{
+    return zip_validate_archive(file, limits, out_arc, out_summary);
+}
+
+export c u32 rhn_zip_find_entry(
+    noalias const u8[] file,
+    out ZipArchive arc,
+    const u8[] target_name,
+    out ZipEntry out_entry
+)
+modifies out_entry
+{
+    return zip_find_entry(file, arc, target_name, out_entry);
+}
+
+export c u32 rhn_zip_extract_entry(
+    noalias const u8[] file,
+    out ZipEntry entry,
+    out ZipLimits limits,
+    noalias u8[] dst,
+    noalias u32[] ws,
+    out usize out_written
+)
+modifies dst, ws, out_written
+{
+    return zip_extract_entry(file, entry, limits, dst, ws, out_written);
+}
