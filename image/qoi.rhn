@@ -1,0 +1,604 @@
+//! Clean-room QOI (Quite OK Image format v1.0) lossless encoder and decoder in Rhenium.
+//!
+//! Full specification support:
+//!   - RGB (`channels = 3`) and RGBA (`channels = 4`), sRGB (`0`) and linear (`1`) colorspaces
+//!   - All 6 QOI chunk opcodes: `QOI_OP_RGB` (`0xFE`), `QOI_OP_RGBA` (`0xFF`),
+//!     `QOI_OP_INDEX`, `QOI_OP_DIFF`, `QOI_OP_LUMA`, and `QOI_OP_RUN`
+//!   - Strict dimension/overflow bounds (`<= 16384 x 16384`, `<= 64 MiB` raw pixels),
+//!     strict run-length overrun rejection, and exact 8-byte end-marker validation
+//!     (`00 00 00 00 00 00 00 01`) with zero trailing garbage permitted.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime
+//! symbols (`nm -u` empty), statically proved under `--minimal-tcb` (`domain_step=0`)
+//! and `--verify-translation`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module image.qoi;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_TRUNCATED = -2;
+pub const i32 ERR_INVALID_HEADER = -3;
+pub const i32 ERR_IMAGE_TOO_LARGE = -4;
+pub const i32 ERR_CORRUPT_DATA = -5;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -6;
+
+pub const u32 MAX_DIM = 16_384u32;
+pub const usize MAX_PIXEL_BYTES = 67_108_864;   // 64 MiB
+pub const usize MAX_ENCODED_BYTES = 134_217_728; // 128 MiB
+
+const u8 QOI_OP_RGB = 0xFEu8;
+const u8 QOI_OP_RGBA = 0xFFu8;
+const u8 QOI_TAG_INDEX = 0x00u8;
+const u8 QOI_TAG_DIFF = 0x40u8;
+const u8 QOI_TAG_LUMA = 0x80u8;
+const u8 QOI_TAG_RUN = 0xC0u8;
+const u8 QOI_MASK_2 = 0xC0u8;
+
+/// Decoded QOI image header metadata (zero struct padding).
+pub struct QoiInfo {
+    u32 width;
+    u32 height;
+    u8 channels;
+    u8 colorspace;
+    u16 reserved;
+}
+
+inline void reset_info(out QoiInfo info)
+ensures info.width == 0u32 && info.height == 0u32
+ensures info.channels == 0u8 && info.colorspace == 0u8
+modifies info
+{
+    info.width = 0u32;
+    info.height = 0u32;
+    info.channels = 0u8;
+    info.colorspace = 0u8;
+    info.reserved = 0u16;
+}
+
+inline usize qoi_hash(u8 r, u8 g, u8 b, u8 a)
+ensures result < 64
+{
+    const u32 h = (u32(r) * 3u32 + u32(g) * 5u32 + u32(b) * 7u32 + u32(a) * 11u32) & 63u32;
+    return usize(h);
+}
+
+inline u32 pack_rgba(u8 r, u8 g, u8 b, u8 a) {
+    return u32(r) | (u32(g) << 8u32) | (u32(b) << 16u32) | (u32(a) << 24u32);
+}
+
+inline void init_index_table(u32[] tbl)
+requires tbl.len == 64
+modifies tbl
+{
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        tbl[i] = 0u32;
+    }
+}
+
+/// Compute worst-case encoded QOI size in bytes, or `0` if dimensions/channels are invalid
+/// or exceed the 64 MiB decoded pixel buffer limit.
+pub usize qoi_max_encoded_size(u32 width, u32 height, u8 channels) {
+    if (width == 0u32 || height == 0u32 || width > 16_384u32 || height > 16_384u32) {
+        return 0;
+    }
+    if (channels < 3u8 || channels > 4u8) {
+        return 0;
+    }
+    const u64 px = u64(width) * u64(height);
+    const u64 raw_bytes = px * u64(channels);
+    if (raw_bytes > 67_108_864u64) {
+        return 0;
+    }
+    // Worst case per pixel is (channels + 1) bytes (tag + RGB/RGBA) + 14B header + 8B end marker.
+    const u64 worst = 14u64 + px * u64(channels + 1u8) + 8u64;
+    if (worst > 134_217_728u64) {
+        return 0;
+    }
+    return usize(worst);
+}
+
+/// Parse and validate a 14-byte QOI header (and minimum 22-byte stream length).
+pub i32 qoi_parse_header(const u8[] src, out QoiInfo info)
+requires src.len <= MAX_ENCODED_BYTES
+ensures info.width <= 16_384u32 && info.height <= 16_384u32
+modifies info
+{
+    reset_info(info);
+    if (src.len < 22) {
+        return ERR_TRUNCATED;
+    }
+    if (src[0] != 0x71u8 || src[1] != 0x6Fu8 || src[2] != 0x69u8 || src[3] != 0x66u8) {
+        return ERR_INVALID_HEADER;
+    }
+    const u32 w = load_be32(src, 4);
+    const u32 h = load_be32(src, 8);
+    const u8 ch = src[12];
+    const u8 cs = src[13];
+
+    if (w == 0u32 || h == 0u32) {
+        return ERR_INVALID_HEADER;
+    }
+    if (ch < 3u8 || ch > 4u8) {
+        return ERR_INVALID_HEADER;
+    }
+    if (cs > 1u8) {
+        return ERR_INVALID_HEADER;
+    }
+    if (w > 16_384u32 || h > 16_384u32) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    const u64 raw_bytes = u64(w) * u64(h) * u64(ch);
+    if (raw_bytes > 67_108_864u64) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+
+    info.width = w;
+    info.height = h;
+    info.channels = ch;
+    info.colorspace = cs;
+    return ERR_OK;
+}
+
+/// Encode tightly-packed RGB (`channels = 3`) or RGBA (`channels = 4`) pixels into QOI v1.0.
+pub i32 qoi_encode(
+    noalias const u8[] pixels,
+    u32 width,
+    u32 height,
+    u8 channels,
+    u8 colorspace,
+    noalias u8[] dst,
+    out usize out_written
+)
+requires pixels.len <= MAX_PIXEL_BYTES
+requires dst.len <= MAX_ENCODED_BYTES
+ensures out_written <= dst.len
+modifies dst, out_written
+{
+    out_written = 0;
+    if (width == 0u32 || height == 0u32 || channels < 3u8 || channels > 4u8 || colorspace > 1u8) {
+        return ERR_INVALID_ARG;
+    }
+    if (width > 16_384u32 || height > 16_384u32) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    const u64 total_px64 = u64(width) * u64(height);
+    const u64 need_px_bytes64 = total_px64 * u64(channels);
+    if (need_px_bytes64 > 67_108_864u64) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    const usize total_px = usize(total_px64);
+    const usize ch = usize(channels);
+    const usize expected_in = usize(need_px_bytes64);
+    if (pixels.len != expected_in) {
+        return ERR_INVALID_ARG;
+    }
+    if (dst.len < 22) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    // Write 14-byte QOI header.
+    dst[0] = 0x71u8;
+    dst[1] = 0x6Fu8;
+    dst[2] = 0x69u8;
+    dst[3] = 0x66u8;
+    store_be32(dst, 4, width);
+    store_be32(dst, 8, height);
+    dst[12] = channels;
+    dst[13] = colorspace;
+
+    const usize payload_limit = dst.len - 8;
+    usize p = 14;
+
+    u32[64] index;
+    init_index_table(index);
+
+    u8 pr = 0u8;
+    u8 pg = 0u8;
+    u8 pb = 0u8;
+    u8 pa = 255u8;
+    u32 run = 0u32;
+    usize src_off = 0;
+
+    for (usize i = 0; i < total_px; i++)
+    invariant i <= total_px
+    invariant p <= payload_limit
+    invariant run < 62u32
+    invariant src_off <= pixels.len
+    decreases total_px - i {
+        const usize next_src = src_off + ch;
+        if (next_src > pixels.len) {
+            return ERR_INVALID_ARG;
+        }
+        const u8 r = pixels[src_off];
+        const u8 g = pixels[src_off + 1];
+        const u8 b = pixels[src_off + 2];
+        const u8 a = (ch == 4) ? pixels[src_off + 3] : 255u8;
+        src_off = next_src;
+
+        if (r == pr && g == pg && b == pb && a == pa) {
+            run += 1u32;
+            if (run == 62u32 || i + 1 == total_px) {
+                const usize np = p + 1;
+                if (np > payload_limit) {
+                    return ERR_OUTPUT_TOO_SMALL;
+                }
+                dst[p] = QOI_TAG_RUN | u8(run - 1u32);
+                p = np;
+                run = 0u32;
+            }
+        } else {
+            if (run > 0u32) {
+                const usize np = p + 1;
+                if (np > payload_limit) {
+                    return ERR_OUTPUT_TOO_SMALL;
+                }
+                dst[p] = QOI_TAG_RUN | u8(run - 1u32);
+                p = np;
+                run = 0u32;
+            }
+
+            const usize idx = qoi_hash(r, g, b, a);
+            const u32 cur_packed = pack_rgba(r, g, b, a);
+            if (index[idx] == cur_packed) {
+                const usize np = p + 1;
+                if (np > payload_limit) {
+                    return ERR_OUTPUT_TOO_SMALL;
+                }
+                dst[p] = QOI_TAG_INDEX | u8(idx);
+                p = np;
+            } else {
+                index[idx] = cur_packed;
+                if (a == pa) {
+                    u8 dr = 0u8;
+                    u8 dg = 0u8;
+                    u8 db = 0u8;
+                    u8 dr2 = 0u8;
+                    u8 dg2 = 0u8;
+                    u8 db2 = 0u8;
+                    u8 dg32 = 0u8;
+                    u8 dr_dg8 = 0u8;
+                    u8 db_dg8 = 0u8;
+                    wrapping {
+                        dr = r - pr;
+                        dg = g - pg;
+                        db = b - pb;
+                        dr2 = dr + 2u8;
+                        dg2 = dg + 2u8;
+                        db2 = db + 2u8;
+                        dg32 = dg + 32u8;
+                        dr_dg8 = (dr - dg) + 8u8;
+                        db_dg8 = (db - dg) + 8u8;
+                    }
+                    if (dr2 <= 3u8 && dg2 <= 3u8 && db2 <= 3u8) {
+                        const usize np = p + 1;
+                        if (np > payload_limit) {
+                            return ERR_OUTPUT_TOO_SMALL;
+                        }
+                        dst[p] = QOI_TAG_DIFF | (dr2 << 4u8) | (dg2 << 2u8) | db2;
+                        p = np;
+                    } else if (dg32 <= 63u8 && dr_dg8 <= 15u8 && db_dg8 <= 15u8) {
+                        const usize np = p + 2;
+                        if (np > payload_limit) {
+                            return ERR_OUTPUT_TOO_SMALL;
+                        }
+                        dst[p] = QOI_TAG_LUMA | dg32;
+                        dst[p + 1] = (dr_dg8 << 4u8) | db_dg8;
+                        p = np;
+                    } else {
+                        const usize np = p + 4;
+                        if (np > payload_limit) {
+                            return ERR_OUTPUT_TOO_SMALL;
+                        }
+                        dst[p] = QOI_OP_RGB;
+                        dst[p + 1] = r;
+                        dst[p + 2] = g;
+                        dst[p + 3] = b;
+                        p = np;
+                    }
+                } else {
+                    const usize np = p + 5;
+                    if (np > payload_limit) {
+                        return ERR_OUTPUT_TOO_SMALL;
+                    }
+                    dst[p] = QOI_OP_RGBA;
+                    dst[p + 1] = r;
+                    dst[p + 2] = g;
+                    dst[p + 3] = b;
+                    dst[p + 4] = a;
+                    p = np;
+                }
+            }
+            pr = r;
+            pg = g;
+            pb = b;
+            pa = a;
+        }
+    }
+
+    // Write 8-byte QOI end marker: 00 00 00 00 00 00 00 01.
+    assert p + 8 <= dst.len;
+    dst[p + 0] = 0u8;
+    dst[p + 1] = 0u8;
+    dst[p + 2] = 0u8;
+    dst[p + 3] = 0u8;
+    dst[p + 4] = 0u8;
+    dst[p + 5] = 0u8;
+    dst[p + 6] = 0u8;
+    dst[p + 7] = 1u8;
+    out_written = p + 8;
+    return ERR_OK;
+}
+
+/// Decode a QOI v1.0 image into tightly-packed RGB or RGBA pixels.
+/// Pass `desired_channels = 0` to use the image's native channel count (`3` or `4`),
+/// or `3` / `4` to force RGB / RGBA output.
+pub i32 qoi_decode(
+    noalias const u8[] src,
+    u8 desired_channels,
+    noalias u8[] dst,
+    out QoiInfo info,
+    out usize out_written
+)
+requires src.len <= MAX_ENCODED_BYTES
+requires dst.len <= MAX_PIXEL_BYTES
+ensures out_written <= dst.len
+modifies dst, info, out_written
+{
+    out_written = 0;
+    reset_info(info);
+    if (desired_channels != 0u8 && desired_channels != 3u8 && desired_channels != 4u8) {
+        return ERR_INVALID_ARG;
+    }
+
+    const i32 hrc = qoi_parse_header(src, info);
+    if (hrc != ERR_OK) {
+        return hrc;
+    }
+    if (src.len < 22) {
+        return ERR_TRUNCATED;
+    }
+
+    const u8 out_ch_u8 = (desired_channels == 0u8) ? info.channels : desired_channels;
+    if (out_ch_u8 < 3u8 || out_ch_u8 > 4u8) {
+        return ERR_INVALID_HEADER;
+    }
+    const u64 total_px64 = u64(info.width) * u64(info.height);
+    const u64 out_bytes64 = total_px64 * u64(out_ch_u8);
+    if (out_bytes64 > 67_108_864u64) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    const usize total_px = usize(total_px64);
+    const usize out_ch = usize(out_ch_u8);
+    const usize out_bytes = usize(out_bytes64);
+    if (dst.len < out_bytes) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    // Validate 8-byte QOI end marker strictly at the tail of `src`.
+    const usize payload_end = src.len - 8;
+    if (src[payload_end + 0] != 0u8 || src[payload_end + 1] != 0u8 ||
+        src[payload_end + 2] != 0u8 || src[payload_end + 3] != 0u8 ||
+        src[payload_end + 4] != 0u8 || src[payload_end + 5] != 0u8 ||
+        src[payload_end + 6] != 0u8 || src[payload_end + 7] != 1u8) {
+        return ERR_CORRUPT_DATA;
+    }
+
+    u32[64] index;
+    init_index_table(index);
+
+    u8 r = 0u8;
+    u8 g = 0u8;
+    u8 b = 0u8;
+    u8 a = 255u8;
+    usize p = 14;
+    usize px = 0;
+    usize d_off = 0;
+
+    while (px < total_px)
+    invariant px <= total_px
+    invariant p <= payload_end
+    invariant d_off <= out_bytes
+    decreases payload_end - p {
+        if (p >= payload_end) {
+            return ERR_TRUNCATED;
+        }
+        const u8 b1 = src[p];
+        p += 1;
+
+        if (b1 == QOI_OP_RGB) {
+            const usize np = p + 3;
+            if (np > payload_end) {
+                return ERR_TRUNCATED;
+            }
+            r = src[p];
+            g = src[p + 1];
+            b = src[p + 2];
+            p = np;
+            index[qoi_hash(r, g, b, a)] = pack_rgba(r, g, b, a);
+
+            const usize nd = d_off + out_ch;
+            if (nd > out_bytes) {
+                return ERR_CORRUPT_DATA;
+            }
+            dst[d_off] = r;
+            dst[d_off + 1] = g;
+            dst[d_off + 2] = b;
+            if (out_ch == 4) { dst[d_off + 3] = a; }
+            d_off = nd;
+            px += 1;
+        } else if (b1 == QOI_OP_RGBA) {
+            const usize np = p + 4;
+            if (np > payload_end) {
+                return ERR_TRUNCATED;
+            }
+            r = src[p];
+            g = src[p + 1];
+            b = src[p + 2];
+            a = src[p + 3];
+            p = np;
+            index[qoi_hash(r, g, b, a)] = pack_rgba(r, g, b, a);
+
+            const usize nd = d_off + out_ch;
+            if (nd > out_bytes) {
+                return ERR_CORRUPT_DATA;
+            }
+            dst[d_off] = r;
+            dst[d_off + 1] = g;
+            dst[d_off + 2] = b;
+            if (out_ch == 4) { dst[d_off + 3] = a; }
+            d_off = nd;
+            px += 1;
+        } else {
+            const u8 tag = b1 & QOI_MASK_2;
+            if (tag == QOI_TAG_INDEX) {
+                const usize idx = usize(b1 & 0x3Fu8);
+                const u32 packed = index[idx];
+                r = u8(packed & 0xFFu32);
+                g = u8((packed >> 8u32) & 0xFFu32);
+                b = u8((packed >> 16u32) & 0xFFu32);
+                a = u8((packed >> 24u32) & 0xFFu32);
+
+                const usize nd = d_off + out_ch;
+                if (nd > out_bytes) {
+                    return ERR_CORRUPT_DATA;
+                }
+                dst[d_off] = r;
+                dst[d_off + 1] = g;
+                dst[d_off + 2] = b;
+                if (out_ch == 4) { dst[d_off + 3] = a; }
+                d_off = nd;
+                px += 1;
+            } else if (tag == QOI_TAG_DIFF) {
+                const u8 dr = (b1 >> 4u8) & 3u8;
+                const u8 dg = (b1 >> 2u8) & 3u8;
+                const u8 db = b1 & 3u8;
+                wrapping {
+                    r = r + dr - 2u8;
+                    g = g + dg - 2u8;
+                    b = b + db - 2u8;
+                }
+                index[qoi_hash(r, g, b, a)] = pack_rgba(r, g, b, a);
+
+                const usize nd = d_off + out_ch;
+                if (nd > out_bytes) {
+                    return ERR_CORRUPT_DATA;
+                }
+                dst[d_off] = r;
+                dst[d_off + 1] = g;
+                dst[d_off + 2] = b;
+                if (out_ch == 4) { dst[d_off + 3] = a; }
+                d_off = nd;
+                px += 1;
+            } else if (tag == QOI_TAG_LUMA) {
+                if (p >= payload_end) {
+                    return ERR_TRUNCATED;
+                }
+                const u8 b2 = src[p];
+                p += 1;
+                u8 vg = 0u8;
+                wrapping {
+                    vg = (b1 & 0x3Fu8) - 32u8;
+                    r = r + vg + ((b2 >> 4u8) & 0x0Fu8) - 8u8;
+                    g = g + vg;
+                    b = b + vg + (b2 & 0x0Fu8) - 8u8;
+                }
+                index[qoi_hash(r, g, b, a)] = pack_rgba(r, g, b, a);
+
+                const usize nd = d_off + out_ch;
+                if (nd > out_bytes) {
+                    return ERR_CORRUPT_DATA;
+                }
+                dst[d_off] = r;
+                dst[d_off + 1] = g;
+                dst[d_off + 2] = b;
+                if (out_ch == 4) { dst[d_off + 3] = a; }
+                d_off = nd;
+                px += 1;
+            } else {
+                // QOI_OP_RUN: length is (b1 & 0x3F) + 1 in 1..62.
+                const usize run_len = usize(b1 & 0x3Fu8) + 1;
+                const usize next_px = px + run_len;
+                if (next_px > total_px) {
+                    return ERR_CORRUPT_DATA;
+                }
+                // QOI v1.0 spec: every decoded pixel (including RUN) updates the running index.
+                index[qoi_hash(r, g, b, a)] = pack_rgba(r, g, b, a);
+                for (usize k = 0; k < run_len; k++)
+                invariant k <= run_len
+                invariant d_off <= out_bytes
+                decreases run_len - k {
+                    const usize nd = d_off + out_ch;
+                    if (nd > out_bytes) {
+                        return ERR_CORRUPT_DATA;
+                    }
+                    dst[d_off] = r;
+                    dst[d_off + 1] = g;
+                    dst[d_off + 2] = b;
+                    if (out_ch == 4) { dst[d_off + 3] = a; }
+                    d_off = nd;
+                }
+                px = next_px;
+            }
+        }
+    }
+
+    // Require exact end-of-stream alignment with the 8-byte end marker.
+    if (p != payload_end) {
+        return ERR_CORRUPT_DATA;
+    }
+
+    out_written = out_bytes;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c usize rhn_qoi_max_encoded_size(u32 width, u32 height, u8 channels) {
+    return qoi_max_encoded_size(width, height, channels);
+}
+
+export c i32 rhn_qoi_parse_header(noalias const u8[] src, out QoiInfo info) {
+    reset_info(info);
+    if (src.len > MAX_ENCODED_BYTES) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return qoi_parse_header(src, info);
+}
+
+export c i32 rhn_qoi_encode(
+    noalias const u8[] pixels,
+    u32 width,
+    u32 height,
+    u8 channels,
+    u8 colorspace,
+    noalias u8[] dst,
+    out usize out_written
+)
+{
+    out_written = 0;
+    if (pixels.len > MAX_PIXEL_BYTES || dst.len > MAX_ENCODED_BYTES) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return qoi_encode(pixels, width, height, channels, colorspace, dst, out_written);
+}
+
+export c i32 rhn_qoi_decode(
+    noalias const u8[] src,
+    u8 desired_channels,
+    noalias u8[] dst,
+    out QoiInfo info,
+    out usize out_written
+)
+{
+    out_written = 0;
+    reset_info(info);
+    if (src.len > MAX_ENCODED_BYTES || dst.len > MAX_PIXEL_BYTES) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return qoi_decode(src, desired_channels, dst, info, out_written);
+}

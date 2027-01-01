@@ -1,0 +1,2177 @@
+//! Clean-room POSIX `ustar` / PAX / GNU Tar archive reader, writer, and Tar-Slip sanitizer.
+//!
+//! Features:
+//!   - Zero-allocation streaming `TarReader` iterating 512-byte header blocks with:
+//!     * Dual unsigned + signed header checksum verification
+//!     * Strict octal and GNU base-256 numeric decoding (rejects negative/overflowing
+//!       sizes; clamps negative pre-1970 timestamps/IDs to 0)
+//!     * POSIX.1-2001 PAX extended headers (`'x'`/`'X'` per-file & `'g'` global overrides
+//!       for `path`, `linkpath`, `size`, `mtime`, `uid`, `gid`, including empty-value deletion)
+//!     * GNU `'L'` (LongName) and `'K'` (LongLink) extended headers
+//!     * Strict POSIX data-block handling: non-data types (`'1'`..`'6'`) skip zero data blocks
+//!     * Mandatory 1024-byte (two 512-byte) zero end-of-archive marker validation
+//!   - Hardened **per-entry lexical Tar-Slip / Zip-Slip path & link sanitizer**
+//!     (`tar_validate_path`, `tar_validate_link_target`, `tar_validate_entry_paths`)
+//!     rejecting `..` traversal, leading `/`, trailing `/` or `/.` on links, backslashes `\`,
+//!     Windows drive prefixes (`C:`), NUL bytes, split `prefix`/`name` traversal, and
+//!     single-entry relative symlink targets escaping above extraction root, plus
+//!     `tar_path_traverses_prefix` for stateful prior-symlink prefix blocking.
+//!     Note: Per-entry lexical checks alone cannot detect multi-entry symlink chains
+//!     (e.g., `d -> .`, `d/e -> ..`, `d/e/evil`); extractors must also enforce extraction-time
+//!     confinement (`O_NOFOLLOW` / `openat2(RESOLVE_BENEATH)`) or block entries traversing
+//!     previously created symlinks using `tar_path_traverses_prefix`.
+//!   - Zero-allocation streaming `TarWriter` producing POSIX `ustar` (with automatic
+//!     `prefix`/`name` splitting or PAX `'x'` extended headers for long paths/links or
+//!     out-of-octal-range `uid`/`gid`/`mtime`) plus the mandatory 1024-byte zero EOA marker.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero Rhenium runtime
+//! dependencies (`nm -u` references only compiler-emitted freestanding `memcpy`/`memset`),
+//! statically proved under `--minimal-tcb` (`domain_step=0`) and `--verify-translation`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module archive.tar;
+
+pub const i32 ERR_EOF = 1;
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_TRUNCATED = -2;
+pub const i32 ERR_BAD_CHECKSUM = -3;
+pub const i32 ERR_INVALID_OCTAL = -4;
+pub const i32 ERR_OVERFLOW = -5;
+pub const i32 ERR_INVALID_HEADER = -6;
+pub const i32 ERR_BAD_PAX = -7;
+pub const i32 ERR_UNSAFE_PATH = -8;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -9;
+
+pub const usize TAR_BLOCK_SIZE = 512;
+pub const usize MAX_ARCHIVE_SIZE = 536_870_912; // 512 MiB
+const usize MAX_PAX_BLOCK_SIZE = 1_048_576;     // 1 MiB cap on a single PAX metadata block
+
+pub const u8 TYPE_REG = 0x30u8;      // '0'
+pub const u8 TYPE_AREG = 0x00u8;     // '\0' (legacy regular file)
+pub const u8 TYPE_LINK = 0x31u8;     // '1' (hardlink)
+pub const u8 TYPE_SYMLINK = 0x32u8;  // '2' (symlink)
+pub const u8 TYPE_CHR = 0x33u8;      // '3'
+pub const u8 TYPE_BLK = 0x34u8;      // '4'
+pub const u8 TYPE_DIR = 0x35u8;      // '5'
+pub const u8 TYPE_FIFO = 0x36u8;         // '6'
+pub const u8 TYPE_GNU_LONGLINK = 0x4Bu8; // 'K' (GNU tar long link target)
+pub const u8 TYPE_GNU_LONGNAME = 0x4Cu8; // 'L' (GNU tar long path)
+pub const u8 TYPE_SOLARIS_X = 0x58u8;    // 'X' (Solaris PAX per-file extended header)
+pub const u8 TYPE_PAX_X = 0x78u8;        // 'x' (per-file PAX extended header)
+pub const u8 TYPE_PAX_G = 0x67u8;        // 'g' (global PAX extended header)
+
+const u32 PAX_HAS_SIZE = 1u32;
+const u32 PAX_HAS_MTIME = 2u32;
+const u32 PAX_HAS_UID = 4u32;
+const u32 PAX_HAS_GID = 8u32;
+const u32 PAX_HAS_PATH = 16u32;
+const u32 PAX_HAS_LINK = 32u32;
+
+const u32 GNU_HAS_PATH = 1u32;
+const u32 GNU_HAS_LINK = 2u32;
+
+const u32 STATE_INACTIVE = 0u32;
+const u32 STATE_ACTIVE = 1u32;
+
+/// Parsed tar archive entry referencing zero-copy byte spans inside the archive buffer.
+pub struct TarEntry {
+    usize header_offset;
+    usize data_offset;
+    u64 size;
+    u64 mtime;
+    u64 uid;
+    u64 gid;
+    u32 mode;
+    u32 devmajor;
+    u32 devminor;
+    u32 name_offset;
+    u32 name_len;
+    u32 prefix_offset;
+    u32 prefix_len;
+    u32 linkname_offset;
+    u32 linkname_len;
+    u32 pax_path_offset;
+    u32 pax_path_len;
+    u32 pax_linkpath_offset;
+    u32 pax_linkpath_len;
+    u8 typeflag;
+    u8 is_ustar;
+    u8 has_pax_path;
+    u8 has_pax_linkpath;
+}
+
+/// Zero-allocation streaming tar reader state.
+pub struct TarReader {
+    usize pos;
+    usize archive_len;
+    u64 g_size;
+    u64 g_mtime;
+    u64 g_uid;
+    u64 g_gid;
+    u32 g_path_offset;
+    u32 g_path_len;
+    u32 g_link_offset;
+    u32 g_link_len;
+    u32 g_flags;
+    u32 x_flags;
+    u64 x_size;
+    u64 x_mtime;
+    u64 x_uid;
+    u64 x_gid;
+    u32 x_path_offset;
+    u32 x_path_len;
+    u32 x_link_offset;
+    u32 x_link_len;
+    u32 x_cleared;
+    u32 gnu_flags;
+    u32 gnu_path_offset;
+    u32 gnu_path_len;
+    u32 gnu_link_offset;
+    u32 gnu_link_len;
+    u32 eof;
+    u32 state_status;
+}
+
+/// Zero-allocation streaming tar writer state.
+pub struct TarWriter {
+    usize pos;
+    usize capacity;
+    u32 finalized;
+    u32 state_status;
+}
+
+// ============================================================================
+// Low-Level Byte Helpers
+// ============================================================================
+
+inline void zero_block_512(u8[] dst, usize off)
+requires off <= dst.len
+requires dst.len - off >= 512
+modifies dst
+{
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        assert off + i * 16 + 16 <= dst.len;
+        vstore_bytes(dst, off + i * 16, u8x16(0));
+    }
+}
+
+inline void zero_slice(u8[] dst, usize off, usize len)
+requires off <= dst.len
+requires len <= dst.len - off
+modifies dst
+{
+    usize i = 0;
+    while (len - i >= 16)
+    invariant i <= len
+    decreases len - i {
+        assert off + i + 16 <= dst.len;
+        vstore_bytes(dst, off + i, u8x16(0));
+        i += 16;
+    }
+    while (i < len)
+    invariant i <= len
+    decreases len - i {
+        assert off + i < dst.len;
+        dst[off + i] = 0u8;
+        i += 1;
+    }
+}
+
+inline void copy_bytes(u8[] dst, usize dst_off, const u8[] src, usize src_off, usize len)
+requires dst_off <= dst.len && len <= dst.len - dst_off
+requires src_off <= src.len && len <= src.len - src_off
+modifies dst
+{
+    usize i = 0;
+    while (len - i >= 16)
+    invariant i <= len
+    decreases len - i {
+        assert dst_off + i + 16 <= dst.len;
+        assert src_off + i + 16 <= src.len;
+        vstore_bytes(dst, dst_off + i, vload_bytes(u8x16, src, src_off + i));
+        i += 16;
+    }
+    while (i < len)
+    invariant i <= len
+    decreases len - i {
+        assert dst_off + i < dst.len;
+        assert src_off + i < src.len;
+        dst[dst_off + i] = src[src_off + i];
+        i += 1;
+    }
+}
+
+inline bool is_zero_block(const u8[] buf, usize off)
+requires off <= buf.len
+requires buf.len - off >= 512
+{
+    u8 acc = 0u8;
+    for (usize i = 0; i < 512; i++)
+    invariant i <= 512
+    decreases 512 - i {
+        assert off + i < buf.len;
+        acc |= buf[off + i];
+    }
+    return acc == 0u8;
+}
+
+inline usize cstr_field_len(const u8[] buf, usize off, usize max_len)
+requires off <= buf.len
+requires max_len <= buf.len - off
+ensures result <= max_len
+{
+    usize i = 0;
+    while (i < max_len && buf[off + i] != 0u8)
+    invariant i <= max_len
+    decreases max_len - i {
+        i += 1;
+    }
+    return i;
+}
+
+inline bool is_ascii_alpha(u8 c) {
+    return (c >= 0x41u8 && c <= 0x5Au8) || (c >= 0x61u8 && c <= 0x7Au8);
+}
+
+inline bool slice_eq_lit(const u8[] buf, usize off, usize len, const u8[] lit)
+requires off <= buf.len
+requires len <= buf.len - off
+{
+    if (len != lit.len) {
+        return false;
+    }
+    for (usize i = 0; i < len; i++)
+    invariant i <= len
+    decreases len - i {
+        if (buf[off + i] != lit[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// Security Path & Symlink Sanitizer (Tar-Slip / Zip-Slip Defense)
+// ============================================================================
+
+inline i32 validate_path_span(
+    const u8[] buf,
+    usize off,
+    usize len,
+    bool reject_trailing_dir,
+    out usize out_parent_depth
+)
+requires off <= buf.len
+requires len <= buf.len - off
+requires len <= MAX_ARCHIVE_SIZE
+ensures out_parent_depth <= len
+modifies out_parent_depth
+{
+    out_parent_depth = 0;
+    if (len == 0) {
+        return ERR_UNSAFE_PATH;
+    }
+    const u8 c0 = buf[off];
+    if (c0 == 0x2Fu8 || c0 == 0x5Cu8 || c0 == 0u8) {
+        return ERR_UNSAFE_PATH;
+    }
+    // Reject Windows drive-letter prefix (e.g. "C:foo" or "C:/foo").
+    if (len >= 2 && is_ascii_alpha(c0) && buf[off + 1] == 0x3Au8) {
+        return ERR_UNSAFE_PATH;
+    }
+
+    // Strip trailing '/' bytes before measuring parent directory depth so a trailing
+    // slash (e.g. "x/") can NEVER inflate parent depth.
+    usize trimmed_len = len;
+    while (trimmed_len > 0 && buf[off + trimmed_len - 1] == 0x2Fu8)
+    invariant trimmed_len <= len
+    decreases trimmed_len {
+        trimmed_len -= 1;
+    }
+    if (trimmed_len == 0) {
+        return ERR_UNSAFE_PATH;
+    }
+    if (reject_trailing_dir) {
+        // Symlink/hardlink entry paths must not end with '/' or final component '.'.
+        if (trimmed_len < len) {
+            return ERR_UNSAFE_PATH;
+        }
+        if (trimmed_len == 1 && buf[off] == 0x2Eu8) {
+            return ERR_UNSAFE_PATH;
+        }
+        if (trimmed_len >= 2 && buf[off + trimmed_len - 1] == 0x2Eu8 &&
+            buf[off + trimmed_len - 2] == 0x2Fu8) {
+            return ERR_UNSAFE_PATH;
+        }
+    }
+
+    usize depth = 0;
+    u32 comp_len = 0u32;
+    u32 comp_dots = 0u32;
+    for (usize i = 0; i < trimmed_len; i++)
+    invariant i <= trimmed_len
+    invariant depth <= len
+    decreases trimmed_len - i {
+        const u8 b = buf[off + i];
+        if (b == 0u8 || b == 0x5Cu8) {
+            return ERR_UNSAFE_PATH;
+        }
+        if (b == 0x2Fu8) {
+            if (comp_len == 2u32 && comp_dots == 2u32) {
+                return ERR_UNSAFE_PATH;
+            }
+            if (comp_len > 0u32 && !(comp_len == 1u32 && comp_dots == 1u32)) {
+                if (depth < len) {
+                    depth += 1;
+                }
+            }
+            comp_len = 0u32;
+            comp_dots = 0u32;
+        } else {
+            if (comp_len < 3u32) {
+                comp_len += 1u32;
+            }
+            if (b == 0x2Eu8 && comp_dots < 3u32) {
+                comp_dots += 1u32;
+            }
+        }
+    }
+    if (comp_len == 2u32 && comp_dots == 2u32) {
+        return ERR_UNSAFE_PATH;
+    }
+
+    out_parent_depth = depth;
+    return ERR_OK;
+}
+
+/// Validate a tar member path against Tar-Slip / Zip-Slip attacks.
+/// Rejects empty paths, NUL bytes, leading `/` or `\`, embedded `\`,
+/// Windows drive prefixes (`X:`), and any `..` path component.
+pub i32 tar_validate_path(const u8[] path)
+requires path.len <= MAX_ARCHIVE_SIZE
+{
+    usize depth = 0;
+    return validate_path_span(path, 0, path.len, false, depth);
+}
+
+inline usize skip_slashes(const u8[] p, usize start)
+requires start <= p.len
+ensures result >= start && result <= p.len
+{
+    usize i = start;
+    while (i < p.len && p[i] == 0x2Fu8)
+    invariant i >= start && i <= p.len
+    decreases p.len - i {
+        i += 1;
+    }
+    return i;
+}
+
+inline usize scan_non_slash(const u8[] p, usize start)
+requires start < p.len
+ensures result > start && result <= p.len
+{
+    usize i = start + 1;
+    while (i < p.len && p[i] != 0x2Fu8)
+    invariant i > start && i <= p.len
+    decreases p.len - i {
+        i += 1;
+    }
+    return i;
+}
+
+inline bool next_norm_component(
+    const u8[] p,
+    usize start,
+    out usize comp_off,
+    out usize comp_len,
+    out usize next_pos
+)
+requires start <= p.len
+ensures comp_off <= p.len && comp_len <= p.len - comp_off
+ensures next_pos >= start && next_pos <= p.len
+modifies comp_off, comp_len, next_pos
+{
+    comp_off = start;
+    comp_len = 0;
+    next_pos = start;
+    usize i = start;
+    while (i < p.len)
+    invariant i >= start && i <= p.len
+    decreases p.len - i {
+        const usize c_start = skip_slashes(p, i);
+        if (c_start >= p.len) {
+            next_pos = c_start;
+            return false;
+        }
+        const usize c_end = scan_non_slash(p, c_start);
+        const usize c_len = c_end - c_start;
+        i = c_end;
+        if (c_len == 1 && p[c_start] == 0x2Eu8) {
+            continue;
+        }
+        comp_off = c_start;
+        comp_len = c_len;
+        next_pos = c_end;
+        return true;
+    }
+    next_pos = i;
+    return false;
+}
+
+/// Returns `true` if normalized `path` equals `link_path` or traverses underneath
+/// `link_path` as a directory prefix (ignoring redundant `/` and `.` components).
+/// Useful for stateful extractors blocking multi-entry symlink chains
+/// (e.g., `d -> .`, `d/e -> ..`, `d/e/evil`).
+pub bool tar_path_traverses_prefix(const u8[] path, const u8[] link_path)
+requires path.len <= MAX_ARCHIVE_SIZE
+requires link_path.len <= MAX_ARCHIVE_SIZE
+{
+    usize lp = 0;
+    usize pp = 0;
+    bool matched = false;
+    while (lp < link_path.len)
+    invariant lp <= link_path.len
+    invariant pp <= path.len
+    decreases link_path.len - lp {
+        usize lo = 0;
+        usize ll = 0;
+        usize next_lp = 0;
+        if (!next_norm_component(link_path, lp, lo, ll, next_lp)) {
+            break;
+        }
+        if (next_lp <= lp) {
+            return false;
+        }
+        lp = next_lp;
+
+        usize po = 0;
+        usize pl = 0;
+        usize next_pp = 0;
+        if (!next_norm_component(path, pp, po, pl, next_pp)) {
+            return false;
+        }
+        if (next_pp <= pp) {
+            return false;
+        }
+        pp = next_pp;
+
+        if (ll != pl) {
+            return false;
+        }
+        for (usize k = 0; k < ll; k++)
+        invariant k <= ll
+        decreases ll - k {
+            if (link_path[lo + k] != path[po + k]) {
+                return false;
+            }
+        }
+        matched = true;
+    }
+    return matched;
+}
+
+inline i32 validate_link_span(
+    usize parent_depth,
+    const u8[] target_buf,
+    usize target_off,
+    usize target_len,
+    u8 is_hardlink
+)
+requires target_off <= target_buf.len
+requires target_len <= target_buf.len - target_off
+requires parent_depth <= MAX_ARCHIVE_SIZE
+requires target_len <= MAX_ARCHIVE_SIZE
+{
+    if (target_len == 0) {
+        return ERR_UNSAFE_PATH;
+    }
+    const u8 c0 = target_buf[target_off];
+    if (c0 == 0x2Fu8 || c0 == 0x5Cu8 || c0 == 0u8) {
+        return ERR_UNSAFE_PATH;
+    }
+    if (target_len >= 2 && is_ascii_alpha(c0) && target_buf[target_off + 1] == 0x3Au8) {
+        return ERR_UNSAFE_PATH;
+    }
+
+    if (is_hardlink != 0u8) {
+        usize dummy = 0;
+        return validate_path_span(target_buf, target_off, target_len, true, dummy);
+    }
+
+    // Per-entry lexical symlink escape check starting at entry's parent directory depth.
+    const usize max_depth = parent_depth + target_len;
+    usize depth = parent_depth;
+    u32 comp_len = 0u32;
+    u32 comp_dots = 0u32;
+    for (usize i = 0; i < target_len; i++)
+    invariant i <= target_len
+    invariant depth <= max_depth
+    decreases target_len - i {
+        const u8 b = target_buf[target_off + i];
+        if (b == 0u8 || b == 0x5Cu8) {
+            return ERR_UNSAFE_PATH;
+        }
+        if (b == 0x2Fu8) {
+            if (comp_len == 2u32 && comp_dots == 2u32) {
+                if (depth == 0) {
+                    return ERR_UNSAFE_PATH;
+                }
+                depth -= 1;
+            } else if (comp_len > 0u32 && !(comp_len == 1u32 && comp_dots == 1u32)) {
+                if (depth < max_depth) {
+                    depth += 1;
+                }
+            }
+            comp_len = 0u32;
+            comp_dots = 0u32;
+        } else {
+            if (comp_len < 3u32) {
+                comp_len += 1u32;
+            }
+            if (b == 0x2Eu8 && comp_dots < 3u32) {
+                comp_dots += 1u32;
+            }
+        }
+    }
+    if (comp_len == 2u32 && comp_dots == 2u32) {
+        if (depth == 0) {
+            return ERR_UNSAFE_PATH;
+        }
+    }
+    return ERR_OK;
+}
+
+/// Stateless per-entry lexical validation of a symlink (`is_hardlink == 0`) or
+/// hardlink (`is_hardlink != 0`) target relative to `entry_path`. Rejects absolute
+/// paths, NUL, `\`, drive prefixes, trailing `/` or `/.` on `entry_path`, any `..` in
+/// hardlinks, and single-entry symlink targets lexically escaping above extraction root.
+/// Extractors must still use `O_NOFOLLOW` / `openat2(RESOLVE_BENEATH)` or
+/// `tar_path_traverses_prefix` to defend against multi-entry symlink chains.
+pub i32 tar_validate_link_target(const u8[] entry_path, const u8[] target, u8 is_hardlink)
+requires entry_path.len <= MAX_ARCHIVE_SIZE
+requires target.len <= MAX_ARCHIVE_SIZE
+{
+    usize parent_depth = 0;
+    const i32 prc = validate_path_span(entry_path, 0, entry_path.len, true, parent_depth);
+    if (prc != ERR_OK) {
+        return prc;
+    }
+    assert parent_depth <= entry_path.len;
+    return validate_link_span(parent_depth, target, 0, target.len, is_hardlink);
+}
+
+inline usize count_non_dot_components(const u8[] buf, usize off, usize len)
+requires off <= buf.len
+requires len <= buf.len - off
+requires len <= MAX_ARCHIVE_SIZE
+ensures result <= len
+{
+    usize count = 0;
+    u32 comp_len = 0u32;
+    u32 comp_dots = 0u32;
+    for (usize i = 0; i < len; i++)
+    invariant i <= len
+    invariant count <= len
+    decreases len - i {
+        const u8 b = buf[off + i];
+        if (b == 0x2Fu8) {
+            if (comp_len > 0u32 && !(comp_len == 1u32 && comp_dots == 1u32)) {
+                if (count < len) {
+                    count += 1;
+                }
+            }
+            comp_len = 0u32;
+            comp_dots = 0u32;
+        } else {
+            if (comp_len < 3u32) {
+                comp_len += 1u32;
+            }
+            if (b == 0x2Eu8 && comp_dots < 3u32) {
+                comp_dots += 1u32;
+            }
+        }
+    }
+    if (comp_len > 0u32 && !(comp_len == 1u32 && comp_dots == 1u32)) {
+        if (count < len) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Validate the effective path (PAX `path` or `prefix` + `/` + `name`) and, for
+/// symlinks/hardlinks, the link target of a parsed `TarEntry` in `archive`.
+pub i32 tar_validate_entry_paths(const u8[] archive, out TarEntry entry)
+requires archive.len <= MAX_ARCHIVE_SIZE
+{
+    const bool is_link = (entry.typeflag == TYPE_LINK || entry.typeflag == TYPE_SYMLINK);
+    usize parent_depth = 0;
+    if (entry.has_pax_path != 0u8) {
+        const usize po = usize(entry.pax_path_offset);
+        const usize pl = usize(entry.pax_path_len);
+        if (po > archive.len || pl > archive.len - po) {
+            return ERR_INVALID_ARG;
+        }
+        const i32 rc = validate_path_span(archive, po, pl, is_link, parent_depth);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+    } else {
+        const usize no = usize(entry.name_offset);
+        const usize nl = usize(entry.name_len);
+        if (no > archive.len || nl > archive.len - no) {
+            return ERR_INVALID_ARG;
+        }
+        usize name_depth = 0;
+        const i32 nrc = validate_path_span(archive, no, nl, is_link, name_depth);
+        if (nrc != ERR_OK) {
+            return nrc;
+        }
+        if (entry.prefix_len > 0u32) {
+            const usize pro = usize(entry.prefix_offset);
+            const usize prl = usize(entry.prefix_len);
+            if (pro > archive.len || prl > archive.len - pro) {
+                return ERR_INVALID_ARG;
+            }
+            usize dummy_d = 0;
+            const i32 prc = validate_path_span(archive, pro, prl, false, dummy_d);
+            if (prc != ERR_OK) {
+                return prc;
+            }
+            const usize prefix_comps = count_non_dot_components(archive, pro, prl);
+            parent_depth = prefix_comps + name_depth;
+        } else {
+            parent_depth = name_depth;
+        }
+    }
+
+    if (is_link) {
+        const u8 is_hard = (entry.typeflag == TYPE_LINK) ? 1u8 : 0u8;
+        if (entry.has_pax_linkpath != 0u8) {
+            const usize lo = usize(entry.pax_linkpath_offset);
+            const usize ll = usize(entry.pax_linkpath_len);
+            if (lo > archive.len || ll > archive.len - lo) {
+                return ERR_INVALID_ARG;
+            }
+            if (parent_depth > MAX_ARCHIVE_SIZE) {
+                return ERR_UNSAFE_PATH;
+            }
+            return validate_link_span(parent_depth, archive, lo, ll, is_hard);
+        }
+        const usize lo = usize(entry.linkname_offset);
+        const usize ll = usize(entry.linkname_len);
+        if (lo > archive.len || ll > archive.len - lo) {
+            return ERR_INVALID_ARG;
+        }
+        if (parent_depth > MAX_ARCHIVE_SIZE) {
+            return ERR_UNSAFE_PATH;
+        }
+        return validate_link_span(parent_depth, archive, lo, ll, is_hard);
+    }
+
+    return ERR_OK;
+}
+
+/// Reconstruct the effective path of `entry` into caller buffer `out_buf`.
+/// Uses PAX `path` if present, otherwise `prefix + "/" + name` (if `prefix` non-empty)
+/// or `name`. Writes `out_len` bytes (without trailing NUL).
+pub i32 tar_entry_full_path(
+    const u8[] archive,
+    out TarEntry entry,
+    noalias u8[] out_buf,
+    out usize out_len
+)
+requires archive.len <= MAX_ARCHIVE_SIZE
+ensures out_len <= out_buf.len
+modifies out_buf, out_len
+{
+    out_len = 0;
+    if (entry.has_pax_path != 0u8) {
+        const usize po = usize(entry.pax_path_offset);
+        const usize pl = usize(entry.pax_path_len);
+        if (po > archive.len || pl > archive.len - po) {
+            return ERR_INVALID_ARG;
+        }
+        if (pl > out_buf.len) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        copy_bytes(out_buf, 0, archive, po, pl);
+        out_len = pl;
+        return ERR_OK;
+    }
+
+    const usize no = usize(entry.name_offset);
+    const usize nl = usize(entry.name_len);
+    if (no > archive.len || nl > archive.len - no) {
+        return ERR_INVALID_ARG;
+    }
+    if (entry.prefix_len > 0u32) {
+        const usize pro = usize(entry.prefix_offset);
+        const usize prl = usize(entry.prefix_len);
+        if (pro > archive.len || prl > archive.len - pro) {
+            return ERR_INVALID_ARG;
+        }
+        const usize need = prl + 1 + nl;
+        if (need > out_buf.len) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        copy_bytes(out_buf, 0, archive, pro, prl);
+        out_buf[prl] = 0x2Fu8;
+        copy_bytes(out_buf, prl + 1, archive, no, nl);
+        out_len = need;
+        return ERR_OK;
+    }
+
+    if (nl > out_buf.len) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    copy_bytes(out_buf, 0, archive, no, nl);
+    out_len = nl;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Header Numeric & Checksum Parsing (Strict Octal + GNU Base-256)
+// ============================================================================
+
+inline i32 parse_octal_or_base256(
+    const u8[] buf,
+    usize off,
+    usize len,
+    bool allow_empty,
+    bool allow_base256,
+    bool allow_neg_clamp,
+    out u64 out_val
+)
+requires off <= buf.len
+requires len >= 1 && len <= 12
+requires len <= buf.len - off
+modifies out_val
+{
+    out_val = 0u64;
+    const u8 first = buf[off];
+
+    // GNU base-256 extension (high bit set on first byte).
+    if ((first & 0x80u8) != 0u8) {
+        if (!allow_base256) {
+            return ERR_INVALID_OCTAL;
+        }
+        // Negative two's complement base-256 value (bit 6 set, e.g. 0xFF...):
+        // reject for sizes, clamp to 0 for pre-1970 mtime/uid/gid.
+        if ((first & 0x40u8) != 0u8) {
+            if (allow_neg_clamp) {
+                out_val = 0u64;
+                return ERR_OK;
+            }
+            return ERR_OVERFLOW;
+        }
+        u64 v = u64(first & 0x7Fu8);
+        for (usize i = 1; i < len; i++)
+        invariant i >= 1 && i <= len
+        decreases len - i {
+            if (v > 0x00FF_FFFF_FFFF_FFFFu64) {
+                return ERR_OVERFLOW;
+            }
+            v = (v << 8u64) | u64(buf[off + i]);
+        }
+        out_val = v;
+        return ERR_OK;
+    }
+
+    // Strict octal: optional leading spaces, then octal digits, then spaces/NULs.
+    usize i = 0;
+    while (i < len && buf[off + i] == 0x20u8)
+    invariant i <= len
+    decreases len - i {
+        i += 1;
+    }
+    if (i == len || buf[off + i] == 0u8) {
+        if (!allow_empty) {
+            return ERR_INVALID_OCTAL;
+        }
+        // Ensure all remaining bytes are NUL or space.
+        while (i < len)
+        invariant i <= len
+        decreases len - i {
+            const u8 c = buf[off + i];
+            if (c != 0u8 && c != 0x20u8) {
+                return ERR_INVALID_OCTAL;
+            }
+            i += 1;
+        }
+        out_val = 0u64;
+        return ERR_OK;
+    }
+
+    u64 v = 0u64;
+    usize digits = 0;
+    while (i < len)
+    invariant i <= len
+    invariant digits <= i
+    decreases len - i {
+        const u8 ch = buf[off + i];
+        if (ch < 0x30u8 || ch > 0x37u8) {
+            break;
+        }
+        if (v > 0x1FFF_FFFF_FFFF_FFFFu64) {
+            return ERR_OVERFLOW;
+        }
+        const u64 d = u64(ch - 0x30u8);
+        v = (v << 3u64) | d;
+        digits += 1;
+        i += 1;
+    }
+    if (digits == 0) {
+        return ERR_INVALID_OCTAL;
+    }
+
+    // Trailing bytes must be NUL or space (after first NUL, ustar permits NUL/space padding).
+    bool seen_nul = false;
+    while (i < len)
+    invariant i <= len
+    decreases len - i {
+        const u8 c = buf[off + i];
+        if (c == 0u8) {
+            seen_nul = true;
+        } else if (c == 0x20u8) {
+            // space allowed
+        } else if (!seen_nul) {
+            return ERR_INVALID_OCTAL;
+        }
+        i += 1;
+    }
+
+    out_val = v;
+    return ERR_OK;
+}
+
+inline bool verify_header_checksum(const u8[] buf, usize hdr_off)
+requires hdr_off <= buf.len
+requires buf.len - hdr_off >= 512
+{
+    u64 stored = 0u64;
+    const i32 rc = parse_octal_or_base256(buf, hdr_off + 148, 8, false, false, false, stored);
+    if (rc != ERR_OK) {
+        return false;
+    }
+
+    u64 unsigned_sum = 0u64;
+    u64 high_bit_bytes = 0u64;
+    for (usize i = 0; i < 512; i++)
+    invariant i <= 512
+    invariant unsigned_sum <= u64(i) * 255u64
+    invariant high_bit_bytes <= u64(i)
+    decreases 512 - i {
+        u8 b = 0x20u8;
+        if (i < 148 || i >= 156) {
+            b = buf[hdr_off + i];
+        }
+        unsigned_sum += u64(b);
+        const u64 hb = (b >= 128u8) ? 1u64 : 0u64;
+        high_bit_bytes += hb;
+    }
+
+    if (stored == unsigned_sum) {
+        return true;
+    }
+    const i64 signed_sum = i64(unsigned_sum) - i64(high_bit_bytes * 256u64);
+    if (signed_sum >= 0i64 && stored == u64(signed_sum)) {
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// PAX Extended Header Parser (`<len> <key>=<value>\n`)
+// ============================================================================
+
+inline i32 parse_unsigned_decimal_u64(
+    const u8[] buf,
+    usize off,
+    usize len,
+    bool allow_frac,
+    bool ignore_overflow,
+    out u64 out_val
+)
+requires buf.len <= MAX_ARCHIVE_SIZE
+requires off <= buf.len
+requires len <= buf.len - off
+modifies out_val
+{
+    out_val = 0u64;
+    if (len == 0) {
+        return ERR_BAD_PAX;
+    }
+    const usize end = off + len;
+    usize p = off;
+    u64 v = 0u64;
+    bool got_digit = false;
+    while (p < end)
+    invariant p <= end
+    decreases end - p {
+        const u8 ch = buf[p];
+        if (ch < 0x30u8 || ch > 0x39u8) {
+            break;
+        }
+        const u64 d = u64(ch - 0x30u8);
+        if (!ignore_overflow) {
+            if (v > 1_844_674_407_370_955_161u64) {
+                return ERR_OVERFLOW;
+            }
+            const u64 v10 = v * 10u64;
+            if (d > 0xFFFF_FFFF_FFFF_FFFFu64 - v10) {
+                return ERR_OVERFLOW;
+            }
+            v = v10 + d;
+        }
+        got_digit = true;
+        p += 1;
+    }
+    if (!got_digit) {
+        return ERR_BAD_PAX;
+    }
+    if (p < end) {
+        if (!allow_frac || buf[p] != 0x2Eu8) {
+            return ERR_BAD_PAX;
+        }
+        p += 1;
+        if (p == end) {
+            return ERR_BAD_PAX;
+        }
+        while (p < end)
+        invariant p <= end
+        decreases end - p {
+            const u8 c = buf[p];
+            if (c < 0x30u8 || c > 0x39u8) {
+                return ERR_BAD_PAX;
+            }
+            p += 1;
+        }
+    }
+    out_val = v;
+    return ERR_OK;
+}
+
+inline i32 parse_decimal_u64(
+    const u8[] buf,
+    usize off,
+    usize len,
+    bool allow_frac,
+    bool allow_neg_clamp,
+    out u64 out_val
+)
+requires buf.len <= MAX_ARCHIVE_SIZE
+requires off <= buf.len
+requires len <= buf.len - off
+modifies out_val
+{
+    out_val = 0u64;
+    if (len == 0) {
+        return ERR_BAD_PAX;
+    }
+    if (buf[off] == 0x2Du8) {
+        if (!allow_neg_clamp || len < 2) {
+            return ERR_BAD_PAX;
+        }
+        u64 mag = 0u64;
+        const i32 rc = parse_unsigned_decimal_u64(buf, off + 1, len - 1, allow_frac, true, mag);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        out_val = 0u64;
+        return ERR_OK;
+    }
+    return parse_unsigned_decimal_u64(buf, off, len, allow_frac, false, out_val);
+}
+
+inline i32 apply_one_pax_kv(
+    const u8[] archive,
+    usize key_off,
+    usize key_len,
+    usize val_off,
+    usize val_len,
+    bool is_global,
+    out TarReader r
+)
+requires archive.len <= MAX_ARCHIVE_SIZE
+requires key_off <= archive.len && key_len <= archive.len - key_off
+requires val_off <= archive.len && val_len <= archive.len - val_off
+ensures r.pos == old(r.pos)
+ensures r.archive_len == old(r.archive_len)
+ensures r.state_status == old(r.state_status)
+ensures r.eof == old(r.eof)
+modifies r
+{
+    const u8[4] k_size = { 0x73u8, 0x69u8, 0x7Au8, 0x65u8 };
+    const u8[4] k_path = { 0x70u8, 0x61u8, 0x74u8, 0x68u8 };
+    const u8[8] k_link = { 0x6Cu8, 0x69u8, 0x6Eu8, 0x6Bu8, 0x70u8, 0x61u8, 0x74u8, 0x68u8 };
+    const u8[5] k_mtime = { 0x6Du8, 0x74u8, 0x69u8, 0x6Du8, 0x65u8 };
+    const u8[3] k_uid = { 0x75u8, 0x69u8, 0x64u8 };
+    const u8[3] k_gid = { 0x67u8, 0x69u8, 0x64u8 };
+
+    // POSIX.1-2001 PAX: an empty value (`<len> <key>=\n`) deletes any active override.
+    if (slice_eq_lit(archive, key_off, key_len, k_size)) {
+        if (val_len == 0) {
+            if (is_global) { r.g_flags &= ~PAX_HAS_SIZE; }
+            else { r.x_flags &= ~PAX_HAS_SIZE; r.x_cleared |= PAX_HAS_SIZE; }
+            return ERR_OK;
+        }
+        u64 v = 0u64;
+        const i32 drc = parse_decimal_u64(archive, val_off, val_len, false, false, v);
+        if (drc != ERR_OK) { return drc; }
+        if (is_global) { r.g_size = v; r.g_flags |= PAX_HAS_SIZE; }
+        else { r.x_size = v; r.x_flags |= PAX_HAS_SIZE; r.x_cleared &= ~PAX_HAS_SIZE; }
+    } else if (slice_eq_lit(archive, key_off, key_len, k_mtime)) {
+        if (val_len == 0) {
+            if (is_global) { r.g_flags &= ~PAX_HAS_MTIME; }
+            else { r.x_flags &= ~PAX_HAS_MTIME; r.x_cleared |= PAX_HAS_MTIME; }
+            return ERR_OK;
+        }
+        u64 v = 0u64;
+        const i32 drc = parse_decimal_u64(archive, val_off, val_len, true, true, v);
+        if (drc != ERR_OK) { return drc; }
+        if (is_global) { r.g_mtime = v; r.g_flags |= PAX_HAS_MTIME; }
+        else { r.x_mtime = v; r.x_flags |= PAX_HAS_MTIME; r.x_cleared &= ~PAX_HAS_MTIME; }
+    } else if (slice_eq_lit(archive, key_off, key_len, k_uid)) {
+        if (val_len == 0) {
+            if (is_global) { r.g_flags &= ~PAX_HAS_UID; }
+            else { r.x_flags &= ~PAX_HAS_UID; r.x_cleared |= PAX_HAS_UID; }
+            return ERR_OK;
+        }
+        u64 v = 0u64;
+        const i32 drc = parse_decimal_u64(archive, val_off, val_len, false, true, v);
+        if (drc != ERR_OK) { return drc; }
+        if (is_global) { r.g_uid = v; r.g_flags |= PAX_HAS_UID; }
+        else { r.x_uid = v; r.x_flags |= PAX_HAS_UID; r.x_cleared &= ~PAX_HAS_UID; }
+    } else if (slice_eq_lit(archive, key_off, key_len, k_gid)) {
+        if (val_len == 0) {
+            if (is_global) { r.g_flags &= ~PAX_HAS_GID; }
+            else { r.x_flags &= ~PAX_HAS_GID; r.x_cleared |= PAX_HAS_GID; }
+            return ERR_OK;
+        }
+        u64 v = 0u64;
+        const i32 drc = parse_decimal_u64(archive, val_off, val_len, false, true, v);
+        if (drc != ERR_OK) { return drc; }
+        if (is_global) { r.g_gid = v; r.g_flags |= PAX_HAS_GID; }
+        else { r.x_gid = v; r.x_flags |= PAX_HAS_GID; r.x_cleared &= ~PAX_HAS_GID; }
+    } else if (slice_eq_lit(archive, key_off, key_len, k_path)) {
+        if (val_len == 0) {
+            if (is_global) { r.g_flags &= ~PAX_HAS_PATH; }
+            else { r.x_flags &= ~PAX_HAS_PATH; r.x_cleared |= PAX_HAS_PATH; }
+            return ERR_OK;
+        }
+        for (usize k = 0; k < val_len; k++)
+        invariant k <= val_len
+        decreases val_len - k {
+            if (archive[val_off + k] == 0u8) { return ERR_BAD_PAX; }
+        }
+        if (is_global) {
+            r.g_path_offset = u32(val_off); r.g_path_len = u32(val_len); r.g_flags |= PAX_HAS_PATH;
+        } else {
+            r.x_path_offset = u32(val_off); r.x_path_len = u32(val_len); r.x_flags |= PAX_HAS_PATH; r.x_cleared &= ~PAX_HAS_PATH;
+        }
+    } else if (slice_eq_lit(archive, key_off, key_len, k_link)) {
+        if (val_len == 0) {
+            if (is_global) { r.g_flags &= ~PAX_HAS_LINK; }
+            else { r.x_flags &= ~PAX_HAS_LINK; r.x_cleared |= PAX_HAS_LINK; }
+            return ERR_OK;
+        }
+        for (usize k = 0; k < val_len; k++)
+        invariant k <= val_len
+        decreases val_len - k {
+            if (archive[val_off + k] == 0u8) { return ERR_BAD_PAX; }
+        }
+        if (is_global) {
+            r.g_link_offset = u32(val_off); r.g_link_len = u32(val_len); r.g_flags |= PAX_HAS_LINK;
+        } else {
+            r.x_link_offset = u32(val_off); r.x_link_len = u32(val_len); r.x_flags |= PAX_HAS_LINK; r.x_cleared &= ~PAX_HAS_LINK;
+        }
+    }
+    return ERR_OK;
+}
+
+inline usize scan_pax_header_len(
+    const u8[] archive,
+    usize start,
+    usize end,
+    out usize out_rec_len
+)
+requires start < end && end <= archive.len
+ensures result >= start && result <= end
+ensures out_rec_len <= MAX_PAX_BLOCK_SIZE
+modifies out_rec_len
+{
+    out_rec_len = 0;
+    usize rec_len = 0;
+    usize q = start;
+    while (q < end)
+    invariant q >= start && q <= end
+    invariant rec_len <= MAX_PAX_BLOCK_SIZE
+    decreases end - q {
+        const u8 ch = archive[q];
+        if (ch < 0x30u8 || ch > 0x39u8) {
+            break;
+        }
+        const usize d = usize(ch - 0x30u8);
+        if (rec_len > 100_000) {
+            out_rec_len = 0;
+            return start;
+        }
+        rec_len = rec_len * 10 + d;
+        q += 1;
+    }
+    out_rec_len = rec_len;
+    return q;
+}
+
+inline usize find_eq_in_range(const u8[] archive, usize start, usize end)
+requires start <= end && end <= archive.len
+ensures result >= start && result <= end
+{
+    usize eq_pos = start;
+    while (eq_pos < end && archive[eq_pos] != 0x3Du8)
+    invariant eq_pos >= start && eq_pos <= end
+    decreases end - eq_pos {
+        eq_pos += 1;
+    }
+    return eq_pos;
+}
+
+inline i32 apply_pax_records(
+    const u8[] archive,
+    usize data_off,
+    usize data_len,
+    bool is_global,
+    out TarReader r
+)
+requires archive.len <= MAX_ARCHIVE_SIZE
+requires data_off <= archive.len
+requires data_len <= archive.len - data_off
+requires data_len <= MAX_PAX_BLOCK_SIZE
+ensures r.pos == old(r.pos)
+ensures r.archive_len == old(r.archive_len)
+ensures r.state_status == old(r.state_status)
+ensures r.eof == old(r.eof)
+modifies r
+{
+    const usize end = data_off + data_len;
+    usize p = data_off;
+    while (p < end)
+    invariant p >= data_off && p <= end
+    decreases end - p {
+        const u8 first_ch = archive[p];
+        if (first_ch < 0x31u8 || first_ch > 0x39u8) {
+            return ERR_BAD_PAX;
+        }
+        usize rec_len = 0;
+        const usize q = scan_pax_header_len(archive, p, end, rec_len);
+        if (q <= p || q >= end || archive[q] != 0x20u8) {
+            return ERR_BAD_PAX;
+        }
+        const usize kv_start = q + 1;
+        const usize prefix_used = kv_start - p;
+        const usize rec_end = p + rec_len;
+        if (rec_len < prefix_used + 3 || rec_end > end) {
+            return ERR_BAD_PAX;
+        }
+        assert rec_end > p && rec_end <= end && rec_end <= archive.len;
+        if (archive[rec_end - 1] != 0x0Au8) {
+            return ERR_BAD_PAX;
+        }
+        const usize kv_end = rec_end - 1;
+        if (kv_start >= kv_end || kv_end > archive.len) {
+            return ERR_BAD_PAX;
+        }
+        const usize eq_pos = find_eq_in_range(archive, kv_start, kv_end);
+        if (eq_pos == kv_start || eq_pos >= kv_end) {
+            return ERR_BAD_PAX;
+        }
+        const usize key_len = eq_pos - kv_start;
+        const usize val_off = eq_pos + 1;
+        const usize val_len = kv_end - val_off;
+        const i32 krc = apply_one_pax_kv(archive, kv_start, key_len, val_off, val_len, is_global, r);
+        if (krc != ERR_OK) {
+            return krc;
+        }
+        p = rec_end;
+    }
+
+    return ERR_OK;
+}
+
+// ============================================================================
+// Streaming TarReader API
+// ============================================================================
+
+inline void reset_entry(out TarEntry e)
+modifies e
+{
+    e.header_offset = 0;
+    e.data_offset = 0;
+    e.size = 0u64;
+    e.mtime = 0u64;
+    e.uid = 0u64;
+    e.gid = 0u64;
+    e.mode = 0u32;
+    e.devmajor = 0u32;
+    e.devminor = 0u32;
+    e.name_offset = 0u32;
+    e.name_len = 0u32;
+    e.prefix_offset = 0u32;
+    e.prefix_len = 0u32;
+    e.linkname_offset = 0u32;
+    e.linkname_len = 0u32;
+    e.pax_path_offset = 0u32;
+    e.pax_path_len = 0u32;
+    e.pax_linkpath_offset = 0u32;
+    e.pax_linkpath_len = 0u32;
+    e.typeflag = 0u8;
+    e.is_ustar = 0u8;
+    e.has_pax_path = 0u8;
+    e.has_pax_linkpath = 0u8;
+}
+
+/// Initialize a streaming `TarReader` for an archive buffer of length `archive_len`.
+pub void tar_reader_init(out TarReader r, usize archive_len)
+requires archive_len <= MAX_ARCHIVE_SIZE
+ensures r.pos == 0
+ensures r.archive_len == archive_len
+ensures r.eof == 0u32
+ensures r.state_status == 1u32
+modifies r
+{
+    r.pos = 0;
+    r.archive_len = archive_len;
+    r.g_size = 0u64;
+    r.g_mtime = 0u64;
+    r.g_uid = 0u64;
+    r.g_gid = 0u64;
+    r.g_path_offset = 0u32;
+    r.g_path_len = 0u32;
+    r.g_link_offset = 0u32;
+    r.g_link_len = 0u32;
+    r.g_flags = 0u32;
+    r.x_flags = 0u32;
+    r.x_size = 0u64;
+    r.x_mtime = 0u64;
+    r.x_uid = 0u64;
+    r.x_gid = 0u64;
+    r.x_path_offset = 0u32;
+    r.x_path_len = 0u32;
+    r.x_link_offset = 0u32;
+    r.x_link_len = 0u32;
+    r.x_cleared = 0u32;
+    r.gnu_flags = 0u32;
+    r.gnu_path_offset = 0u32;
+    r.gnu_path_len = 0u32;
+    r.gnu_link_offset = 0u32;
+    r.gnu_link_len = 0u32;
+    r.eof = 0u32;
+    r.state_status = STATE_ACTIVE;
+}
+
+inline void clear_pax_x(out TarReader r)
+ensures r.pos == old(r.pos)
+ensures r.archive_len == old(r.archive_len)
+ensures r.state_status == old(r.state_status)
+ensures r.eof == old(r.eof)
+modifies r
+{
+    r.x_flags = 0u32;
+    r.x_size = 0u64;
+    r.x_mtime = 0u64;
+    r.x_uid = 0u64;
+    r.x_gid = 0u64;
+    r.x_path_offset = 0u32;
+    r.x_path_len = 0u32;
+    r.x_link_offset = 0u32;
+    r.x_link_len = 0u32;
+    r.x_cleared = 0u32;
+    r.gnu_flags = 0u32;
+    r.gnu_path_offset = 0u32;
+    r.gnu_path_len = 0u32;
+    r.gnu_link_offset = 0u32;
+    r.gnu_link_len = 0u32;
+}
+
+inline bool typeflag_has_data_blocks(u8 tf) {
+    // POSIX ustar: types '1'..'6' (hardlink, symlink, chr, blk, dir, fifo) carry NO data blocks.
+    if (tf >= TYPE_LINK && tf <= TYPE_FIFO) {
+        return false;
+    }
+    return true;
+}
+
+/// Advance `TarReader` to the next archive member in `archive`.
+/// Returns `ERR_OK (0)` with `entry` populated, `ERR_EOF (1)` upon verifying the
+/// 1024-byte zero end-of-archive marker, or a negative error code on malformed input.
+pub i32 tar_reader_next(out TarReader r, const u8[] archive, out TarEntry entry)
+requires archive.len <= MAX_ARCHIVE_SIZE
+requires r.state_status == 1u32
+requires r.archive_len == archive.len
+requires r.pos <= archive.len
+ensures r.state_status == 1u32
+ensures r.archive_len == archive.len
+ensures r.pos <= archive.len
+modifies r, entry
+{
+    reset_entry(entry);
+    if (r.eof != 0u32) {
+        return ERR_EOF;
+    }
+
+    usize pos = r.pos;
+    while (pos < archive.len)
+    invariant pos <= archive.len
+    invariant r.state_status == 1u32
+    invariant r.archive_len == archive.len
+    decreases archive.len - pos {
+        const usize hdr_off = pos;
+        if (archive.len - hdr_off < 512) {
+            return ERR_TRUNCATED;
+        }
+
+        // Check for end-of-archive 1024-byte zero marker (two 512-byte zero blocks).
+        if (is_zero_block(archive, hdr_off)) {
+            if (r.x_flags != 0u32 || r.x_cleared != 0u32 || r.gnu_flags != 0u32) {
+                return ERR_BAD_PAX;
+            }
+            if (archive.len - hdr_off < 1024) {
+                return ERR_TRUNCATED;
+            }
+            if (!is_zero_block(archive, hdr_off + 512)) {
+                return ERR_INVALID_HEADER;
+            }
+            r.pos = hdr_off + 1024;
+            r.eof = 1u32;
+            return ERR_EOF;
+        }
+
+        if (!verify_header_checksum(archive, hdr_off)) {
+            return ERR_BAD_CHECKSUM;
+        }
+
+        u64 mode_v = 0u64;
+        u64 uid_v = 0u64;
+        u64 gid_v = 0u64;
+        u64 size_v = 0u64;
+        u64 mtime_v = 0u64;
+        u64 devmaj_v = 0u64;
+        u64 devmin_v = 0u64;
+
+        const i32 rc_mode = parse_octal_or_base256(archive, hdr_off + 100, 8, true, true, true, mode_v);
+        if (rc_mode != ERR_OK) { return rc_mode; }
+        const i32 rc_uid = parse_octal_or_base256(archive, hdr_off + 108, 8, true, true, true, uid_v);
+        if (rc_uid != ERR_OK) { return rc_uid; }
+        const i32 rc_gid = parse_octal_or_base256(archive, hdr_off + 116, 8, true, true, true, gid_v);
+        if (rc_gid != ERR_OK) { return rc_gid; }
+        const i32 rc_size = parse_octal_or_base256(archive, hdr_off + 124, 12, false, true, false, size_v);
+        if (rc_size != ERR_OK) { return rc_size; }
+        const i32 rc_mtime = parse_octal_or_base256(archive, hdr_off + 136, 12, true, true, true, mtime_v);
+        if (rc_mtime != ERR_OK) { return rc_mtime; }
+        const i32 rc_dmaj = parse_octal_or_base256(archive, hdr_off + 329, 8, true, true, true, devmaj_v);
+        if (rc_dmaj != ERR_OK) { return rc_dmaj; }
+        const i32 rc_dmin = parse_octal_or_base256(archive, hdr_off + 337, 8, true, true, true, devmin_v);
+        if (rc_dmin != ERR_OK) { return rc_dmin; }
+
+        const u8 tflag = archive[hdr_off + 156];
+        const usize data_off = hdr_off + 512;
+
+        // PAX extended header blocks ('x'/'X' per-file, 'g' global).
+        if (tflag == TYPE_PAX_X || tflag == TYPE_SOLARIS_X || tflag == TYPE_PAX_G) {
+            if (size_v > u64(MAX_PAX_BLOCK_SIZE)) {
+                return ERR_BAD_PAX;
+            }
+            const usize pax_len = usize(size_v);
+            const usize rem512 = pax_len & 511;
+            const usize pad512 = (rem512 == 0) ? 0 : (512 - rem512);
+            const usize padded = pax_len + pad512;
+            const usize next_pos = data_off + padded;
+            if (next_pos > archive.len) {
+                return ERR_TRUNCATED;
+            }
+            const bool is_g = (tflag == TYPE_PAX_G);
+            if (!is_g && (r.x_flags != 0u32 || r.x_cleared != 0u32)) {
+                return ERR_BAD_PAX;
+            }
+            const i32 prc = apply_pax_records(archive, data_off, pax_len, is_g, r);
+            if (prc != ERR_OK) {
+                return prc;
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        // GNU long-name ('L') and long-link ('K') extended headers.
+        if (tflag == TYPE_GNU_LONGNAME || tflag == TYPE_GNU_LONGLINK) {
+            if (size_v == 0u64 || size_v > u64(MAX_PAX_BLOCK_SIZE)) {
+                return ERR_BAD_PAX;
+            }
+            const usize gnu_len = usize(size_v);
+            if (gnu_len > archive.len - data_off) {
+                return ERR_TRUNCATED;
+            }
+            const usize rem512 = gnu_len & 511;
+            const usize pad512 = (rem512 == 0) ? 0 : (512 - rem512);
+            const usize padded = gnu_len + pad512;
+            const usize next_pos = data_off + padded;
+            if (next_pos > archive.len) {
+                return ERR_TRUNCATED;
+            }
+            // Strip trailing NUL bytes per GNU tar spec, then reject any embedded NULs.
+            usize clean_len = gnu_len;
+            while (clean_len > 0 && archive[data_off + clean_len - 1] == 0u8)
+            invariant clean_len <= gnu_len
+            decreases clean_len {
+                clean_len -= 1;
+            }
+            if (clean_len == 0) {
+                return ERR_BAD_PAX;
+            }
+            for (usize k = 0; k < clean_len; k++)
+            invariant k <= clean_len
+            decreases clean_len - k {
+                assert data_off + k < archive.len;
+                if (archive[data_off + k] == 0u8) {
+                    return ERR_BAD_PAX;
+                }
+            }
+            if (tflag == TYPE_GNU_LONGNAME) {
+                r.gnu_path_offset = u32(data_off);
+                r.gnu_path_len = u32(clean_len);
+                r.gnu_flags |= GNU_HAS_PATH;
+            } else {
+                r.gnu_link_offset = u32(data_off);
+                r.gnu_link_len = u32(clean_len);
+                r.gnu_flags |= GNU_HAS_LINK;
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        // Apply PAX global ('g') (unless cleared by 'x') and per-file ('x') overrides.
+        u64 eff_size = size_v;
+        u64 eff_mtime = mtime_v;
+        u64 eff_uid = uid_v;
+        u64 eff_gid = gid_v;
+        if ((r.g_flags & PAX_HAS_SIZE) != 0u32 && (r.x_cleared & PAX_HAS_SIZE) == 0u32) { eff_size = r.g_size; }
+        if ((r.g_flags & PAX_HAS_MTIME) != 0u32 && (r.x_cleared & PAX_HAS_MTIME) == 0u32) { eff_mtime = r.g_mtime; }
+        if ((r.g_flags & PAX_HAS_UID) != 0u32 && (r.x_cleared & PAX_HAS_UID) == 0u32) { eff_uid = r.g_uid; }
+        if ((r.g_flags & PAX_HAS_GID) != 0u32 && (r.x_cleared & PAX_HAS_GID) == 0u32) { eff_gid = r.g_gid; }
+        if ((r.x_flags & PAX_HAS_SIZE) != 0u32) { eff_size = r.x_size; }
+        if ((r.x_flags & PAX_HAS_MTIME) != 0u32) { eff_mtime = r.x_mtime; }
+        if ((r.x_flags & PAX_HAS_UID) != 0u32) { eff_uid = r.x_uid; }
+        if ((r.x_flags & PAX_HAS_GID) != 0u32) { eff_gid = r.x_gid; }
+
+        // Strict POSIX data-block handling: non-data types ('1'..'6') carry zero data blocks.
+        const bool has_data = typeflag_has_data_blocks(tflag);
+        const u64 stored_size = has_data ? eff_size : 0u64;
+        if (stored_size > u64(archive.len - data_off)) {
+            return ERR_TRUNCATED;
+        }
+        const usize eff_size_u = usize(stored_size);
+        const usize rem512 = eff_size_u & 511;
+        const usize pad512 = (rem512 == 0) ? 0 : (512 - rem512);
+        const usize padded_data = eff_size_u + pad512;
+        const usize next_pos = data_off + padded_data;
+        if (next_pos > archive.len) {
+            return ERR_TRUNCATED;
+        }
+
+        // Check POSIX "ustar\0" magic (257..263).
+        const bool is_ustar =
+            archive[hdr_off + 257] == 0x75u8 &&
+            archive[hdr_off + 258] == 0x73u8 &&
+            archive[hdr_off + 259] == 0x74u8 &&
+            archive[hdr_off + 260] == 0x61u8 &&
+            archive[hdr_off + 261] == 0x72u8 &&
+            archive[hdr_off + 262] == 0x00u8;
+
+        entry.header_offset = hdr_off;
+        entry.data_offset = data_off;
+        entry.size = stored_size;
+        entry.mtime = eff_mtime;
+        entry.uid = eff_uid;
+        entry.gid = eff_gid;
+        entry.mode = u32(mode_v & 0xFFFF_FFFFu64);
+        entry.devmajor = u32(devmaj_v & 0xFFFF_FFFFu64);
+        entry.devminor = u32(devmin_v & 0xFFFF_FFFFu64);
+        entry.typeflag = (tflag == TYPE_AREG) ? TYPE_REG : tflag;
+        entry.is_ustar = is_ustar ? 1u8 : 0u8;
+
+        entry.name_offset = u32(hdr_off);
+        entry.name_len = u32(cstr_field_len(archive, hdr_off, 100));
+        entry.linkname_offset = u32(hdr_off + 157);
+        entry.linkname_len = u32(cstr_field_len(archive, hdr_off + 157, 100));
+        if (is_ustar) {
+            entry.prefix_offset = u32(hdr_off + 345);
+            entry.prefix_len = u32(cstr_field_len(archive, hdr_off + 345, 155));
+        }
+
+        // Effective path precedence: PAX 'x' > GNU 'L' > PAX 'g' (unless cleared) > ustar.
+        if ((r.x_flags & PAX_HAS_PATH) != 0u32) {
+            entry.has_pax_path = 1u8;
+            entry.pax_path_offset = r.x_path_offset;
+            entry.pax_path_len = r.x_path_len;
+        } else if ((r.gnu_flags & GNU_HAS_PATH) != 0u32) {
+            entry.has_pax_path = 1u8;
+            entry.pax_path_offset = r.gnu_path_offset;
+            entry.pax_path_len = r.gnu_path_len;
+        } else if ((r.g_flags & PAX_HAS_PATH) != 0u32 && (r.x_cleared & PAX_HAS_PATH) == 0u32) {
+            entry.has_pax_path = 1u8;
+            entry.pax_path_offset = r.g_path_offset;
+            entry.pax_path_len = r.g_path_len;
+        }
+
+        // Effective linkpath precedence: PAX 'x' > GNU 'K' > PAX 'g' (unless cleared) > ustar.
+        if ((r.x_flags & PAX_HAS_LINK) != 0u32) {
+            entry.has_pax_linkpath = 1u8;
+            entry.pax_linkpath_offset = r.x_link_offset;
+            entry.pax_linkpath_len = r.x_link_len;
+        } else if ((r.gnu_flags & GNU_HAS_LINK) != 0u32) {
+            entry.has_pax_linkpath = 1u8;
+            entry.pax_linkpath_offset = r.gnu_link_offset;
+            entry.pax_linkpath_len = r.gnu_link_len;
+        } else if ((r.g_flags & PAX_HAS_LINK) != 0u32 && (r.x_cleared & PAX_HAS_LINK) == 0u32) {
+            entry.has_pax_linkpath = 1u8;
+            entry.pax_linkpath_offset = r.g_link_offset;
+            entry.pax_linkpath_len = r.g_link_len;
+        }
+
+        clear_pax_x(r);
+        r.pos = next_pos;
+        return ERR_OK;
+    }
+
+    // Reached end of buffer without encountering 1024-byte zero end-of-archive marker.
+    return ERR_TRUNCATED;
+}
+
+// ============================================================================
+// Streaming TarWriter API (POSIX ustar + Automatic PAX Extended Headers)
+// ============================================================================
+
+inline void write_octal(u8[] dst, usize off, usize width, u64 val)
+requires off <= dst.len
+requires width >= 2 && width <= 12
+requires width <= dst.len - off
+modifies dst
+{
+    // Writes `(width - 1)` zero-padded octal digits followed by NUL.
+    const usize digits = width - 1;
+    u64 v = val;
+    for (usize i = 0; i < digits; i++)
+    invariant i <= digits
+    decreases digits - i {
+        const usize pos = off + (digits - 1 - i);
+        assert pos < dst.len;
+        dst[pos] = u8(0x30u64 + (v & 7u64));
+        v >>= 3u64;
+    }
+    dst[off + digits] = 0u8;
+}
+
+inline void finalize_header_checksum(u8[] dst, usize hdr_off)
+requires hdr_off <= dst.len
+requires dst.len - hdr_off >= 512
+modifies dst
+{
+    // Fill checksum field with spaces prior to summing.
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        dst[hdr_off + 148 + i] = 0x20u8;
+    }
+    u64 sum = 0u64;
+    for (usize i = 0; i < 512; i++)
+    invariant i <= 512
+    invariant sum <= u64(i) * 255u64
+    decreases 512 - i {
+        sum += u64(dst[hdr_off + i]);
+    }
+    write_octal(dst, hdr_off + 148, 7, sum);
+    dst[hdr_off + 155] = 0x20u8;
+}
+
+inline usize decimal_len(usize v)
+requires v <= MAX_ARCHIVE_SIZE
+ensures result >= 1 && result <= 10
+{
+    if (v < 10) { return 1; }
+    if (v < 100) { return 2; }
+    if (v < 1000) { return 3; }
+    if (v < 10_000) { return 4; }
+    if (v < 100_000) { return 5; }
+    if (v < 1_000_000) { return 6; }
+    if (v < 10_000_000) { return 7; }
+    if (v < 100_000_000) { return 8; }
+    if (v < 1_000_000_000) { return 9; }
+    return 10;
+}
+
+inline void write_decimal(u8[] dst, usize off, usize len, usize val)
+requires off <= dst.len
+requires len >= 1 && len <= 10
+requires len <= dst.len - off
+modifies dst
+{
+    usize v = val;
+    for (usize i = 0; i < len; i++)
+    invariant i <= len
+    decreases len - i {
+        const usize rev = len - 1 - i;
+        dst[off + rev] = u8(0x30 + (v % 10));
+        v /= 10;
+    }
+}
+
+inline usize format_u64_dec(u8[] tmp, u64 val)
+requires tmp.len == 20
+ensures result >= 1 && result <= 20
+modifies tmp
+{
+    u8[20] rev;
+    for (usize k = 0; k < 20; k++)
+    invariant k <= 20
+    decreases 20 - k {
+        rev[k] = 0u8;
+        tmp[k] = 0u8;
+    }
+    u64 v = val;
+    if (v == 0u64) {
+        tmp[0] = 0x30u8;
+        return 1;
+    }
+    usize n = 0;
+    for (usize i = 0; i < 20; i++)
+    invariant i <= 20
+    invariant n <= i
+    decreases 20 - i {
+        if (v == 0u64) {
+            break;
+        }
+        rev[n] = u8(0x30u64 + (v % 10u64));
+        v /= 10u64;
+        n += 1;
+    }
+    if (n == 0) {
+        tmp[0] = 0x30u8;
+        return 1;
+    }
+    for (usize j = 0; j < n; j++)
+    invariant j <= n
+    decreases n - j {
+        tmp[j] = rev[n - 1 - j];
+    }
+    return n;
+}
+
+inline usize write_pax_record(u8[] dst, usize off, const u8[] key, const u8[] val)
+requires dst.len <= MAX_ARCHIVE_SIZE
+requires off <= dst.len
+requires key.len <= 16
+requires val.len <= 65536
+requires dst.len - off >= key.len + val.len + 13
+ensures result <= dst.len - off
+ensures result <= 65568
+modifies dst
+{
+    const usize base = key.len + val.len + 3;
+    const usize d0 = decimal_len(base + 1);
+    const usize d1 = decimal_len(base + d0);
+    const usize dlen = (d1 > d0) ? d1 : d0;
+    const usize total = base + dlen;
+    const usize sp_pos = off + dlen;
+    const usize key_pos = sp_pos + 1;
+    const usize eq_pos = key_pos + key.len;
+    const usize val_pos = eq_pos + 1;
+    const usize nl_pos = val_pos + val.len;
+    if (nl_pos >= dst.len) {
+        return 0;
+    }
+    assert eq_pos < dst.len;
+    assert key_pos + key.len <= dst.len;
+
+    write_decimal(dst, off, dlen, total);
+    dst[sp_pos] = 0x20u8;
+    copy_bytes(dst, key_pos, key, 0, key.len);
+    dst[eq_pos] = 0x3Du8;
+    copy_bytes(dst, val_pos, val, 0, val.len);
+    dst[nl_pos] = 0x0Au8;
+    return total;
+}
+
+/// Initialize a streaming `TarWriter` targeting a caller buffer of `capacity` bytes.
+pub void tar_writer_init(out TarWriter w, usize capacity)
+requires capacity <= MAX_ARCHIVE_SIZE
+ensures w.pos == 0
+ensures w.capacity == capacity
+ensures w.finalized == 0u32
+ensures w.state_status == 1u32
+modifies w
+{
+    w.pos = 0;
+    w.capacity = capacity;
+    w.finalized = 0u32;
+    w.state_status = STATE_ACTIVE;
+}
+
+// Try to split `path` at a `/` into `prefix` (<= 155) + `name` (<= 100).
+// Returns the split slash index (`1..155`) if possible, or `0` if PAX is needed.
+inline usize find_ustar_split(const u8[] path)
+requires path.len > 100 && path.len <= 256
+ensures result <= 155
+{
+    usize max_split = path.len - 2;
+    if (max_split > 155) {
+        max_split = 155;
+    }
+    usize i = max_split;
+    while (i >= 1)
+    invariant i <= max_split
+    decreases i {
+        if (path[i] == 0x2Fu8) {
+            const usize name_len = path.len - i - 1;
+            if (name_len >= 1 && name_len <= 100) {
+                return i;
+            }
+        }
+        if (i == 1) {
+            break;
+        }
+        i -= 1;
+    }
+    return 0;
+}
+
+inline i32 write_pax_x_block(
+    u8[] dst,
+    usize start_pos,
+    bool need_pax_path,
+    bool need_pax_link,
+    bool need_pax_uid,
+    bool need_pax_gid,
+    bool need_pax_mtime,
+    const u8[] path,
+    const u8[] linkname,
+    u64 uid,
+    u64 gid,
+    u64 mtime,
+    out usize out_next_pos
+)
+requires dst.len <= MAX_ARCHIVE_SIZE
+requires start_pos <= dst.len
+requires path.len <= 65536
+requires linkname.len <= 65536
+ensures out_next_pos <= dst.len
+modifies dst, out_next_pos
+{
+    out_next_pos = start_pos;
+    const u8[4] k_path = { 0x70u8, 0x61u8, 0x74u8, 0x68u8 };
+    const u8[8] k_link = { 0x6Cu8, 0x69u8, 0x6Eu8, 0x6Bu8, 0x70u8, 0x61u8, 0x74u8, 0x68u8 };
+    const u8[3] k_uid = { 0x75u8, 0x69u8, 0x64u8 };
+    const u8[3] k_gid = { 0x67u8, 0x69u8, 0x64u8 };
+    const u8[5] k_mtime = { 0x6Du8, 0x74u8, 0x69u8, 0x6Du8, 0x65u8 };
+
+    usize pax_payload_est = 0;
+    if (need_pax_path) { pax_payload_est += path.len + 17; }
+    if (need_pax_link) { pax_payload_est += linkname.len + 21; }
+    if (need_pax_uid) { pax_payload_est += 36; }
+    if (need_pax_gid) { pax_payload_est += 36; }
+    if (need_pax_mtime) { pax_payload_est += 38; }
+    const usize max_padded = ((pax_payload_est + 511) / 512) * 512;
+    if (dst.len - start_pos < 512 || dst.len - start_pos - 512 < max_padded) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    const usize data_off = start_pos + 512;
+    usize pax_payload_len = 0;
+    if (need_pax_path) {
+        if (dst.len - data_off < path.len + 17) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        const usize w1 = write_pax_record(dst, data_off, k_path, path);
+        pax_payload_len = w1;
+    }
+    if (need_pax_link) {
+        const usize rp2 = data_off + pax_payload_len;
+        if (rp2 + linkname.len + 21 > dst.len) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        const usize w2 = write_pax_record(dst, rp2, k_link, linkname);
+        pax_payload_len += w2;
+    }
+    if (need_pax_uid) {
+        u8[20] ubuf;
+        const usize ulen = format_u64_dec(ubuf, uid);
+        const usize rpu = data_off + pax_payload_len;
+        if (rpu + ulen + 16 > dst.len) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        const usize wu = write_pax_record(dst, rpu, k_uid, ubuf[0..ulen]);
+        pax_payload_len += wu;
+    }
+    if (need_pax_gid) {
+        u8[20] gbuf;
+        const usize glen = format_u64_dec(gbuf, gid);
+        const usize rpg = data_off + pax_payload_len;
+        if (rpg + glen + 16 > dst.len) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        const usize wg = write_pax_record(dst, rpg, k_gid, gbuf[0..glen]);
+        pax_payload_len += wg;
+    }
+    if (need_pax_mtime) {
+        u8[20] mbuf;
+        const usize mlen = format_u64_dec(mbuf, mtime);
+        const usize rpm = data_off + pax_payload_len;
+        if (rpm + mlen + 18 > dst.len) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        const usize wm = write_pax_record(dst, rpm, k_mtime, mbuf[0..mlen]);
+        pax_payload_len += wm;
+    }
+    const usize rp = data_off + pax_payload_len;
+    assert pax_payload_len <= 327_840;
+    const usize rem_pad = pax_payload_len & 511;
+    const usize pad = (rem_pad == 0) ? 0 : (512 - rem_pad);
+    const usize pax_padded = pax_payload_len + pad;
+    if (pax_padded > dst.len - data_off) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    if (pad > 0) {
+        zero_slice(dst, rp, pad);
+    }
+
+    zero_block_512(dst, start_pos);
+    const u8[16] pax_hdr_name = {
+        0x50u8, 0x61u8, 0x78u8, 0x48u8, 0x65u8, 0x61u8, 0x64u8, 0x65u8,
+        0x72u8, 0x73u8, 0x2Fu8, 0x65u8, 0x6Eu8, 0x74u8, 0x72u8, 0x79u8,
+    };
+    copy_bytes(dst, start_pos, pax_hdr_name, 0, 16);
+    const u64 hdr_mtime = (mtime > 0x1_FFFF_FFFFu64) ? 0x1_FFFF_FFFFu64 : mtime;
+    write_octal(dst, start_pos + 100, 8, 0x1A4u64);
+    write_octal(dst, start_pos + 108, 8, 0u64);
+    write_octal(dst, start_pos + 116, 8, 0u64);
+    write_octal(dst, start_pos + 124, 12, u64(pax_payload_len));
+    write_octal(dst, start_pos + 136, 12, hdr_mtime);
+    dst[start_pos + 156] = TYPE_PAX_X;
+    dst[start_pos + 257] = 0x75u8;
+    dst[start_pos + 258] = 0x73u8;
+    dst[start_pos + 259] = 0x74u8;
+    dst[start_pos + 260] = 0x61u8;
+    dst[start_pos + 261] = 0x72u8;
+    dst[start_pos + 262] = 0x00u8;
+    dst[start_pos + 263] = 0x30u8;
+    dst[start_pos + 264] = 0x30u8;
+    finalize_header_checksum(dst, start_pos);
+
+    out_next_pos = data_off + pax_padded;
+    return ERR_OK;
+}
+
+/// Write a validated POSIX `ustar` (or PAX `'x'` + `ustar`) archive member into `dst`.
+/// Rejects Tar-Slip paths and escaping symlinks/hardlinks automatically, and emits PAX `'x'`
+/// records whenever path, linkname, `uid`, `gid`, or `mtime` exceed ustar field capacities.
+pub i32 tar_writer_add_entry(
+    out TarWriter w,
+    noalias u8[] dst,
+    const u8[] path,
+    u8 typeflag,
+    const u8[] linkname,
+    const u8[] data,
+    u32 mode,
+    u32 uid,
+    u32 gid,
+    u64 mtime,
+    const u8[] uname,
+    const u8[] gname
+)
+requires dst.len <= MAX_ARCHIVE_SIZE
+requires w.state_status == 1u32
+requires w.capacity == dst.len
+requires w.pos <= dst.len
+requires path.len <= 65536
+requires linkname.len <= 65536
+requires data.len <= MAX_ARCHIVE_SIZE
+ensures w.state_status == 1u32
+ensures w.capacity == dst.len
+ensures w.pos <= dst.len
+modifies w, dst
+{
+    if (w.finalized != 0u32) {
+        return ERR_INVALID_ARG;
+    }
+    if (tar_validate_path(path) != ERR_OK) {
+        return ERR_UNSAFE_PATH;
+    }
+    const bool is_link = (typeflag == TYPE_LINK || typeflag == TYPE_SYMLINK);
+    if (is_link) {
+        const u8 is_hard = (typeflag == TYPE_LINK) ? 1u8 : 0u8;
+        if (tar_validate_link_target(path, linkname, is_hard) != ERR_OK) {
+            return ERR_UNSAFE_PATH;
+        }
+        if (data.len != 0) {
+            return ERR_INVALID_ARG;
+        }
+    } else if (typeflag == TYPE_DIR) {
+        if (data.len != 0) {
+            return ERR_INVALID_ARG;
+        }
+    } else if (typeflag != TYPE_REG) {
+        return ERR_INVALID_ARG;
+    }
+
+    usize split_idx = 0;
+    bool need_pax_path = false;
+    if (path.len > 100) {
+        if (path.len <= 256) {
+            split_idx = find_ustar_split(path);
+        }
+        if (split_idx == 0) {
+            need_pax_path = true;
+        }
+    }
+    const bool need_pax_link = is_link && (linkname.len > 100);
+    const bool need_pax_uid = (u64(uid) > 0x1F_FFFFu64);
+    const bool need_pax_gid = (u64(gid) > 0x1F_FFFFu64);
+    const bool need_pax_mtime = (mtime > 0x1_FFFF_FFFFu64);
+    const bool need_pax = need_pax_path || need_pax_link || need_pax_uid || need_pax_gid || need_pax_mtime;
+
+    const usize data_padded = ((data.len + 511) / 512) * 512;
+    usize cur = w.pos;
+
+    if (need_pax) {
+        usize after_pax = 0;
+        const i32 prc = write_pax_x_block(
+            dst, cur,
+            need_pax_path, need_pax_link, need_pax_uid, need_pax_gid, need_pax_mtime,
+            path, linkname, u64(uid), u64(gid), mtime,
+            after_pax
+        );
+        if (prc != ERR_OK) {
+            return prc;
+        }
+        cur = after_pax;
+    }
+
+    if (dst.len - cur < 512 || dst.len - cur - 512 < data_padded) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    // Emit 512-byte POSIX ustar header block.
+    zero_block_512(dst, cur);
+    if (!need_pax_path && split_idx > 0 && split_idx <= 155 &&
+        split_idx + 1 < path.len && path.len - split_idx - 1 <= 100) {
+        const usize tail_off = split_idx + 1;
+        const usize tail_len = path.len - tail_off;
+        copy_bytes(dst, cur, path, tail_off, tail_len);
+        copy_bytes(dst, cur + 345, path, 0, split_idx);
+    } else {
+        usize copy_n = path.len;
+        if (copy_n > 100) {
+            copy_n = 100;
+        }
+        copy_bytes(dst, cur, path, 0, copy_n);
+    }
+
+    // Clamp ustar octal fallback fields safely (never truncate high bits to 0/root);
+    // exact values live in the preceding PAX 'x' header whenever out of octal range.
+    const u64 ustar_uid = need_pax_uid ? 0x1F_FFFFu64 : u64(uid);
+    const u64 ustar_gid = need_pax_gid ? 0x1F_FFFFu64 : u64(gid);
+    const u64 ustar_mtime = need_pax_mtime ? 0x1_FFFF_FFFFu64 : mtime;
+    write_octal(dst, cur + 100, 8, u64(mode & 0x0FFFu32));
+    write_octal(dst, cur + 108, 8, ustar_uid);
+    write_octal(dst, cur + 116, 8, ustar_gid);
+    write_octal(dst, cur + 124, 12, u64(data.len));
+    write_octal(dst, cur + 136, 12, ustar_mtime);
+    dst[cur + 156] = typeflag;
+
+    if (is_link && linkname.len > 0) {
+        usize ln = linkname.len;
+        if (ln > 100) {
+            ln = 100;
+        }
+        copy_bytes(dst, cur + 157, linkname, 0, ln);
+    }
+
+    dst[cur + 257] = 0x75u8; // 'u'
+    dst[cur + 258] = 0x73u8; // 's'
+    dst[cur + 259] = 0x74u8; // 't'
+    dst[cur + 260] = 0x61u8; // 'a'
+    dst[cur + 261] = 0x72u8; // 'r'
+    dst[cur + 262] = 0x00u8;
+    dst[cur + 263] = 0x30u8; // '0'
+    dst[cur + 264] = 0x30u8; // '0'
+
+    if (uname.len > 0) {
+        usize un = uname.len;
+        if (un > 31) { un = 31; }
+        copy_bytes(dst, cur + 265, uname, 0, un);
+    }
+    if (gname.len > 0) {
+        usize gn = gname.len;
+        if (gn > 31) { gn = 31; }
+        copy_bytes(dst, cur + 297, gname, 0, gn);
+    }
+    write_octal(dst, cur + 329, 8, 0u64);
+    write_octal(dst, cur + 337, 8, 0u64);
+    finalize_header_checksum(dst, cur);
+
+    const usize data_start = cur + 512;
+    assert data_start <= dst.len && data_padded <= dst.len - data_start;
+    if (data.len > 0) {
+        copy_bytes(dst, data_start, data, 0, data.len);
+        const usize pad = data_padded - data.len;
+        if (pad > 0) {
+            zero_slice(dst, data_start + data.len, pad);
+        }
+    }
+
+    w.pos = data_start + data_padded;
+    return ERR_OK;
+}
+
+/// Write the mandatory 1024-byte zero end-of-archive marker and finalize `w`.
+pub i32 tar_writer_finish(out TarWriter w, noalias u8[] dst, out usize out_written)
+requires dst.len <= MAX_ARCHIVE_SIZE
+requires w.state_status == 1u32
+requires w.capacity == dst.len
+requires w.pos <= dst.len
+ensures w.state_status == 1u32
+ensures w.capacity == dst.len
+ensures w.pos <= dst.len
+ensures out_written <= dst.len
+modifies w, dst, out_written
+{
+    out_written = 0;
+    if (w.finalized != 0u32) {
+        return ERR_INVALID_ARG;
+    }
+    if (dst.len - w.pos < 1024) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    zero_block_512(dst, w.pos);
+    zero_block_512(dst, w.pos + 512);
+    w.pos += 1024;
+    w.finalized = 1u32;
+    out_written = w.pos;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c i32 rhn_tar_validate_path(noalias const u8[] path) {
+    if (path.len > MAX_ARCHIVE_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return tar_validate_path(path);
+}
+
+export c i32 rhn_tar_path_traverses_prefix(noalias const u8[] path, noalias const u8[] link_path) {
+    if (path.len > MAX_ARCHIVE_SIZE || link_path.len > MAX_ARCHIVE_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return tar_path_traverses_prefix(path, link_path) ? 1 : 0;
+}
+
+export c i32 rhn_tar_validate_link_target(
+    noalias const u8[] entry_path,
+    noalias const u8[] target,
+    u8 is_hardlink
+)
+{
+    if (entry_path.len > MAX_ARCHIVE_SIZE || target.len > MAX_ARCHIVE_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return tar_validate_link_target(entry_path, target, is_hardlink);
+}
+
+export c i32 rhn_tar_validate_entry_paths(noalias const u8[] archive, out TarEntry entry) {
+    if (archive.len > MAX_ARCHIVE_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return tar_validate_entry_paths(archive, entry);
+}
+
+export c i32 rhn_tar_entry_full_path(
+    noalias const u8[] archive,
+    out TarEntry entry,
+    noalias u8[] out_buf,
+    out usize out_len
+)
+{
+    out_len = 0;
+    if (archive.len > MAX_ARCHIVE_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return tar_entry_full_path(archive, entry, out_buf, out_len);
+}
+
+export c i32 rhn_tar_reader_init(out TarReader r, usize archive_len) {
+    if (archive_len > MAX_ARCHIVE_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    tar_reader_init(r, archive_len);
+    return ERR_OK;
+}
+
+export c i32 rhn_tar_reader_next(out TarReader r, noalias const u8[] archive, out TarEntry entry) {
+    reset_entry(entry);
+    if (archive.len > MAX_ARCHIVE_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    if (r.state_status != 1u32 || r.archive_len != archive.len || r.pos > archive.len) {
+        return ERR_INVALID_ARG;
+    }
+    return tar_reader_next(r, archive, entry);
+}
+
+export c i32 rhn_tar_writer_init(out TarWriter w, usize capacity) {
+    if (capacity > MAX_ARCHIVE_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    tar_writer_init(w, capacity);
+    return ERR_OK;
+}
+
+export c i32 rhn_tar_writer_add_entry(
+    out TarWriter w,
+    noalias u8[] dst,
+    noalias const u8[] path,
+    u8 typeflag,
+    noalias const u8[] linkname,
+    noalias const u8[] data,
+    u32 mode,
+    u32 uid,
+    u32 gid,
+    u64 mtime,
+    noalias const u8[] uname,
+    noalias const u8[] gname
+)
+{
+    if (dst.len > MAX_ARCHIVE_SIZE || path.len > 65536 || linkname.len > 65536 || data.len > MAX_ARCHIVE_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    if (w.state_status != 1u32 || w.capacity != dst.len || w.pos > dst.len) {
+        return ERR_INVALID_ARG;
+    }
+    return tar_writer_add_entry(w, dst, path, typeflag, linkname, data, mode, uid, gid, mtime, uname, gname);
+}
+
+export c i32 rhn_tar_writer_finish(out TarWriter w, noalias u8[] dst, out usize out_written) {
+    out_written = 0;
+    if (dst.len > MAX_ARCHIVE_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    if (w.state_status != 1u32 || w.capacity != dst.len || w.pos > dst.len) {
+        return ERR_INVALID_ARG;
+    }
+    return tar_writer_finish(w, dst, out_written);
+}

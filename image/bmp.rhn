@@ -1,0 +1,916 @@
+//! Clean-room hardened Windows BMP decoder (v1/v3/v4/v5) in verified Rhenium.
+//!
+//! Supported formats:
+//!   - DIB headers: v1 (`BITMAPCOREHEADER` 12B), v3 (`BITMAPINFOHEADER` 40B),
+//!     v2/v3-ext (52B / 56B), v4 (`BITMAPV4HEADER` 108B), v5 (`BITMAPV5HEADER` 124B)
+//!   - Bit depths: 1-bit, 4-bit, 8-bit (paletted), 16-bit, 24-bit, and 32-bit
+//!   - Compressions: `BI_RGB` (`0`), `BI_RLE8` (`1`), `BI_BITFIELDS` (`3`),
+//!     and `BI_ALPHABITFIELDS` (`6`)
+//!   - Both bottom-up (`height > 0`) and top-down (`height < 0`) scanline layouts
+//!
+//! Hardened against classic BMP CVE classes:
+//!   - Rejects `INT32_MIN` (`-2147483648`) height negation UB and negative/zero width
+//!   - 64-bit overflow-free row-stride and pixel-buffer size checks (`<= 16384 x 16384`,
+//!     `<= 64 MiB` RGBA output)
+//!   - Strict palette `clr_used <= (1 << bpp)` bounds and per-pixel palette index checks
+//!   - Strict non-overlapping contiguous bitfield mask validation with shift-UB-free scaling
+//!   - Strict RLE8 run/absolute/delta bounds verification (zero OOB writes)
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero Rhenium runtime
+//! dependencies (`nm -u` references only compiler-emitted freestanding `memset`),
+//! statically proved under `--minimal-tcb` (`domain_step=0`) and `--verify-translation`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module image.bmp;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_TRUNCATED = -2;
+pub const i32 ERR_INVALID_HEADER = -3;
+pub const i32 ERR_IMAGE_TOO_LARGE = -4;
+pub const i32 ERR_UNSUPPORTED = -5;
+pub const i32 ERR_INVALID_PALETTE = -6;
+pub const i32 ERR_PALETTE_OOB = -7;
+pub const i32 ERR_CORRUPT_DATA = -8;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -9;
+
+pub const u32 MAX_DIM = 16_384u32;
+pub const usize MAX_RGBA_BYTES = 67_108_864;   // 64 MiB RGBA
+pub const usize MAX_FILE_SIZE = 134_217_728;   // 128 MiB
+
+pub const u32 BI_RGB = 0u32;
+pub const u32 BI_RLE8 = 1u32;
+pub const u32 BI_BITFIELDS = 3u32;
+pub const u32 BI_ALPHABITFIELDS = 6u32;
+
+/// Validated BMP image metadata (zero struct padding).
+pub struct BmpInfo {
+    u32 width;
+    u32 height;
+    u32 dib_size;
+    u32 compression;
+    u32 pixel_offset;
+    u32 palette_offset;
+    u32 palette_entries;
+    u32 r_mask;
+    u32 g_mask;
+    u32 b_mask;
+    u32 a_mask;
+    u16 bpp;
+    u8 top_down;
+    u8 palette_stride; // 3 for v1 (12B), 4 for v3/v4/v5
+}
+
+inline void reset_info(out BmpInfo info)
+ensures info.width == 0u32 && info.height == 0u32
+modifies info
+{
+    info.width = 0u32;
+    info.height = 0u32;
+    info.dib_size = 0u32;
+    info.compression = 0u32;
+    info.pixel_offset = 0u32;
+    info.palette_offset = 0u32;
+    info.palette_entries = 0u32;
+    info.r_mask = 0u32;
+    info.g_mask = 0u32;
+    info.b_mask = 0u32;
+    info.a_mask = 0u32;
+    info.bpp = 0u16;
+    info.top_down = 0u8;
+    info.palette_stride = 0u8;
+}
+
+inline bool is_contiguous_nonzero_mask(u32 mask) {
+    if (mask == 0u32) {
+        return false;
+    }
+    const u32 sh = ctz32(mask);
+    const u32 shifted = mask >> sh;
+    u32 plus1 = 0u32;
+    wrapping {
+        plus1 = shifted + 1u32;
+    }
+    return (shifted & plus1) == 0u32;
+}
+
+inline u8 extract_channel(u32 px, u32 mask) {
+    if (mask == 0u32) {
+        return 255u8;
+    }
+    const u32 sh = ctz32(mask);
+    const u32 maxv = mask >> sh;
+    if (maxv == 0u32) {
+        return 0u8;
+    }
+    const u32 val = (px & mask) >> sh;
+    if (maxv == 255u32) {
+        return u8(val & 255u32);
+    }
+    const u64 num = u64(val) * 255u64 + u64(maxv >> 1u32);
+    const u64 scaled = num / u64(maxv);
+    if (scaled > 255u64) {
+        return 255u8;
+    }
+    return u8(scaled);
+}
+
+inline void zero_rgba(u8[] dst, usize byte_len)
+requires byte_len <= dst.len
+modifies dst
+{
+    usize i = 0;
+    while (byte_len - i >= 16)
+    invariant i <= byte_len
+    decreases byte_len - i {
+        assert i + 16 <= dst.len;
+        vstore_bytes(dst, i, u8x16(0));
+        i += 16;
+    }
+    while (i < byte_len)
+    invariant i <= byte_len
+    decreases byte_len - i {
+        dst[i] = 0u8;
+        i += 1;
+    }
+}
+
+/// Parse and strictly validate a BMP file header, DIB header (v1/v3/v4/v5),
+/// bitfield masks, palette bounds, and scanline bounds.
+pub i32 bmp_parse_header(const u8[] src, out BmpInfo info)
+requires src.len <= MAX_FILE_SIZE
+ensures info.width <= 16_384u32 && info.height <= 16_384u32
+modifies info
+{
+    reset_info(info);
+    if (src.len < 26) {
+        return ERR_TRUNCATED;
+    }
+    if (src[0] != 0x42u8 || src[1] != 0x4Du8) {
+        return ERR_INVALID_HEADER;
+    }
+
+    const u32 pixel_offset = load_le32(src, 10);
+    const u32 dib_size = load_le32(src, 14);
+    if (dib_size != 12u32 && dib_size != 40u32 && dib_size != 52u32 &&
+        dib_size != 56u32 && dib_size != 108u32 && dib_size != 124u32) {
+        return ERR_UNSUPPORTED;
+    }
+
+    const usize header_end = 14 + usize(dib_size);
+    if (header_end > src.len) {
+        return ERR_TRUNCATED;
+    }
+    if (usize(pixel_offset) < header_end || usize(pixel_offset) > src.len) {
+        return ERR_INVALID_HEADER;
+    }
+
+    u32 w = 0u32;
+    u32 h = 0u32;
+    u16 planes = 0u16;
+    u16 bpp = 0u16;
+    u32 comp = BI_RGB;
+    u32 clr_used = 0u32;
+    u8 top_down = 0u8;
+    u8 pal_stride = 4u8;
+
+    if (dib_size == 12u32) {
+        w = u32(load_le16(src, 18));
+        h = u32(load_le16(src, 20));
+        planes = load_le16(src, 22);
+        bpp = load_le16(src, 24);
+        pal_stride = 3u8;
+        if (bpp != 1u16 && bpp != 4u16 && bpp != 8u16 && bpp != 24u16) {
+            return ERR_UNSUPPORTED;
+        }
+    } else {
+        if (dib_size < 40u32 || src.len < 54) {
+            return ERR_INVALID_HEADER;
+        }
+        const u32 raw_w = load_le32(src, 18);
+        const u32 raw_h = load_le32(src, 22);
+        // Reject zero/negative width and zero or INT32_MIN (-2147483648) height.
+        if (raw_w == 0u32 || raw_w >= 0x8000_0000u32) {
+            return ERR_INVALID_HEADER;
+        }
+        if (raw_h == 0u32 || raw_h == 0x8000_0000u32) {
+            return ERR_INVALID_HEADER;
+        }
+        w = raw_w;
+        if (raw_h > 0x8000_0000u32) {
+            top_down = 1u8;
+            wrapping {
+                h = 0u32 - raw_h;
+            }
+        } else {
+            h = raw_h;
+        }
+        planes = load_le16(src, 26);
+        bpp = load_le16(src, 28);
+        comp = load_le32(src, 30);
+        clr_used = load_le32(src, 46);
+        if (bpp != 1u16 && bpp != 4u16 && bpp != 8u16 &&
+            bpp != 16u16 && bpp != 24u16 && bpp != 32u16) {
+            return ERR_UNSUPPORTED;
+        }
+    }
+
+    if (planes != 1u16) {
+        return ERR_INVALID_HEADER;
+    }
+    if (w == 0u32 || h == 0u32) {
+        return ERR_INVALID_HEADER;
+    }
+    if (w > 16_384u32 || h > 16_384u32) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    if (u64(w) * u64(h) * 4u64 > 67_108_864u64) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+
+    // Validate compression vs bpp & header version, and extract bitfield masks.
+    u32 r_mask = 0u32;
+    u32 g_mask = 0u32;
+    u32 b_mask = 0u32;
+    u32 a_mask = 0u32;
+    usize extra_mask_bytes = 0;
+
+    if (comp == BI_RGB) {
+        if (bpp == 16u16) {
+            r_mask = 0x7C00u32;
+            g_mask = 0x03E0u32;
+            b_mask = 0x001Fu32;
+            a_mask = 0u32;
+        } else if (bpp == 32u16) {
+            r_mask = 0x00FF_0000u32;
+            g_mask = 0x0000_FF00u32;
+            b_mask = 0x0000_00FFu32;
+            a_mask = 0u32;
+        }
+    } else if (comp == BI_RLE8) {
+        if (dib_size < 40u32 || bpp != 8u16 || top_down != 0u8) {
+            return ERR_INVALID_HEADER;
+        }
+    } else if (comp == BI_BITFIELDS || comp == BI_ALPHABITFIELDS) {
+        if (dib_size < 40u32 || (bpp != 16u16 && bpp != 32u16)) {
+            return ERR_INVALID_HEADER;
+        }
+        if (dib_size == 40u32) {
+            if (comp == BI_ALPHABITFIELDS) {
+                extra_mask_bytes = 16;
+                if (70 > usize(pixel_offset)) {
+                    return ERR_INVALID_HEADER;
+                }
+                r_mask = load_le32(src, 54);
+                g_mask = load_le32(src, 58);
+                b_mask = load_le32(src, 62);
+                a_mask = load_le32(src, 66);
+            } else {
+                extra_mask_bytes = 12;
+                if (66 > usize(pixel_offset)) {
+                    return ERR_INVALID_HEADER;
+                }
+                r_mask = load_le32(src, 54);
+                g_mask = load_le32(src, 58);
+                b_mask = load_le32(src, 62);
+            }
+        } else {
+            if (dib_size < 52u32 || src.len < 66) {
+                return ERR_INVALID_HEADER;
+            }
+            r_mask = load_le32(src, 54);
+            g_mask = load_le32(src, 58);
+            b_mask = load_le32(src, 62);
+            if (dib_size >= 56u32) {
+                if (src.len < 70) {
+                    return ERR_TRUNCATED;
+                }
+                a_mask = load_le32(src, 66);
+            }
+        }
+
+        if (bpp == 16u16) {
+            if ((r_mask | g_mask | b_mask | a_mask) > 0xFFFFu32) {
+                return ERR_INVALID_HEADER;
+            }
+        }
+        if (!is_contiguous_nonzero_mask(r_mask) ||
+            !is_contiguous_nonzero_mask(g_mask) ||
+            !is_contiguous_nonzero_mask(b_mask)) {
+            return ERR_INVALID_HEADER;
+        }
+        if (a_mask != 0u32 && !is_contiguous_nonzero_mask(a_mask)) {
+            return ERR_INVALID_HEADER;
+        }
+        if ((r_mask & g_mask) != 0u32 || (r_mask & b_mask) != 0u32 || (g_mask & b_mask) != 0u32) {
+            return ERR_INVALID_HEADER;
+        }
+        if ((a_mask & (r_mask | g_mask | b_mask)) != 0u32) {
+            return ERR_INVALID_HEADER;
+        }
+    } else {
+        return ERR_UNSUPPORTED;
+    }
+
+    // Strict palette bounds validation for 1/4/8-bit BMPs.
+    const usize pal_off = header_end + extra_mask_bytes;
+    if (pal_off > usize(pixel_offset)) {
+        return ERR_INVALID_HEADER;
+    }
+    u32 pal_entries = 0u32;
+    if (bpp <= 8u16) {
+        u32 max_pal = 256u32;
+        if (bpp == 1u16) {
+            max_pal = 2u32;
+        } else if (bpp == 4u16) {
+            max_pal = 16u32;
+        }
+        if (clr_used > max_pal) {
+            return ERR_INVALID_PALETTE;
+        }
+        const usize avail_pal_bytes = usize(pixel_offset) - pal_off;
+        const usize ps = usize(pal_stride);
+        assert ps == 3 || ps == 4;
+        const usize avail_entries = avail_pal_bytes / ps;
+        if (clr_used > 0u32) {
+            if (usize(clr_used) > avail_entries) {
+                return ERR_INVALID_PALETTE;
+            }
+            pal_entries = clr_used;
+        } else {
+            if (avail_entries == 0) {
+                return ERR_INVALID_PALETTE;
+            }
+            if (avail_entries < usize(max_pal)) {
+                pal_entries = u32(avail_entries);
+            } else {
+                pal_entries = max_pal;
+            }
+        }
+    }
+
+    // Overflow-free scanline size validation for uncompressed/bitfields BMPs.
+    if (comp != BI_RLE8) {
+        const u64 row_bits = u64(w) * u64(bpp);
+        const u64 row_stride = ((row_bits + 31u64) / 32u64) * 4u64;
+        const u64 need_pixel_bytes = row_stride * u64(h);
+        if (need_pixel_bytes > u64(src.len - usize(pixel_offset))) {
+            return ERR_TRUNCATED;
+        }
+    }
+
+    info.width = w;
+    info.height = h;
+    info.dib_size = dib_size;
+    info.compression = comp;
+    info.pixel_offset = pixel_offset;
+    info.palette_offset = u32(pal_off);
+    info.palette_entries = pal_entries;
+    info.r_mask = r_mask;
+    info.g_mask = g_mask;
+    info.b_mask = b_mask;
+    info.a_mask = a_mask;
+    info.bpp = bpp;
+    info.top_down = top_down;
+    info.palette_stride = pal_stride;
+    return ERR_OK;
+}
+
+inline i32 decode_rle8(
+    const u8[] src,
+    usize start_pos,
+    u32 width,
+    u32 height,
+    usize out_bytes,
+    const u8[] pal_rgb,
+    u32 pal_entries,
+    noalias u8[] rgba_out
+)
+requires src.len <= MAX_FILE_SIZE
+requires start_pos <= src.len
+requires width >= 1u32 && width <= 16_384u32
+requires height >= 1u32 && height <= 16_384u32
+requires out_bytes <= MAX_RGBA_BYTES
+requires out_bytes <= rgba_out.len
+requires pal_rgb.len == 768
+requires pal_entries <= 256u32
+modifies rgba_out
+{
+    const usize w = usize(width);
+    const usize h = usize(height);
+    zero_rgba(rgba_out, out_bytes);
+
+    usize pos = start_pos;
+    usize x = 0;
+    usize y = 0;
+
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant x <= w
+    invariant y <= h
+    decreases src.len - pos {
+        const usize p_after_pair = pos + 2;
+        if (p_after_pair > src.len) {
+            return ERR_TRUNCATED;
+        }
+        const usize count = usize(src[pos]);
+        const u8 second = src[pos + 1];
+
+        if (count > 0) {
+            const usize next_x = x + count;
+            if (y >= h || next_x > w) {
+                return ERR_CORRUPT_DATA;
+            }
+            if (u32(second) >= pal_entries) {
+                return ERR_PALETTE_OOB;
+            }
+            const usize p_off = usize(second) * 3;
+            assert p_off + 3 <= 768;
+            const u8 r = pal_rgb[p_off + 0];
+            const u8 g = pal_rgb[p_off + 1];
+            const u8 b = pal_rgb[p_off + 2];
+            const usize dst_row = h - 1 - y;
+            const usize row_base = dst_row * w;
+            for (usize k = 0; k < count; k++)
+            invariant k <= count
+            decreases count - k {
+                const usize out_off = (row_base + x + k) * 4;
+                if (out_off + 4 > rgba_out.len) {
+                    return ERR_OUTPUT_TOO_SMALL;
+                }
+                rgba_out[out_off + 0] = r;
+                rgba_out[out_off + 1] = g;
+                rgba_out[out_off + 2] = b;
+                rgba_out[out_off + 3] = 255u8;
+            }
+            x = next_x;
+            pos = p_after_pair;
+            continue;
+        }
+
+        // Escape sequence (count == 0)
+        if (second == 0u8) {
+            // End of line
+            if (y >= h) {
+                return ERR_CORRUPT_DATA;
+            }
+            x = 0;
+            y += 1;
+            pos = p_after_pair;
+            continue;
+        }
+        if (second == 1u8) {
+            // End of bitmap
+            return ERR_OK;
+        }
+        if (second == 2u8) {
+            // Delta offset (dx, dy)
+            const usize p_after_delta = p_after_pair + 2;
+            if (p_after_delta > src.len) {
+                return ERR_TRUNCATED;
+            }
+            const usize dx = usize(src[p_after_pair]);
+            const usize dy = usize(src[p_after_pair + 1]);
+            const usize nx = x + dx;
+            const usize ny = y + dy;
+            if (nx > w || ny > h) {
+                return ERR_CORRUPT_DATA;
+            }
+            x = nx;
+            y = ny;
+            pos = p_after_delta;
+            continue;
+        }
+
+        // Absolute mode: `second` (3..255) literal palette indices, word-aligned.
+        const usize lit_n = usize(second);
+        const usize pad = lit_n & 1;
+        const usize p_lit_end = p_after_pair + lit_n;
+        if (p_lit_end > src.len) {
+            return ERR_TRUNCATED;
+        }
+        const usize p_after_abs = p_lit_end + pad;
+        if (p_after_abs > src.len) {
+            return ERR_TRUNCATED;
+        }
+        const usize next_x = x + lit_n;
+        if (y >= h || next_x > w) {
+            return ERR_CORRUPT_DATA;
+        }
+        const usize dst_row = h - 1 - y;
+        const usize row_base = dst_row * w;
+        for (usize k = 0; k < lit_n; k++)
+        invariant k <= lit_n
+        decreases lit_n - k {
+            const u8 cidx = src[p_after_pair + k];
+            if (u32(cidx) >= pal_entries) {
+                return ERR_PALETTE_OOB;
+            }
+            const usize p_off = usize(cidx) * 3;
+            assert p_off + 3 <= 768;
+            const usize out_off = (row_base + x + k) * 4;
+            if (out_off + 4 > rgba_out.len) {
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            rgba_out[out_off + 0] = pal_rgb[p_off + 0];
+            rgba_out[out_off + 1] = pal_rgb[p_off + 1];
+            rgba_out[out_off + 2] = pal_rgb[p_off + 2];
+            rgba_out[out_off + 3] = 255u8;
+        }
+        x = next_x;
+        pos = p_after_abs;
+    }
+
+    // Valid BI_RLE8 streams must terminate explicitly with End-Of-Bitmap (0x00 0x01).
+    return ERR_TRUNCATED;
+}
+
+inline i32 decode_row_1(
+    const u8[] src,
+    usize row_off,
+    usize row_end,
+    const u8[] pal_rgb,
+    u32 pal_entries,
+    noalias u8[] rgba_out,
+    usize dst_row_off,
+    usize w
+)
+requires src.len <= MAX_FILE_SIZE
+requires w <= 16_384
+requires row_off <= row_end && row_end <= src.len
+requires pal_rgb.len == 768
+requires pal_entries <= 256u32
+requires dst_row_off <= rgba_out.len && w * 4 <= rgba_out.len - dst_row_off
+modifies rgba_out
+{
+    for (usize x = 0; x < w; x++)
+    invariant x <= w
+    decreases w - x {
+        const usize sp = row_off + (x >> 3);
+        if (sp >= row_end) {
+            return ERR_TRUNCATED;
+        }
+        const u32 bit_sh = u32(7 - (x & 7));
+        const u32 idx = u32((src[sp] >> u8(bit_sh)) & 1u8);
+        if (idx >= pal_entries) {
+            return ERR_PALETTE_OOB;
+        }
+        const usize out_off = dst_row_off + x * 4;
+        rgba_out[out_off + 0] = pal_rgb[usize(idx) * 3 + 0];
+        rgba_out[out_off + 1] = pal_rgb[usize(idx) * 3 + 1];
+        rgba_out[out_off + 2] = pal_rgb[usize(idx) * 3 + 2];
+        rgba_out[out_off + 3] = 255u8;
+    }
+    return ERR_OK;
+}
+
+inline i32 decode_row_4(
+    const u8[] src,
+    usize row_off,
+    usize row_end,
+    const u8[] pal_rgb,
+    u32 pal_entries,
+    noalias u8[] rgba_out,
+    usize dst_row_off,
+    usize w
+)
+requires src.len <= MAX_FILE_SIZE
+requires w <= 16_384
+requires row_off <= row_end && row_end <= src.len
+requires pal_rgb.len == 768
+requires pal_entries <= 256u32
+requires dst_row_off <= rgba_out.len && w * 4 <= rgba_out.len - dst_row_off
+modifies rgba_out
+{
+    for (usize x = 0; x < w; x++)
+    invariant x <= w
+    decreases w - x {
+        const usize sp = row_off + (x >> 1);
+        if (sp >= row_end) {
+            return ERR_TRUNCATED;
+        }
+        const u8 packed = src[sp];
+        const u32 idx = ((x & 1) == 0) ? u32(packed >> 4u8) : u32(packed & 0x0Fu8);
+        if (idx >= pal_entries) {
+            return ERR_PALETTE_OOB;
+        }
+        const usize out_off = dst_row_off + x * 4;
+        rgba_out[out_off + 0] = pal_rgb[usize(idx) * 3 + 0];
+        rgba_out[out_off + 1] = pal_rgb[usize(idx) * 3 + 1];
+        rgba_out[out_off + 2] = pal_rgb[usize(idx) * 3 + 2];
+        rgba_out[out_off + 3] = 255u8;
+    }
+    return ERR_OK;
+}
+
+inline i32 decode_row_8(
+    const u8[] src,
+    usize row_off,
+    const u8[] pal_rgb,
+    u32 pal_entries,
+    noalias u8[] rgba_out,
+    usize dst_row_off,
+    usize w
+)
+requires w <= 16_384
+requires row_off <= src.len && w <= src.len - row_off
+requires pal_rgb.len == 768
+requires pal_entries <= 256u32
+requires dst_row_off <= rgba_out.len && w * 4 <= rgba_out.len - dst_row_off
+modifies rgba_out
+{
+    for (usize x = 0; x < w; x++)
+    invariant x <= w
+    decreases w - x {
+        const u32 idx = u32(src[row_off + x]);
+        if (idx >= pal_entries) {
+            return ERR_PALETTE_OOB;
+        }
+        const usize out_off = dst_row_off + x * 4;
+        rgba_out[out_off + 0] = pal_rgb[usize(idx) * 3 + 0];
+        rgba_out[out_off + 1] = pal_rgb[usize(idx) * 3 + 1];
+        rgba_out[out_off + 2] = pal_rgb[usize(idx) * 3 + 2];
+        rgba_out[out_off + 3] = 255u8;
+    }
+    return ERR_OK;
+}
+
+inline void decode_row_16(
+    const u8[] src,
+    usize row_off,
+    u32 r_mask,
+    u32 g_mask,
+    u32 b_mask,
+    u32 a_mask,
+    noalias u8[] rgba_out,
+    usize dst_row_off,
+    usize w
+)
+requires w <= 16_384
+requires row_off <= src.len && w * 2 <= src.len - row_off
+requires dst_row_off <= rgba_out.len && w * 4 <= rgba_out.len - dst_row_off
+modifies rgba_out
+{
+    for (usize x = 0; x < w; x++)
+    invariant x <= w
+    decreases w - x {
+        const u32 px = u32(load_le16(src, row_off + x * 2));
+        const usize out_off = dst_row_off + x * 4;
+        rgba_out[out_off + 0] = extract_channel(px, r_mask);
+        rgba_out[out_off + 1] = extract_channel(px, g_mask);
+        rgba_out[out_off + 2] = extract_channel(px, b_mask);
+        rgba_out[out_off + 3] = extract_channel(px, a_mask);
+    }
+}
+
+inline void decode_row_24(
+    const u8[] src,
+    usize row_off,
+    noalias u8[] rgba_out,
+    usize dst_row_off,
+    usize w
+)
+requires w <= 16_384
+requires row_off <= src.len && w * 3 <= src.len - row_off
+requires dst_row_off <= rgba_out.len && w * 4 <= rgba_out.len - dst_row_off
+modifies rgba_out
+{
+    for (usize x = 0; x < w; x++)
+    invariant x <= w
+    decreases w - x {
+        const usize sp = row_off + x * 3;
+        const usize out_off = dst_row_off + x * 4;
+        rgba_out[out_off + 0] = src[sp + 2];
+        rgba_out[out_off + 1] = src[sp + 1];
+        rgba_out[out_off + 2] = src[sp + 0];
+        rgba_out[out_off + 3] = 255u8;
+    }
+}
+
+inline void decode_row_32(
+    const u8[] src,
+    usize row_off,
+    u32 r_mask,
+    u32 g_mask,
+    u32 b_mask,
+    u32 a_mask,
+    noalias u8[] rgba_out,
+    usize dst_row_off,
+    usize w
+)
+requires w <= 16_384
+requires row_off <= src.len && w * 4 <= src.len - row_off
+requires dst_row_off <= rgba_out.len && w * 4 <= rgba_out.len - dst_row_off
+modifies rgba_out
+{
+    for (usize x = 0; x < w; x++)
+    invariant x <= w
+    decreases w - x {
+        const u32 px = load_le32(src, row_off + x * 4);
+        const usize out_off = dst_row_off + x * 4;
+        rgba_out[out_off + 0] = extract_channel(px, r_mask);
+        rgba_out[out_off + 1] = extract_channel(px, g_mask);
+        rgba_out[out_off + 2] = extract_channel(px, b_mask);
+        rgba_out[out_off + 3] = extract_channel(px, a_mask);
+    }
+}
+
+/// Decode a Windows BMP (v1/v3/v4/v5) into tightly-packed top-down RGBA8888 pixels.
+pub i32 bmp_decode_rgba(
+    noalias const u8[] src,
+    noalias u8[] rgba_out,
+    out BmpInfo info,
+    out usize out_written
+)
+requires src.len <= MAX_FILE_SIZE
+requires rgba_out.len <= MAX_RGBA_BYTES
+ensures out_written <= rgba_out.len
+modifies rgba_out, info, out_written
+{
+    out_written = 0;
+    reset_info(info);
+
+    const i32 hrc = bmp_parse_header(src, info);
+    if (hrc != ERR_OK) {
+        return hrc;
+    }
+
+    const u32 w32 = info.width;
+    const u32 h32 = info.height;
+    if (w32 < 1u32 || w32 > 16_384u32 || h32 < 1u32 || h32 > 16_384u32) {
+        return ERR_INVALID_HEADER;
+    }
+    const u64 out_bytes64 = u64(w32) * u64(h32) * 4u64;
+    if (out_bytes64 > 67_108_864u64) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    const usize out_bytes = usize(out_bytes64);
+    if (rgba_out.len < out_bytes) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+
+    const usize w = usize(w32);
+    const usize h = usize(h32);
+    const usize px_off = usize(info.pixel_offset);
+    if (px_off > src.len) {
+        return ERR_INVALID_HEADER;
+    }
+
+    // Load palette into flat RGB table for 1/4/8-bit images.
+    u8[768] pal_rgb;
+    if (info.bpp <= 8u16) {
+        const u32 pe = info.palette_entries;
+        const usize po = usize(info.palette_offset);
+        const usize ps = usize(info.palette_stride);
+        if (pe == 0u32 || pe > 256u32 || ps < 3 || ps > 4) {
+            return ERR_INVALID_PALETTE;
+        }
+        if (po > src.len || usize(pe) * ps > src.len - po) {
+            return ERR_INVALID_PALETTE;
+        }
+        for (usize i = 0; i < 48; i++)
+        invariant i <= 48
+        decreases 48 - i {
+            assert i * 16 + 16 <= 768;
+            vstore_bytes(pal_rgb, i * 16, u8x16(0));
+        }
+        usize sp = po;
+        for (usize i = 0; i < usize(pe); i++)
+        invariant i <= usize(pe)
+        invariant sp <= src.len
+        decreases usize(pe) - i {
+            const usize next_sp = sp + ps;
+            if (next_sp > src.len) {
+                return ERR_INVALID_PALETTE;
+            }
+            // BMP palette entries are stored in BGR(0) order.
+            pal_rgb[i * 3 + 0] = src[sp + 2];
+            pal_rgb[i * 3 + 1] = src[sp + 1];
+            pal_rgb[i * 3 + 2] = src[sp + 0];
+            sp = next_sp;
+        }
+    } else {
+        for (usize i = 0; i < 48; i++)
+        invariant i <= 48
+        decreases 48 - i {
+            assert i * 16 + 16 <= 768;
+            vstore_bytes(pal_rgb, i * 16, u8x16(0));
+        }
+    }
+
+    if (info.compression == BI_RLE8) {
+        if (info.palette_entries > 256u32) {
+            return ERR_INVALID_PALETTE;
+        }
+        const i32 rrc = decode_rle8(src, px_off, w32, h32, out_bytes, pal_rgb, info.palette_entries, rgba_out);
+        if (rrc != ERR_OK) {
+            return rrc;
+        }
+        out_written = out_bytes;
+        return ERR_OK;
+    }
+
+    const u16 bpp = info.bpp;
+    if (bpp != 1u16 && bpp != 4u16 && bpp != 8u16 &&
+        bpp != 16u16 && bpp != 24u16 && bpp != 32u16) {
+        return ERR_UNSUPPORTED;
+    }
+    const u64 row_bits = u64(w32) * u64(bpp);
+    const u64 row_stride64 = ((row_bits + 31u64) / 32u64) * 4u64;
+    if (row_stride64 * u64(h32) > u64(src.len - px_off)) {
+        return ERR_TRUNCATED;
+    }
+    const usize row_stride = usize(row_stride64);
+    const u32 pal_entries = info.palette_entries;
+    const bool top_down = (info.top_down != 0u8);
+
+    for (usize y = 0; y < h; y++)
+    invariant y <= h
+    decreases h - y {
+        const usize src_row = top_down ? y : (h - 1 - y);
+        const usize row_off = px_off + src_row * row_stride;
+        if (row_off > src.len || row_stride > src.len - row_off) {
+            return ERR_TRUNCATED;
+        }
+        const usize row_end = row_off + row_stride;
+        const usize dst_row_off = y * w * 4;
+        if (dst_row_off > rgba_out.len || w * 4 > rgba_out.len - dst_row_off) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+
+        if (bpp == 1u16) {
+            if (pal_entries > 256u32) {
+                return ERR_INVALID_PALETTE;
+            }
+            const i32 rc = decode_row_1(src, row_off, row_end, pal_rgb, pal_entries, rgba_out, dst_row_off, w);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+        } else if (bpp == 4u16) {
+            if (pal_entries > 256u32) {
+                return ERR_INVALID_PALETTE;
+            }
+            const i32 rc = decode_row_4(src, row_off, row_end, pal_rgb, pal_entries, rgba_out, dst_row_off, w);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+        } else if (bpp == 8u16) {
+            if (pal_entries > 256u32) {
+                return ERR_INVALID_PALETTE;
+            }
+            if (w > src.len - row_off) {
+                return ERR_TRUNCATED;
+            }
+            const i32 rc = decode_row_8(src, row_off, pal_rgb, pal_entries, rgba_out, dst_row_off, w);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+        } else if (bpp == 16u16) {
+            if (w * 2 > src.len - row_off) {
+                return ERR_TRUNCATED;
+            }
+            decode_row_16(src, row_off, info.r_mask, info.g_mask, info.b_mask, info.a_mask, rgba_out, dst_row_off, w);
+        } else if (bpp == 24u16) {
+            if (w * 3 > src.len - row_off) {
+                return ERR_TRUNCATED;
+            }
+            decode_row_24(src, row_off, rgba_out, dst_row_off, w);
+        } else {
+            // 32-bit BI_RGB or BI_BITFIELDS / BI_ALPHABITFIELDS
+            if (w * 4 > src.len - row_off) {
+                return ERR_TRUNCATED;
+            }
+            decode_row_32(src, row_off, info.r_mask, info.g_mask, info.b_mask, info.a_mask, rgba_out, dst_row_off, w);
+        }
+    }
+
+    out_written = out_bytes;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c i32 rhn_bmp_parse_header(noalias const u8[] src, out BmpInfo info) {
+    reset_info(info);
+    if (src.len > MAX_FILE_SIZE) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return bmp_parse_header(src, info);
+}
+
+export c i32 rhn_bmp_decode_rgba(
+    noalias const u8[] src,
+    noalias u8[] rgba_out,
+    out BmpInfo info,
+    out usize out_written
+)
+{
+    out_written = 0;
+    reset_info(info);
+    if (src.len > MAX_FILE_SIZE || rgba_out.len > MAX_RGBA_BYTES) {
+        return ERR_IMAGE_TOO_LARGE;
+    }
+    return bmp_decode_rgba(src, rgba_out, info, out_written);
+}

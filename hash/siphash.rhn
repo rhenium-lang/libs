@@ -1,0 +1,644 @@
+//! Clean-room constant-time SipHash-2-4 and SipHash-1-3 keyed PRF in Rhenium.
+//!
+//! All 128-bit keys (`k0`, `k1` or 16-byte slices), internal state words (`v0..v3`),
+//! tail buffers, and tag accumulators carry Rhenium's compile-time `secret` qualifier,
+//! statically forbidding secret-dependent branches, memory indices, divisions, and
+//! shift counts. Explicit `declassify(...)` appears only at public tag serialization
+//! and the single `ct_select`-barriered constant-time verification boolean.
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime
+//! symbols (`nm -u` empty), statically proved under `--minimal-tcb` (`domain_step=0`)
+//! and `--verify-translation`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module hash.siphash;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_AUTH_FAILED = -2;
+
+pub const usize SIPHASH_KEY_LEN = 16;
+pub const usize MAX_MSG_SIZE = 268_435_456; // 256 MiB per verified slice call
+
+// SipHash initialization constants: "somepseudorandomlygeneratedbytes".
+const u64 V0_INIT = 0x736f_6d65_7073_6575u64;
+const u64 V1_INIT = 0x646f_7261_6e64_6f6du64;
+const u64 V2_INIT = 0x6c79_6765_6e65_7261u64;
+const u64 V3_INIT = 0x7465_6462_7974_6573u64;
+
+const u32 STATE_INACTIVE = 0u32;
+const u32 STATE_ACTIVE = 1u32;
+const u32 VARIANT_1_3 = 1u32;
+const u32 VARIANT_2_4 = 2u32;
+
+// ============================================================================
+// Constant-Time Helpers (zero libc calls)
+// ============================================================================
+
+inline secret u8 ct_opaque_zero_u8() {
+    const secret bool f = false;
+    return ct_select(f, 1u8, 0u8);
+}
+
+inline secret u64 ct_opaque_zero_u64() {
+    const secret bool f = false;
+    return ct_select(f, 1u64, 0u64);
+}
+
+inline void wipe_secret_8(secret u8[] buf)
+requires buf.len == 8
+modifies buf
+{
+    const secret u8 z = ct_opaque_zero_u8();
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        buf[i] = buf[i] & z;
+    }
+}
+
+inline void copy_secret_small(
+    secret u8[] dst,
+    usize dst_off,
+    const secret u8[] src,
+    usize src_off,
+    usize count
+)
+requires dst_off <= dst.len && count <= dst.len - dst_off
+requires src_off <= src.len && count <= src.len - src_off
+modifies dst
+{
+    const secret u8 z = ct_opaque_zero_u8();
+    for (usize i = 0; i < count; i++)
+    invariant i <= count
+    decreases count - i {
+        assert dst_off + i < dst.len && src_off + i < src.len;
+        dst[dst_off + i] = src[src_off + i] ^ z;
+    }
+}
+
+inline bool ct_declassify_eq_u64(secret u64 computed, u64 expected) {
+    const secret u64 exp_s = expected;
+    const secret bool eq = (computed ^ exp_s) == 0u64;
+    return declassify(ct_select(eq, 1u8, 0u8)) != 0u8;
+}
+
+// ============================================================================
+// SipRound Core (constant-time `secret u64`)
+// ============================================================================
+
+inline void sipround(
+    out secret u64 v0,
+    out secret u64 v1,
+    out secret u64 v2,
+    out secret u64 v3
+)
+{
+    wrapping {
+        v0 += v1;
+    }
+    v1 = rotl64(v1, 13u32);
+    v1 ^= v0;
+    v0 = rotl64(v0, 32u32);
+
+    wrapping {
+        v2 += v3;
+    }
+    v3 = rotl64(v3, 16u32);
+    v3 ^= v2;
+
+    wrapping {
+        v0 += v3;
+    }
+    v3 = rotl64(v3, 21u32);
+    v3 ^= v0;
+
+    wrapping {
+        v2 += v1;
+    }
+    v1 = rotl64(v1, 17u32);
+    v1 ^= v2;
+    v2 = rotl64(v2, 32u32);
+}
+
+inline secret u64 pack_tail_le(const secret u8[] data, usize start_off, usize rem, u64 total_len_byte)
+requires start_off <= data.len
+requires rem < 8
+requires rem <= data.len - start_off
+{
+    secret u64 b = (total_len_byte & 0xFFu64) << 56u64;
+    for (usize i = 0; i < rem; i++)
+    invariant i <= rem
+    decreases rem - i {
+        assert start_off + i < data.len;
+        const u32 sh = u32(i) * 8u32;
+        assert sh <= 56u32;
+        b |= u64(data[start_off + i]) << u64(sh);
+    }
+    return b;
+}
+
+// ============================================================================
+// One-Shot Constant-Time SipHash-2-4 & SipHash-1-3
+// ============================================================================
+
+/// Constant-time one-shot SipHash-2-4 returning a `secret u64` tag.
+pub secret u64 siphash24_secret(secret u64 k0, secret u64 k1, const secret u8[] data)
+requires data.len <= MAX_MSG_SIZE
+{
+    secret u64 v0 = k0 ^ V0_INIT;
+    secret u64 v1 = k1 ^ V1_INIT;
+    secret u64 v2 = k0 ^ V2_INIT;
+    secret u64 v3 = k1 ^ V3_INIT;
+
+    const usize n = data.len;
+    usize pos = 0;
+    while (n - pos >= 8)
+    invariant pos <= n
+    decreases n - pos {
+        assert pos + 8 <= data.len;
+        const secret u64 m = load_le64(data, pos);
+        v3 ^= m;
+        sipround(v0, v1, v2, v3);
+        sipround(v0, v1, v2, v3);
+        v0 ^= m;
+        pos += 8;
+    }
+
+    const usize rem = n - pos;
+    assert rem < 8;
+    const secret u64 b = pack_tail_le(data, pos, rem, u64(n) & 0xFFu64);
+    v3 ^= b;
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    v0 ^= b;
+
+    v2 ^= 0xFFu64;
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+/// Constant-time one-shot SipHash-1-3 returning a `secret u64` tag.
+pub secret u64 siphash13_secret(secret u64 k0, secret u64 k1, const secret u8[] data)
+requires data.len <= MAX_MSG_SIZE
+{
+    secret u64 v0 = k0 ^ V0_INIT;
+    secret u64 v1 = k1 ^ V1_INIT;
+    secret u64 v2 = k0 ^ V2_INIT;
+    secret u64 v3 = k1 ^ V3_INIT;
+
+    const usize n = data.len;
+    usize pos = 0;
+    while (n - pos >= 8)
+    invariant pos <= n
+    decreases n - pos {
+        assert pos + 8 <= data.len;
+        const secret u64 m = load_le64(data, pos);
+        v3 ^= m;
+        sipround(v0, v1, v2, v3);
+        v0 ^= m;
+        pos += 8;
+    }
+
+    const usize rem = n - pos;
+    assert rem < 8;
+    const secret u64 b = pack_tail_le(data, pos, rem, u64(n) & 0xFFu64);
+    v3 ^= b;
+    sipround(v0, v1, v2, v3);
+    v0 ^= b;
+
+    v2 ^= 0xFFu64;
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+/// One-shot SipHash-2-4 with 128-bit `secret` key words, returning declassified `u64`.
+pub u64 siphash24_u64(secret u64 k0, secret u64 k1, const secret u8[] data)
+requires data.len <= MAX_MSG_SIZE
+{
+    return declassify(siphash24_secret(k0, k1, data));
+}
+
+/// One-shot SipHash-1-3 with 128-bit `secret` key words, returning declassified `u64`.
+pub u64 siphash13_u64(secret u64 k0, secret u64 k1, const secret u8[] data)
+requires data.len <= MAX_MSG_SIZE
+{
+    return declassify(siphash13_secret(k0, k1, data));
+}
+
+/// One-shot SipHash-2-4 with 16-byte `secret` key slice.
+pub u64 siphash24(const secret u8[] key, const secret u8[] data)
+requires key.len == SIPHASH_KEY_LEN
+requires data.len <= MAX_MSG_SIZE
+{
+    const secret u64 k0 = load_le64(key, 0);
+    const secret u64 k1 = load_le64(key, 8);
+    return declassify(siphash24_secret(k0, k1, data));
+}
+
+/// One-shot SipHash-1-3 with 16-byte `secret` key slice.
+pub u64 siphash13(const secret u8[] key, const secret u8[] data)
+requires key.len == SIPHASH_KEY_LEN
+requires data.len <= MAX_MSG_SIZE
+{
+    const secret u64 k0 = load_le64(key, 0);
+    const secret u64 k1 = load_le64(key, 8);
+    return declassify(siphash13_secret(k0, k1, data));
+}
+
+/// Constant-time SipHash-2-4 tag verification.
+pub bool siphash24_verify(const secret u8[] key, const secret u8[] data, u64 expected_tag)
+requires key.len == SIPHASH_KEY_LEN
+requires data.len <= MAX_MSG_SIZE
+{
+    const secret u64 k0 = load_le64(key, 0);
+    const secret u64 k1 = load_le64(key, 8);
+    return ct_declassify_eq_u64(siphash24_secret(k0, k1, data), expected_tag);
+}
+
+/// Constant-time SipHash-1-3 tag verification.
+pub bool siphash13_verify(const secret u8[] key, const secret u8[] data, u64 expected_tag)
+requires key.len == SIPHASH_KEY_LEN
+requires data.len <= MAX_MSG_SIZE
+{
+    const secret u64 k0 = load_le64(key, 0);
+    const secret u64 k1 = load_le64(key, 8);
+    return ct_declassify_eq_u64(siphash13_secret(k0, k1, data), expected_tag);
+}
+
+// ============================================================================
+// Streaming SipHash State (SipHash-2-4 & SipHash-1-3)
+// ============================================================================
+
+/// Caller-owned streaming SipHash state (zero heap allocation, zero struct padding).
+/// Finalization consumes and zeroizes `st` (`state_status = 0`).
+pub struct SipHashState {
+    secret u64 v0;
+    secret u64 v1;
+    secret u64 v2;
+    secret u64 v3;
+    secret u8[8] buf;
+    u64 total_len;
+    u32 buf_len;
+    u32 variant;
+    u32 state_status;
+    u32 reserved;
+}
+
+/// Zeroize all secret state words and buffered bytes in `st` and mark inactive.
+pub void siphash_zeroize(out SipHashState st)
+ensures st.buf_len == 0u32
+ensures st.state_status == 0u32
+modifies st
+{
+    const secret u64 z64 = ct_opaque_zero_u64();
+    st.v0 = z64;
+    st.v1 = z64;
+    st.v2 = z64;
+    st.v3 = z64;
+    wipe_secret_8(st.buf);
+    st.total_len = 0u64;
+    st.buf_len = 0u32;
+    st.variant = 0u32;
+    st.state_status = STATE_INACTIVE;
+    st.reserved = 0u32;
+}
+
+inline void siphash_init_variant(out SipHashState st, secret u64 k0, secret u64 k1, u32 variant)
+requires variant >= 1u32 && variant <= 2u32
+ensures st.buf_len == 0u32
+ensures st.state_status == 1u32
+ensures st.variant == variant
+modifies st
+{
+    st.v0 = k0 ^ V0_INIT;
+    st.v1 = k1 ^ V1_INIT;
+    st.v2 = k0 ^ V2_INIT;
+    st.v3 = k1 ^ V3_INIT;
+    wipe_secret_8(st.buf);
+    st.total_len = 0u64;
+    st.buf_len = 0u32;
+    st.variant = variant;
+    st.state_status = STATE_ACTIVE;
+    st.reserved = 0u32;
+}
+
+/// Initialize a streaming SipHash-2-4 state from 128-bit `secret` key words.
+pub void siphash24_init(out SipHashState st, secret u64 k0, secret u64 k1)
+ensures st.buf_len == 0u32
+ensures st.state_status == 1u32
+ensures st.variant == 2u32
+modifies st
+{
+    siphash_init_variant(st, k0, k1, VARIANT_2_4);
+}
+
+/// Initialize a streaming SipHash-1-3 state from 128-bit `secret` key words.
+pub void siphash13_init(out SipHashState st, secret u64 k0, secret u64 k1)
+ensures st.buf_len == 0u32
+ensures st.state_status == 1u32
+ensures st.variant == 1u32
+modifies st
+{
+    siphash_init_variant(st, k0, k1, VARIANT_1_3);
+}
+
+inline void siphash_compress_word(out SipHashState st, secret u64 m)
+requires st.variant >= 1u32 && st.variant <= 2u32
+ensures st.variant == old(st.variant)
+ensures st.state_status == old(st.state_status)
+ensures st.buf_len == old(st.buf_len)
+modifies st
+{
+    secret u64 v0 = st.v0;
+    secret u64 v1 = st.v1;
+    secret u64 v2 = st.v2;
+    secret u64 v3 = st.v3;
+    v3 ^= m;
+    sipround(v0, v1, v2, v3);
+    if (st.variant == VARIANT_2_4) {
+        sipround(v0, v1, v2, v3);
+    }
+    v0 ^= m;
+    st.v0 = v0;
+    st.v1 = v1;
+    st.v2 = v2;
+    st.v3 = v3;
+}
+
+/// Stream message bytes into an active `SipHashState`.
+pub void siphash_update(out SipHashState st, const secret u8[] data)
+requires st.state_status == 1u32
+requires st.buf_len < 8u32
+requires st.variant >= 1u32 && st.variant <= 2u32
+requires data.len <= MAX_MSG_SIZE
+ensures st.state_status == 1u32
+ensures st.buf_len < 8u32
+ensures st.variant == old(st.variant)
+modifies st
+{
+    const usize n = data.len;
+    if (n == 0) {
+        return;
+    }
+
+    wrapping {
+        st.total_len += u64(n);
+    }
+
+    const usize cur = usize(st.buf_len);
+    if (cur + n < 8) {
+        copy_secret_small(st.buf, cur, data, 0, n);
+        st.buf_len = u32(cur + n);
+        return;
+    }
+
+    usize pos = 0;
+    if (cur > 0) {
+        const usize fill = 8 - cur;
+        assert fill <= n;
+        copy_secret_small(st.buf, cur, data, 0, fill);
+        const secret u64 m0 = load_le64(st.buf, 0);
+        siphash_compress_word(st, m0);
+        pos = fill;
+        st.buf_len = 0u32;
+    }
+
+    while (n - pos >= 8)
+    invariant pos <= n
+    invariant st.state_status == 1u32
+    invariant st.buf_len == 0u32
+    invariant st.variant >= 1u32 && st.variant <= 2u32
+    decreases n - pos {
+        assert pos + 8 <= data.len;
+        const secret u64 m = load_le64(data, pos);
+        siphash_compress_word(st, m);
+        pos += 8;
+    }
+
+    const usize rem = n - pos;
+    assert rem < 8;
+    if (rem > 0) {
+        copy_secret_small(st.buf, 0, data, pos, rem);
+        st.buf_len = u32(rem);
+    }
+}
+
+/// Finalize an active `SipHashState`, returning a `secret u64` tag and zeroizing `st`.
+pub secret u64 siphash_final_secret(out SipHashState st)
+requires st.state_status == 1u32
+requires st.buf_len < 8u32
+requires st.variant >= 1u32 && st.variant <= 2u32
+ensures st.state_status == 0u32
+ensures st.buf_len == 0u32
+modifies st
+{
+    const usize rem = usize(st.buf_len);
+    const secret u64 b = pack_tail_le(st.buf, 0, rem, st.total_len & 0xFFu64);
+    siphash_compress_word(st, b);
+
+    secret u64 v0 = st.v0;
+    secret u64 v1 = st.v1;
+    secret u64 v2 = st.v2 ^ 0xFFu64;
+    secret u64 v3 = st.v3;
+
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    if (st.variant == VARIANT_2_4) {
+        sipround(v0, v1, v2, v3);
+    }
+    const secret u64 tag = v0 ^ v1 ^ v2 ^ v3;
+    siphash_zeroize(st);
+    return tag;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+inline i32 siphash_validate_state(out SipHashState st)
+ensures st.state_status == old(st.state_status)
+ensures st.buf_len == old(st.buf_len)
+ensures st.variant == old(st.variant)
+{
+    if (st.state_status != STATE_ACTIVE) {
+        return ERR_INVALID_ARG;
+    }
+    if (st.buf_len >= 8u32) {
+        return ERR_INVALID_ARG;
+    }
+    if (st.variant != VARIANT_1_3 && st.variant != VARIANT_2_4) {
+        return ERR_INVALID_ARG;
+    }
+    if (u64(st.buf_len) != (st.total_len & 7u64)) {
+        return ERR_INVALID_ARG;
+    }
+    return ERR_OK;
+}
+
+/// C ABI: One-shot SipHash-2-4 with 128-bit `secret` key words `(k0, k1)`.
+export c i32 rhn_siphash24_keys(
+    secret u64 k0,
+    secret u64 k1,
+    noalias const secret u8[] data,
+    out u64 out_hash
+)
+{
+    out_hash = 0u64;
+    if (data.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    out_hash = siphash24_u64(k0, k1, data);
+    return ERR_OK;
+}
+
+/// C ABI: One-shot SipHash-1-3 with 128-bit `secret` key words `(k0, k1)`.
+export c i32 rhn_siphash13_keys(
+    secret u64 k0,
+    secret u64 k1,
+    noalias const secret u8[] data,
+    out u64 out_hash
+)
+{
+    out_hash = 0u64;
+    if (data.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    out_hash = siphash13_u64(k0, k1, data);
+    return ERR_OK;
+}
+
+/// C ABI: One-shot SipHash-2-4 with 16-byte `secret` key slice.
+export c i32 rhn_siphash24(
+    noalias const secret u8[] key,
+    noalias const secret u8[] data,
+    out u64 out_hash
+)
+{
+    out_hash = 0u64;
+    if (key.len != SIPHASH_KEY_LEN || data.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    out_hash = siphash24(key, data);
+    return ERR_OK;
+}
+
+/// C ABI: One-shot SipHash-1-3 with 16-byte `secret` key slice.
+export c i32 rhn_siphash13(
+    noalias const secret u8[] key,
+    noalias const secret u8[] data,
+    out u64 out_hash
+)
+{
+    out_hash = 0u64;
+    if (key.len != SIPHASH_KEY_LEN || data.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    out_hash = siphash13(key, data);
+    return ERR_OK;
+}
+
+/// C ABI: Constant-time SipHash-2-4 tag verification (`0` match, `-1` invalid arg, `-2` mismatch).
+export c i32 rhn_siphash24_verify(
+    noalias const secret u8[] key,
+    noalias const secret u8[] data,
+    u64 expected_tag
+)
+{
+    if (key.len != SIPHASH_KEY_LEN || data.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return siphash24_verify(key, data, expected_tag) ? ERR_OK : ERR_AUTH_FAILED;
+}
+
+/// C ABI: Constant-time SipHash-1-3 tag verification (`0` match, `-1` invalid arg, `-2` mismatch).
+export c i32 rhn_siphash13_verify(
+    noalias const secret u8[] key,
+    noalias const secret u8[] data,
+    u64 expected_tag
+)
+{
+    if (key.len != SIPHASH_KEY_LEN || data.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    return siphash13_verify(key, data, expected_tag) ? ERR_OK : ERR_AUTH_FAILED;
+}
+
+/// C ABI: Initialize streaming SipHash-2-4 state from 16-byte `secret` key.
+export c i32 rhn_siphash24_init(out SipHashState st, noalias const secret u8[] key) {
+    if (key.len != SIPHASH_KEY_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    siphash24_init(st, load_le64(key, 0), load_le64(key, 8));
+    return ERR_OK;
+}
+
+/// C ABI: Initialize streaming SipHash-1-3 state from 16-byte `secret` key.
+export c i32 rhn_siphash13_init(out SipHashState st, noalias const secret u8[] key) {
+    if (key.len != SIPHASH_KEY_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    siphash13_init(st, load_le64(key, 0), load_le64(key, 8));
+    return ERR_OK;
+}
+
+/// C ABI: Initialize streaming SipHash-2-4 state from `(k0, k1)`.
+export c void rhn_siphash24_init_keys(out SipHashState st, secret u64 k0, secret u64 k1) {
+    siphash24_init(st, k0, k1);
+}
+
+/// C ABI: Initialize streaming SipHash-1-3 state from `(k0, k1)`.
+export c void rhn_siphash13_init_keys(out SipHashState st, secret u64 k0, secret u64 k1) {
+    siphash13_init(st, k0, k1);
+}
+
+/// C ABI: Stream data of any size (chunked internally at 256 MiB) into an active `SipHashState`.
+export c i32 rhn_siphash_update(out SipHashState st, noalias const secret u8[] data) {
+    const i32 rc = siphash_validate_state(st);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (st.state_status != 1u32 || st.buf_len >= 8u32 || st.variant < 1u32 || st.variant > 2u32) {
+        return ERR_INVALID_ARG;
+    }
+    usize off = 0;
+    while (off < data.len)
+    invariant off <= data.len
+    invariant st.state_status == 1u32
+    invariant st.buf_len < 8u32
+    invariant st.variant >= 1u32 && st.variant <= 2u32
+    decreases data.len - off {
+        usize chunk = data.len - off;
+        if (chunk > MAX_MSG_SIZE) {
+            chunk = MAX_MSG_SIZE;
+        }
+        siphash_update(st, data[off..off + chunk]);
+        off += chunk;
+    }
+    return ERR_OK;
+}
+
+/// C ABI: Finalize an active `SipHashState`, write declassified 64-bit tag, and zeroize `st`.
+export c i32 rhn_siphash_final(out SipHashState st, out u64 out_hash) {
+    out_hash = 0u64;
+    const i32 rc = siphash_validate_state(st);
+    if (rc != ERR_OK || st.state_status != 1u32 || st.buf_len >= 8u32 || st.variant < 1u32 || st.variant > 2u32) {
+        siphash_zeroize(st);
+        return ERR_INVALID_ARG;
+    }
+    out_hash = declassify(siphash_final_secret(st));
+    return ERR_OK;
+}
+
+/// C ABI: Explicitly zeroize a `SipHashState`.
+export c void rhn_siphash_zeroize(out SipHashState st) {
+    siphash_zeroize(st);
+}

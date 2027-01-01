@@ -1,0 +1,435 @@
+//! Clean-room verified xxHash64 (one-shot and streaming) in Rhenium.
+//!
+//! Matches the official xxHash64 specification across arbitrary chunk boundaries
+//! and 64-bit seeds:
+//!   - 4-stripe 32-byte parallel accumulator loop (`v1`, `v2`, `v3`, `v4`)
+//!   - 8-byte, 4-byte, and 1-byte tail mixing
+//!   - Full 64-bit avalanche finalizer
+//!   - Caller-owned zero-allocation `Xxh64State` with non-destructive `digest`
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime
+//! symbols (`nm -u` empty), statically proved under `--minimal-tcb` (`domain_step=0`)
+//! and `--verify-translation`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module hash.xxh64;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+
+pub const usize MAX_CHUNK_SIZE = 268_435_456; // 256 MiB per verified slice call
+
+const u64 PRIME64_1 = 0x9E37_79B1_85EB_CA87u64;
+const u64 PRIME64_2 = 0xC2B2_AE3D_27D4_EB4Fu64;
+const u64 PRIME64_3 = 0x1656_67B1_9E37_79F9u64;
+const u64 PRIME64_4 = 0x85EB_CA77_C2B2_AE63u64;
+const u64 PRIME64_5 = 0x27D4_EB2F_1656_67C5u64;
+
+const u32 STATE_INACTIVE = 0u32;
+const u32 STATE_ACTIVE = 1u32;
+
+inline u64 xxh64_round(u64 acc, u64 lane) {
+    u64 x = 0u64;
+    wrapping {
+        x = acc + lane * PRIME64_2;
+    }
+    const u64 r = rotl64(x, 31u32);
+    u64 res = 0u64;
+    wrapping {
+        res = r * PRIME64_1;
+    }
+    return res;
+}
+
+inline u64 xxh64_merge_round(u64 acc, u64 val) {
+    const u64 v = xxh64_round(0u64, val);
+    u64 res = 0u64;
+    wrapping {
+        res = ((acc ^ v) * PRIME64_1) + PRIME64_4;
+    }
+    return res;
+}
+
+inline u64 xxh64_avalanche(u64 h_in) {
+    u64 h = h_in;
+    wrapping {
+        h ^= h >> 33u64;
+        h *= PRIME64_2;
+        h ^= h >> 29u64;
+        h *= PRIME64_3;
+        h ^= h >> 32u64;
+    }
+    return h;
+}
+
+inline u64 xxh64_finalize_tail(u64 h_in, const u8[] tail, usize start_off, usize end_off)
+requires start_off <= end_off
+requires end_off <= tail.len
+{
+    u64 h = h_in;
+    usize p = start_off;
+
+    while (end_off - p >= 8)
+    invariant p >= start_off && p <= end_off
+    decreases end_off - p {
+        assert p + 8 <= tail.len;
+        const u64 k1 = xxh64_round(0u64, load_le64(tail, p));
+        const u64 x = h ^ k1;
+        const u64 r = rotl64(x, 27u32);
+        wrapping {
+            h = r * PRIME64_1 + PRIME64_4;
+        }
+        p += 8;
+    }
+
+    if (end_off - p >= 4) {
+        assert p + 4 <= tail.len;
+        const u64 w = u64(load_le32(tail, p));
+        u64 x = 0u64;
+        wrapping {
+            x = h ^ (w * PRIME64_1);
+        }
+        const u64 r = rotl64(x, 23u32);
+        wrapping {
+            h = r * PRIME64_2 + PRIME64_3;
+        }
+        p += 4;
+    }
+
+    while (p < end_off)
+    invariant p >= start_off && p <= end_off
+    decreases end_off - p {
+        assert p < tail.len;
+        const u64 b = u64(tail[p]);
+        u64 x = 0u64;
+        wrapping {
+            x = h ^ (b * PRIME64_5);
+        }
+        const u64 r = rotl64(x, 11u32);
+        wrapping {
+            h = r * PRIME64_1;
+        }
+        p += 1;
+    }
+
+    return xxh64_avalanche(h);
+}
+
+inline void copy_small(u8[] dst, usize dst_off, const u8[] src, usize src_off, usize count)
+requires dst_off <= dst.len && count <= dst.len - dst_off
+requires src_off <= src.len && count <= src.len - src_off
+modifies dst
+{
+    for (usize i = 0; i < count; i++)
+    invariant i <= count
+    decreases count - i {
+        assert dst_off + i < dst.len && src_off + i < src.len;
+        dst[dst_off + i] = src[src_off + i];
+    }
+}
+
+/// One-shot xxHash64 over `data` with 64-bit `seed`.
+pub u64 xxh64(const u8[] data, u64 seed)
+requires data.len <= MAX_CHUNK_SIZE
+{
+    const usize n = data.len;
+    usize p = 0;
+    u64 h64 = 0u64;
+
+    if (n >= 32) {
+        u64 v1 = 0u64;
+        u64 v2 = 0u64;
+        u64 v3 = seed;
+        u64 v4 = 0u64;
+        wrapping {
+            v1 = seed + PRIME64_1 + PRIME64_2;
+            v2 = seed + PRIME64_2;
+            v4 = seed - PRIME64_1;
+        }
+
+        while (n - p >= 32)
+        invariant p <= n
+        decreases n - p {
+            assert p + 32 <= data.len;
+            v1 = xxh64_round(v1, load_le64(data, p));
+            v2 = xxh64_round(v2, load_le64(data, p + 8));
+            v3 = xxh64_round(v3, load_le64(data, p + 16));
+            v4 = xxh64_round(v4, load_le64(data, p + 24));
+            p += 32;
+        }
+
+        const u64 r1 = rotl64(v1, 1u32);
+        const u64 r2 = rotl64(v2, 7u32);
+        const u64 r3 = rotl64(v3, 12u32);
+        const u64 r4 = rotl64(v4, 18u32);
+        wrapping {
+            h64 = r1 + r2 + r3 + r4;
+        }
+        h64 = xxh64_merge_round(h64, v1);
+        h64 = xxh64_merge_round(h64, v2);
+        h64 = xxh64_merge_round(h64, v3);
+        h64 = xxh64_merge_round(h64, v4);
+    } else {
+        wrapping {
+            h64 = seed + PRIME64_5;
+        }
+    }
+
+    wrapping {
+        h64 += u64(n);
+    }
+
+    return xxh64_finalize_tail(h64, data, p, n);
+}
+
+// ============================================================================
+// Streaming xxHash64 API (zero-alloc caller-owned state)
+// ============================================================================
+
+/// Caller-owned streaming xxHash64 state (zero heap allocation, zero struct padding).
+/// Initialize with `xxh64_init` / `rhn_xxh64_init`.
+pub struct Xxh64State {
+    u64 total_len;
+    u64 v1;
+    u64 v2;
+    u64 v3;
+    u64 v4;
+    u8[32] mem;
+    u32 memsize;
+    u32 large_len;
+    u32 state_status;
+    u32 reserved;
+}
+
+/// Initialize or reset a streaming `Xxh64State` with `seed`.
+pub void xxh64_init(out Xxh64State st, u64 seed)
+ensures st.memsize == 0u32
+ensures st.large_len == 0u32
+ensures st.state_status == 1u32
+modifies st
+{
+    st.total_len = 0u64;
+    wrapping {
+        st.v1 = seed + PRIME64_1 + PRIME64_2;
+        st.v2 = seed + PRIME64_2;
+        st.v3 = seed;
+        st.v4 = seed - PRIME64_1;
+    }
+    vstore_bytes(st.mem, 0, u8x16(0));
+    vstore_bytes(st.mem, 16, u8x16(0));
+    st.memsize = 0u32;
+    st.large_len = 0u32;
+    st.state_status = STATE_ACTIVE;
+    st.reserved = 0u32;
+}
+
+/// Stream `data` into an initialized `Xxh64State`.
+pub void xxh64_update(out Xxh64State st, const u8[] data)
+requires st.state_status == 1u32
+requires st.memsize < 32u32
+requires data.len <= MAX_CHUNK_SIZE
+ensures st.state_status == 1u32
+ensures st.memsize < 32u32
+modifies st
+{
+    const usize n = data.len;
+    if (n == 0) {
+        return;
+    }
+
+    const u64 prev_total = st.total_len;
+    const u64 n64 = u64(n);
+    u64 next_total = 0u64;
+    wrapping {
+        next_total = prev_total + n64;
+    }
+    st.total_len = next_total;
+    if (st.large_len == 0u32) {
+        if (n >= 32 || next_total >= 32u64 || next_total < prev_total) {
+            st.large_len = 1u32;
+        }
+    }
+
+    const usize cur_mem = usize(st.memsize);
+    if (cur_mem + n < 32) {
+        copy_small(st.mem, cur_mem, data, 0, n);
+        st.memsize = u32(cur_mem + n);
+        return;
+    }
+
+    usize pos = 0;
+    if (cur_mem > 0) {
+        const usize fill = 32 - cur_mem;
+        assert fill <= n;
+        copy_small(st.mem, cur_mem, data, 0, fill);
+        st.v1 = xxh64_round(st.v1, load_le64(st.mem, 0));
+        st.v2 = xxh64_round(st.v2, load_le64(st.mem, 8));
+        st.v3 = xxh64_round(st.v3, load_le64(st.mem, 16));
+        st.v4 = xxh64_round(st.v4, load_le64(st.mem, 24));
+        pos = fill;
+        st.memsize = 0u32;
+    }
+
+    if (n - pos >= 32) {
+        u64 v1 = st.v1;
+        u64 v2 = st.v2;
+        u64 v3 = st.v3;
+        u64 v4 = st.v4;
+        while (n - pos >= 32)
+        invariant pos <= n
+        decreases n - pos {
+            assert pos + 32 <= data.len;
+            v1 = xxh64_round(v1, load_le64(data, pos));
+            v2 = xxh64_round(v2, load_le64(data, pos + 8));
+            v3 = xxh64_round(v3, load_le64(data, pos + 16));
+            v4 = xxh64_round(v4, load_le64(data, pos + 24));
+            pos += 32;
+        }
+        st.v1 = v1;
+        st.v2 = v2;
+        st.v3 = v3;
+        st.v4 = v4;
+    }
+
+    const usize rem = n - pos;
+    assert rem < 32;
+    if (rem > 0) {
+        copy_small(st.mem, 0, data, pos, rem);
+        st.memsize = u32(rem);
+    }
+}
+
+/// Compute the current 64-bit xxHash64 digest without mutating `st`.
+pub u64 xxh64_digest(out Xxh64State st)
+requires st.state_status == 1u32
+requires st.memsize < 32u32
+ensures st.state_status == old(st.state_status)
+ensures st.memsize == old(st.memsize)
+{
+    u64 h64 = 0u64;
+    if (st.large_len != 0u32) {
+        const u64 r1 = rotl64(st.v1, 1u32);
+        const u64 r2 = rotl64(st.v2, 7u32);
+        const u64 r3 = rotl64(st.v3, 12u32);
+        const u64 r4 = rotl64(st.v4, 18u32);
+        wrapping {
+            h64 = r1 + r2 + r3 + r4;
+        }
+        h64 = xxh64_merge_round(h64, st.v1);
+        h64 = xxh64_merge_round(h64, st.v2);
+        h64 = xxh64_merge_round(h64, st.v3);
+        h64 = xxh64_merge_round(h64, st.v4);
+    } else {
+        wrapping {
+            h64 = st.v3 + PRIME64_5;
+        }
+    }
+
+    wrapping {
+        h64 += st.total_len;
+    }
+
+    const usize m = usize(st.memsize);
+    return xxh64_finalize_tail(h64, st.mem, 0, m);
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+inline i32 xxh64_validate_state(out Xxh64State st)
+ensures st.state_status == old(st.state_status)
+ensures st.memsize == old(st.memsize)
+{
+    if (st.state_status != STATE_ACTIVE) {
+        return ERR_INVALID_ARG;
+    }
+    if (st.memsize >= 32u32) {
+        return ERR_INVALID_ARG;
+    }
+    if (st.large_len > 1u32) {
+        return ERR_INVALID_ARG;
+    }
+    if (u64(st.memsize) != (st.total_len & 31u64)) {
+        return ERR_INVALID_ARG;
+    }
+    if (st.total_len >= 32u64 && st.large_len == 0u32) {
+        return ERR_INVALID_ARG;
+    }
+    return ERR_OK;
+}
+
+/// C ABI: One-shot xxHash64 over arbitrarily large buffers.
+export c u64 rhn_xxh64(noalias const u8[] data, u64 seed) {
+    if (data.len <= MAX_CHUNK_SIZE) {
+        return xxh64(data, seed);
+    }
+    Xxh64State st;
+    xxh64_init(st, seed);
+    usize pos = 0;
+    while (pos < data.len)
+    invariant pos <= data.len
+    invariant st.state_status == 1u32
+    invariant st.memsize < 32u32
+    decreases data.len - pos {
+        const usize rem = data.len - pos;
+        usize chunk = rem;
+        if (chunk > MAX_CHUNK_SIZE) {
+            chunk = MAX_CHUNK_SIZE;
+        }
+        const usize next_pos = pos + chunk;
+        assert next_pos <= data.len;
+        assert next_pos > pos;
+        xxh64_update(st, data[pos..next_pos]);
+        pos = next_pos;
+    }
+    return xxh64_digest(st);
+}
+
+/// C ABI: Initialize a streaming `Xxh64State` with `seed`.
+export c void rhn_xxh64_init(out Xxh64State st, u64 seed) {
+    xxh64_init(st, seed);
+}
+
+/// C ABI: Stream arbitrarily large `data` into an initialized `Xxh64State`.
+export c i32 rhn_xxh64_update(out Xxh64State st, noalias const u8[] data) {
+    const i32 rc = xxh64_validate_state(st);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (st.state_status != STATE_ACTIVE || st.memsize >= 32u32) {
+        return ERR_INVALID_ARG;
+    }
+    usize pos = 0;
+    while (pos < data.len)
+    invariant pos <= data.len
+    invariant st.state_status == 1u32
+    invariant st.memsize < 32u32
+    decreases data.len - pos {
+        const usize rem = data.len - pos;
+        usize chunk = rem;
+        if (chunk > MAX_CHUNK_SIZE) {
+            chunk = MAX_CHUNK_SIZE;
+        }
+        const usize next_pos = pos + chunk;
+        assert next_pos <= data.len;
+        assert next_pos > pos;
+        xxh64_update(st, data[pos..next_pos]);
+        pos = next_pos;
+    }
+    return ERR_OK;
+}
+
+/// C ABI: Compute the 64-bit xxHash64 digest without mutating `st`.
+export c i32 rhn_xxh64_digest(out Xxh64State st, out u64 out_hash) {
+    out_hash = 0u64;
+    const i32 rc = xxh64_validate_state(st);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (st.state_status != STATE_ACTIVE || st.memsize >= 32u32) {
+        return ERR_INVALID_ARG;
+    }
+    out_hash = xxh64_digest(st);
+    return ERR_OK;
+}

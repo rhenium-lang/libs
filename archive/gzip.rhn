@@ -1,0 +1,594 @@
+//! Clean-room RFC 1952 Gzip encoder and decoder in verified Rhenium.
+//!
+//! Wraps `zlib.deflate_v2`, `zlib.inflate_v2`, and `zlib.checksum` (`-I ../zlib/ifaces`)
+//! with full RFC 1952 framing:
+//!   - Compression (`gzip_compress_ws`, `gzip_compress_ex_ws`) with optional `FEXTRA`,
+//!     `FNAME`, `FCOMMENT`, and `FHCRC` (CRC-16 of header).
+//!   - Decompression (`gzip_decompress_ws`) supporting single-member and concatenated
+//!     **multi-member gzip streams**, full `FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC` parsing
+//!     and CRC-16 verification, strict reserved-flag rejection, and exact per-member
+//!     CRC-32 + ISIZE (mod 2^32) trailer verification.
+//!   - Zero-copy header inspection (`gzip_parse_header`).
+//!
+//! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved under
+//! `--minimal-tcb` (`domain_step=0`) and `--verify-translation`.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module archive.gzip;
+
+import zlib.checksum as zcrc;
+import zlib.inflate_v2 as zinf;
+import zlib.deflate_v2 as zdef;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_TRUNCATED = -2;
+pub const i32 ERR_INVALID_HEADER = -3;
+pub const i32 ERR_HEADER_CRC_MISMATCH = -4;
+pub const i32 ERR_DEFLATE_ERROR = -5;
+pub const i32 ERR_CRC32_MISMATCH = -6;
+pub const i32 ERR_ISIZE_MISMATCH = -7;
+pub const i32 ERR_OUTPUT_TOO_SMALL = -8;
+pub const i32 ERR_INPUT_TOO_LARGE = -9;
+pub const i32 ERR_WORKSPACE_TOO_SMALL = -10;
+
+pub const usize MAX_COMPRESS_INPUT = 268_435_456;  // 256 MiB
+pub const usize MAX_DECOMPRESS_SIZE = 536_870_912; // 512 MiB
+pub const usize INFLATE_WORKSPACE_U32_LEN = 6144;
+pub const usize DEFLATE_WORKSPACE_U32_LEN = 196_608;
+
+pub const u8 FLG_FTEXT = 0x01u8;
+pub const u8 FLG_FHCRC = 0x02u8;
+pub const u8 FLG_FEXTRA = 0x04u8;
+pub const u8 FLG_FNAME = 0x08u8;
+pub const u8 FLG_FCOMMENT = 0x10u8;
+pub const u8 FLG_RESERVED_MASK = 0xE0u8;
+
+/// Zero-copy parsed RFC 1952 member header metadata (zero struct padding).
+/// Offsets are absolute byte indices into the input gzip buffer.
+pub struct GzipHeaderInfo {
+    u32 mtime;
+    u32 header_len;
+    u32 extra_offset;
+    u32 extra_len;
+    u32 fname_offset;
+    u32 fname_len;
+    u32 fcomment_offset;
+    u32 fcomment_len;
+    u8 flags;
+    u8 xfl;
+    u8 os;
+    u8 has_hcrc;
+    u16 hcrc;
+    u16 reserved;
+}
+
+inline void reset_header_info(out GzipHeaderInfo info)
+ensures info.header_len == 0u32
+modifies info
+{
+    info.mtime = 0u32;
+    info.header_len = 0u32;
+    info.extra_offset = 0u32;
+    info.extra_len = 0u32;
+    info.fname_offset = 0u32;
+    info.fname_len = 0u32;
+    info.fcomment_offset = 0u32;
+    info.fcomment_len = 0u32;
+    info.flags = 0u8;
+    info.xfl = 0u8;
+    info.os = 0u8;
+    info.has_hcrc = 0u8;
+    info.hcrc = 0u16;
+    info.reserved = 0u16;
+}
+
+inline bool has_embedded_nul(const u8[] s) {
+    for (usize i = 0; i < s.len; i++)
+    invariant i <= s.len
+    decreases s.len - i {
+        if (s[i] == 0u8) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void copy_slice(u8[] dst, usize dst_off, const u8[] src)
+requires dst_off <= dst.len
+requires src.len <= dst.len - dst_off
+modifies dst
+{
+    usize i = 0;
+    while (src.len - i >= 16)
+    invariant i <= src.len
+    decreases src.len - i {
+        assert i + 16 <= src.len;
+        assert dst_off + i + 16 <= dst.len;
+        vstore_bytes(dst, dst_off + i, vload_bytes(u8x16, src, i));
+        i += 16;
+    }
+    while (i < src.len)
+    invariant i <= src.len
+    decreases src.len - i {
+        assert dst_off + i < dst.len;
+        dst[dst_off + i] = src[i];
+        i += 1;
+    }
+}
+
+/// Conservative compressed size upper bound for a single-member gzip stream with
+/// a standard 10-byte RFC 1952 header and 8-byte trailer.
+pub usize gzip_compress_bound(usize src_len) {
+    if (src_len > 268_435_456) {
+        return 0;
+    }
+    const usize def_bound = zdef.compress_bound(src_len);
+    if (def_bound == 0 || def_bound > MAX_DECOMPRESS_SIZE) {
+        return 0;
+    }
+    return def_bound + 18;
+}
+
+/// Parse and validate an RFC 1952 member header starting at `member_off` in `src`.
+/// Verifies magic bytes (`1F 8B`), method (`8` DEFLATE), reserved flag bits (`0`),
+/// optional `FEXTRA` / `FNAME` / `FCOMMENT` bounds, and `FHCRC` CRC-16 when present.
+pub i32 gzip_parse_header(const u8[] src, usize member_off, out GzipHeaderInfo info)
+requires src.len <= MAX_DECOMPRESS_SIZE
+requires member_off <= src.len
+ensures usize(info.header_len) <= src.len - member_off
+modifies info
+{
+    reset_header_info(info);
+    if (src.len - member_off < 10) {
+        return ERR_TRUNCATED;
+    }
+    const u8 id1 = src[member_off];
+    const u8 id2 = src[member_off + 1];
+    const u8 cm = src[member_off + 2];
+    const u8 flg = src[member_off + 3];
+    if (id1 != 0x1Fu8 || id2 != 0x8Bu8 || cm != 8u8) {
+        return ERR_INVALID_HEADER;
+    }
+    if ((flg & 0xE0u8) != 0u8) {
+        return ERR_INVALID_HEADER;
+    }
+
+    info.mtime = load_le32(src, member_off + 4);
+    info.xfl = src[member_off + 8];
+    info.os = src[member_off + 9];
+    info.flags = flg;
+
+    usize p = member_off + 10;
+
+    if ((flg & 0x04u8) != 0u8) {
+        if (src.len - p < 2) {
+            return ERR_TRUNCATED;
+        }
+        const usize xlen = usize(load_le16(src, p));
+        p += 2;
+        if (xlen > src.len - p) {
+            return ERR_TRUNCATED;
+        }
+        info.extra_offset = u32(p);
+        info.extra_len = u32(xlen);
+        p += xlen;
+    }
+    if (p > src.len) {
+        return ERR_TRUNCATED;
+    }
+
+    if ((flg & 0x08u8) != 0u8) {
+        const usize start = p;
+        while (p < src.len && src[p] != 0u8)
+        invariant p >= start && p <= src.len
+        decreases src.len - p {
+            p += 1;
+        }
+        if (p >= src.len) {
+            return ERR_TRUNCATED;
+        }
+        info.fname_offset = u32(start);
+        info.fname_len = u32(p - start);
+        p += 1;
+    }
+
+    if ((flg & 0x10u8) != 0u8) {
+        const usize start = p;
+        while (p < src.len && src[p] != 0u8)
+        invariant p >= start && p <= src.len
+        decreases src.len - p {
+            p += 1;
+        }
+        if (p >= src.len) {
+            return ERR_TRUNCATED;
+        }
+        info.fcomment_offset = u32(start);
+        info.fcomment_len = u32(p - start);
+        p += 1;
+    }
+
+    if ((flg & 0x02u8) != 0u8) {
+        if (src.len - p < 2) {
+            return ERR_TRUNCATED;
+        }
+        const u16 expected_hcrc = load_le16(src, p);
+        assert member_off <= p && p <= src.len;
+        const u32 hcrc32 = zcrc.crc32(src[member_off..p]);
+        const u16 actual_hcrc = u16(hcrc32 & 0xFFFFu32);
+        if (actual_hcrc != expected_hcrc) {
+            return ERR_HEADER_CRC_MISMATCH;
+        }
+        info.has_hcrc = 1u8;
+        info.hcrc = expected_hcrc;
+        p += 2;
+    }
+
+    info.header_len = u32(p - member_off);
+    return ERR_OK;
+}
+
+/// Decompress a single-member or concatenated multi-member RFC 1952 gzip stream
+/// using a caller-owned `u32[6144]` inflate workspace.
+pub i32 gzip_decompress_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] ws,
+    out usize out_written,
+    out u32 out_members
+)
+requires src.len <= MAX_DECOMPRESS_SIZE
+requires dst.len <= MAX_DECOMPRESS_SIZE
+requires ws.len >= INFLATE_WORKSPACE_U32_LEN
+ensures out_written <= dst.len
+modifies dst, ws, out_written, out_members
+{
+    out_written = 0;
+    out_members = 0u32;
+    if (src.len == 0) {
+        return ERR_TRUNCATED;
+    }
+
+    usize pos = 0;
+    usize total_out = 0;
+    u32 members = 0u32;
+
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant total_out <= dst.len
+    decreases src.len - pos {
+        GzipHeaderInfo hdr;
+        const i32 hrc = gzip_parse_header(src, pos, hdr);
+        if (hrc != ERR_OK) {
+            return hrc;
+        }
+        const usize hlen = usize(hdr.header_len);
+        if (hlen < 10 || hlen > src.len - pos) {
+            return ERR_INVALID_HEADER;
+        }
+        const usize payload_start = pos + hlen;
+        if (src.len - payload_start < 8) {
+            return ERR_TRUNCATED;
+        }
+        const usize payload_limit = src.len - 8;
+        assert payload_start <= payload_limit && payload_limit <= src.len;
+
+        usize member_written = 0;
+        usize deflate_consumed = 0;
+        const u32 drc = zinf.deflate_decompress_v2_ws(
+            src[payload_start..payload_limit],
+            dst[total_out..dst.len],
+            ws,
+            member_written,
+            deflate_consumed
+        );
+        if (drc != zinf.ERR_OK) {
+            if (drc == zinf.ERR_OUTPUT_TOO_SMALL) {
+                return ERR_OUTPUT_TOO_SMALL;
+            }
+            if (drc == zinf.ERR_TRUNCATED_INPUT) {
+                return ERR_TRUNCATED;
+            }
+            return ERR_DEFLATE_ERROR;
+        }
+
+        const usize trailer_pos = payload_start + deflate_consumed;
+        assert trailer_pos <= payload_limit;
+        assert trailer_pos + 8 <= src.len;
+
+        const u32 expected_crc = load_le32(src, trailer_pos);
+        const u32 expected_isize = load_le32(src, trailer_pos + 4);
+
+        assert total_out + member_written <= dst.len;
+        const u32 actual_crc = zcrc.crc32(dst[total_out..(total_out + member_written)]);
+        if (actual_crc != expected_crc) {
+            return ERR_CRC32_MISMATCH;
+        }
+        const u32 actual_isize = u32(member_written & 0xFFFF_FFFFusize);
+        if (actual_isize != expected_isize) {
+            return ERR_ISIZE_MISMATCH;
+        }
+
+        total_out += member_written;
+        const usize next_pos = trailer_pos + 8;
+        assert next_pos > pos && next_pos <= src.len;
+        pos = next_pos;
+        wrapping {
+            members += 1u32;
+        }
+    }
+
+    out_written = total_out;
+    out_members = members;
+    return ERR_OK;
+}
+
+inline i32 write_gzip_header(
+    u8[] dst,
+    usize body_end,
+    u8 flg,
+    u32 mtime,
+    u8 xfl,
+    u8 os,
+    const u8[] extra,
+    const u8[] fname,
+    const u8[] fcomment,
+    u8 emit_hcrc,
+    out usize out_hdr_len
+)
+requires dst.len <= MAX_DECOMPRESS_SIZE
+requires body_end >= 10 && body_end <= dst.len
+requires extra.len <= 65535
+requires fname.len <= 65535
+requires fcomment.len <= 65535
+ensures out_hdr_len <= body_end
+modifies dst, out_hdr_len
+{
+    out_hdr_len = 0;
+    dst[0] = 0x1Fu8;
+    dst[1] = 0x8Bu8;
+    dst[2] = 8u8;
+    dst[3] = flg;
+    store_le32(dst, 4, mtime);
+    dst[8] = xfl;
+    dst[9] = os;
+
+    usize p = 10;
+    if (extra.len > 0) {
+        const usize next_p = p + 2 + extra.len;
+        if (next_p > body_end) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        store_le16(dst, p, u16(extra.len));
+        copy_slice(dst, p + 2, extra);
+        p = next_p;
+    }
+    if (fname.len > 0) {
+        const usize nul_pos = p + fname.len;
+        const usize next_p = nul_pos + 1;
+        if (next_p > body_end) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        copy_slice(dst, p, fname);
+        dst[nul_pos] = 0u8;
+        p = next_p;
+    }
+    if (fcomment.len > 0) {
+        const usize nul_pos = p + fcomment.len;
+        const usize next_p = nul_pos + 1;
+        if (next_p > body_end) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        copy_slice(dst, p, fcomment);
+        dst[nul_pos] = 0u8;
+        p = next_p;
+    }
+    if (emit_hcrc != 0u8) {
+        const usize next_p = p + 2;
+        if (next_p > body_end) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        const u32 hcrc32 = zcrc.crc32(dst[0..p]);
+        store_le16(dst, p, u16(hcrc32 & 0xFFFFu32));
+        p = next_p;
+    }
+    out_hdr_len = p;
+    return ERR_OK;
+}
+
+/// Compress `src` into an RFC 1952 gzip stream with optional metadata fields
+/// (`extra`, `fname`, `fcomment`, `emit_hcrc`) and caller-owned deflate workspace.
+pub i32 gzip_compress_ex_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    u8 level,
+    u32 mtime,
+    u8 os,
+    const u8[] extra,
+    const u8[] fname,
+    const u8[] fcomment,
+    u8 emit_hcrc,
+    noalias u32[] ws,
+    out usize out_written
+)
+requires src.len <= MAX_COMPRESS_INPUT
+requires dst.len <= MAX_DECOMPRESS_SIZE
+requires ws.len >= DEFLATE_WORKSPACE_U32_LEN
+ensures out_written <= dst.len
+modifies dst, ws, out_written
+{
+    out_written = 0;
+    if (extra.len > 65535) {
+        return ERR_INVALID_ARG;
+    }
+    if (fname.len > 65535 || fcomment.len > 65535) {
+        return ERR_INVALID_ARG;
+    }
+    if (has_embedded_nul(fname) || has_embedded_nul(fcomment)) {
+        return ERR_INVALID_ARG;
+    }
+
+    u8 flg = 0u8;
+    if (extra.len > 0) {
+        flg |= 0x04u8;
+    }
+    if (fname.len > 0) {
+        flg |= 0x08u8;
+    }
+    if (fcomment.len > 0) {
+        flg |= 0x10u8;
+    }
+    if (emit_hcrc != 0u8) {
+        flg |= 0x02u8;
+    }
+
+    if (dst.len < 18) {
+        return ERR_OUTPUT_TOO_SMALL;
+    }
+    const usize body_end = dst.len - 8;
+
+    u8 clamped_level = level;
+    if (clamped_level > 9u8) {
+        clamped_level = 9u8;
+    }
+    u8 xfl = 0u8;
+    if (clamped_level >= 9u8) {
+        xfl = 2u8;
+    } else if (clamped_level <= 1u8) {
+        xfl = 4u8;
+    }
+
+    usize p = 0;
+    const i32 hrc = write_gzip_header(
+        dst, body_end, flg, mtime, xfl, os, extra, fname, fcomment, emit_hcrc, p
+    );
+    if (hrc != ERR_OK) {
+        return hrc;
+    }
+
+    usize body_len = 0;
+    const u32 drc = zdef.deflate_compress_v2_ws(src, dst[p..body_end], clamped_level, ws, body_len);
+    if (drc != zdef.ERR_OK) {
+        if (drc == zdef.ERR_OUTPUT_TOO_SMALL) {
+            return ERR_OUTPUT_TOO_SMALL;
+        }
+        return ERR_DEFLATE_ERROR;
+    }
+
+    const usize trailer_pos = p + body_len;
+    assert trailer_pos + 8 <= dst.len;
+    const u32 crc = zcrc.crc32(src);
+    const u32 isize = u32(src.len & 0xFFFF_FFFFusize);
+    store_le32(dst, trailer_pos, crc);
+    store_le32(dst, trailer_pos + 4, isize);
+
+    out_written = trailer_pos + 8;
+    return ERR_OK;
+}
+
+/// Compress `src` into a standard 10-byte-header RFC 1952 gzip stream.
+pub i32 gzip_compress_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    u8 level,
+    noalias u32[] ws,
+    out usize out_written
+)
+requires src.len <= MAX_COMPRESS_INPUT
+requires dst.len <= MAX_DECOMPRESS_SIZE
+requires ws.len >= DEFLATE_WORKSPACE_U32_LEN
+ensures out_written <= dst.len
+modifies dst, ws, out_written
+{
+    const u8[1] empty = { 0u8 };
+    return gzip_compress_ex_ws(
+        src, dst, level, 0u32, 3u8, empty[0..0], empty[0..0], empty[0..0], 0u8, ws, out_written
+    );
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c usize rhn_gzip_inflate_workspace_u32_len() {
+    return 6144;
+}
+
+export c usize rhn_gzip_deflate_workspace_u32_len() {
+    return 196_608;
+}
+
+export c usize rhn_gzip_compress_bound(usize src_len) {
+    return gzip_compress_bound(src_len);
+}
+
+export c i32 rhn_gzip_parse_header(noalias const u8[] src, usize member_off, out GzipHeaderInfo info) {
+    reset_header_info(info);
+    if (src.len > MAX_DECOMPRESS_SIZE || member_off > src.len) {
+        return ERR_INVALID_ARG;
+    }
+    return gzip_parse_header(src, member_off, info);
+}
+
+export c i32 rhn_gzip_decompress_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    noalias u32[] ws,
+    out usize out_written,
+    out u32 out_members
+)
+{
+    out_written = 0;
+    out_members = 0u32;
+    if (src.len > MAX_DECOMPRESS_SIZE || dst.len > MAX_DECOMPRESS_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (ws.len < INFLATE_WORKSPACE_U32_LEN) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    return gzip_decompress_ws(src, dst, ws, out_written, out_members);
+}
+
+export c i32 rhn_gzip_compress_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    u8 level,
+    noalias u32[] ws,
+    out usize out_written
+)
+{
+    out_written = 0;
+    if (src.len > MAX_COMPRESS_INPUT || dst.len > MAX_DECOMPRESS_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (ws.len < DEFLATE_WORKSPACE_U32_LEN) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    return gzip_compress_ws(src, dst, level, ws, out_written);
+}
+
+export c i32 rhn_gzip_compress_ex_ws(
+    noalias const u8[] src,
+    noalias u8[] dst,
+    u8 level,
+    u32 mtime,
+    u8 os,
+    noalias const u8[] extra,
+    noalias const u8[] fname,
+    noalias const u8[] fcomment,
+    u8 emit_hcrc,
+    noalias u32[] ws,
+    out usize out_written
+)
+{
+    out_written = 0;
+    if (src.len > MAX_COMPRESS_INPUT || dst.len > MAX_DECOMPRESS_SIZE) {
+        return ERR_INPUT_TOO_LARGE;
+    }
+    if (ws.len < DEFLATE_WORKSPACE_U32_LEN) {
+        return ERR_WORKSPACE_TOO_SMALL;
+    }
+    return gzip_compress_ex_ws(
+        src, dst, level, mtime, os, extra, fname, fcomment, emit_hcrc, ws, out_written
+    );
+}

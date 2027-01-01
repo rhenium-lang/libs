@@ -1,0 +1,64 @@
+//! Native Rhenium client composition test for archive.gzip and archive.tar.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module archive.pos_archive_clients;
+
+import archive.gzip as gz;
+import archive.tar as tar;
+
+pub i32 test_gzip_roundtrip(
+    noalias const u8[] src,
+    noalias u8[] comp,
+    noalias u8[] decomp,
+    noalias u32[] def_ws,
+    noalias u32[] inf_ws,
+    out usize out_len
+)
+requires src.len <= gz.MAX_COMPRESS_INPUT
+requires comp.len <= gz.MAX_DECOMPRESS_SIZE
+requires decomp.len <= gz.MAX_DECOMPRESS_SIZE
+requires def_ws.len >= gz.DEFLATE_WORKSPACE_U32_LEN
+requires inf_ws.len >= gz.INFLATE_WORKSPACE_U32_LEN
+modifies comp, decomp, def_ws, inf_ws, out_len
+{
+    out_len = 0;
+    usize comp_len = 0;
+    const i32 rc1 = gz.gzip_compress_ws(src, comp, 6u8, def_ws, comp_len);
+    if (rc1 != gz.ERR_OK) {
+        return rc1;
+    }
+    u32 members = 0u32;
+    return gz.gzip_decompress_ws(comp[0..comp_len], decomp, inf_ws, out_len, members);
+}
+
+pub i32 test_tar_iterate(const u8[] archive, out u32 count)
+requires archive.len <= tar.MAX_ARCHIVE_SIZE
+modifies count
+{
+    count = 0u32;
+    tar.TarReader r;
+    tar.tar_reader_init(r, archive.len);
+    for (usize iter = 0; iter < 1024; iter++)
+    invariant iter <= 1024
+    invariant r.state_status == 1u32
+    invariant r.archive_len == archive.len
+    invariant r.pos <= archive.len
+    decreases 1024 - iter {
+        tar.TarEntry e;
+        const i32 rc = tar.tar_reader_next(r, archive, e);
+        if (rc == tar.ERR_EOF) {
+            return tar.ERR_OK;
+        }
+        if (rc != tar.ERR_OK) {
+            return rc;
+        }
+        const i32 vrc = tar.tar_validate_entry_paths(archive, e);
+        if (vrc != tar.ERR_OK) {
+            return vrc;
+        }
+        wrapping {
+            count += 1u32;
+        }
+    }
+    return tar.ERR_OK;
+}

@@ -1,0 +1,37 @@
+//! Native Rhenium client composition test for hash.crc32c, hash.xxh64, hash.siphash.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module hash.pos_hash_clients;
+
+import hash.crc32c as c;
+import hash.xxh64 as x;
+import hash.siphash as s;
+
+pub u32 test_crc32c_stream(const u8[] a, const u8[] b)
+requires a.len <= c.MAX_CHUNK_SIZE && b.len <= c.MAX_CHUNK_SIZE
+{
+    u32 st = c.crc32c_init();
+    st = c.crc32c_update(st, a);
+    st = c.crc32c_update(st, b);
+    return c.crc32c_final(st);
+}
+
+pub u64 test_xxh64_stream(const u8[] a, const u8[] b, u64 seed)
+requires a.len <= x.MAX_CHUNK_SIZE && b.len <= x.MAX_CHUNK_SIZE
+{
+    x.Xxh64State st;
+    x.xxh64_init(st, seed);
+    x.xxh64_update(st, a);
+    x.xxh64_update(st, b);
+    return x.xxh64_digest(st);
+}
+
+pub u64 test_siphash_stream(secret u64 k0, secret u64 k1, const secret u8[] a, const secret u8[] b)
+requires a.len <= s.MAX_MSG_SIZE && b.len <= s.MAX_MSG_SIZE
+{
+    s.SipHashState st;
+    s.siphash24_init(st, k0, k1);
+    s.siphash_update(st, a);
+    s.siphash_update(st, b);
+    return declassify(s.siphash_final_secret(st));
+}
