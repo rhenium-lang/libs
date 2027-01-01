@@ -1,0 +1,992 @@
+//! Clean-room RFC 8032 Ed25519 digital signatures in Rhenium.
+//!
+//! Security & constant-time architecture:
+//!   - Built on `crypto.x25519`'s constant-time `secret`-typed 5-limb radix-2^51 GF(2^255 - 19)
+//!     arithmetic and `crypto.sha512`'s FIPS 180-4 SHA-512 implementation.
+//!   - Extended twisted Edwards coordinates `(X : Y : Z : T)` with complete unified addition
+//!     and zero-negation dedicated doubling.
+//!   - Keypair derivation (`ed25519_public_key`, `ed25519_keypair`) and deterministic signing
+//!     (`ed25519_sign`) operate on `secret` seeds, private scalars, and nonces using a
+//!     4-bit fixed-window constant-time scalar multiplication (`ct_select` linear table scan,
+//!     zero secret-dependent branches or memory indices) and constant-time mod-L scalar
+//!     reduction (`sc_reduce64`, `sc_muladd`).
+//!   - `ed25519_sign` derives `(s, prefix, pk)` directly from the 32-byte `secret` seed,
+//!     eliminating the classic mismatched-public-key API misuse attack.
+//!   - Strict RFC 8032 Section 5.1.7 verification (`ed25519_verify`): enforces canonical
+//!     `0 <= S < L`, canonical `0 <= y < p` and non-negative-zero `x` for both `pk` and `R`,
+//!     rejects small-order public keys (`[8]A == O`) and small-order `R` (`[8]R == O`), and
+//!     verifies the strict non-cofactored group equation `[S]B == R + [k]A`.
+//!   - Zeroization boundary: escaping wipes are preserved at `-O2`/`-O3`; non-escaping stack
+//!     temporary wipes are source-level defense-in-depth subject to LLVM dead-store elimination
+//!     until a compiler volatile-zeroize intrinsic is exposed.
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime symbols.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.ed25519;
+
+import crypto.sha512 as sha512;
+import crypto.x25519 as x25519;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_AUTH_FAILED = -2;
+
+pub const usize ED25519_SEED_LEN = 32;
+pub const usize ED25519_PUBLIC_KEY_LEN = 32;
+pub const usize ED25519_SECRET_KEY_LEN = 64;
+pub const usize ED25519_SIGNATURE_LEN = 64;
+pub const usize MAX_MSG_SIZE = 268_435_456; // 256 MiB
+
+// RFC 8032 Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493 (LE u64x4).
+const u64 L0 = 0x5812631a5cf5d3edu64;
+const u64 L1 = 0x14def9dea2f79cd6u64;
+const u64 L2 = 0x0000000000000000u64;
+const u64 L3 = 0x1000000000000000u64;
+
+// ============================================================================
+// Constant-Time Opaque-Zero & Helper Primitives
+// ============================================================================
+
+inline secret u8 ct_opaque_zero_u8() {
+    const secret bool f = false;
+    return ct_select(f, 1u8, 0u8);
+}
+
+inline secret u8x16 ct_opaque_zero_u8x16() {
+    const secret bool f = false;
+    return ct_select(f, u8x16(1), u8x16(0));
+}
+
+inline void wipe_secret_slice(secret u8[] buf)
+modifies buf
+{
+    const secret u8x16 z16 = ct_opaque_zero_u8x16();
+    const secret u8 z1 = ct_opaque_zero_u8();
+    usize i = 0;
+    while (buf.len - i >= 16)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        assert i + 16 <= buf.len;
+        vstore_bytes(buf, i, vload_bytes(u8x16, buf, i) & z16);
+        i += 16;
+    }
+    while (i < buf.len)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        buf[i] = buf[i] & z1;
+        i++;
+    }
+}
+
+inline bool ct_declassify_bool(secret bool b) {
+    return declassify(ct_select(b, 1u8, 0u8)) != 0u8;
+}
+
+// ============================================================================
+// Ed25519 Curve Constants in GF(2^255 - 19) (5-limb radix-2^51)
+// ============================================================================
+
+inline void fe_const_d(out x25519.Fe25519 f)
+modifies f
+{
+    x25519.fe_from_limbs(
+        0x34dca135978a3u64, 0x1a8283b156ebdu64, 0x5e7a26001c029u64,
+        0x739c663a03cbbu64, 0x52036cee2b6ffu64, f
+    );
+}
+
+inline void fe_const_2d(out x25519.Fe25519 f)
+modifies f
+{
+    x25519.fe_from_limbs(
+        0x69b9426b2f159u64, 0x35050762add7au64, 0x3cf44c0038052u64,
+        0x6738cc7407977u64, 0x2406d9dc56dffu64, f
+    );
+}
+
+inline void fe_const_sqrt_m1(out x25519.Fe25519 f)
+modifies f
+{
+    x25519.fe_from_limbs(
+        0x61b274a0ea0b0u64, 0x0d5a5fc8f189du64, 0x7ef5e9cbd0c60u64,
+        0x78595a6804c9eu64, 0x2b8324804fc1du64, f
+    );
+}
+
+// ============================================================================
+// Extended Twisted Edwards Coordinates `(X : Y : Z : T)` on -x^2 + y^2 = 1 + d*x^2*y^2
+// ============================================================================
+
+struct GeExt {
+    x25519.Fe25519 x;
+    x25519.Fe25519 y;
+    x25519.Fe25519 z;
+    x25519.Fe25519 t;
+}
+
+void ge_identity(out GeExt p)
+modifies p
+{
+    x25519.fe_zero(p.x);
+    x25519.fe_one(p.y);
+    x25519.fe_one(p.z);
+    x25519.fe_zero(p.t);
+}
+
+void ge_zeroize(out GeExt p)
+modifies p
+{
+    x25519.fe_zeroize(p.x);
+    x25519.fe_zeroize(p.y);
+    x25519.fe_zeroize(p.z);
+    x25519.fe_zeroize(p.t);
+}
+
+void ge_copy(const GeExt src, out GeExt dst)
+modifies dst
+{
+    x25519.fe_copy(src.x, dst.x);
+    x25519.fe_copy(src.y, dst.y);
+    x25519.fe_copy(src.z, dst.z);
+    x25519.fe_copy(src.t, dst.t);
+}
+
+void ge_cmov(secret bool cond, const GeExt src, out GeExt dst)
+modifies dst
+{
+    x25519.fe_cmov(cond, src.x, dst.x);
+    x25519.fe_cmov(cond, src.y, dst.y);
+    x25519.fe_cmov(cond, src.z, dst.z);
+    x25519.fe_cmov(cond, src.t, dst.t);
+}
+
+void ge_basepoint(out GeExt b)
+modifies b
+{
+    x25519.fe_from_limbs(
+        0x62d608f25d51au64, 0x412a4b4f6592au64, 0x75b7171a4b31du64,
+        0x1ff60527118feu64, 0x216936d3cd6e5u64, b.x
+    );
+    x25519.fe_from_limbs(
+        0x6666666666658u64, 0x4ccccccccccccu64, 0x1999999999999u64,
+        0x3333333333333u64, 0x6666666666666u64, b.y
+    );
+    x25519.fe_one(b.z);
+    x25519.fe_from_limbs(
+        0x68ab3a5b7dda3u64, 0x00eea2a5eadbbu64, 0x2af8df483c27eu64,
+        0x332b375274732u64, 0x67875f0fd78b7u64, b.t
+    );
+}
+
+void ge_neg(const GeExt p, out GeExt r)
+modifies r
+{
+    x25519.fe_neg(p.x, r.x);
+    x25519.fe_copy(p.y, r.y);
+    x25519.fe_copy(p.z, r.z);
+    x25519.fe_neg(p.t, r.t);
+}
+
+// Complete unified extended twisted Edwards addition (a = -1): handles P == Q, O, -Q.
+void ge_add(const GeExt p, const GeExt q, out GeExt r)
+modifies r
+{
+    x25519.Fe25519 y1_m_x1;
+    x25519.Fe25519 y2_m_x2;
+    x25519.Fe25519 y1_p_x1;
+    x25519.Fe25519 y2_p_x2;
+    x25519.Fe25519 a;
+    x25519.Fe25519 b;
+    x25519.Fe25519 c;
+    x25519.Fe25519 d;
+    x25519.Fe25519 e;
+    x25519.Fe25519 f;
+    x25519.Fe25519 g;
+    x25519.Fe25519 h;
+    x25519.Fe25519 k2d;
+    x25519.Fe25519 tmp;
+
+    x25519.fe_sub(p.y, p.x, y1_m_x1);
+    x25519.fe_sub(q.y, q.x, y2_m_x2);
+    x25519.fe_mul(y1_m_x1, y2_m_x2, a);
+
+    x25519.fe_add(p.y, p.x, y1_p_x1);
+    x25519.fe_add(q.y, q.x, y2_p_x2);
+    x25519.fe_mul(y1_p_x1, y2_p_x2, b);
+
+    fe_const_2d(k2d);
+    x25519.fe_mul(p.t, q.t, tmp);
+    x25519.fe_mul(tmp, k2d, c);
+
+    x25519.fe_mul(p.z, q.z, tmp);
+    x25519.fe_add(tmp, tmp, d);
+
+    x25519.fe_sub(b, a, e);
+    x25519.fe_sub(d, c, f);
+    x25519.fe_add(d, c, g);
+    x25519.fe_add(b, a, h);
+
+    x25519.fe_mul(e, f, r.x);
+    x25519.fe_mul(g, h, r.y);
+    x25519.fe_mul(e, h, r.t);
+    x25519.fe_mul(f, g, r.z);
+
+    x25519.fe_zeroize(y1_m_x1);
+    x25519.fe_zeroize(y2_m_x2);
+    x25519.fe_zeroize(y1_p_x1);
+    x25519.fe_zeroize(y2_p_x2);
+    x25519.fe_zeroize(a);
+    x25519.fe_zeroize(b);
+    x25519.fe_zeroize(c);
+    x25519.fe_zeroize(d);
+    x25519.fe_zeroize(e);
+    x25519.fe_zeroize(f);
+    x25519.fe_zeroize(g);
+    x25519.fe_zeroize(h);
+    x25519.fe_zeroize(tmp);
+}
+
+// Dedicated extended twisted Edwards point doubling (a = -1, zero negations).
+void ge_double(const GeExt p, out GeExt r)
+modifies r
+{
+    x25519.Fe25519 a;
+    x25519.Fe25519 b;
+    x25519.Fe25519 z2;
+    x25519.Fe25519 c;
+    x25519.Fe25519 g;
+    x25519.Fe25519 f;
+    x25519.Fe25519 h;
+    x25519.Fe25519 xy;
+    x25519.Fe25519 xy2;
+    x25519.Fe25519 e;
+
+    x25519.fe_sq(p.x, a);
+    x25519.fe_sq(p.y, b);
+    x25519.fe_sq(p.z, z2);
+    x25519.fe_add(z2, z2, c);
+
+    x25519.fe_sub(b, a, g);
+    x25519.fe_sub(c, g, f);
+    x25519.fe_add(a, b, h);
+
+    x25519.fe_add(p.x, p.y, xy);
+    x25519.fe_sq(xy, xy2);
+    x25519.fe_sub(xy2, h, e);
+
+    x25519.fe_mul(e, f, r.x);
+    x25519.fe_mul(g, h, r.y);
+    x25519.fe_mul(e, h, r.t);
+    x25519.fe_mul(f, g, r.z);
+
+    x25519.fe_zeroize(a);
+    x25519.fe_zeroize(b);
+    x25519.fe_zeroize(z2);
+    x25519.fe_zeroize(c);
+    x25519.fe_zeroize(g);
+    x25519.fe_zeroize(f);
+    x25519.fe_zeroize(h);
+    x25519.fe_zeroize(xy);
+    x25519.fe_zeroize(xy2);
+    x25519.fe_zeroize(e);
+}
+
+// Encode extended point into 32-byte RFC 8032 compressed representation.
+void ge_to_bytes(const GeExt p, secret u8[] out32)
+requires out32.len == 32
+modifies out32
+{
+    x25519.Fe25519 recip;
+    x25519.Fe25519 ax;
+    x25519.Fe25519 ay;
+    x25519.fe_inv(p.z, recip);
+    x25519.fe_mul(p.x, recip, ax);
+    x25519.fe_mul(p.y, recip, ay);
+    x25519.fe_to_bytes(ay, out32);
+    const secret u8 sign = x25519.fe_is_negative(ax);
+    secret u8 sign_bit = 0u8;
+    wrapping {
+        sign_bit = sign << 7u8;
+    }
+    out32[31] |= sign_bit;
+    x25519.fe_zeroize(recip);
+    x25519.fe_zeroize(ax);
+    x25519.fe_zeroize(ay);
+}
+
+// Strict RFC 8032 Section 5.1.3 point decoding (public verification inputs only).
+// Rejects non-canonical y >= p, off-curve y, and non-canonical x == 0 with sign bit 1.
+bool ge_from_bytes_strict(const u8[] s, out GeExt p)
+requires s.len == 32
+modifies p
+{
+    ge_identity(p);
+    const u8 x_sign = (s[31] >> 7u8) & 1u8;
+
+    // Strict canonical check: 255-bit little-endian y MUST be < p = 2^255 - 19.
+    const u64 w0 = load_le64(s, 0);
+    const u64 w1 = load_le64(s, 8);
+    const u64 w2 = load_le64(s, 16);
+    const u64 w3 = load_le64(s, 24) & 0x7fffffffffffffffu64;
+    if (w3 == 0x7fffffffffffffffu64 && w2 == 0xffffffffffffffffu64 &&
+        w1 == 0xffffffffffffffffu64 && w0 >= 0xffffffffffffffedu64) {
+        return false;
+    }
+
+    x25519.Fe25519 y;
+    x25519.Fe25519 y2;
+    x25519.Fe25519 one;
+    x25519.Fe25519 u;
+    x25519.Fe25519 v;
+    x25519.Fe25519 d_fe;
+    x25519.Fe25519 dy2;
+    x25519.fe_from_bytes(s, y);
+    x25519.fe_one(one);
+    x25519.fe_sq(y, y2);
+    x25519.fe_sub(y2, one, u); // u = y^2 - 1
+    fe_const_d(d_fe);
+    x25519.fe_mul(d_fe, y2, dy2);
+    x25519.fe_add(dy2, one, v); // v = d*y^2 + 1
+
+    // Candidate root x = u * v^3 * (u * v^7)^((p - 5) / 8)
+    x25519.Fe25519 v2;
+    x25519.Fe25519 v3;
+    x25519.Fe25519 v4;
+    x25519.Fe25519 v7;
+    x25519.Fe25519 uv3;
+    x25519.Fe25519 uv7;
+    x25519.Fe25519 pow;
+    x25519.Fe25519 x;
+    x25519.fe_sq(v, v2);
+    x25519.fe_mul(v2, v, v3);
+    x25519.fe_sq(v2, v4);
+    x25519.fe_mul(v4, v3, v7);
+    x25519.fe_mul(u, v3, uv3);
+    x25519.fe_mul(u, v7, uv7);
+    x25519.fe_pow22523(uv7, pow);
+    x25519.fe_mul(uv3, pow, x);
+
+    // Verify v * x^2 == u or -u.
+    x25519.Fe25519 x2;
+    x25519.Fe25519 vx2;
+    x25519.Fe25519 neg_u;
+    x25519.fe_sq(x, x2);
+    x25519.fe_mul(v, x2, vx2);
+    x25519.fe_neg(u, neg_u);
+
+    const bool is_direct = ct_declassify_bool(x25519.fe_eq(vx2, u));
+    if (!is_direct) {
+        const bool is_neg = ct_declassify_bool(x25519.fe_eq(vx2, neg_u));
+        if (!is_neg) {
+            return false;
+        }
+        x25519.Fe25519 sm1;
+        x25519.Fe25519 x_rot;
+        fe_const_sqrt_m1(sm1);
+        x25519.fe_mul(x, sm1, x_rot);
+        x25519.fe_copy(x_rot, x);
+    }
+
+    // RFC 8032 Section 5.1.3 step 4: if x == 0 and x_sign == 1, decoding fails.
+    const bool x_zero = ct_declassify_bool(x25519.fe_is_zero(x));
+    if (x_zero && x_sign == 1u8) {
+        return false;
+    }
+
+    const u8 cur_sign = declassify(x25519.fe_is_negative(x));
+    if (cur_sign != x_sign) {
+        x25519.Fe25519 neg_x;
+        x25519.fe_neg(x, neg_x);
+        x25519.fe_copy(neg_x, x);
+    }
+
+    x25519.fe_copy(x, p.x);
+    x25519.fe_copy(y, p.y);
+    x25519.fe_one(p.z);
+    x25519.fe_mul(x, y, p.t);
+    return true;
+}
+
+// Check if public point `p` lies in the 8-torsion subgroup (`[8]p == O`).
+bool ge_is_small_order(const GeExt p) {
+    GeExt p2;
+    GeExt p4;
+    GeExt p8;
+    ge_double(p, p2);
+    ge_double(p2, p4);
+    ge_double(p4, p8);
+    const bool x_is_zero = ct_declassify_bool(x25519.fe_is_zero(p8.x));
+    const bool y_eq_z = ct_declassify_bool(x25519.fe_eq(p8.y, p8.z));
+    return x_is_zero && y_eq_z;
+}
+
+// Projective equality check on public verification points: X1*Z2 == X2*Z1 && Y1*Z2 == Y2*Z1.
+bool ge_eq_pub(const GeExt p, const GeExt q) {
+    x25519.Fe25519 x1z2;
+    x25519.Fe25519 x2z1;
+    x25519.Fe25519 y1z2;
+    x25519.Fe25519 y2z1;
+    x25519.fe_mul(p.x, q.z, x1z2);
+    x25519.fe_mul(q.x, p.z, x2z1);
+    x25519.fe_mul(p.y, q.z, y1z2);
+    x25519.fe_mul(q.y, p.z, y2z1);
+    const bool x_ok = ct_declassify_bool(x25519.fe_eq(x1z2, x2z1));
+    const bool y_ok = ct_declassify_bool(x25519.fe_eq(y1z2, y2z1));
+    return x_ok && y_ok;
+}
+
+// ============================================================================
+// Constant-Time 4-Bit Fixed-Window Basepoint Scalar Multiplication (`[sc]B`)
+// ============================================================================
+
+void ge_scalarmult_base_ct(const secret u8[] sc, out GeExt out_pt)
+requires sc.len == 32
+modifies out_pt
+{
+    GeExt[16] tbl;
+    GeExt base;
+    ge_identity(tbl[0]);
+    ge_basepoint(base);
+    ge_copy(base, tbl[1]);
+    for (usize j = 2; j < 16; j++)
+    invariant j >= 2 && j <= 16
+    decreases 16 - j {
+        GeExt next_pt;
+        ge_add(tbl[j - 1], base, next_pt);
+        ge_copy(next_pt, tbl[j]);
+    }
+
+    GeExt acc;
+    GeExt tmp;
+    GeExt selected;
+    ge_identity(acc);
+
+    // Process 64 nibbles from MSB (byte 31 high nibble) to LSB (byte 0 low nibble).
+    for (usize idx = 0; idx < 64; idx++)
+    invariant idx <= 64
+    decreases 64 - idx {
+        if (idx > 0) {
+            ge_double(acc, tmp);
+            ge_double(tmp, acc);
+            ge_double(acc, tmp);
+            ge_double(tmp, acc);
+        }
+        const usize byte_i = 31 - (idx / 2);
+        assert byte_i < 32;
+        const secret u8 raw_b = sc[byte_i];
+        secret u8 nib = 0u8;
+        if (idx % 2 == 0) {
+            nib = (raw_b >> 4u8) & 0x0fu8;
+        } else {
+            nib = raw_b & 0x0fu8;
+        }
+
+        // Constant-time linear table scan (public index `j`, `ct_select` blend).
+        ge_identity(selected);
+        for (usize j = 1; j < 16; j++)
+        invariant j >= 1 && j <= 16
+        decreases 16 - j {
+            const secret bool hit = nib == u8(j);
+            ge_cmov(hit, tbl[j], selected);
+        }
+
+        ge_add(acc, selected, tmp);
+        ge_copy(tmp, acc);
+    }
+
+    ge_copy(acc, out_pt);
+
+    ge_zeroize(acc);
+    ge_zeroize(tmp);
+    ge_zeroize(selected);
+    for (usize j = 0; j < 16; j++)
+    invariant j <= 16
+    decreases 16 - j {
+        ge_zeroize(tbl[j]);
+    }
+}
+
+// Public simultaneous double-scalar multiplication for verification: `[s]B + [k](-A)`.
+void ge_double_scalarmult_pub(
+    const u8[] s_bytes,
+    const u8[] k_bytes,
+    const GeExt neg_a,
+    out GeExt out_pt
+)
+requires s_bytes.len == 32
+requires k_bytes.len == 32
+modifies out_pt
+{
+    GeExt b_pt;
+    GeExt b_plus_neg_a;
+    ge_basepoint(b_pt);
+    ge_add(b_pt, neg_a, b_plus_neg_a);
+
+    GeExt acc;
+    GeExt tmp;
+    ge_identity(acc);
+
+    for (usize step = 0; step < 256; step++)
+    invariant step <= 256
+    decreases 256 - step {
+        const usize bit = 255 - step;
+        const usize byte_i = bit / 8;
+        const u8 bit_off = u8(bit % 8);
+        assert byte_i < 32;
+        const u8 sb = (s_bytes[byte_i] >> bit_off) & 1u8;
+        const u8 kb = (k_bytes[byte_i] >> bit_off) & 1u8;
+
+        ge_double(acc, tmp);
+        ge_copy(tmp, acc);
+
+        if (sb != 0u8 && kb != 0u8) {
+            ge_add(acc, b_plus_neg_a, tmp);
+            ge_copy(tmp, acc);
+        } else if (sb != 0u8) {
+            ge_add(acc, b_pt, tmp);
+            ge_copy(tmp, acc);
+        } else if (kb != 0u8) {
+            ge_add(acc, neg_a, tmp);
+            ge_copy(tmp, acc);
+        }
+    }
+    ge_copy(acc, out_pt);
+}
+
+// ============================================================================
+// Constant-Time Scalar Arithmetic Modulo L (`sc_is_canonical`, `sc_reduce64`, `sc_muladd`)
+// ============================================================================
+
+// Check canonical 0 <= s < L on a public 32-byte little-endian scalar.
+bool sc_is_canonical_pub(const u8[] s)
+requires s.len == 32
+{
+    const u64 s0 = load_le64(s, 0);
+    const u64 s1 = load_le64(s, 8);
+    const u64 s2 = load_le64(s, 16);
+    const u64 s3 = load_le64(s, 24);
+    u64 b = 0u64;
+    _ = subb_u64(s0, L0, 0u64, b);
+    _ = subb_u64(s1, L1, b, b);
+    _ = subb_u64(s2, L2, b, b);
+    _ = subb_u64(s3, L3, b, b);
+    return b != 0u64; // borrow == 1 iff s < L
+}
+
+// Constant-time exact reduction of a 512-bit `secret` integer (8 LE u64 limbs) modulo L.
+// Invariant: 0 <= rem < L < 2^253 => 2 * rem + in_bit < 2^254 < 2^256 (zero overflow).
+void sc_reduce_u64x8(const secret u64[] x, secret u8[] out32)
+requires x.len == 8
+requires out32.len == 32
+modifies out32
+{
+    secret u64 r0 = 0u64;
+    secret u64 r1 = 0u64;
+    secret u64 r2 = 0u64;
+    secret u64 r3 = 0u64;
+
+    for (usize step = 0; step < 512; step++)
+    invariant step <= 512
+    decreases 512 - step {
+        const usize bit_pos = 511 - step;
+        const usize word_idx = bit_pos / 64;
+        const u64 bit_off = u64(bit_pos % 64);
+        assert word_idx < 8;
+        const secret u64 in_bit = (x[word_idx] >> bit_off) & 1u64;
+
+        wrapping {
+            r3 = (r3 << 1u64) | (r2 >> 63u64);
+            r2 = (r2 << 1u64) | (r1 >> 63u64);
+            r1 = (r1 << 1u64) | (r0 >> 63u64);
+            r0 = (r0 << 1u64) | in_bit;
+        }
+
+        secret u64 b = 0u64;
+        const secret u64 d0 = subb_u64(r0, L0, 0u64, b);
+        const secret u64 d1 = subb_u64(r1, L1, b, b);
+        const secret u64 d2 = subb_u64(r2, L2, b, b);
+        const secret u64 d3 = subb_u64(r3, L3, b, b);
+        const secret bool ge = b == 0u64;
+        r0 = ct_select(ge, d0, r0);
+        r1 = ct_select(ge, d1, r1);
+        r2 = ct_select(ge, d2, r2);
+        r3 = ct_select(ge, d3, r3);
+    }
+
+    store_le64(out32, 0, r0);
+    store_le64(out32, 8, r1);
+    store_le64(out32, 16, r2);
+    store_le64(out32, 24, r3);
+}
+
+// Constant-time reduction of 64-byte SHA-512 output modulo L into 32 LE bytes.
+void sc_reduce64(const secret u8[] in64, secret u8[] out32)
+requires in64.len == 64
+requires out32.len == 32
+modifies out32
+{
+    secret u64[8] w;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        assert i * 8 + 8 <= 64;
+        w[i] = load_le64(in64, i * 8);
+    }
+    sc_reduce_u64x8(w, out32);
+    const secret u64 z64 = ct_select(false, 1u64, 0u64);
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        w[i] = w[i] & z64;
+    }
+}
+
+// Constant-time `(a * b + c) mod L` for 32-byte LE `secret` scalars.
+// Since (2^256 - 1)^2 + (2^256 - 1) = 2^512 - 2^256 < 2^512, exact product + c fits in 8 u64 limbs.
+void sc_muladd(
+    const secret u8[] a_bytes,
+    const secret u8[] b_bytes,
+    const secret u8[] c_bytes,
+    secret u8[] out32
+)
+requires a_bytes.len == 32
+requires b_bytes.len == 32
+requires c_bytes.len == 32
+requires out32.len == 32
+modifies out32
+{
+    secret u64[4] a;
+    secret u64[4] b;
+    secret u64[8] acc;
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        assert i * 8 + 8 <= 32;
+        a[i] = load_le64(a_bytes, i * 8);
+        b[i] = load_le64(b_bytes, i * 8);
+        acc[i] = load_le64(c_bytes, i * 8);
+        acc[i + 4] = 0u64;
+    }
+
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        secret u64 carry = 0u64;
+        for (usize j = 0; j < 4; j++)
+        invariant j <= 4
+        decreases 4 - j {
+            const usize k = i + j;
+            assert k < 8;
+            secret u64 p_hi = 0u64;
+            const secret u64 p_lo = mul_wide_u64(a[i], b[j], p_hi);
+            secret u64 c1 = 0u64;
+            secret u64 c2 = 0u64;
+            const secret u64 s1 = addc_u64(acc[k], p_lo, 0u64, c1);
+            const secret u64 s2 = addc_u64(s1, carry, 0u64, c2);
+            acc[k] = s2;
+            secret u64 unused = 0u64;
+            const secret u64 hi1 = addc_u64(p_hi, c1, 0u64, unused);
+            carry = addc_u64(hi1, c2, 0u64, unused);
+        }
+        assert i + 4 < 8;
+        secret u64 c_top = 0u64;
+        acc[i + 4] = addc_u64(acc[i + 4], carry, 0u64, c_top);
+        // Propagate any carry out of acc[i+4] into higher limbs (guaranteed 0 out of acc[7]).
+        for (usize m = i + 5; m < 8; m++)
+        invariant m >= i + 5 && m <= 8
+        decreases 8 - m {
+            acc[m] = addc_u64(acc[m], 0u64, c_top, c_top);
+        }
+    }
+
+    sc_reduce_u64x8(acc, out32);
+    const secret u64 z64 = ct_select(false, 1u64, 0u64);
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        a[i] = a[i] & z64;
+        b[i] = b[i] & z64;
+    }
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        acc[i] = acc[i] & z64;
+    }
+}
+
+// Clamp RFC 8032 Section 5.1.5 secret scalar `s = SHA-512(seed)[0..32]`.
+inline void clamp_ed25519_scalar(secret u8[] s)
+requires s.len == 32
+modifies s
+{
+    s[0] &= 248u8;
+    s[31] &= 127u8;
+    s[31] |= 64u8;
+}
+
+// ============================================================================
+// Public Rhenium RFC 8032 Ed25519 API
+// ============================================================================
+
+/// Derive the 32-byte Ed25519 public key from a 32-byte `secret` seed (RFC 8032 Section 5.1.5).
+pub void ed25519_public_key(
+    const secret u8[] seed,
+    noalias u8[] out_public_key
+)
+requires seed.len == 32
+requires out_public_key.len == 32
+modifies out_public_key
+{
+    secret u8[64] h;
+    sha512.sha512_secret(seed, h);
+    secret u8[32] s;
+    const secret u8 z1 = ct_opaque_zero_u8();
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        s[i] = h[i] ^ z1;
+    }
+    clamp_ed25519_scalar(s);
+
+    GeExt a_pt;
+    ge_scalarmult_base_ct(s, a_pt);
+    secret u8[32] spk;
+    ge_to_bytes(a_pt, spk);
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        out_public_key[i] = declassify(spk[i]);
+    }
+
+    wipe_secret_slice(h);
+    wipe_secret_slice(s);
+    wipe_secret_slice(spk);
+    ge_zeroize(a_pt);
+}
+
+/// Derive an Ed25519 keypair from a 32-byte `secret` seed:
+/// writes 32-byte `out_public_key` and 64-byte `out_secret_key = seed || public_key`.
+pub void ed25519_keypair(
+    const secret u8[] seed,
+    noalias u8[] out_public_key,
+    noalias secret u8[] out_secret_key
+)
+requires seed.len == 32
+requires out_public_key.len == 32
+requires out_secret_key.len == 64
+modifies out_public_key, out_secret_key
+{
+    ed25519_public_key(seed, out_public_key);
+    const secret u8 z1 = ct_opaque_zero_u8();
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        out_secret_key[i] = seed[i] ^ z1;
+        out_secret_key[32 + i] = out_public_key[i] ^ z1;
+    }
+}
+
+/// Produce a deterministic 64-byte RFC 8032 Ed25519 signature directly from a 32-byte
+/// `secret` seed and message `msg`. Derives `(s, prefix, pk)` internally from `seed`.
+pub void ed25519_sign(
+    const secret u8[] seed,
+    const u8[] msg,
+    noalias u8[] out_sig
+)
+requires seed.len == 32
+requires msg.len <= MAX_MSG_SIZE
+requires out_sig.len == 64
+modifies out_sig
+{
+    // Step 1: h = SHA-512(seed); s = clamp(h[0..32]); prefix = h[32..64]; A = [s]B.
+    secret u8[64] h;
+    sha512.sha512_secret(seed, h);
+    secret u8[32] s;
+    secret u8[32] prefix;
+    const secret u8 z1 = ct_opaque_zero_u8();
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        s[i] = h[i] ^ z1;
+        prefix[i] = h[32 + i] ^ z1;
+    }
+    clamp_ed25519_scalar(s);
+
+    GeExt a_pt;
+    ge_scalarmult_base_ct(s, a_pt);
+    secret u8[32] pk_bytes;
+    ge_to_bytes(a_pt, pk_bytes);
+
+    // Step 2: r = SHA-512(prefix || msg) mod L; R = [r]B.
+    sha512.Sha512State hst;
+    secret u8[64] r_hash;
+    sha512.sha512_init(hst);
+    _ = sha512.sha512_update(hst, prefix);
+    _ = sha512.sha512_update(hst, msg);
+    _ = sha512.sha512_final_secret(hst, r_hash);
+
+    secret u8[32] r_sc;
+    sc_reduce64(r_hash, r_sc);
+
+    GeExt r_pt;
+    ge_scalarmult_base_ct(r_sc, r_pt);
+    secret u8[32] r_bytes;
+    ge_to_bytes(r_pt, r_bytes);
+
+    // Step 3: k = SHA-512(R || A || msg) mod L; S = (r + k * s) mod L.
+    secret u8[64] k_hash;
+    sha512.sha512_init(hst);
+    _ = sha512.sha512_update(hst, r_bytes);
+    _ = sha512.sha512_update(hst, pk_bytes);
+    _ = sha512.sha512_update(hst, msg);
+    _ = sha512.sha512_final_secret(hst, k_hash);
+
+    secret u8[32] k_sc;
+    sc_reduce64(k_hash, k_sc);
+
+    secret u8[32] s_sig;
+    sc_muladd(k_sc, s, r_sc, s_sig);
+
+    // Step 4: Output R || S (intentional public signature output).
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        out_sig[i] = declassify(r_bytes[i]);
+        out_sig[32 + i] = declassify(s_sig[i]);
+    }
+
+    wipe_secret_slice(h);
+    wipe_secret_slice(s);
+    wipe_secret_slice(prefix);
+    wipe_secret_slice(pk_bytes);
+    wipe_secret_slice(r_hash);
+    wipe_secret_slice(r_sc);
+    wipe_secret_slice(r_bytes);
+    wipe_secret_slice(k_hash);
+    wipe_secret_slice(k_sc);
+    wipe_secret_slice(s_sig);
+    ge_zeroize(a_pt);
+    ge_zeroize(r_pt);
+}
+
+/// Strict RFC 8032 Section 5.1.7 Ed25519 signature verification.
+/// Enforces canonical `S < L`, canonical `pk` and `R` point encodings (`y < p`, no `-0`),
+/// rejects small-order public keys (`[8]A == O`), and verifies `[S]B == R + [k]A`.
+pub bool ed25519_verify(
+    const u8[] public_key,
+    const u8[] msg,
+    const u8[] sig
+)
+requires public_key.len == 32
+requires msg.len <= MAX_MSG_SIZE
+requires sig.len == 64
+{
+    // 1. Canonical S < L check (prevents malleability).
+    if (!sc_is_canonical_pub(sig[32..64])) {
+        return false;
+    }
+
+    // 2. Strict canonical decode of public key A + reject small-order public keys.
+    GeExt a_pt;
+    if (!ge_from_bytes_strict(public_key, a_pt)) {
+        return false;
+    }
+    if (ge_is_small_order(a_pt)) {
+        return false;
+    }
+
+    // 3. Strict canonical decode of R + reject small-order R.
+    GeExt r_pt;
+    if (!ge_from_bytes_strict(sig[0..32], r_pt)) {
+        return false;
+    }
+    if (ge_is_small_order(r_pt)) {
+        return false;
+    }
+
+    // 4. k = SHA-512(R || A || msg) mod L.
+    sha512.Sha512State hst;
+    secret u8[64] k_hash;
+    sha512.sha512_init(hst);
+    _ = sha512.sha512_update(hst, sig[0..32]);
+    _ = sha512.sha512_update(hst, public_key);
+    _ = sha512.sha512_update(hst, msg);
+    _ = sha512.sha512_final_secret(hst, k_hash);
+
+    secret u8[32] k_sc_s;
+    sc_reduce64(k_hash, k_sc_s);
+    u8[32] k_pub;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        k_pub[i] = declassify(k_sc_s[i]);
+    }
+
+    // 5. Verify [S]B - [k]A == R.
+    GeExt neg_a;
+    ge_neg(a_pt, neg_a);
+    GeExt check_pt;
+    ge_double_scalarmult_pub(sig[32..64], k_pub, neg_a, check_pt);
+
+    return ge_eq_pub(check_pt, r_pt);
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+/// C ABI: Derive 32-byte Ed25519 public key from 32-byte `secret` seed.
+export c i32 rhn_ed25519_public_key(
+    noalias const secret u8[] seed,
+    noalias u8[] out_public_key
+)
+{
+    if (seed.len != 32 || out_public_key.len != 32) {
+        return ERR_INVALID_ARG;
+    }
+    ed25519_public_key(seed, out_public_key);
+    return ERR_OK;
+}
+
+/// C ABI: Derive Ed25519 keypair (`out_public_key[32]` and `out_secret_key[64] = seed || pk`).
+export c i32 rhn_ed25519_keypair(
+    noalias const secret u8[] seed,
+    noalias u8[] out_public_key,
+    noalias secret u8[] out_secret_key
+)
+{
+    if (seed.len != 32 || out_public_key.len != 32 || out_secret_key.len != 64) {
+        return ERR_INVALID_ARG;
+    }
+    ed25519_keypair(seed, out_public_key, out_secret_key);
+    return ERR_OK;
+}
+
+/// C ABI: Deterministic RFC 8032 Ed25519 signing from 32-byte `secret` seed.
+export c i32 rhn_ed25519_sign(
+    noalias const secret u8[] seed,
+    noalias const u8[] msg,
+    noalias u8[] out_sig
+)
+{
+    if (seed.len != 32 || msg.len > MAX_MSG_SIZE || out_sig.len != 64) {
+        return ERR_INVALID_ARG;
+    }
+    ed25519_sign(seed, msg, out_sig);
+    return ERR_OK;
+}
+
+/// C ABI: Strict RFC 8032 Ed25519 signature verification.
+/// Returns `0` (`ERR_OK`) on valid signature, `-1` (`ERR_INVALID_ARG`) on bad lengths,
+/// or `-2` (`ERR_AUTH_FAILED`) on invalid/malformed/non-canonical signature or small-order key.
+export c i32 rhn_ed25519_verify(
+    noalias const u8[] public_key,
+    noalias const u8[] msg,
+    noalias const u8[] sig
+)
+{
+    if (public_key.len != 32 || msg.len > MAX_MSG_SIZE || sig.len != 64) {
+        return ERR_INVALID_ARG;
+    }
+    return ed25519_verify(public_key, msg, sig) ? ERR_OK : ERR_AUTH_FAILED;
+}

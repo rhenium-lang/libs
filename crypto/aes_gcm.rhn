@@ -1,0 +1,1844 @@
+//! Clean-room NIST FIPS 197 AES-128 / AES-256 and NIST SP 800-38D AES-128-GCM / AES-256-GCM
+//! in Rhenium.
+//!
+//! Security & constant-time architecture:
+//!   - 100% table-free, bitsliced AES-128 and AES-256 (`secret`-typed end-to-end):
+//!     NO S-box lookup tables or T-tables indexed by secret bytes. SubBytes uses a
+//!     clean-room GF(((2^2)^2)^2) tower-field algebraic circuit operating simultaneously
+//!     across 8 blocks (`secret u64x2`, portable SSE2/NEON) or 4 blocks (`secret u64`).
+//!   - 100% table-free, constant-time Karatsuba GF(2^128) GHASH with runtime
+//!     `cpu_has("pclmul")` (x86-64 `clmul_u64x2` -> PCLMULQDQ) and `cpu_has("pmull")`
+//!     (AArch64 `clmul_u64x2` -> PMULL) dispatch, plus a `ct_select`-barriered portable
+//!     64x64->128 carry-less multiply fallback immune to LLVM select-to-branch lowering.
+//!   - Supports both standard 96-bit (12-byte) nonces and arbitrary non-empty nonce lengths
+//!     via SP 800-38D Section 7.1 GHASH J0 derivation.
+//!   - Verify-then-decrypt `open` checks the 16-byte tag in constant time (`ct_select`
+//!     optimizer barrier) and fail-closed zeroizes `plaintext` on authentication failure or
+//!     invalid arguments.
+//!   - Zeroization boundary: escaping wipes (including caller `plaintext` on `open` error)
+//!     survive `-O2`/`-O3`; internal stack temporary wipes are source-level defense-in-depth
+//!     subject to LLVM dead-store elimination until a volatile-zeroize intrinsic is exposed.
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero Rhenium runtime symbols.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.aes_gcm;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_AUTH_FAILED = -2;
+
+pub const usize AES128_KEY_LEN = 16;
+pub const usize AES256_KEY_LEN = 32;
+pub const usize AES_BLOCK_LEN = 16;
+pub const usize AES_GCM_NONCE_LEN = 12;
+pub const usize AES_GCM_TAG_LEN = 16;
+pub const usize MAX_MSG_SIZE = 268_435_456; // 256 MiB (strictly < SP 800-38D 2^36 - 32 B limit)
+
+// FIPS 197 round constants (indexed only by public round counter).
+const u8[10] AES_RCON = {
+    0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8,
+    0x20u8, 0x40u8, 0x80u8, 0x1bu8, 0x36u8,
+};
+
+// ============================================================================
+// Constant-Time Opaque-Zero, Copy, & Tag Comparison Helpers (zero libc calls)
+// ============================================================================
+
+inline secret u8 ct_opaque_zero_u8() {
+    const secret bool f = false;
+    return ct_select(f, 1u8, 0u8);
+}
+
+inline secret u64 ct_opaque_zero_u64() {
+    const secret bool f = false;
+    return ct_select(f, 1u64, 0u64);
+}
+
+inline secret u8x16 ct_opaque_zero_u8x16() {
+    const secret bool f = false;
+    return ct_select(f, u8x16(1), u8x16(0));
+}
+
+inline void wipe_secret_slice(secret u8[] buf)
+modifies buf
+{
+    const secret u8x16 z16 = ct_opaque_zero_u8x16();
+    const secret u8 z1 = ct_opaque_zero_u8();
+    usize i = 0;
+    while (buf.len - i >= 16)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        assert i + 16 <= buf.len;
+        vstore_bytes(buf, i, vload_bytes(u8x16, buf, i) & z16);
+        i += 16;
+    }
+    while (i < buf.len)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        buf[i] = buf[i] & z1;
+        i++;
+    }
+}
+
+inline void wipe_secret_u64_slice(secret u64[] buf)
+modifies buf
+{
+    const secret u64 z64 = ct_opaque_zero_u64();
+    for (usize i = 0; i < buf.len; i++)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        buf[i] = buf[i] & z64;
+    }
+}
+
+/// Constant-time 16-byte tag equality returning `secret bool`.
+pub secret bool ct_eq_16(const secret u8[] a, const secret u8[] b)
+requires a.len == 16
+requires b.len == 16
+{
+    secret u8 diff = 0u8;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        diff |= a[i] ^ b[i];
+    }
+    return diff == 0u8;
+}
+
+inline bool ct_declassify_eq(secret bool eq) {
+    return declassify(ct_select(eq, 1u8, 0u8)) != 0u8;
+}
+
+// ============================================================================
+// Bitsliced 4-Block (`secret u64`) & 8-Block (`secret u64x2`) Transpose
+//
+// Layout: each `u64` holds 4 AES blocks (block m in bits [16*m .. 16*m + 15]),
+// where within each 16-bit block, column c and row r sit at bit `4*c + r`.
+// `b[k]` holds bit `k` (0..7) of all 64 bytes across the 4 blocks.
+// ============================================================================
+
+inline secret u64 bit_transpose_8x8(secret u64 x) {
+    wrapping {
+        secret u64 t = (x ^ (x >> 7u64)) & 0x00AA00AA00AA00AAu64;
+        x ^= t ^ (t << 7u64);
+        t = (x ^ (x >> 14u64)) & 0x0000CCCC0000CCCCu64;
+        x ^= t ^ (t << 14u64);
+        t = (x ^ (x >> 28u64)) & 0x00000000F0F0F0F0u64;
+        x ^= t ^ (t << 28u64);
+    }
+    return x;
+}
+
+inline void byte_transpose_8x8(secret u64[] w)
+requires w.len == 8
+modifies w
+{
+    wrapping {
+        // Stage 1: swap odd/even bytes in pairs (0,1), (2,3), (4,5), (6,7)
+        for (usize i = 0; i < 4; i++)
+        invariant i <= 4
+        decreases 4 - i {
+            const usize a = i * 2;
+            const usize b = a + 1;
+            assert b < 8;
+            const secret u64 t = ((w[a] >> 8u64) ^ w[b]) & 0x00FF00FF00FF00FFu64;
+            w[b] ^= t;
+            w[a] ^= t << 8u64;
+        }
+        // Stage 2: swap 16-bit halves in pairs (0,2), (1,3), (4,6), (5,7)
+        secret u64 t0 = ((w[0] >> 16u64) ^ w[2]) & 0x0000FFFF0000FFFFu64;
+        w[2] ^= t0;
+        w[0] ^= t0 << 16u64;
+        t0 = ((w[1] >> 16u64) ^ w[3]) & 0x0000FFFF0000FFFFu64;
+        w[3] ^= t0;
+        w[1] ^= t0 << 16u64;
+        t0 = ((w[4] >> 16u64) ^ w[6]) & 0x0000FFFF0000FFFFu64;
+        w[6] ^= t0;
+        w[4] ^= t0 << 16u64;
+        t0 = ((w[5] >> 16u64) ^ w[7]) & 0x0000FFFF0000FFFFu64;
+        w[7] ^= t0;
+        w[5] ^= t0 << 16u64;
+        // Stage 3: swap 32-bit halves in pairs (0,4), (1,5), (2,6), (3,7)
+        for (usize j = 0; j < 4; j++)
+        invariant j <= 4
+        decreases 4 - j {
+            assert j + 4 < 8;
+            const secret u64 t = ((w[j] >> 32u64) ^ w[j + 4]) & 0x00000000FFFFFFFFu64;
+            w[j + 4] ^= t;
+            w[j] ^= t << 32u64;
+        }
+    }
+}
+
+inline void pack_4blocks(const secret u8[] src, usize off, secret u64[] b)
+requires off <= src.len && src.len - off >= 64
+requires b.len == 8
+modifies b
+{
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        assert off + i * 8 + 8 <= src.len;
+        b[i] = bit_transpose_8x8(load_le64(src, off + i * 8));
+    }
+    byte_transpose_8x8(b);
+}
+
+inline void unpack_4blocks(const secret u64[] b, secret u8[] dst, usize off)
+requires b.len == 8
+requires off <= dst.len && dst.len - off >= 64
+modifies dst
+{
+    secret u64[8] w;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        w[i] = b[i];
+    }
+    byte_transpose_8x8(w);
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        assert off + i * 8 + 8 <= dst.len;
+        store_le64(dst, off + i * 8, bit_transpose_8x8(w[i]));
+    }
+    wipe_secret_u64_slice(w);
+}
+
+// ============================================================================
+// Table-Free Algebraic GF(((2^2)^2)^2) Bitsliced AES S-box
+//
+// Tower field:
+//   GF(2^2) = GF(2)[w] / (w^2 + w + 1)
+//   GF(2^4) = GF(2^2)[v] / (v^2 + v + w)
+//   GF(2^8) = GF(2^4)[y] / (y^2 + y + w*v)
+// Isomorphism root g = 0x7a satisfying g^8 + g^4 + g^3 + g + 1 = 0, followed
+// by FIPS 197 affine transformation A * M^{-1} ^ 0x63.
+// ============================================================================
+
+inline void gf4_mul_u64(
+    secret u64 a0, secret u64 a1,
+    secret u64 b0, secret u64 b1,
+    out secret u64 r0, out secret u64 r1
+)
+{
+    const secret u64 p0 = a0 & b0;
+    const secret u64 p1 = a1 & b1;
+    r0 = p0 ^ p1;
+    r1 = ((a0 ^ a1) & (b0 ^ b1)) ^ p0;
+}
+
+inline void gf16_mul_u64(
+    secret u64 a0, secret u64 a1, secret u64 a2, secret u64 a3,
+    secret u64 b0, secret u64 b1, secret u64 b2, secret u64 b3,
+    out secret u64 r0, out secret u64 r1, out secret u64 r2, out secret u64 r3
+)
+{
+    secret u64 ac0 = 0u64;
+    secret u64 ac1 = 0u64;
+    secret u64 bd0 = 0u64;
+    secret u64 bd1 = 0u64;
+    secret u64 m0 = 0u64;
+    secret u64 m1 = 0u64;
+    gf4_mul_u64(a0, a1, b0, b1, ac0, ac1);
+    gf4_mul_u64(a2, a3, b2, b3, bd0, bd1);
+    gf4_mul_u64(a0 ^ a2, a1 ^ a3, b0 ^ b2, b1 ^ b3, m0, m1);
+    r0 = ac0 ^ bd1;
+    r1 = ac1 ^ bd0 ^ bd1;
+    r2 = m0 ^ ac0;
+    r3 = m1 ^ ac1;
+}
+
+inline void sbox_u64(secret u64[] x)
+requires x.len == 8
+modifies x
+{
+    const secret u64 x0 = x[0];
+    const secret u64 x1 = x[1];
+    const secret u64 x2 = x[2];
+    const secret u64 x3 = x[3];
+    const secret u64 x4 = x[4];
+    const secret u64 x5 = x[5];
+    const secret u64 x6 = x[6];
+    const secret u64 x7 = x[7];
+
+    // Basis change: AES polynomial basis -> Tower field basis.
+    const secret u64 u16 = x1 ^ x6;
+    const secret u64 u57 = x5 ^ x7;
+    const secret u64 u167 = u16 ^ x7;
+    const secret u64 u1456 = u16 ^ x4 ^ x5;
+    const secret u64 t0 = x0 ^ x2;
+    const secret u64 t1 = u167;
+    const secret u64 t2 = x2 ^ x5;
+    const secret u64 t3 = u167 ^ x3;
+    const secret u64 t4 = x1 ^ u57;
+    const secret u64 t5 = u1456;
+    const secret u64 t6 = u1456 ^ x2 ^ x3;
+    const secret u64 t7 = u57;
+
+    // Norm in GF(2^4): a0^2 + a0*a1 + a1^2 * (w*v).
+    const secret u64 a0sq0 = t0 ^ t1 ^ t3;
+    const secret u64 a0sq1 = t1 ^ t2;
+    const secret u64 a0sq2 = t2 ^ t3;
+    const secret u64 a0sq3 = t3;
+
+    const secret u64 l0 = t6;
+    const secret u64 l1 = t6 ^ t7;
+    const secret u64 l2 = t5 ^ t6 ^ t7;
+    const secret u64 l3 = t4 ^ t7;
+
+    secret u64 p0 = 0u64;
+    secret u64 p1 = 0u64;
+    secret u64 p2 = 0u64;
+    secret u64 p3 = 0u64;
+    gf16_mul_u64(t0, t1, t2, t3, t4, t5, t6, t7, p0, p1, p2, p3);
+
+    const secret u64 n0 = a0sq0 ^ p0 ^ l0;
+    const secret u64 n1 = a0sq1 ^ p1 ^ l1;
+    const secret u64 n2 = a0sq2 ^ p2 ^ l2;
+    const secret u64 n3 = a0sq3 ^ p3 ^ l3;
+
+    // Inverse in GF(2^4) via GF(2^2) norm.
+    secret u64 ab0 = 0u64;
+    secret u64 ab1 = 0u64;
+    gf4_mul_u64(n0, n1, n2, n3, ab0, ab1);
+    const secret u64 q0 = n0 ^ n1 ^ ab0 ^ n3;
+    const secret u64 q1 = n1 ^ ab1 ^ n2;
+    const secret u64 qi0 = q0 ^ q1;
+    const secret u64 qi1 = q1;
+
+    secret u64 ni0 = 0u64;
+    secret u64 ni1 = 0u64;
+    secret u64 ni2 = 0u64;
+    secret u64 ni3 = 0u64;
+    gf4_mul_u64(n0 ^ n2, n1 ^ n3, qi0, qi1, ni0, ni1);
+    gf4_mul_u64(n2, n3, qi0, qi1, ni2, ni3);
+
+    // Inverse in GF(2^8).
+    secret u64 y0 = 0u64;
+    secret u64 y1 = 0u64;
+    secret u64 y2 = 0u64;
+    secret u64 y3 = 0u64;
+    secret u64 y4 = 0u64;
+    secret u64 y5 = 0u64;
+    secret u64 y6 = 0u64;
+    secret u64 y7 = 0u64;
+    gf16_mul_u64(t0 ^ t4, t1 ^ t5, t2 ^ t6, t3 ^ t7, ni0, ni1, ni2, ni3, y0, y1, y2, y3);
+    gf16_mul_u64(t4, t5, t6, t7, ni0, ni1, ni2, ni3, y4, y5, y6, y7);
+
+    // Inverse basis change + FIPS 197 affine transformation (^ 0x63).
+    const secret u64 v01 = y0 ^ y1;
+    const secret u64 v45 = y4 ^ y5;
+    const secret u64 v0245 = y0 ^ y2 ^ v45;
+    const secret u64 v2345 = y2 ^ y3 ^ v45;
+    x[0] = ~v0245;
+    x[1] = ~(v01 ^ y2);
+    x[2] = v01;
+    x[3] = v0245 ^ y6;
+    x[4] = y0 ^ y3 ^ v45;
+    x[5] = ~v2345;
+    x[6] = ~(y4 ^ y6 ^ y7);
+    x[7] = y2 ^ y4 ^ y6;
+}
+
+inline void shift_rows_u64(secret u64[] s)
+requires s.len == 8
+modifies s
+{
+    wrapping {
+        for (usize k = 0; k < 8; k++)
+        invariant k <= 8
+        decreases 8 - k {
+            const secret u64 x = s[k];
+            const secret u64 r0 = x & 0x1111111111111111u64;
+            const secret u64 r1 = ((x & 0x2220222022202220u64) >> 4u64) | ((x & 0x0002000200020002u64) << 12u64);
+            const secret u64 r2 = ((x & 0x4400440044004400u64) >> 8u64) | ((x & 0x0044004400440044u64) << 8u64);
+            const secret u64 r3 = ((x & 0x8000800080008000u64) >> 12u64) | ((x & 0x0888088808880888u64) << 4u64);
+            s[k] = r0 | r1 | r2 | r3;
+        }
+    }
+}
+
+inline secret u64 col_rot1_u64(secret u64 x) {
+    wrapping {
+        return ((x & 0xEEEEEEEEEEEEEEEEu64) >> 1u64) | ((x & 0x1111111111111111u64) << 3u64);
+    }
+}
+
+inline secret u64 col_rot2_u64(secret u64 x) {
+    wrapping {
+        return ((x & 0xCCCCCCCCCCCCCCCCu64) >> 2u64) | ((x & 0x3333333333333333u64) << 2u64);
+    }
+}
+
+inline void mix_columns_u64(secret u64[] s)
+requires s.len == 8
+modifies s
+{
+    const secret u64 a0 = col_rot1_u64(s[0]);
+    const secret u64 a1 = col_rot1_u64(s[1]);
+    const secret u64 a2 = col_rot1_u64(s[2]);
+    const secret u64 a3 = col_rot1_u64(s[3]);
+    const secret u64 a4 = col_rot1_u64(s[4]);
+    const secret u64 a5 = col_rot1_u64(s[5]);
+    const secret u64 a6 = col_rot1_u64(s[6]);
+    const secret u64 a7 = col_rot1_u64(s[7]);
+
+    const secret u64 d0 = s[0] ^ a0;
+    const secret u64 d1 = s[1] ^ a1;
+    const secret u64 d2 = s[2] ^ a2;
+    const secret u64 d3 = s[3] ^ a3;
+    const secret u64 d4 = s[4] ^ a4;
+    const secret u64 d5 = s[5] ^ a5;
+    const secret u64 d6 = s[6] ^ a6;
+    const secret u64 d7 = s[7] ^ a7;
+
+    s[0] = d7 ^ a0 ^ col_rot2_u64(d0);
+    s[1] = d0 ^ d7 ^ a1 ^ col_rot2_u64(d1);
+    s[2] = d1 ^ a2 ^ col_rot2_u64(d2);
+    s[3] = d2 ^ d7 ^ a3 ^ col_rot2_u64(d3);
+    s[4] = d3 ^ d7 ^ a4 ^ col_rot2_u64(d4);
+    s[5] = d4 ^ a5 ^ col_rot2_u64(d5);
+    s[6] = d5 ^ a6 ^ col_rot2_u64(d6);
+    s[7] = d6 ^ a7 ^ col_rot2_u64(d7);
+}
+
+// ============================================================================
+// Portable 8-Block 128-bit SIMD Bitsliced AES (`secret u64x2`, SSE2 / NEON)
+// ============================================================================
+
+inline void gf4_mul_u64x2(
+    secret u64x2 a0, secret u64x2 a1,
+    secret u64x2 b0, secret u64x2 b1,
+    out secret u64x2 r0, out secret u64x2 r1
+)
+{
+    const secret u64x2 p0 = a0 & b0;
+    const secret u64x2 p1 = a1 & b1;
+    r0 = p0 ^ p1;
+    r1 = ((a0 ^ a1) & (b0 ^ b1)) ^ p0;
+}
+
+inline void gf16_mul_u64x2(
+    secret u64x2 a0, secret u64x2 a1, secret u64x2 a2, secret u64x2 a3,
+    secret u64x2 b0, secret u64x2 b1, secret u64x2 b2, secret u64x2 b3,
+    out secret u64x2 r0, out secret u64x2 r1, out secret u64x2 r2, out secret u64x2 r3
+)
+{
+    secret u64x2 ac0 = u64x2(0u64);
+    secret u64x2 ac1 = u64x2(0u64);
+    secret u64x2 bd0 = u64x2(0u64);
+    secret u64x2 bd1 = u64x2(0u64);
+    secret u64x2 m0 = u64x2(0u64);
+    secret u64x2 m1 = u64x2(0u64);
+    gf4_mul_u64x2(a0, a1, b0, b1, ac0, ac1);
+    gf4_mul_u64x2(a2, a3, b2, b3, bd0, bd1);
+    gf4_mul_u64x2(a0 ^ a2, a1 ^ a3, b0 ^ b2, b1 ^ b3, m0, m1);
+    r0 = ac0 ^ bd1;
+    r1 = ac1 ^ bd0 ^ bd1;
+    r2 = m0 ^ ac0;
+    r3 = m1 ^ ac1;
+}
+
+inline void sbox_u64x2(secret u64x2[] x)
+requires x.len == 8
+modifies x
+{
+    const secret u64x2 x0 = x[0];
+    const secret u64x2 x1 = x[1];
+    const secret u64x2 x2 = x[2];
+    const secret u64x2 x3 = x[3];
+    const secret u64x2 x4 = x[4];
+    const secret u64x2 x5 = x[5];
+    const secret u64x2 x6 = x[6];
+    const secret u64x2 x7 = x[7];
+
+    const secret u64x2 u16 = x1 ^ x6;
+    const secret u64x2 u57 = x5 ^ x7;
+    const secret u64x2 u167 = u16 ^ x7;
+    const secret u64x2 u1456 = u16 ^ x4 ^ x5;
+    const secret u64x2 t0 = x0 ^ x2;
+    const secret u64x2 t1 = u167;
+    const secret u64x2 t2 = x2 ^ x5;
+    const secret u64x2 t3 = u167 ^ x3;
+    const secret u64x2 t4 = x1 ^ u57;
+    const secret u64x2 t5 = u1456;
+    const secret u64x2 t6 = u1456 ^ x2 ^ x3;
+    const secret u64x2 t7 = u57;
+
+    const secret u64x2 a0sq0 = t0 ^ t1 ^ t3;
+    const secret u64x2 a0sq1 = t1 ^ t2;
+    const secret u64x2 a0sq2 = t2 ^ t3;
+    const secret u64x2 a0sq3 = t3;
+
+    const secret u64x2 l0 = t6;
+    const secret u64x2 l1 = t6 ^ t7;
+    const secret u64x2 l2 = t5 ^ t6 ^ t7;
+    const secret u64x2 l3 = t4 ^ t7;
+
+    secret u64x2 p0 = u64x2(0u64);
+    secret u64x2 p1 = u64x2(0u64);
+    secret u64x2 p2 = u64x2(0u64);
+    secret u64x2 p3 = u64x2(0u64);
+    gf16_mul_u64x2(t0, t1, t2, t3, t4, t5, t6, t7, p0, p1, p2, p3);
+
+    const secret u64x2 n0 = a0sq0 ^ p0 ^ l0;
+    const secret u64x2 n1 = a0sq1 ^ p1 ^ l1;
+    const secret u64x2 n2 = a0sq2 ^ p2 ^ l2;
+    const secret u64x2 n3 = a0sq3 ^ p3 ^ l3;
+
+    secret u64x2 ab0 = u64x2(0u64);
+    secret u64x2 ab1 = u64x2(0u64);
+    gf4_mul_u64x2(n0, n1, n2, n3, ab0, ab1);
+    const secret u64x2 q0 = n0 ^ n1 ^ ab0 ^ n3;
+    const secret u64x2 q1 = n1 ^ ab1 ^ n2;
+    const secret u64x2 qi0 = q0 ^ q1;
+    const secret u64x2 qi1 = q1;
+
+    secret u64x2 ni0 = u64x2(0u64);
+    secret u64x2 ni1 = u64x2(0u64);
+    secret u64x2 ni2 = u64x2(0u64);
+    secret u64x2 ni3 = u64x2(0u64);
+    gf4_mul_u64x2(n0 ^ n2, n1 ^ n3, qi0, qi1, ni0, ni1);
+    gf4_mul_u64x2(n2, n3, qi0, qi1, ni2, ni3);
+
+    secret u64x2 y0 = u64x2(0u64);
+    secret u64x2 y1 = u64x2(0u64);
+    secret u64x2 y2 = u64x2(0u64);
+    secret u64x2 y3 = u64x2(0u64);
+    secret u64x2 y4 = u64x2(0u64);
+    secret u64x2 y5 = u64x2(0u64);
+    secret u64x2 y6 = u64x2(0u64);
+    secret u64x2 y7 = u64x2(0u64);
+    gf16_mul_u64x2(t0 ^ t4, t1 ^ t5, t2 ^ t6, t3 ^ t7, ni0, ni1, ni2, ni3, y0, y1, y2, y3);
+    gf16_mul_u64x2(t4, t5, t6, t7, ni0, ni1, ni2, ni3, y4, y5, y6, y7);
+
+    const secret u64x2 v01 = y0 ^ y1;
+    const secret u64x2 v45 = y4 ^ y5;
+    const secret u64x2 v0245 = y0 ^ y2 ^ v45;
+    const secret u64x2 v2345 = y2 ^ y3 ^ v45;
+    x[0] = ~v0245;
+    x[1] = ~(v01 ^ y2);
+    x[2] = v01;
+    x[3] = v0245 ^ y6;
+    x[4] = y0 ^ y3 ^ v45;
+    x[5] = ~v2345;
+    x[6] = ~(y4 ^ y6 ^ y7);
+    x[7] = y2 ^ y4 ^ y6;
+}
+
+inline void shift_rows_u64x2(secret u64x2[] s)
+requires s.len == 8
+modifies s
+{
+    const u64x2 m0 = u64x2(0x1111111111111111u64);
+    const u64x2 m1a = u64x2(0x2220222022202220u64);
+    const u64x2 m1b = u64x2(0x0002000200020002u64);
+    const u64x2 m2a = u64x2(0x4400440044004400u64);
+    const u64x2 m2b = u64x2(0x0044004400440044u64);
+    const u64x2 m3a = u64x2(0x8000800080008000u64);
+    const u64x2 m3b = u64x2(0x0888088808880888u64);
+    wrapping {
+        for (usize k = 0; k < 8; k++)
+        invariant k <= 8
+        decreases 8 - k {
+            const secret u64x2 x = s[k];
+            const secret u64x2 r0 = x & m0;
+            const secret u64x2 r1 = ((x & m1a) >> 4u64) | ((x & m1b) << 12u64);
+            const secret u64x2 r2 = ((x & m2a) >> 8u64) | ((x & m2b) << 8u64);
+            const secret u64x2 r3 = ((x & m3a) >> 12u64) | ((x & m3b) << 4u64);
+            s[k] = r0 | r1 | r2 | r3;
+        }
+    }
+}
+
+inline secret u64x2 col_rot1_u64x2(secret u64x2 x) {
+    wrapping {
+        return ((x & u64x2(0xEEEEEEEEEEEEEEEEu64)) >> 1u64) | ((x & u64x2(0x1111111111111111u64)) << 3u64);
+    }
+}
+
+inline secret u64x2 col_rot2_u64x2(secret u64x2 x) {
+    wrapping {
+        return ((x & u64x2(0xCCCCCCCCCCCCCCCCu64)) >> 2u64) | ((x & u64x2(0x3333333333333333u64)) << 2u64);
+    }
+}
+
+inline void mix_columns_u64x2(secret u64x2[] s)
+requires s.len == 8
+modifies s
+{
+    const secret u64x2 a0 = col_rot1_u64x2(s[0]);
+    const secret u64x2 a1 = col_rot1_u64x2(s[1]);
+    const secret u64x2 a2 = col_rot1_u64x2(s[2]);
+    const secret u64x2 a3 = col_rot1_u64x2(s[3]);
+    const secret u64x2 a4 = col_rot1_u64x2(s[4]);
+    const secret u64x2 a5 = col_rot1_u64x2(s[5]);
+    const secret u64x2 a6 = col_rot1_u64x2(s[6]);
+    const secret u64x2 a7 = col_rot1_u64x2(s[7]);
+
+    const secret u64x2 d0 = s[0] ^ a0;
+    const secret u64x2 d1 = s[1] ^ a1;
+    const secret u64x2 d2 = s[2] ^ a2;
+    const secret u64x2 d3 = s[3] ^ a3;
+    const secret u64x2 d4 = s[4] ^ a4;
+    const secret u64x2 d5 = s[5] ^ a5;
+    const secret u64x2 d6 = s[6] ^ a6;
+    const secret u64x2 d7 = s[7] ^ a7;
+
+    s[0] = d7 ^ a0 ^ col_rot2_u64x2(d0);
+    s[1] = d0 ^ d7 ^ a1 ^ col_rot2_u64x2(d1);
+    s[2] = d1 ^ a2 ^ col_rot2_u64x2(d2);
+    s[3] = d2 ^ d7 ^ a3 ^ col_rot2_u64x2(d3);
+    s[4] = d3 ^ d7 ^ a4 ^ col_rot2_u64x2(d4);
+    s[5] = d4 ^ a5 ^ col_rot2_u64x2(d5);
+    s[6] = d5 ^ a6 ^ col_rot2_u64x2(d6);
+    s[7] = d6 ^ a7 ^ col_rot2_u64x2(d7);
+}
+
+// ============================================================================
+// Bitsliced AES-128 & AES-256 Key Expansion & Block Encryption
+// ============================================================================
+
+struct AesKeySchedule {
+    secret u64[120] rk; // (rounds + 1) * 8 pre-bitsliced round-key slices (replicated 4x)
+    u32 rounds;         // 10 (AES-128) or 14 (AES-256)
+}
+
+void aes_zeroize_ks(out AesKeySchedule ks)
+modifies ks
+{
+    wipe_secret_u64_slice(ks.rk);
+    ks.rounds = 0u32;
+}
+
+// Apply the table-free bitsliced S-box to 4 secret bytes.
+inline void sub_word_4(secret u8[] w)
+requires w.len == 4
+modifies w
+{
+    secret u64[8] b;
+    const secret u8 b0 = w[0];
+    const secret u8 b1 = w[1];
+    const secret u8 b2 = w[2];
+    const secret u8 b3 = w[3];
+    for (usize k = 0; k < 8; k++)
+    invariant k <= 8
+    decreases 8 - k {
+        const u8 sh = u8(k);
+        const secret u64 v0 = u64((b0 >> sh) & 1u8);
+        const secret u64 v1 = u64((b1 >> sh) & 1u8);
+        const secret u64 v2 = u64((b2 >> sh) & 1u8);
+        const secret u64 v3 = u64((b3 >> sh) & 1u8);
+        wrapping {
+            b[k] = v0 | (v1 << 1u64) | (v2 << 2u64) | (v3 << 3u64);
+        }
+    }
+    sbox_u64(b);
+    secret u8 o0 = 0u8;
+    secret u8 o1 = 0u8;
+    secret u8 o2 = 0u8;
+    secret u8 o3 = 0u8;
+    for (usize k = 0; k < 8; k++)
+    invariant k <= 8
+    decreases 8 - k {
+        const u8 sh = u8(k);
+        wrapping {
+            o0 |= u8(b[k] & 1u64) << sh;
+            o1 |= u8((b[k] >> 1u64) & 1u64) << sh;
+            o2 |= u8((b[k] >> 2u64) & 1u64) << sh;
+            o3 |= u8((b[k] >> 3u64) & 1u64) << sh;
+        }
+    }
+    w[0] = o0;
+    w[1] = o1;
+    w[2] = o2;
+    w[3] = o3;
+    wipe_secret_u64_slice(b);
+}
+
+// Replicate one 16-byte round key 4x across the 4 block lanes of `ks.rk[round*8 .. round*8+8]`.
+void pack_round_key(const secret u8[] rk16, usize round_idx, out AesKeySchedule ks)
+requires rk16.len == 16
+requires round_idx < 15
+modifies ks
+{
+    secret u8[64] rep;
+    const secret u8x16 v = vload_bytes(u8x16, rk16, 0);
+    vstore_bytes(rep, 0, v);
+    vstore_bytes(rep, 16, v);
+    vstore_bytes(rep, 32, v);
+    vstore_bytes(rep, 48, v);
+    secret u64[8] b;
+    pack_4blocks(rep, 0, b);
+    const usize base = round_idx * 8;
+    assert base + 8 <= 120;
+    for (usize k = 0; k < 8; k++)
+    invariant k <= 8
+    decreases 8 - k {
+        ks.rk[base + k] = b[k];
+    }
+    wipe_secret_slice(rep);
+    wipe_secret_u64_slice(b);
+}
+
+void aes_expand_key(const secret u8[] key, out AesKeySchedule ks)
+requires key.len == 16 || key.len == 32
+ensures ks.rounds == 10u32 || ks.rounds == 14u32
+modifies ks
+{
+    wipe_secret_u64_slice(ks.rk);
+    const usize nk = key.len / 4; // 4 or 8
+    const usize nr = nk + 6;      // 10 or 14
+    assert nk == 4 || nk == 8;
+    assert nr == 10 || nr == 14;
+    ks.rounds = u32(nr);
+
+    const usize total_words = 4 * (nr + 1); // 44 or 60
+    assert total_words <= 60;
+    secret u8[240] w;
+    wipe_secret_slice(w);
+    const secret u8 z1 = ct_opaque_zero_u8();
+    for (usize i = 0; i < key.len; i++)
+    invariant i <= key.len
+    decreases key.len - i {
+        w[i] = key[i] ^ z1;
+    }
+
+    secret u8[4] tmp;
+    if (key.len == 16) {
+        for (usize i = 4; i < 44; i++)
+        invariant i >= 4 && i <= 44
+        decreases 44 - i {
+            const usize prev_off = (i - 1) * 4;
+            assert prev_off + 4 <= 240;
+            tmp[0] = w[prev_off + 0];
+            tmp[1] = w[prev_off + 1];
+            tmp[2] = w[prev_off + 2];
+            tmp[3] = w[prev_off + 3];
+
+            if (i % 4 == 0) {
+                const secret u8 rot0 = tmp[0];
+                tmp[0] = tmp[1];
+                tmp[1] = tmp[2];
+                tmp[2] = tmp[3];
+                tmp[3] = rot0;
+                sub_word_4(tmp);
+                const usize rc_idx = i / 4 - 1;
+                assert rc_idx < 10;
+                tmp[0] ^= AES_RCON[rc_idx];
+            }
+
+            const usize dst_off = i * 4;
+            const usize nk_off = (i - 4) * 4;
+            assert dst_off + 4 <= 240 && nk_off + 4 <= 240;
+            w[dst_off + 0] = w[nk_off + 0] ^ tmp[0];
+            w[dst_off + 1] = w[nk_off + 1] ^ tmp[1];
+            w[dst_off + 2] = w[nk_off + 2] ^ tmp[2];
+            w[dst_off + 3] = w[nk_off + 3] ^ tmp[3];
+        }
+    } else {
+        for (usize i = 8; i < 60; i++)
+        invariant i >= 8 && i <= 60
+        decreases 60 - i {
+            const usize prev_off = (i - 1) * 4;
+            assert prev_off + 4 <= 240;
+            tmp[0] = w[prev_off + 0];
+            tmp[1] = w[prev_off + 1];
+            tmp[2] = w[prev_off + 2];
+            tmp[3] = w[prev_off + 3];
+
+            if (i % 8 == 0) {
+                const secret u8 rot0 = tmp[0];
+                tmp[0] = tmp[1];
+                tmp[1] = tmp[2];
+                tmp[2] = tmp[3];
+                tmp[3] = rot0;
+                sub_word_4(tmp);
+                const usize rc_idx = i / 8 - 1;
+                assert rc_idx < 10;
+                tmp[0] ^= AES_RCON[rc_idx];
+            } else if (i % 8 == 4) {
+                sub_word_4(tmp);
+            }
+
+            const usize dst_off = i * 4;
+            const usize nk_off = (i - 8) * 4;
+            assert dst_off + 4 <= 240 && nk_off + 4 <= 240;
+            w[dst_off + 0] = w[nk_off + 0] ^ tmp[0];
+            w[dst_off + 1] = w[nk_off + 1] ^ tmp[1];
+            w[dst_off + 2] = w[nk_off + 2] ^ tmp[2];
+            w[dst_off + 3] = w[nk_off + 3] ^ tmp[3];
+        }
+    }
+
+    for (usize r = 0; r <= nr; r++)
+    invariant r <= nr + 1
+    decreases nr + 1 - r {
+        const usize off = r * 16;
+        assert off + 16 <= 240 && r < 15;
+        pack_round_key(w[off..off + 16], r, ks);
+    }
+
+    wipe_secret_slice(tmp);
+    wipe_secret_slice(w);
+}
+
+void aes_encrypt_4blocks(const secret u64[] rk, u32 rounds, const secret u8[] in64, secret u8[] out64)
+requires rk.len == 120
+requires rounds == 10u32 || rounds == 14u32
+requires in64.len == 64
+requires out64.len == 64
+modifies out64
+{
+    secret u64[8] s;
+    pack_4blocks(in64, 0, s);
+    for (usize k = 0; k < 8; k++)
+    invariant k <= 8
+    decreases 8 - k {
+        s[k] ^= rk[k];
+    }
+    const usize nr = usize(rounds);
+    assert nr == 10 || nr == 14;
+    for (usize r = 1; r < nr; r++)
+    invariant r >= 1 && r <= nr
+    decreases nr - r {
+        sbox_u64(s);
+        shift_rows_u64(s);
+        mix_columns_u64(s);
+        const usize base = r * 8;
+        assert base + 8 <= 120;
+        for (usize k = 0; k < 8; k++)
+        invariant k <= 8
+        decreases 8 - k {
+            s[k] ^= rk[base + k];
+        }
+    }
+    sbox_u64(s);
+    shift_rows_u64(s);
+    const usize last_base = nr * 8;
+    assert last_base + 8 <= 120;
+    for (usize k = 0; k < 8; k++)
+    invariant k <= 8
+    decreases 8 - k {
+        s[k] ^= rk[last_base + k];
+    }
+    unpack_4blocks(s, out64, 0);
+    wipe_secret_u64_slice(s);
+}
+
+void aes_encrypt_8blocks(const secret u64[] rk, u32 rounds, const secret u8[] in128, secret u8[] out128)
+requires rk.len == 120
+requires rounds == 10u32 || rounds == 14u32
+requires in128.len == 128
+requires out128.len == 128
+modifies out128
+{
+    secret u64[8] lo;
+    secret u64[8] hi;
+    pack_4blocks(in128, 0, lo);
+    pack_4blocks(in128, 64, hi);
+
+    secret u64x2[8] s;
+    for (usize k = 0; k < 8; k++)
+    invariant k <= 8
+    decreases 8 - k {
+        s[k] = u64x2{ lo[k], hi[k] } ^ u64x2(rk[k]);
+    }
+    const usize nr = usize(rounds);
+    assert nr == 10 || nr == 14;
+    for (usize r = 1; r < nr; r++)
+    invariant r >= 1 && r <= nr
+    decreases nr - r {
+        sbox_u64x2(s);
+        shift_rows_u64x2(s);
+        mix_columns_u64x2(s);
+        const usize base = r * 8;
+        assert base + 8 <= 120;
+        for (usize k = 0; k < 8; k++)
+        invariant k <= 8
+        decreases 8 - k {
+            s[k] ^= u64x2(rk[base + k]);
+        }
+    }
+    sbox_u64x2(s);
+    shift_rows_u64x2(s);
+    const usize last_base = nr * 8;
+    assert last_base + 8 <= 120;
+    for (usize k = 0; k < 8; k++)
+    invariant k <= 8
+    decreases 8 - k {
+        s[k] ^= u64x2(rk[last_base + k]);
+    }
+
+    secret u8[16] lane_tmp;
+    const secret u64x2 z64x2 = u64x2(ct_opaque_zero_u64());
+    for (usize k = 0; k < 8; k++)
+    invariant k <= 8
+    decreases 8 - k {
+        vstore_bytes(lane_tmp, 0, s[k]);
+        lo[k] = load_le64(lane_tmp, 0);
+        hi[k] = load_le64(lane_tmp, 8);
+        s[k] = s[k] & z64x2;
+    }
+    unpack_4blocks(lo, out128, 0);
+    unpack_4blocks(hi, out128, 64);
+    wipe_secret_slice(lane_tmp);
+    wipe_secret_u64_slice(lo);
+    wipe_secret_u64_slice(hi);
+}
+
+void aes_encrypt_1block(const secret u64[] rk, u32 rounds, const secret u8[] in16, secret u8[] out16)
+requires rk.len == 120
+requires rounds == 10u32 || rounds == 14u32
+requires in16.len == 16
+requires out16.len == 16
+modifies out16
+{
+    secret u8[64] blk_in;
+    secret u8[64] blk_out;
+    wipe_secret_slice(blk_in);
+    vstore_bytes(blk_in, 0, vload_bytes(u8x16, in16, 0));
+    aes_encrypt_4blocks(rk, rounds, blk_in, blk_out);
+    vstore_bytes(out16, 0, vload_bytes(u8x16, blk_out, 0));
+    wipe_secret_slice(blk_in);
+    wipe_secret_slice(blk_out);
+}
+
+// ============================================================================
+// Constant-Time, Table-Free Karatsuba GF(2^128) GHASH (SP 800-38D Section 6.3)
+// ============================================================================
+
+// Constant-time portable 64x64->128 carry-less multiply over GF(2) using `ct_select`'s
+// inline-asm optimizer barrier on every bit of `b` (immune to select-to-branch conversion).
+inline secret u64 clmul64_ct_portable(secret u64 a, secret u64 b, out secret u64 hi) {
+    secret u64 acc_lo = 0u64;
+    secret u64 acc_hi = 0u64;
+    const secret bool bit0 = (b & 1u64) != 0u64;
+    acc_lo ^= ct_select(bit0, a, 0u64);
+    for (usize i = 1; i < 64; i++)
+    invariant i >= 1 && i <= 64
+    decreases 64 - i {
+        const u64 sh = u64(i);
+        const u64 rsh = 64u64 - sh;
+        const secret bool bit = ((b >> sh) & 1u64) != 0u64;
+        const secret u64 mask = ct_select(bit, 0xffffffffffffffffu64, 0u64);
+        wrapping {
+            acc_lo ^= (a << sh) & mask;
+            acc_hi ^= (a >> rsh) & mask;
+        }
+    }
+    hi = acc_hi;
+    return acc_lo;
+}
+
+inline void ghash_mul_core(
+    secret u64 xh, secret u64 xl,
+    secret u64 yh, secret u64 yl,
+    out secret u64 rh, out secret u64 rl
+)
+{
+    // 3-multiplication Karatsuba carry-less product over GF(2)[x] with `ct_select` barrier.
+    secret u64 z0_hi = 0u64;
+    const secret u64 z0_lo = clmul64_ct_portable(xl, yl, z0_hi);
+    secret u64 z2_hi = 0u64;
+    const secret u64 z2_lo = clmul64_ct_portable(xh, yh, z2_hi);
+    secret u64 zm_hi = 0u64;
+    const secret u64 zm_lo = clmul64_ct_portable(xl ^ xh, yl ^ yh, zm_hi);
+
+    const secret u64 z1_lo = zm_lo ^ z0_lo ^ z2_lo;
+    const secret u64 z1_hi = zm_hi ^ z0_hi ^ z2_hi;
+
+    const secret u64 p0 = z0_lo;
+    const secret u64 p1 = z0_hi ^ z1_lo;
+    const secret u64 p2 = z1_hi ^ z2_lo;
+    const secret u64 p3 = z2_hi;
+
+    wrapping {
+        // Shift bit-reflected 255-bit product left by 1 bit.
+        secret u64 q3 = (p3 << 1u64) | (p2 >> 63u64);
+        secret u64 q2 = (p2 << 1u64) | (p1 >> 63u64);
+        secret u64 q1 = (p1 << 1u64) | (p0 >> 63u64);
+        const secret u64 q0 = p0 << 1u64;
+
+        // Reduce low 128 bits (q1, q0) modulo x^128 + x^7 + x^2 + x + 1.
+        q1 ^= (q0 << 63u64) ^ (q0 << 62u64) ^ (q0 << 57u64);
+        q2 ^= q0 ^ (q0 >> 1u64) ^ (q0 >> 2u64) ^ (q0 >> 7u64);
+
+        q2 ^= (q1 << 63u64) ^ (q1 << 62u64) ^ (q1 << 57u64);
+        q3 ^= q1 ^ (q1 >> 1u64) ^ (q1 >> 2u64) ^ (q1 >> 7u64);
+
+        rh = q3;
+        rl = q2;
+    }
+}
+
+inline target_feature("pclmul") void ghash_mul_pclmul(
+    secret u64 xh, secret u64 xl,
+    secret u64 yh, secret u64 yl,
+    out secret u64 rh, out secret u64 rl
+)
+{
+    const secret u64x2 xv = u64x2{ xl, xh };
+    const secret u64x2 yv = u64x2{ yl, yh };
+    const secret u64x2 z0 = clmul_u64x2(xv, yv, 0x00u32);
+    const secret u64x2 z2 = clmul_u64x2(xv, yv, 0x11u32);
+    const secret u64x2 xm = u64x2{ xl ^ xh, 0u64 };
+    const secret u64x2 ym = u64x2{ yl ^ yh, 0u64 };
+    const secret u64x2 zm = clmul_u64x2(xm, ym, 0x00u32);
+    const secret u64x2 z1 = zm ^ z0 ^ z2;
+
+    const secret u64 p0 = z0[0];
+    const secret u64 p1 = z0[1] ^ z1[0];
+    const secret u64 p2 = z1[1] ^ z2[0];
+    const secret u64 p3 = z2[1];
+
+    wrapping {
+        secret u64 q3 = (p3 << 1u64) | (p2 >> 63u64);
+        secret u64 q2 = (p2 << 1u64) | (p1 >> 63u64);
+        secret u64 q1 = (p1 << 1u64) | (p0 >> 63u64);
+        const secret u64 q0 = p0 << 1u64;
+
+        q1 ^= (q0 << 63u64) ^ (q0 << 62u64) ^ (q0 << 57u64);
+        q2 ^= q0 ^ (q0 >> 1u64) ^ (q0 >> 2u64) ^ (q0 >> 7u64);
+
+        q2 ^= (q1 << 63u64) ^ (q1 << 62u64) ^ (q1 << 57u64);
+        q3 ^= q1 ^ (q1 >> 1u64) ^ (q1 >> 2u64) ^ (q1 >> 7u64);
+
+        rh = q3;
+        rl = q2;
+    }
+}
+
+inline target_feature("pmull") void ghash_mul_pmull(
+    secret u64 xh, secret u64 xl,
+    secret u64 yh, secret u64 yl,
+    out secret u64 rh, out secret u64 rl
+)
+{
+    const secret u64x2 xv = u64x2{ xl, xh };
+    const secret u64x2 yv = u64x2{ yl, yh };
+    const secret u64x2 z0 = clmul_u64x2(xv, yv, 0x00u32);
+    const secret u64x2 z2 = clmul_u64x2(xv, yv, 0x11u32);
+    const secret u64x2 xm = u64x2{ xl ^ xh, 0u64 };
+    const secret u64x2 ym = u64x2{ yl ^ yh, 0u64 };
+    const secret u64x2 zm = clmul_u64x2(xm, ym, 0x00u32);
+    const secret u64x2 z1 = zm ^ z0 ^ z2;
+
+    const secret u64 p0 = z0[0];
+    const secret u64 p1 = z0[1] ^ z1[0];
+    const secret u64 p2 = z1[1] ^ z2[0];
+    const secret u64 p3 = z2[1];
+
+    wrapping {
+        secret u64 q3 = (p3 << 1u64) | (p2 >> 63u64);
+        secret u64 q2 = (p2 << 1u64) | (p1 >> 63u64);
+        secret u64 q1 = (p1 << 1u64) | (p0 >> 63u64);
+        const secret u64 q0 = p0 << 1u64;
+
+        q1 ^= (q0 << 63u64) ^ (q0 << 62u64) ^ (q0 << 57u64);
+        q2 ^= q0 ^ (q0 >> 1u64) ^ (q0 >> 2u64) ^ (q0 >> 7u64);
+
+        q2 ^= (q1 << 63u64) ^ (q1 << 62u64) ^ (q1 << 57u64);
+        q3 ^= q1 ^ (q1 >> 1u64) ^ (q1 >> 2u64) ^ (q1 >> 7u64);
+
+        rh = q3;
+        rl = q2;
+    }
+}
+
+target_feature("pclmul") void ghash_blocks_pclmul(
+    secret u64 hh, secret u64 hl,
+    out secret u64 ah, out secret u64 al,
+    const u8[] data,
+    usize num_blocks
+)
+requires data.len <= MAX_MSG_SIZE
+requires num_blocks <= MAX_MSG_SIZE / 16
+requires num_blocks * 16 <= data.len
+modifies ah, al
+{
+    secret u64 yh = ah;
+    secret u64 yl = al;
+    for (usize b = 0; b < num_blocks; b++)
+    invariant b <= num_blocks
+    decreases num_blocks - b {
+        const usize off = b * 16;
+        assert off + 16 <= data.len;
+        yh ^= load_be64(data, off);
+        yl ^= load_be64(data, off + 8);
+        ghash_mul_pclmul(yh, yl, hh, hl, yh, yl);
+    }
+    ah = yh;
+    al = yl;
+}
+
+target_feature("pmull") void ghash_blocks_pmull(
+    secret u64 hh, secret u64 hl,
+    out secret u64 ah, out secret u64 al,
+    const u8[] data,
+    usize num_blocks
+)
+requires data.len <= MAX_MSG_SIZE
+requires num_blocks <= MAX_MSG_SIZE / 16
+requires num_blocks * 16 <= data.len
+modifies ah, al
+{
+    secret u64 yh = ah;
+    secret u64 yl = al;
+    for (usize b = 0; b < num_blocks; b++)
+    invariant b <= num_blocks
+    decreases num_blocks - b {
+        const usize off = b * 16;
+        assert off + 16 <= data.len;
+        yh ^= load_be64(data, off);
+        yl ^= load_be64(data, off + 8);
+        ghash_mul_pmull(yh, yl, hh, hl, yh, yl);
+    }
+    ah = yh;
+    al = yl;
+}
+
+void ghash_blocks_portable(
+    secret u64 hh, secret u64 hl,
+    out secret u64 ah, out secret u64 al,
+    const u8[] data,
+    usize num_blocks
+)
+requires data.len <= MAX_MSG_SIZE
+requires num_blocks <= MAX_MSG_SIZE / 16
+requires num_blocks * 16 <= data.len
+modifies ah, al
+{
+    secret u64 yh = ah;
+    secret u64 yl = al;
+    for (usize b = 0; b < num_blocks; b++)
+    invariant b <= num_blocks
+    decreases num_blocks - b {
+        const usize off = b * 16;
+        assert off + 16 <= data.len;
+        yh ^= load_be64(data, off);
+        yl ^= load_be64(data, off + 8);
+        ghash_mul_core(yh, yl, hh, hl, yh, yl);
+    }
+    ah = yh;
+    al = yl;
+}
+
+void ghash_update_padded(
+    secret u64 hh, secret u64 hl,
+    out secret u64 ah, out secret u64 al,
+    const u8[] data
+)
+requires data.len <= MAX_MSG_SIZE
+modifies ah, al
+{
+    const usize n = data.len;
+    const usize full_blocks = n / 16;
+    const usize consumed = full_blocks * 16;
+    if (full_blocks > 0) {
+        assert full_blocks <= MAX_MSG_SIZE / 16;
+        assert consumed <= data.len;
+        if (!cfg("FORCE_PORTABLE_GHASH") && cpu_has("pclmul")) {
+            ghash_blocks_pclmul(hh, hl, ah, al, data, full_blocks);
+        } else if (!cfg("FORCE_PORTABLE_GHASH") && cpu_has("pmull")) {
+            ghash_blocks_pmull(hh, hl, ah, al, data, full_blocks);
+        } else {
+            ghash_blocks_portable(hh, hl, ah, al, data, full_blocks);
+        }
+    }
+    if (consumed < n) {
+        secret u8[16] tail;
+        wipe_secret_slice(tail);
+        const secret u8 z1 = ct_opaque_zero_u8();
+        const usize rem = n - consumed;
+        assert rem < 16;
+        for (usize i = 0; i < rem; i++)
+        invariant i <= rem
+        decreases rem - i {
+            assert consumed + i < data.len;
+            tail[i] = data[consumed + i] ^ z1;
+        }
+        const secret u64 th = load_be64(tail, 0);
+        const secret u64 tl = load_be64(tail, 8);
+        ghash_block_secret_u64pair(hh, hl, ah, al, th, tl);
+        wipe_secret_slice(tail);
+    }
+}
+
+target_feature("pclmul") void ghash_single_pclmul(
+    secret u64 hh, secret u64 hl,
+    out secret u64 ah, out secret u64 al,
+    secret u64 bh, secret u64 bl
+)
+modifies ah, al
+{
+    ghash_mul_pclmul(ah ^ bh, al ^ bl, hh, hl, ah, al);
+}
+
+target_feature("pmull") void ghash_single_pmull(
+    secret u64 hh, secret u64 hl,
+    out secret u64 ah, out secret u64 al,
+    secret u64 bh, secret u64 bl
+)
+modifies ah, al
+{
+    ghash_mul_pmull(ah ^ bh, al ^ bl, hh, hl, ah, al);
+}
+
+void ghash_block_secret_u64pair(
+    secret u64 hh, secret u64 hl,
+    out secret u64 ah, out secret u64 al,
+    secret u64 bh, secret u64 bl
+)
+modifies ah, al
+{
+    if (!cfg("FORCE_PORTABLE_GHASH") && cpu_has("pclmul")) {
+        ghash_single_pclmul(hh, hl, ah, al, bh, bl);
+    } else if (!cfg("FORCE_PORTABLE_GHASH") && cpu_has("pmull")) {
+        ghash_single_pmull(hh, hl, ah, al, bh, bl);
+    } else {
+        ghash_mul_core(ah ^ bh, al ^ bl, hh, hl, ah, al);
+    }
+}
+
+void ghash_block_u64pair(
+    secret u64 hh, secret u64 hl,
+    out secret u64 ah, out secret u64 al,
+    u64 bh, u64 bl
+)
+modifies ah, al
+{
+    ghash_block_secret_u64pair(hh, hl, ah, al, bh, bl);
+}
+
+// ============================================================================
+// NIST SP 800-38D J0 Derivation & GCTR Stream Encryption / Decryption
+// ============================================================================
+
+void compute_j0(
+    secret u64 hh, secret u64 hl,
+    const u8[] nonce,
+    secret u8[] j0
+)
+requires nonce.len >= 1 && nonce.len <= MAX_MSG_SIZE
+requires j0.len == 16
+modifies j0
+{
+    if (nonce.len == 12) {
+        const secret u8 z1 = ct_opaque_zero_u8();
+        for (usize i = 0; i < 12; i++)
+        invariant i <= 12
+        decreases 12 - i {
+            j0[i] = nonce[i] ^ z1;
+        }
+        j0[12] = 0u8;
+        j0[13] = 0u8;
+        j0[14] = 0u8;
+        j0[15] = 1u8;
+        return;
+    }
+    secret u64 ah = 0u64;
+    secret u64 al = 0u64;
+    ghash_update_padded(hh, hl, ah, al, nonce);
+    const u64 nonce_bits = u64(nonce.len) * 8u64;
+    ghash_block_u64pair(hh, hl, ah, al, 0u64, nonce_bits);
+    store_be64(j0, 0, ah);
+    store_be64(j0, 8, al);
+}
+
+inline void fill_ctr_block(const secret u8[] j0, secret u32 ctr, secret u8[] dst, usize off)
+requires j0.len == 16
+requires off <= dst.len && dst.len - off >= 16
+modifies dst
+{
+    vstore_bytes(dst, off, vload_bytes(u8x16, j0, 0));
+    store_be32(dst, off + 12, ctr);
+}
+
+// Encrypt secret plaintext -> public wire ciphertext via GCTR starting at inc_32(j0).
+void gctr_seal(
+    const secret u64[] rk,
+    u32 rounds,
+    const secret u8[] j0,
+    const secret u8[] plaintext,
+    noalias u8[] ciphertext
+)
+requires rk.len == 120
+requires rounds == 10u32 || rounds == 14u32
+requires j0.len == 16
+requires plaintext.len <= MAX_MSG_SIZE
+requires ciphertext.len == plaintext.len
+modifies ciphertext
+{
+    const usize n = plaintext.len;
+    secret u32 ctr = load_be32(j0, 12);
+    wrapping {
+        ctr += 1u32;
+    }
+
+    usize pos = 0;
+    secret u8[128] ctr8;
+    secret u8[128] ks8;
+    while (n - pos >= 128)
+    invariant pos <= n
+    decreases n - pos {
+        assert pos + 128 <= plaintext.len;
+        for (usize b = 0; b < 8; b++)
+        invariant b <= 8
+        decreases 8 - b {
+            assert b * 16 + 16 <= 128;
+            fill_ctr_block(j0, ctr, ctr8, b * 16);
+            wrapping {
+                ctr += 1u32;
+            }
+        }
+        aes_encrypt_8blocks(rk, rounds, ctr8, ks8);
+        for (usize j = 0; j < 8; j++)
+        invariant j <= 8
+        decreases 8 - j {
+            const usize off = j * 16;
+            assert off + 16 <= 128 && pos + off + 16 <= plaintext.len;
+            const secret u8x16 ct_v = vload_bytes(u8x16, plaintext, pos + off) ^ vload_bytes(u8x16, ks8, off);
+            vstore_bytes(ciphertext, pos + off, declassify(ct_v));
+        }
+        pos += 128;
+    }
+    wipe_secret_slice(ctr8);
+    wipe_secret_slice(ks8);
+
+    secret u8[64] ctr4;
+    secret u8[64] ks4;
+    while (n - pos >= 64)
+    invariant pos <= n
+    decreases n - pos {
+        assert pos + 64 <= plaintext.len;
+        for (usize b = 0; b < 4; b++)
+        invariant b <= 4
+        decreases 4 - b {
+            assert b * 16 + 16 <= 64;
+            fill_ctr_block(j0, ctr, ctr4, b * 16);
+            wrapping {
+                ctr += 1u32;
+            }
+        }
+        aes_encrypt_4blocks(rk, rounds, ctr4, ks4);
+        for (usize j = 0; j < 4; j++)
+        invariant j <= 4
+        decreases 4 - j {
+            const usize off = j * 16;
+            assert off + 16 <= 64 && pos + off + 16 <= plaintext.len;
+            const secret u8x16 ct_v = vload_bytes(u8x16, plaintext, pos + off) ^ vload_bytes(u8x16, ks4, off);
+            vstore_bytes(ciphertext, pos + off, declassify(ct_v));
+        }
+        pos += 64;
+    }
+    if (pos < n) {
+        const usize rem = n - pos;
+        assert rem < 64;
+        for (usize b = 0; b < 4; b++)
+        invariant b <= 4
+        decreases 4 - b {
+            assert b * 16 + 16 <= 64;
+            fill_ctr_block(j0, ctr, ctr4, b * 16);
+            wrapping {
+                ctr += 1u32;
+            }
+        }
+        aes_encrypt_4blocks(rk, rounds, ctr4, ks4);
+        for (usize i = 0; i < rem; i++)
+        invariant i <= rem
+        decreases rem - i {
+            assert pos + i < plaintext.len && i < 64;
+            ciphertext[pos + i] = declassify(plaintext[pos + i] ^ ks4[i]);
+        }
+    }
+    wipe_secret_slice(ctr4);
+    wipe_secret_slice(ks4);
+}
+
+// Decrypt public ciphertext -> secret plaintext via GCTR starting at inc_32(j0).
+void gctr_open(
+    const secret u64[] rk,
+    u32 rounds,
+    const secret u8[] j0,
+    const u8[] ciphertext,
+    noalias secret u8[] plaintext
+)
+requires rk.len == 120
+requires rounds == 10u32 || rounds == 14u32
+requires j0.len == 16
+requires ciphertext.len <= MAX_MSG_SIZE
+requires plaintext.len == ciphertext.len
+modifies plaintext
+{
+    const usize n = ciphertext.len;
+    secret u32 ctr = load_be32(j0, 12);
+    wrapping {
+        ctr += 1u32;
+    }
+
+    usize pos = 0;
+    secret u8[128] ctr8;
+    secret u8[128] ks8;
+    while (n - pos >= 128)
+    invariant pos <= n
+    decreases n - pos {
+        assert pos + 128 <= ciphertext.len;
+        for (usize b = 0; b < 8; b++)
+        invariant b <= 8
+        decreases 8 - b {
+            assert b * 16 + 16 <= 128;
+            fill_ctr_block(j0, ctr, ctr8, b * 16);
+            wrapping {
+                ctr += 1u32;
+            }
+        }
+        aes_encrypt_8blocks(rk, rounds, ctr8, ks8);
+        for (usize j = 0; j < 8; j++)
+        invariant j <= 8
+        decreases 8 - j {
+            const usize off = j * 16;
+            assert off + 16 <= 128 && pos + off + 16 <= ciphertext.len;
+            const secret u8x16 pt_v = vload_bytes(u8x16, ciphertext, pos + off) ^ vload_bytes(u8x16, ks8, off);
+            vstore_bytes(plaintext, pos + off, pt_v);
+        }
+        pos += 128;
+    }
+    wipe_secret_slice(ctr8);
+    wipe_secret_slice(ks8);
+
+    secret u8[64] ctr4;
+    secret u8[64] ks4;
+    while (n - pos >= 64)
+    invariant pos <= n
+    decreases n - pos {
+        assert pos + 64 <= ciphertext.len;
+        for (usize b = 0; b < 4; b++)
+        invariant b <= 4
+        decreases 4 - b {
+            assert b * 16 + 16 <= 64;
+            fill_ctr_block(j0, ctr, ctr4, b * 16);
+            wrapping {
+                ctr += 1u32;
+            }
+        }
+        aes_encrypt_4blocks(rk, rounds, ctr4, ks4);
+        for (usize j = 0; j < 4; j++)
+        invariant j <= 4
+        decreases 4 - j {
+            const usize off = j * 16;
+            assert off + 16 <= 64 && pos + off + 16 <= ciphertext.len;
+            const secret u8x16 pt_v = vload_bytes(u8x16, ciphertext, pos + off) ^ vload_bytes(u8x16, ks4, off);
+            vstore_bytes(plaintext, pos + off, pt_v);
+        }
+        pos += 64;
+    }
+    if (pos < n) {
+        const usize rem = n - pos;
+        assert rem < 64;
+        for (usize b = 0; b < 4; b++)
+        invariant b <= 4
+        decreases 4 - b {
+            assert b * 16 + 16 <= 64;
+            fill_ctr_block(j0, ctr, ctr4, b * 16);
+            wrapping {
+                ctr += 1u32;
+            }
+        }
+        aes_encrypt_4blocks(rk, rounds, ctr4, ks4);
+        for (usize i = 0; i < rem; i++)
+        invariant i <= rem
+        decreases rem - i {
+            assert pos + i < ciphertext.len && i < 64;
+            plaintext[pos + i] = ciphertext[pos + i] ^ ks4[i];
+        }
+    }
+    wipe_secret_slice(ctr4);
+    wipe_secret_slice(ks4);
+}
+
+// ============================================================================
+// Core AES-GCM Seal & Verify-Then-Decrypt Open
+// ============================================================================
+
+void aes_gcm_seal_core(
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const secret u8[] plaintext,
+    noalias u8[] ciphertext,
+    noalias u8[] tag
+)
+requires key.len == 16 || key.len == 32
+requires nonce.len >= 1 && nonce.len <= MAX_MSG_SIZE
+requires aad.len <= MAX_MSG_SIZE
+requires plaintext.len <= MAX_MSG_SIZE
+requires ciphertext.len == plaintext.len
+requires tag.len == 16
+modifies ciphertext, tag
+{
+    AesKeySchedule ks;
+    aes_expand_key(key, ks);
+
+    // H = AES_K(0^128)
+    secret u8[16] zero16;
+    secret u8[16] h_bytes;
+    wipe_secret_slice(zero16);
+    aes_encrypt_1block(ks.rk, ks.rounds, zero16, h_bytes);
+    const secret u64 hh = load_be64(h_bytes, 0);
+    const secret u64 hl = load_be64(h_bytes, 8);
+    wipe_secret_slice(h_bytes);
+
+    // J0 & tag_mask = AES_K(J0)
+    secret u8[16] j0;
+    compute_j0(hh, hl, nonce, j0);
+    secret u8[16] tag_mask;
+    aes_encrypt_1block(ks.rk, ks.rounds, j0, tag_mask);
+
+    // Encrypt plaintext -> ciphertext
+    gctr_seal(ks.rk, ks.rounds, j0, plaintext, ciphertext);
+
+    // S = GHASH_H(AAD || pad || CT || pad || len(AAD)*8 || len(CT)*8)
+    secret u64 ah = 0u64;
+    secret u64 al = 0u64;
+    ghash_update_padded(hh, hl, ah, al, aad);
+    ghash_update_padded(hh, hl, ah, al, ciphertext);
+    const u64 aad_bits = u64(aad.len) * 8u64;
+    const u64 ct_bits = u64(ciphertext.len) * 8u64;
+    ghash_block_u64pair(hh, hl, ah, al, aad_bits, ct_bits);
+
+    secret u8[16] s_bytes;
+    store_be64(s_bytes, 0, ah);
+    store_be64(s_bytes, 8, al);
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        tag[i] = declassify(s_bytes[i] ^ tag_mask[i]);
+    }
+
+    wipe_secret_slice(s_bytes);
+    wipe_secret_slice(tag_mask);
+    wipe_secret_slice(j0);
+    aes_zeroize_ks(ks);
+}
+
+bool aes_gcm_open_core(
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const u8[] ciphertext,
+    const u8[] tag,
+    noalias secret u8[] plaintext
+)
+requires key.len == 16 || key.len == 32
+requires nonce.len >= 1 && nonce.len <= MAX_MSG_SIZE
+requires aad.len <= MAX_MSG_SIZE
+requires ciphertext.len <= MAX_MSG_SIZE
+requires plaintext.len == ciphertext.len
+requires tag.len == 16
+modifies plaintext
+{
+    AesKeySchedule ks;
+    aes_expand_key(key, ks);
+
+    secret u8[16] zero16;
+    secret u8[16] h_bytes;
+    wipe_secret_slice(zero16);
+    aes_encrypt_1block(ks.rk, ks.rounds, zero16, h_bytes);
+    const secret u64 hh = load_be64(h_bytes, 0);
+    const secret u64 hl = load_be64(h_bytes, 8);
+    wipe_secret_slice(h_bytes);
+
+    secret u8[16] j0;
+    compute_j0(hh, hl, nonce, j0);
+    secret u8[16] tag_mask;
+    aes_encrypt_1block(ks.rk, ks.rounds, j0, tag_mask);
+
+    secret u64 ah = 0u64;
+    secret u64 al = 0u64;
+    ghash_update_padded(hh, hl, ah, al, aad);
+    ghash_update_padded(hh, hl, ah, al, ciphertext);
+    const u64 aad_bits = u64(aad.len) * 8u64;
+    const u64 ct_bits = u64(ciphertext.len) * 8u64;
+    ghash_block_u64pair(hh, hl, ah, al, aad_bits, ct_bits);
+
+    secret u8[16] expected;
+    store_be64(expected, 0, ah);
+    store_be64(expected, 8, al);
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        expected[i] ^= tag_mask[i];
+    }
+
+    const bool valid = ct_declassify_eq(ct_eq_16(expected, tag));
+    wipe_secret_slice(expected);
+    wipe_secret_slice(tag_mask);
+
+    if (!valid) {
+        wipe_secret_slice(plaintext);
+        wipe_secret_slice(j0);
+        aes_zeroize_ks(ks);
+        return false;
+    }
+
+    gctr_open(ks.rk, ks.rounds, j0, ciphertext, plaintext);
+    wipe_secret_slice(j0);
+    aes_zeroize_ks(ks);
+    return true;
+}
+
+// ============================================================================
+// Public Rhenium API
+// ============================================================================
+
+/// FIPS 197 AES-128 single-block encryption (`secret` key & input).
+pub void aes128_encrypt_block(
+    const secret u8[] key,
+    const secret u8[] in_block,
+    noalias secret u8[] out_block
+)
+requires key.len == 16
+requires in_block.len == 16
+requires out_block.len == 16
+modifies out_block
+{
+    AesKeySchedule ks;
+    aes_expand_key(key, ks);
+    aes_encrypt_1block(ks.rk, ks.rounds, in_block, out_block);
+    aes_zeroize_ks(ks);
+}
+
+/// FIPS 197 AES-256 single-block encryption (`secret` key & input).
+pub void aes256_encrypt_block(
+    const secret u8[] key,
+    const secret u8[] in_block,
+    noalias secret u8[] out_block
+)
+requires key.len == 32
+requires in_block.len == 16
+requires out_block.len == 16
+modifies out_block
+{
+    AesKeySchedule ks;
+    aes_expand_key(key, ks);
+    aes_encrypt_1block(ks.rk, ks.rounds, in_block, out_block);
+    aes_zeroize_ks(ks);
+}
+
+/// NIST SP 800-38D AES-128-GCM authenticated encryption.
+pub void aes128_gcm_seal(
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const secret u8[] plaintext,
+    noalias u8[] ciphertext,
+    noalias u8[] tag
+)
+requires key.len == 16
+requires nonce.len >= 1 && nonce.len <= MAX_MSG_SIZE
+requires aad.len <= MAX_MSG_SIZE
+requires plaintext.len <= MAX_MSG_SIZE
+requires ciphertext.len == plaintext.len
+requires tag.len == 16
+modifies ciphertext, tag
+{
+    aes_gcm_seal_core(key, nonce, aad, plaintext, ciphertext, tag);
+}
+
+/// NIST SP 800-38D AES-128-GCM verify-then-decrypt authenticated decryption.
+/// Zeroizes `plaintext` and returns `false` on tag mismatch.
+pub bool aes128_gcm_open(
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const u8[] ciphertext,
+    const u8[] tag,
+    noalias secret u8[] plaintext
+)
+requires key.len == 16
+requires nonce.len >= 1 && nonce.len <= MAX_MSG_SIZE
+requires aad.len <= MAX_MSG_SIZE
+requires ciphertext.len <= MAX_MSG_SIZE
+requires plaintext.len == ciphertext.len
+requires tag.len == 16
+modifies plaintext
+{
+    return aes_gcm_open_core(key, nonce, aad, ciphertext, tag, plaintext);
+}
+
+/// NIST SP 800-38D AES-256-GCM authenticated encryption.
+pub void aes256_gcm_seal(
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const secret u8[] plaintext,
+    noalias u8[] ciphertext,
+    noalias u8[] tag
+)
+requires key.len == 32
+requires nonce.len >= 1 && nonce.len <= MAX_MSG_SIZE
+requires aad.len <= MAX_MSG_SIZE
+requires plaintext.len <= MAX_MSG_SIZE
+requires ciphertext.len == plaintext.len
+requires tag.len == 16
+modifies ciphertext, tag
+{
+    aes_gcm_seal_core(key, nonce, aad, plaintext, ciphertext, tag);
+}
+
+/// NIST SP 800-38D AES-256-GCM verify-then-decrypt authenticated decryption.
+/// Zeroizes `plaintext` and returns `false` on tag mismatch.
+pub bool aes256_gcm_open(
+    const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const u8[] ciphertext,
+    const u8[] tag,
+    noalias secret u8[] plaintext
+)
+requires key.len == 32
+requires nonce.len >= 1 && nonce.len <= MAX_MSG_SIZE
+requires aad.len <= MAX_MSG_SIZE
+requires ciphertext.len <= MAX_MSG_SIZE
+requires plaintext.len == ciphertext.len
+requires tag.len == 16
+modifies plaintext
+{
+    return aes_gcm_open_core(key, nonce, aad, ciphertext, tag, plaintext);
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+/// C ABI: FIPS 197 AES-128 single-block encryption.
+export c i32 rhn_aes128_encrypt_block(
+    noalias const secret u8[] key,
+    noalias const secret u8[] in_block,
+    noalias u8[] out_block
+)
+{
+    if (key.len != 16 || in_block.len != 16 || out_block.len != 16) {
+        return ERR_INVALID_ARG;
+    }
+    secret u8[16] sout;
+    aes128_encrypt_block(key, in_block, sout);
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        out_block[i] = declassify(sout[i]);
+    }
+    wipe_secret_slice(sout);
+    return ERR_OK;
+}
+
+/// C ABI: FIPS 197 AES-256 single-block encryption.
+export c i32 rhn_aes256_encrypt_block(
+    noalias const secret u8[] key,
+    noalias const secret u8[] in_block,
+    noalias u8[] out_block
+)
+{
+    if (key.len != 32 || in_block.len != 16 || out_block.len != 16) {
+        return ERR_INVALID_ARG;
+    }
+    secret u8[16] sout;
+    aes256_encrypt_block(key, in_block, sout);
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        out_block[i] = declassify(sout[i]);
+    }
+    wipe_secret_slice(sout);
+    return ERR_OK;
+}
+
+/// C ABI: NIST SP 800-38D AES-128-GCM seal.
+export c i32 rhn_aes128_gcm_seal(
+    noalias const secret u8[] key,
+    noalias const u8[] nonce,
+    noalias const u8[] aad,
+    noalias const secret u8[] plaintext,
+    noalias u8[] ciphertext,
+    noalias u8[] tag
+)
+{
+    if (
+        key.len != 16 || nonce.len == 0 || nonce.len > MAX_MSG_SIZE || tag.len != 16
+            || aad.len > MAX_MSG_SIZE || plaintext.len > MAX_MSG_SIZE || ciphertext.len != plaintext.len
+    ) {
+        return ERR_INVALID_ARG;
+    }
+    aes128_gcm_seal(key, nonce, aad, plaintext, ciphertext, tag);
+    return ERR_OK;
+}
+
+/// C ABI: NIST SP 800-38D AES-128-GCM verify-then-decrypt open.
+/// Fail-closed: zeroizes `plaintext` on authentication failure (`-2`) and on invalid arguments
+/// (`-1`, whenever `plaintext.len <= MAX_MSG_SIZE`).
+export c i32 rhn_aes128_gcm_open(
+    noalias const secret u8[] key,
+    noalias const u8[] nonce,
+    noalias const u8[] aad,
+    noalias const u8[] ciphertext,
+    noalias const u8[] tag,
+    noalias secret u8[] plaintext
+)
+{
+    if (
+        key.len != 16 || nonce.len == 0 || nonce.len > MAX_MSG_SIZE || tag.len != 16
+            || aad.len > MAX_MSG_SIZE || ciphertext.len > MAX_MSG_SIZE || plaintext.len != ciphertext.len
+    ) {
+        if (plaintext.len <= MAX_MSG_SIZE) {
+            wipe_secret_slice(plaintext);
+        }
+        return ERR_INVALID_ARG;
+    }
+    return aes128_gcm_open(key, nonce, aad, ciphertext, tag, plaintext) ? ERR_OK : ERR_AUTH_FAILED;
+}
+
+/// C ABI: NIST SP 800-38D AES-256-GCM seal.
+export c i32 rhn_aes256_gcm_seal(
+    noalias const secret u8[] key,
+    noalias const u8[] nonce,
+    noalias const u8[] aad,
+    noalias const secret u8[] plaintext,
+    noalias u8[] ciphertext,
+    noalias u8[] tag
+)
+{
+    if (
+        key.len != 32 || nonce.len == 0 || nonce.len > MAX_MSG_SIZE || tag.len != 16
+            || aad.len > MAX_MSG_SIZE || plaintext.len > MAX_MSG_SIZE || ciphertext.len != plaintext.len
+    ) {
+        return ERR_INVALID_ARG;
+    }
+    aes256_gcm_seal(key, nonce, aad, plaintext, ciphertext, tag);
+    return ERR_OK;
+}
+
+/// C ABI: NIST SP 800-38D AES-256-GCM verify-then-decrypt open.
+/// Fail-closed: zeroizes `plaintext` on authentication failure (`-2`) and on invalid arguments
+/// (`-1`, whenever `plaintext.len <= MAX_MSG_SIZE`).
+export c i32 rhn_aes256_gcm_open(
+    noalias const secret u8[] key,
+    noalias const u8[] nonce,
+    noalias const u8[] aad,
+    noalias const u8[] ciphertext,
+    noalias const u8[] tag,
+    noalias secret u8[] plaintext
+)
+{
+    if (
+        key.len != 32 || nonce.len == 0 || nonce.len > MAX_MSG_SIZE || tag.len != 16
+            || aad.len > MAX_MSG_SIZE || ciphertext.len > MAX_MSG_SIZE || plaintext.len != ciphertext.len
+    ) {
+        if (plaintext.len <= MAX_MSG_SIZE) {
+            wipe_secret_slice(plaintext);
+        }
+        return ERR_INVALID_ARG;
+    }
+    return aes256_gcm_open(key, nonce, aad, ciphertext, tag, plaintext) ? ERR_OK : ERR_AUTH_FAILED;
+}

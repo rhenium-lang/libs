@@ -1,0 +1,11 @@
+//! Negative compile-time constant-time test: indexing a precomputed Ed25519 point table by `secret` nibble MUST be rejected.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.neg_ed25519_table_index;
+
+pub secret u64 leaky_ed25519_window_lookup(const u64[] table16, secret u8 scalar_byte)
+requires table16.len == 16
+{
+    const secret u8 nib = scalar_byte & 0x0fu8;
+    return table16[usize(nib)];
+}

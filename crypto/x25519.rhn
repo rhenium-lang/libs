@@ -1,0 +1,942 @@
+//! Clean-room RFC 7748 X25519 Diffie-Hellman and constant-time GF(2^255 - 19) field arithmetic
+//! in Rhenium.
+//!
+//! Security & constant-time architecture:
+//!   - 5-limb radix-2^51 (`secret u64[5]`) field arithmetic modulo p = 2^255 - 19 using
+//!     `mul_wide_u64`, `addc_u64`, and branchless `ct_select`.
+//!   - Every field arithmetic operation maintains limb bounds `< 2^52`, preventing intermediate
+//!     carry overflow across arbitrary operation sequences.
+//!   - Constant-time Montgomery ladder with branchless `fe_cswap` (`ct_select` barrier),
+//!     strict RFC 7748 scalar clamping, MSB masking on incoming u-coordinates, canonical
+//!     mod-p finalization, and RFC 7748 Section 6.1 all-zero low-order shared secret rejection.
+//!   - Exports `Fe25519` field operations for reuse by `crypto.ed25519`.
+//!   - Zeroization boundary: escaping wipes are preserved at `-O2`/`-O3`; non-escaping local
+//!     stack temporary wipes are source-level defense-in-depth subject to LLVM dead-store
+//!     elimination until a compiler volatile-zeroize intrinsic is exposed.
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime or
+//!     `memset`/`memcpy` symbols (`nm -u` empty).
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.x25519;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_LOW_ORDER = -4;
+
+pub const usize X25519_KEY_LEN = 32;
+
+const u64 MASK51 = 0x0007ffffffffffffu64; // 2^51 - 1
+
+// 4 * p = 4 * (2^255 - 19) in radix-2^51 limbs for underflow-free subtraction:
+//   (2^53 - 76) + sum_{i=1..4} (2^53 - 4) * 2^(51*i) == 4 * (2^255 - 19).
+const u64 FOUR_P0 = 0x001fffffffffffb4u64;
+const u64 FOUR_PN = 0x001ffffffffffffcu64;
+
+// RFC 7748 Section 5 constant a24 = (A - 2) / 4 = (486662 - 2) / 4 = 121665.
+const u64 A24 = 121665u64;
+
+// ============================================================================
+// Constant-Time Opaque-Zero & Helper Primitives (zero libc calls)
+// ============================================================================
+
+inline secret u8 ct_opaque_zero_u8() {
+    const secret bool f = false;
+    return ct_select(f, 1u8, 0u8);
+}
+
+inline secret u64 ct_opaque_zero_u64() {
+    const secret bool f = false;
+    return ct_select(f, 1u64, 0u64);
+}
+
+inline secret u8x16 ct_opaque_zero_u8x16() {
+    const secret bool f = false;
+    return ct_select(f, u8x16(1), u8x16(0));
+}
+
+inline void wipe_secret_slice(secret u8[] buf)
+modifies buf
+{
+    const secret u8x16 z16 = ct_opaque_zero_u8x16();
+    const secret u8 z1 = ct_opaque_zero_u8();
+    usize i = 0;
+    while (buf.len - i >= 16)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        assert i + 16 <= buf.len;
+        vstore_bytes(buf, i, vload_bytes(u8x16, buf, i) & z16);
+        i += 16;
+    }
+    while (i < buf.len)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        buf[i] = buf[i] & z1;
+        i++;
+    }
+}
+
+inline bool ct_declassify_bool(secret bool b) {
+    return declassify(ct_select(b, 1u8, 0u8)) != 0u8;
+}
+
+// ============================================================================
+// Constant-Time GF(2^255 - 19) Radix-2^51 Field Arithmetic (`Fe25519`)
+// ============================================================================
+
+/// Field element in GF(2^255 - 19) represented as 5 `secret` radix-2^51 limbs.
+/// Invariant maintained by all exported operations: every limb `< 2^52`.
+pub struct Fe25519 {
+    secret u64[5] l;
+}
+
+/// Set `f = 0`.
+pub void fe_zero(out Fe25519 f)
+modifies f
+{
+    const secret u64 z = ct_opaque_zero_u64();
+    f.l[0] = z;
+    f.l[1] = z;
+    f.l[2] = z;
+    f.l[3] = z;
+    f.l[4] = z;
+}
+
+/// Set `f = 1`.
+pub void fe_one(out Fe25519 f)
+modifies f
+{
+    const secret u64 z = ct_opaque_zero_u64();
+    f.l[0] = 1u64 ^ z;
+    f.l[1] = z;
+    f.l[2] = z;
+    f.l[3] = z;
+    f.l[4] = z;
+}
+
+/// Construct a `Fe25519` from 5 explicit radix-2^51 limb constants (each strictly `< 2^52`).
+pub void fe_from_limbs(u64 l0, u64 l1, u64 l2, u64 l3, u64 l4, out Fe25519 f)
+requires l0 < 0x0010000000000000u64
+requires l1 < 0x0010000000000000u64
+requires l2 < 0x0010000000000000u64
+requires l3 < 0x0010000000000000u64
+requires l4 < 0x0010000000000000u64
+modifies f
+{
+    const secret u64 z = ct_opaque_zero_u64();
+    f.l[0] = l0 ^ z;
+    f.l[1] = l1 ^ z;
+    f.l[2] = l2 ^ z;
+    f.l[3] = l3 ^ z;
+    f.l[4] = l4 ^ z;
+}
+
+/// Copy `src` into `dst`.
+pub void fe_copy(const Fe25519 src, out Fe25519 dst)
+modifies dst
+{
+    const secret u64 z = ct_opaque_zero_u64();
+    dst.l[0] = src.l[0] ^ z;
+    dst.l[1] = src.l[1] ^ z;
+    dst.l[2] = src.l[2] ^ z;
+    dst.l[3] = src.l[3] ^ z;
+    dst.l[4] = src.l[4] ^ z;
+}
+
+/// Zeroize a `Fe25519`.
+pub void fe_zeroize(out Fe25519 f)
+modifies f
+{
+    fe_zero(f);
+}
+
+// Weak carry reduction: reduces limbs < 2^60 to l[0,2,3,4] < 2^51 and l[1] < 2^51 + 2^13.
+inline void fe_carry_weak(out Fe25519 f)
+modifies f
+{
+    secret u64 h0 = f.l[0];
+    secret u64 h1 = f.l[1];
+    secret u64 h2 = f.l[2];
+    secret u64 h3 = f.l[3];
+    secret u64 h4 = f.l[4];
+    wrapping {
+        secret u64 c = h0 >> 51u64;
+        h0 &= MASK51;
+        h1 += c;
+        c = h1 >> 51u64;
+        h1 &= MASK51;
+        h2 += c;
+        c = h2 >> 51u64;
+        h2 &= MASK51;
+        h3 += c;
+        c = h3 >> 51u64;
+        h3 &= MASK51;
+        h4 += c;
+        c = h4 >> 51u64;
+        h4 &= MASK51;
+        h0 += c * 19u64;
+        c = h0 >> 51u64;
+        h0 &= MASK51;
+        h1 += c;
+    }
+    f.l[0] = h0;
+    f.l[1] = h1;
+    f.l[2] = h2;
+    f.l[3] = h3;
+    f.l[4] = h4;
+}
+
+/// Constant-time conditional swap of `a` and `b` when `swap` is true.
+pub void fe_cswap(secret bool swap, out Fe25519 a, out Fe25519 b)
+modifies a, b
+{
+    for (usize i = 0; i < 5; i++)
+    invariant i <= 5
+    decreases 5 - i {
+        const secret u64 ai = a.l[i];
+        const secret u64 bi = b.l[i];
+        a.l[i] = ct_select(swap, bi, ai);
+        b.l[i] = ct_select(swap, ai, bi);
+    }
+}
+
+/// Constant-time conditional move: `dst = cond ? src : dst`.
+pub void fe_cmov(secret bool cond, const Fe25519 src, out Fe25519 dst)
+modifies dst
+{
+    for (usize i = 0; i < 5; i++)
+    invariant i <= 5
+    decreases 5 - i {
+        dst.l[i] = ct_select(cond, src.l[i], dst.l[i]);
+    }
+}
+
+/// Decode 32 little-endian bytes into `Fe25519`, clearing bit 255 per RFC 7748 Section 5.
+pub void fe_from_bytes(const secret u8[] s, out Fe25519 f)
+requires s.len == 32
+modifies f
+{
+    const secret u64 w0 = load_le64(s, 0);
+    const secret u64 w1 = load_le64(s, 8);
+    const secret u64 w2 = load_le64(s, 16);
+    const secret u64 w3 = load_le64(s, 24);
+    wrapping {
+        f.l[0] = w0 & MASK51;
+        f.l[1] = ((w0 >> 51u64) | (w1 << 13u64)) & MASK51;
+        f.l[2] = ((w1 >> 38u64) | (w2 << 26u64)) & MASK51;
+        f.l[3] = ((w2 >> 25u64) | (w3 << 39u64)) & MASK51;
+        f.l[4] = (w3 >> 12u64) & MASK51;
+    }
+}
+
+/// Canonical constant-time reduction modulo p = 2^255 - 19 and serialization to 32 LE bytes.
+pub void fe_to_bytes(const Fe25519 f, secret u8[] out32)
+requires out32.len == 32
+modifies out32
+{
+    secret u64 h0 = f.l[0];
+    secret u64 h1 = f.l[1];
+    secret u64 h2 = f.l[2];
+    secret u64 h3 = f.l[3];
+    secret u64 h4 = f.l[4];
+    secret u64 w0 = 0u64;
+    secret u64 w1 = 0u64;
+    secret u64 w2 = 0u64;
+    secret u64 w3 = 0u64;
+    wrapping {
+        // Pass 1: 0 -> 1 -> 2 -> 3 -> 4 -> 0 -> 1 (leaves h0,h2,h3,h4 < 2^51, h1 < 2^51 + 2^13).
+        secret u64 c = h0 >> 51u64;
+        h0 &= MASK51;
+        h1 += c;
+        c = h1 >> 51u64;
+        h1 &= MASK51;
+        h2 += c;
+        c = h2 >> 51u64;
+        h2 &= MASK51;
+        h3 += c;
+        c = h3 >> 51u64;
+        h3 &= MASK51;
+        h4 += c;
+        c = h4 >> 51u64;
+        h4 &= MASK51;
+        h0 += c * 19u64;
+        c = h0 >> 51u64;
+        h0 &= MASK51;
+        h1 += c;
+
+        // Pass 2: 1 -> 2 -> 3 -> 4 -> 0 -> 1 guarantees strictly 0 <= h_i < 2^51 for all 5 limbs.
+        c = h1 >> 51u64;
+        h1 &= MASK51;
+        h2 += c;
+        c = h2 >> 51u64;
+        h2 &= MASK51;
+        h3 += c;
+        c = h3 >> 51u64;
+        h3 &= MASK51;
+        h4 += c;
+        c = h4 >> 51u64;
+        h4 &= MASK51;
+        h0 += c * 19u64;
+        c = h0 >> 51u64;
+        h0 &= MASK51;
+        h1 += c;
+
+        // Conditional subtraction of p = 2^255 - 19:
+        // h >= 2^255 - 19  <==>  h + 19 >= 2^255.
+        secret u64 t0 = h0 + 19u64;
+        c = t0 >> 51u64;
+        t0 &= MASK51;
+        secret u64 t1 = h1 + c;
+        c = t1 >> 51u64;
+        t1 &= MASK51;
+        secret u64 t2 = h2 + c;
+        c = t2 >> 51u64;
+        t2 &= MASK51;
+        secret u64 t3 = h3 + c;
+        c = t3 >> 51u64;
+        t3 &= MASK51;
+        secret u64 t4 = h4 + c;
+        c = t4 >> 51u64;
+        t4 &= MASK51;
+
+        const secret bool sub = c != 0u64;
+        h0 = ct_select(sub, t0, h0);
+        h1 = ct_select(sub, t1, h1);
+        h2 = ct_select(sub, t2, h2);
+        h3 = ct_select(sub, t3, h3);
+        h4 = ct_select(sub, t4, h4);
+
+        w0 = h0 | (h1 << 51u64);
+        w1 = (h1 >> 13u64) | (h2 << 38u64);
+        w2 = (h2 >> 26u64) | (h3 << 25u64);
+        w3 = (h3 >> 39u64) | (h4 << 12u64);
+    }
+    store_le64(out32, 0, w0);
+    store_le64(out32, 8, w1);
+    store_le64(out32, 16, w2);
+    store_le64(out32, 24, w3);
+}
+
+/// Field addition `r = (a + b) mod p` with weak carry reduction.
+pub void fe_add(const Fe25519 a, const Fe25519 b, out Fe25519 r)
+modifies r
+{
+    wrapping {
+        r.l[0] = a.l[0] + b.l[0];
+        r.l[1] = a.l[1] + b.l[1];
+        r.l[2] = a.l[2] + b.l[2];
+        r.l[3] = a.l[3] + b.l[3];
+        r.l[4] = a.l[4] + b.l[4];
+    }
+    fe_carry_weak(r);
+}
+
+/// Field subtraction `r = (a - b) mod p` using `+ 4*p` bias and weak carry reduction.
+pub void fe_sub(const Fe25519 a, const Fe25519 b, out Fe25519 r)
+modifies r
+{
+    wrapping {
+        r.l[0] = (a.l[0] + FOUR_P0) - b.l[0];
+        r.l[1] = (a.l[1] + FOUR_PN) - b.l[1];
+        r.l[2] = (a.l[2] + FOUR_PN) - b.l[2];
+        r.l[3] = (a.l[3] + FOUR_PN) - b.l[3];
+        r.l[4] = (a.l[4] + FOUR_PN) - b.l[4];
+    }
+    fe_carry_weak(r);
+}
+
+/// Field negation `r = (-a) mod p`.
+pub void fe_neg(const Fe25519 a, out Fe25519 r)
+modifies r
+{
+    Fe25519 zero;
+    fe_zero(zero);
+    fe_sub(zero, a, r);
+}
+
+// Accumulate 128-bit product `x * y` into `(acc_lo, acc_hi)`.
+inline void mac128(secret u64 x, secret u64 y, out secret u64 acc_lo, out secret u64 acc_hi)
+modifies acc_lo, acc_hi
+{
+    secret u64 hi = 0u64;
+    const secret u64 lo = mul_wide_u64(x, y, hi);
+    secret u64 c = 0u64;
+    acc_lo = addc_u64(acc_lo, lo, 0u64, c);
+    secret u64 unused = 0u64;
+    acc_hi = addc_u64(acc_hi, hi, c, unused);
+}
+
+// Extract 51-bit limb from `(lo, hi)` and return `(hi << 13) | (lo >> 51)` carry.
+inline secret u64 fold_limb51(secret u64 lo, secret u64 hi, out secret u64 out_limb) {
+    out_limb = lo & MASK51;
+    wrapping {
+        return (hi << 13u64) | (lo >> 51u64);
+    }
+}
+
+/// Field multiplication `r = (a * b) mod p` in radix-2^51 using exact 128-bit columns.
+pub void fe_mul(const Fe25519 a, const Fe25519 b, out Fe25519 r)
+modifies r
+{
+    const secret u64 a0 = a.l[0];
+    const secret u64 a1 = a.l[1];
+    const secret u64 a2 = a.l[2];
+    const secret u64 a3 = a.l[3];
+    const secret u64 a4 = a.l[4];
+
+    const secret u64 b0 = b.l[0];
+    const secret u64 b1 = b.l[1];
+    const secret u64 b2 = b.l[2];
+    const secret u64 b3 = b.l[3];
+    const secret u64 b4 = b.l[4];
+
+    secret u64 b1_19 = 0u64;
+    secret u64 b2_19 = 0u64;
+    secret u64 b3_19 = 0u64;
+    secret u64 b4_19 = 0u64;
+    wrapping {
+        b1_19 = b1 * 19u64;
+        b2_19 = b2 * 19u64;
+        b3_19 = b3 * 19u64;
+        b4_19 = b4 * 19u64;
+    }
+
+    secret u64 t0_lo = 0u64; secret u64 t0_hi = 0u64;
+    mac128(a0, b0, t0_lo, t0_hi);
+    mac128(a1, b4_19, t0_lo, t0_hi);
+    mac128(a2, b3_19, t0_lo, t0_hi);
+    mac128(a3, b2_19, t0_lo, t0_hi);
+    mac128(a4, b1_19, t0_lo, t0_hi);
+
+    secret u64 t1_lo = 0u64; secret u64 t1_hi = 0u64;
+    mac128(a0, b1, t1_lo, t1_hi);
+    mac128(a1, b0, t1_lo, t1_hi);
+    mac128(a2, b4_19, t1_lo, t1_hi);
+    mac128(a3, b3_19, t1_lo, t1_hi);
+    mac128(a4, b2_19, t1_lo, t1_hi);
+
+    secret u64 t2_lo = 0u64; secret u64 t2_hi = 0u64;
+    mac128(a0, b2, t2_lo, t2_hi);
+    mac128(a1, b1, t2_lo, t2_hi);
+    mac128(a2, b0, t2_lo, t2_hi);
+    mac128(a3, b4_19, t2_lo, t2_hi);
+    mac128(a4, b3_19, t2_lo, t2_hi);
+
+    secret u64 t3_lo = 0u64; secret u64 t3_hi = 0u64;
+    mac128(a0, b3, t3_lo, t3_hi);
+    mac128(a1, b2, t3_lo, t3_hi);
+    mac128(a2, b1, t3_lo, t3_hi);
+    mac128(a3, b0, t3_lo, t3_hi);
+    mac128(a4, b4_19, t3_lo, t3_hi);
+
+    secret u64 t4_lo = 0u64; secret u64 t4_hi = 0u64;
+    mac128(a0, b4, t4_lo, t4_hi);
+    mac128(a1, b3, t4_lo, t4_hi);
+    mac128(a2, b2, t4_lo, t4_hi);
+    mac128(a3, b1, t4_lo, t4_hi);
+    mac128(a4, b0, t4_lo, t4_hi);
+
+    secret u64 r0 = 0u64;
+    secret u64 r1 = 0u64;
+    secret u64 r2 = 0u64;
+    secret u64 r3 = 0u64;
+    secret u64 r4 = 0u64;
+    secret u64 c = 0u64;
+    secret u64 carry_bit = 0u64;
+    secret u64 unused = 0u64;
+
+    c = fold_limb51(t0_lo, t0_hi, r0);
+    t1_lo = addc_u64(t1_lo, c, 0u64, carry_bit);
+    t1_hi = addc_u64(t1_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t1_lo, t1_hi, r1);
+    t2_lo = addc_u64(t2_lo, c, 0u64, carry_bit);
+    t2_hi = addc_u64(t2_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t2_lo, t2_hi, r2);
+    t3_lo = addc_u64(t3_lo, c, 0u64, carry_bit);
+    t3_hi = addc_u64(t3_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t3_lo, t3_hi, r3);
+    t4_lo = addc_u64(t4_lo, c, 0u64, carry_bit);
+    t4_hi = addc_u64(t4_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t4_lo, t4_hi, r4);
+    wrapping {
+        r0 += c * 19u64;
+        const secret u64 c0 = r0 >> 51u64;
+        r0 &= MASK51;
+        r1 += c0;
+    }
+
+    r.l[0] = r0;
+    r.l[1] = r1;
+    r.l[2] = r2;
+    r.l[3] = r3;
+    r.l[4] = r4;
+}
+
+/// Field squaring `r = (a * a) mod p` (15 wide multiplications).
+pub void fe_sq(const Fe25519 a, out Fe25519 r)
+modifies r
+{
+    const secret u64 a0 = a.l[0];
+    const secret u64 a1 = a.l[1];
+    const secret u64 a2 = a.l[2];
+    const secret u64 a3 = a.l[3];
+    const secret u64 a4 = a.l[4];
+
+    secret u64 a0_2 = 0u64;
+    secret u64 a1_2 = 0u64;
+    secret u64 a1_38 = 0u64;
+    secret u64 a2_38 = 0u64;
+    secret u64 a3_19 = 0u64;
+    secret u64 a3_38 = 0u64;
+    secret u64 a4_19 = 0u64;
+    wrapping {
+        a0_2 = a0 * 2u64;
+        a1_2 = a1 * 2u64;
+        a1_38 = a1 * 38u64;
+        a2_38 = a2 * 38u64;
+        a3_19 = a3 * 19u64;
+        a3_38 = a3 * 38u64;
+        a4_19 = a4 * 19u64;
+    }
+
+    secret u64 t0_lo = 0u64; secret u64 t0_hi = 0u64;
+    mac128(a0, a0, t0_lo, t0_hi);
+    mac128(a1_38, a4, t0_lo, t0_hi);
+    mac128(a2_38, a3, t0_lo, t0_hi);
+
+    secret u64 t1_lo = 0u64; secret u64 t1_hi = 0u64;
+    mac128(a0_2, a1, t1_lo, t1_hi);
+    mac128(a2_38, a4, t1_lo, t1_hi);
+    mac128(a3_19, a3, t1_lo, t1_hi);
+
+    secret u64 t2_lo = 0u64; secret u64 t2_hi = 0u64;
+    mac128(a0_2, a2, t2_lo, t2_hi);
+    mac128(a1, a1, t2_lo, t2_hi);
+    mac128(a3_38, a4, t2_lo, t2_hi);
+
+    secret u64 t3_lo = 0u64; secret u64 t3_hi = 0u64;
+    mac128(a0_2, a3, t3_lo, t3_hi);
+    mac128(a1_2, a2, t3_lo, t3_hi);
+    mac128(a4_19, a4, t3_lo, t3_hi);
+
+    secret u64 t4_lo = 0u64; secret u64 t4_hi = 0u64;
+    mac128(a0_2, a4, t4_lo, t4_hi);
+    mac128(a1_2, a3, t4_lo, t4_hi);
+    mac128(a2, a2, t4_lo, t4_hi);
+
+    secret u64 r0 = 0u64;
+    secret u64 r1 = 0u64;
+    secret u64 r2 = 0u64;
+    secret u64 r3 = 0u64;
+    secret u64 r4 = 0u64;
+    secret u64 c = 0u64;
+    secret u64 carry_bit = 0u64;
+    secret u64 unused = 0u64;
+
+    c = fold_limb51(t0_lo, t0_hi, r0);
+    t1_lo = addc_u64(t1_lo, c, 0u64, carry_bit);
+    t1_hi = addc_u64(t1_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t1_lo, t1_hi, r1);
+    t2_lo = addc_u64(t2_lo, c, 0u64, carry_bit);
+    t2_hi = addc_u64(t2_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t2_lo, t2_hi, r2);
+    t3_lo = addc_u64(t3_lo, c, 0u64, carry_bit);
+    t3_hi = addc_u64(t3_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t3_lo, t3_hi, r3);
+    t4_lo = addc_u64(t4_lo, c, 0u64, carry_bit);
+    t4_hi = addc_u64(t4_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t4_lo, t4_hi, r4);
+    wrapping {
+        r0 += c * 19u64;
+        const secret u64 c0 = r0 >> 51u64;
+        r0 &= MASK51;
+        r1 += c0;
+    }
+
+    r.l[0] = r0;
+    r.l[1] = r1;
+    r.l[2] = r2;
+    r.l[3] = r3;
+    r.l[4] = r4;
+}
+
+// Multiply `a` by small public constant `A24 = 121665` using exact 128-bit widening products.
+void fe_mul_a24(const Fe25519 a, out Fe25519 r)
+modifies r
+{
+    secret u64 t0_hi = 0u64; const secret u64 t0_lo = mul_wide_u64(a.l[0], A24, t0_hi);
+    secret u64 t1_hi = 0u64; secret u64 t1_lo = mul_wide_u64(a.l[1], A24, t1_hi);
+    secret u64 t2_hi = 0u64; secret u64 t2_lo = mul_wide_u64(a.l[2], A24, t2_hi);
+    secret u64 t3_hi = 0u64; secret u64 t3_lo = mul_wide_u64(a.l[3], A24, t3_hi);
+    secret u64 t4_hi = 0u64; secret u64 t4_lo = mul_wide_u64(a.l[4], A24, t4_hi);
+
+    secret u64 r0 = 0u64;
+    secret u64 r1 = 0u64;
+    secret u64 r2 = 0u64;
+    secret u64 r3 = 0u64;
+    secret u64 r4 = 0u64;
+    secret u64 carry_bit = 0u64;
+    secret u64 unused = 0u64;
+
+    secret u64 c = fold_limb51(t0_lo, t0_hi, r0);
+    t1_lo = addc_u64(t1_lo, c, 0u64, carry_bit);
+    t1_hi = addc_u64(t1_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t1_lo, t1_hi, r1);
+    t2_lo = addc_u64(t2_lo, c, 0u64, carry_bit);
+    t2_hi = addc_u64(t2_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t2_lo, t2_hi, r2);
+    t3_lo = addc_u64(t3_lo, c, 0u64, carry_bit);
+    t3_hi = addc_u64(t3_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t3_lo, t3_hi, r3);
+    t4_lo = addc_u64(t4_lo, c, 0u64, carry_bit);
+    t4_hi = addc_u64(t4_hi, 0u64, carry_bit, unused);
+
+    c = fold_limb51(t4_lo, t4_hi, r4);
+    wrapping {
+        r0 += c * 19u64;
+        const secret u64 c0 = r0 >> 51u64;
+        r0 &= MASK51;
+        r1 += c0;
+    }
+
+    r.l[0] = r0;
+    r.l[1] = r1;
+    r.l[2] = r2;
+    r.l[3] = r3;
+    r.l[4] = r4;
+}
+
+void fe_sq_n(const Fe25519 a, usize count, out Fe25519 r)
+requires count >= 1 && count <= 255
+modifies r
+{
+    Fe25519 cur;
+    Fe25519 nxt;
+    fe_copy(a, cur);
+    for (usize i = 0; i < count; i++)
+    invariant i <= count
+    decreases count - i {
+        fe_sq(cur, nxt);
+        fe_copy(nxt, cur);
+    }
+    fe_copy(cur, r);
+    fe_zeroize(cur);
+    fe_zeroize(nxt);
+}
+
+// Compute common addition-chain prefix: `t7 = z^(2^250 - 1)` and `z11 = z^11`.
+void fe_pow_2_250_m1(const Fe25519 z, out Fe25519 out_t7, out Fe25519 out_z11)
+modifies out_t7, out_z11
+{
+    Fe25519 z2;
+    Fe25519 z9;
+    Fe25519 z11;
+    Fe25519 t0;
+    Fe25519 t1;
+    Fe25519 t2;
+    Fe25519 t3;
+    Fe25519 t4;
+    Fe25519 t5;
+    Fe25519 tmp;
+
+    fe_sq(z, z2);          // z^2
+    fe_sq_n(z2, 2, tmp);   // z^8
+    fe_mul(tmp, z, z9);    // z^9
+    fe_mul(z9, z2, z11);   // z^11
+    fe_sq(z11, tmp);       // z^22
+    fe_mul(tmp, z9, t0);   // z^(2^5 - 1)
+    fe_sq_n(t0, 5, tmp);
+    fe_mul(tmp, t0, t1);   // z^(2^10 - 1)
+    fe_sq_n(t1, 10, tmp);
+    fe_mul(tmp, t1, t2);   // z^(2^20 - 1)
+    fe_sq_n(t2, 20, tmp);
+    fe_mul(tmp, t2, t3);   // z^(2^40 - 1)
+    fe_sq_n(t3, 10, tmp);
+    fe_mul(tmp, t1, t4);   // z^(2^50 - 1)
+    fe_sq_n(t4, 50, tmp);
+    fe_mul(tmp, t4, t5);   // z^(2^100 - 1)
+    fe_sq_n(t5, 100, tmp);
+    fe_mul(tmp, t5, tmp);  // z^(2^200 - 1)
+    fe_sq_n(tmp, 50, tmp);
+    fe_mul(tmp, t4, out_t7); // z^(2^250 - 1)
+    fe_copy(z11, out_z11);
+    fe_zeroize(z2);
+    fe_zeroize(z9);
+    fe_zeroize(z11);
+    fe_zeroize(t0);
+    fe_zeroize(t1);
+    fe_zeroize(t2);
+    fe_zeroize(t3);
+    fe_zeroize(t4);
+    fe_zeroize(t5);
+    fe_zeroize(tmp);
+}
+
+/// Compute `r = z^(p - 2) mod p` (multiplicative inverse, `0 -> 0`).
+pub void fe_inv(const Fe25519 z, out Fe25519 r)
+modifies r
+{
+    Fe25519 t7;
+    Fe25519 z11;
+    Fe25519 tmp;
+    fe_pow_2_250_m1(z, t7, z11);
+    fe_sq_n(t7, 5, tmp);
+    fe_mul(tmp, z11, r); // 32 * (2^250 - 1) + 11 = 2^255 - 21 = p - 2
+    fe_zeroize(t7);
+    fe_zeroize(z11);
+    fe_zeroize(tmp);
+}
+
+/// Compute `r = z^((p - 5) / 8) = z^(2^252 - 3) mod p` (used in Ed25519 point decompression).
+pub void fe_pow22523(const Fe25519 z, out Fe25519 r)
+modifies r
+{
+    Fe25519 t7;
+    Fe25519 z11;
+    Fe25519 tmp;
+    fe_pow_2_250_m1(z, t7, z11);
+    fe_sq_n(t7, 2, tmp);
+    fe_mul(tmp, z, r); // 4 * (2^250 - 1) + 1 = 2^252 - 3
+    fe_zeroize(t7);
+    fe_zeroize(z11);
+    fe_zeroize(tmp);
+}
+
+/// Constant-time check `a == b (mod p)` returning `secret bool`.
+pub secret bool fe_eq(const Fe25519 a, const Fe25519 b) {
+    Fe25519 diff;
+    fe_sub(a, b, diff);
+    secret u8[32] bytes;
+    fe_to_bytes(diff, bytes);
+    secret u8 acc = 0u8;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        acc |= bytes[i];
+    }
+    wipe_secret_slice(bytes);
+    return acc == 0u8;
+}
+
+/// Constant-time check `a == 0 (mod p)` returning `secret bool`.
+pub secret bool fe_is_zero(const Fe25519 a) {
+    secret u8[32] bytes;
+    fe_to_bytes(a, bytes);
+    secret u8 acc = 0u8;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        acc |= bytes[i];
+    }
+    wipe_secret_slice(bytes);
+    return acc == 0u8;
+}
+
+/// Return LSB (sign bit) of canonical `a mod p` as `secret u8` in `{0, 1}`.
+pub secret u8 fe_is_negative(const Fe25519 a) {
+    secret u8[32] bytes;
+    fe_to_bytes(a, bytes);
+    const secret u8 bit = bytes[0] & 1u8;
+    wipe_secret_slice(bytes);
+    return bit;
+}
+
+// ============================================================================
+// RFC 7748 X25519 Constant-Time Montgomery Ladder
+// ============================================================================
+
+/// Compute RFC 7748 X25519 scalar multiplication `out_shared = scalar * u_coord`.
+/// Returns `true` if the resulting shared secret is non-zero, or `false` if the peer
+/// supplied a low-order point yielding the all-zero value (RFC 7748 Section 6.1).
+pub bool x25519(
+    const secret u8[] scalar,
+    const u8[] peer_public,
+    noalias secret u8[] out_shared
+)
+requires scalar.len == 32
+requires peer_public.len == 32
+requires out_shared.len == 32
+modifies out_shared
+{
+    // RFC 7748 Section 5 scalar clamping.
+    secret u8[32] k;
+    const secret u8 z1 = ct_opaque_zero_u8();
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        k[i] = scalar[i] ^ z1;
+    }
+    k[0] &= 248u8;
+    k[31] &= 127u8;
+    k[31] |= 64u8;
+
+    Fe25519 x_1;
+    Fe25519 x_2;
+    Fe25519 z_2;
+    Fe25519 x_3;
+    Fe25519 z_3;
+    fe_from_bytes(peer_public, x_1);
+    fe_one(x_2);
+    fe_zero(z_2);
+    fe_copy(x_1, x_3);
+    fe_one(z_3);
+
+    Fe25519 a;
+    Fe25519 aa;
+    Fe25519 b;
+    Fe25519 bb;
+    Fe25519 e;
+    Fe25519 c;
+    Fe25519 d;
+    Fe25519 da;
+    Fe25519 cb;
+    Fe25519 tmp;
+    Fe25519 a24_e;
+
+    secret u8 swap = 0u8;
+    for (usize idx = 0; idx < 255; idx++)
+    invariant idx <= 255
+    decreases 255 - idx {
+        const usize t = 254 - idx;
+        const usize byte_idx = t / 8;
+        const u8 bit_off = u8(t % 8);
+        assert byte_idx < 32;
+        const secret u8 k_t = (k[byte_idx] >> bit_off) & 1u8;
+        swap ^= k_t;
+        const secret bool do_swap = swap != 0u8;
+        fe_cswap(do_swap, x_2, x_3);
+        fe_cswap(do_swap, z_2, z_3);
+        swap = k_t;
+
+        // RFC 7748 Section 5 Montgomery ladder step.
+        fe_add(x_2, z_2, a);
+        fe_sq(a, aa);
+        fe_sub(x_2, z_2, b);
+        fe_sq(b, bb);
+        fe_sub(aa, bb, e);
+        fe_add(x_3, z_3, c);
+        fe_sub(x_3, z_3, d);
+        fe_mul(d, a, da);
+        fe_mul(c, b, cb);
+
+        fe_add(da, cb, tmp);
+        fe_sq(tmp, x_3);
+
+        fe_sub(da, cb, tmp);
+        fe_sq(tmp, tmp);
+        fe_mul(x_1, tmp, z_3);
+
+        fe_mul(aa, bb, x_2);
+        fe_mul_a24(e, a24_e);
+        fe_add(aa, a24_e, tmp);
+        fe_mul(e, tmp, z_2);
+    }
+
+    const secret bool final_swap = swap != 0u8;
+    fe_cswap(final_swap, x_2, x_3);
+    fe_cswap(final_swap, z_2, z_3);
+
+    Fe25519 z2_inv;
+    Fe25519 res;
+    fe_inv(z_2, z2_inv);
+    fe_mul(x_2, z2_inv, res);
+    fe_to_bytes(res, out_shared);
+
+    // Wipe temporary scalar & curve coordinates (source-level defense-in-depth).
+    wipe_secret_slice(k);
+    fe_zeroize(x_1);
+    fe_zeroize(x_2);
+    fe_zeroize(z_2);
+    fe_zeroize(x_3);
+    fe_zeroize(z_3);
+    fe_zeroize(a);
+    fe_zeroize(aa);
+    fe_zeroize(b);
+    fe_zeroize(bb);
+    fe_zeroize(e);
+    fe_zeroize(c);
+    fe_zeroize(d);
+    fe_zeroize(da);
+    fe_zeroize(cb);
+    fe_zeroize(tmp);
+    fe_zeroize(a24_e);
+    fe_zeroize(z2_inv);
+    fe_zeroize(res);
+
+    // RFC 7748 Section 6.1: detect all-zero shared secret (low-order peer point).
+    secret u8 nonzero = 0u8;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        nonzero |= out_shared[i];
+    }
+    return ct_declassify_bool(nonzero != 0u8);
+}
+
+/// Derive a 32-byte X25519 public key from a 32-byte `secret` private key using basepoint u = 9.
+pub void x25519_basepoint(
+    const secret u8[] secret_key,
+    noalias u8[] out_public
+)
+requires secret_key.len == 32
+requires out_public.len == 32
+modifies out_public
+{
+    u8[32] base;
+    base[0] = 9u8;
+    for (usize i = 1; i < 32; i++)
+    invariant i >= 1 && i <= 32
+    decreases 32 - i {
+        base[i] = 0u8;
+    }
+    secret u8[32] spub;
+    _ = x25519(secret_key, base, spub);
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        out_public[i] = declassify(spub[i]);
+    }
+    wipe_secret_slice(spub);
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+/// C ABI: RFC 7748 X25519 Diffie-Hellman key agreement.
+/// Returns `0` (`ERR_OK`) on success, `-1` (`ERR_INVALID_ARG`) on wrong slice lengths,
+/// or `-4` (`ERR_LOW_ORDER`) if the computed shared secret is all-zero (low-order peer point).
+export c i32 rhn_x25519(
+    noalias const secret u8[] secret_key,
+    noalias const u8[] peer_public,
+    noalias secret u8[] out_shared
+)
+{
+    if (secret_key.len != 32 || peer_public.len != 32 || out_shared.len != 32) {
+        return ERR_INVALID_ARG;
+    }
+    return x25519(secret_key, peer_public, out_shared) ? ERR_OK : ERR_LOW_ORDER;
+}
+
+/// C ABI: RFC 7748 X25519 public key derivation from a 32-byte `secret` private key.
+export c i32 rhn_x25519_basepoint(
+    noalias const secret u8[] secret_key,
+    noalias u8[] out_public
+)
+{
+    if (secret_key.len != 32 || out_public.len != 32) {
+        return ERR_INVALID_ARG;
+    }
+    x25519_basepoint(secret_key, out_public);
+    return ERR_OK;
+}

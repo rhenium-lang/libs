@@ -1,0 +1,11 @@
+//! Negative compile-time constant-time test: branching on a `secret` Ed25519 private scalar bit MUST be rejected.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.neg_ed25519_scalar_branch;
+
+pub secret u64 leaky_ed25519_sign_bit(secret u8 priv_scalar_byte, secret u64 acc, secret u64 base) {
+    if ((priv_scalar_byte & 1u8) != 0u8) {
+        return acc ^ base;
+    }
+    return acc;
+}

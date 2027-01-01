@@ -1,0 +1,9 @@
+//! Negative compile-time constant-time test: implicit leak of `secret` AES-GCM GHASH tag byte MUST be rejected.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.neg_aes_ghash_leak;
+
+pub u8 leaky_ghash_byte(secret u64 acc_hi, secret u64 mask_hi) {
+    const secret u64 tag_hi = acc_hi ^ mask_hi;
+    return u8(tag_hi & 0xffu64);
+}

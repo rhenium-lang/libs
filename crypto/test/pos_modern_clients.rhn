@@ -1,0 +1,94 @@
+//! Native Rhenium composition test across all 4 modern crypto modules:
+//! verifies `crypto.sha512`, `crypto.aes_gcm`, `crypto.x25519`, and `crypto.ed25519`
+//! compose cleanly under `--check --minimal-tcb` using their generated `.rhi` interfaces.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.pos_modern_clients;
+
+import crypto.sha512 as s512;
+import crypto.aes_gcm as gcm;
+import crypto.x25519 as x25519;
+import crypto.ed25519 as ed25519;
+
+pub bool test_sha512_and_sha384_streaming(
+    const secret u8[] a,
+    const secret u8[] b,
+    noalias secret u8[] d512,
+    noalias secret u8[] d384
+)
+requires a.len <= s512.MAX_MSG_SIZE && b.len <= s512.MAX_MSG_SIZE
+requires d512.len == 64 && d384.len == 48
+modifies d512, d384
+{
+    s512.Sha512State st5;
+    s512.sha512_init(st5);
+    if (!s512.sha512_update(st5, a)) {
+        s512.sha512_zeroize(st5);
+        return false;
+    }
+    if (!s512.sha512_update(st5, b)) {
+        s512.sha512_zeroize(st5);
+        return false;
+    }
+    const bool ok5 = s512.sha512_final_secret(st5, d512);
+
+    s512.Sha384State st3;
+    s512.sha384_init(st3);
+    if (!s512.sha384_update(st3, a)) {
+        s512.sha384_zeroize(st3);
+        return false;
+    }
+    if (!s512.sha384_update(st3, b)) {
+        s512.sha384_zeroize(st3);
+        return false;
+    }
+    const bool ok3 = s512.sha384_final_secret(st3, d384);
+    return ok5 && ok3;
+}
+
+pub bool test_x25519_hkdf_aes256_gcm_pipeline(
+    const secret u8[] my_sk,
+    const u8[] peer_pk,
+    const u8[] salt,
+    const u8[] info,
+    const u8[] nonce,
+    const u8[] aad,
+    const secret u8[] plaintext,
+    noalias u8[] ciphertext,
+    noalias u8[] tag,
+    noalias secret u8[] recovered
+)
+requires my_sk.len == 32 && peer_pk.len == 32
+requires salt.len <= s512.MAX_MSG_SIZE && info.len <= s512.MAX_MSG_SIZE
+requires nonce.len >= 1 && nonce.len <= gcm.MAX_MSG_SIZE
+requires aad.len <= gcm.MAX_MSG_SIZE
+requires plaintext.len <= gcm.MAX_MSG_SIZE
+requires ciphertext.len == plaintext.len && recovered.len == plaintext.len
+requires tag.len == 16
+modifies ciphertext, tag, recovered
+{
+    secret u8[32] shared;
+    if (!x25519.x25519(my_sk, peer_pk, shared)) {
+        return false;
+    }
+    secret u8[32] aead_key;
+    s512.hkdf_sha256(salt, shared, info, aead_key);
+    gcm.aes256_gcm_seal(aead_key, nonce, aad, plaintext, ciphertext, tag);
+    return gcm.aes256_gcm_open(aead_key, nonce, aad, ciphertext, tag, recovered);
+}
+
+pub bool test_ed25519_sign_and_verify(
+    const secret u8[] seed,
+    const u8[] msg,
+    noalias u8[] out_pk,
+    noalias u8[] out_sig
+)
+requires seed.len == 32
+requires msg.len <= ed25519.MAX_MSG_SIZE
+requires out_pk.len == 32 && out_sig.len == 64
+modifies out_pk, out_sig
+{
+    ed25519.ed25519_public_key(seed, out_pk);
+    ed25519.ed25519_sign(seed, msg, out_sig);
+    return ed25519.ed25519_verify(out_pk, msg, out_sig);
+}

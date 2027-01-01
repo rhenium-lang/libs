@@ -1,0 +1,11 @@
+//! Negative compile-time constant-time test: AES S-box lookup table indexed by `secret` byte MUST be rejected.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.neg_aes_sbox_index;
+
+pub secret u8 leaky_aes_subbyte(const u8[] sbox256, secret u8 state_byte, secret u8 rk_byte)
+requires sbox256.len == 256
+{
+    const secret u8 x = state_byte ^ rk_byte;
+    return sbox256[usize(x)];
+}

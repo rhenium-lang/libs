@@ -1,0 +1,12 @@
+//! Negative compile-time constant-time test: branching on a `secret` X25519 scalar bit MUST be rejected.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.neg_x25519_scalar_branch;
+
+pub secret u64 leaky_x25519_ladder_step(secret u8 scalar_byte, secret u64 x2, secret u64 x3) {
+    const secret u8 k_t = scalar_byte & 1u8;
+    if (k_t != 0u8) {
+        return x3;
+    }
+    return x2;
+}
