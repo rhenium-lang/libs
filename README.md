@@ -34,6 +34,7 @@ Statically verified, zero-`unsafe`, `--no-abort-alloc` codec and parsing librari
 | [`collections/`](collections/README.md) | `collections.ring`, `collections.bitset`, `collections.bloom`, `collections.heap`, `collections.lru` | Zero-allocation, freestanding (`nm -u` empty) caller-buffer ring buffers (`u8`/`u64`), `ctz64`/`popcnt64` bitset, Lemire-reduced Bloom filter, binary min/max heaps, and SipHash-2-4 intrusive LRU cache with `--checked-exports` | 1,409 (278 + 298 + 253 + 159 + 421) |
 | [`websocket/`](websocket/README.md) | `websocket.frame` | Zero-allocation RFC 6455 WebSocket frame parser & canonical encoder, portable 16-byte SIMD XOR masker, streaming RFC 3629 UTF-8 validator, Autobahn Close payload validator, and fragmentation state machine with `--checked-exports` | 466 |
 | [`uuid/`](uuid/README.md) | `uuid.rfc9562` | Zero-allocation, freestanding (`nm -u` empty) RFC 9562 UUID (v1/v4/v5 standalone SHA-1/v6/v7/v8 + Nil/Max) and ULID (strict/forgiving Crockford Base32) parser, formatter, deterministic builder, and lossless 128-bit converter with `--checked-exports` | 1,193 |
+| [`wasm_bin/`](wasm_bin/README.md) | `wasm_bin.parser` | Zero-allocation, freestanding (`nm -u` empty) WebAssembly Core 2.0 (+ EH `Tag`/`exnref`, extended const exprs, multi-memory) single-pass structural binary validator and streaming section/item/locals iterators with `--checked-exports` | 1,585 |
 
 Looking for DOM-style JSON? The verified RFC 8259 DOM JSON library (`json.string`, `json.number`, `json.codec`, plus `Rhenium::JsonValue`) ships in [`rhenium-lang/rhenium/libs/json`](https://github.com/rhenium-lang/rhenium/tree/main/libs/json).
 
@@ -89,6 +90,7 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 - **Collections (`collections/`):** Caller-owned zero-allocation data structures with `nm -u` empty and `<= 4 KiB` call-graph stack budgets: `ByteRing` / bitset / Bloom filter capped at **256 MiB** (`268,435,456` bytes/bits), `U64Ring` / binary heaps at `33,554,432` elements, and intrusive SipHash-2-4 `LruCache` at `1,048,576` slots / `4,194,304` buckets with automatic in-place tombstone rehashing, fail-closed corruption detection, and `--checked-exports` boundary wrappers.
 - **WebSocket (`websocket/`):** Single-call slice cap of **256 MiB** (`268,435,456` B); enforces strict RFC 6455 §5.2 opcodes, canonical minimal-length encodings, control-frame invariants (`FIN=1`, `len <= 125`), role-based masking, strict RFC 6455 §7.4.1 / Autobahn Close codes, streaming 9-state RFC 3629 UTF-8 validation across fragments, sticky error states in `WsMessageState`, atomic encoder capacity checks, and `--checked-exports` boundary wrappers.
 - **UUID & ULID (`uuid/`):** Zero external symbols (`nm -u` empty) even with standalone FIPS 180-4 SHA-1 for UUIDv5 (`name.len <= 256 MiB`); supports canonical, simple, braced, and `urn:uuid:` parsing, deterministic v1/v4/v5/v6/v7/v8 + ULID builders (zero hidden RNG/clock calls), strict and forgiving Crockford Base32 ULIDs with 128-bit overflow rejection, atomic formatter capacity checks, and `--checked-exports` boundary wrappers.
+- **WebAssembly Binary (`wasm_bin/`):** Zero external symbols (`nm -u` empty) single-pass $O(n)$ structural validator (`WASM_FLAG_DEFAULT` and `WASM_FLAG_STRICT_CORE_2`) with bounded LEB128 (`<= 5`/`<= 10` bytes), strict RFC 3629 UTF-8 names, canonical section ordering, checked `u32` locals-sum bounds, cross-section index validation, streaming section/payload iterators, and `--checked-exports` boundary wrappers.
 
 ---
 
@@ -97,10 +99,10 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 Prerequisites: `rheniumc`, `rhenium-verify-cert`, GNU Make, a C compiler (`cc`/`clang`/`gcc`), `ar`, and system `zlib-devel` + `libpng-devel` + OpenSSL (`libssl-dev`/`openssl`) for differential C test suites.
 
 ```bash
-# Build static archives, .rhi interfaces, C headers, and verify all 52 --minimal-tcb .rhcert v5 certificates
+# Build static archives, .rhi interfaces, C headers, and verify all 53 --minimal-tcb .rhcert v5 certificates
 make lib
 
-# Run full differential, round-trip, and adversarial test suites across all 28 libraries
+# Run full differential, round-trip, and adversarial test suites across all 29 libraries
 make check
 ```
 
@@ -121,4 +123,4 @@ Original Rhenium code in this repository is dual-licensed under:
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `image`, `snappy`, `msgpack`, `elf`, `time`, `net`, `toml`, `collections`, `websocket`, `uuid`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.
+at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `image`, `snappy`, `msgpack`, `elf`, `time`, `net`, `toml`, `collections`, `websocket`, `uuid`, `wasm_bin`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.

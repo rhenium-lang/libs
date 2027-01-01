@@ -1,0 +1,4303 @@
+//! Hardened zero-allocation WebAssembly Core 2.0 binary (`.wasm`) structural
+//! validator and inspector (`wasm_bin.parser`).
+//!
+//! Features:
+//!   - Strict `\0asm` magic and version `1` header validation.
+//!   - Strict bounded LEB128 decoders (`u32`, `s32`, `s33`, `s64`, `u64`) rejecting
+//!     overlong encodings (> 5 / > 10 bytes) and invalid unused upper/sign-extension bits.
+//!   - Strict RFC 3629 UTF-8 name decoder (rejects overlong sequences, UTF-16 surrogates,
+//!     and codepoints > U+10FFFF).
+//!   - Streaming Section Iterator enforcing canonical WebAssembly section ordering
+//!     (Custom `0` repeatable anywhere; known sections strictly ascending with no
+//!     duplicates; `DataCount (12)` between `Element (9)` and `Code (10)`; optional
+//!     standardized Exception Handling `Tag (13)` between `Memory (5)` and `Global (6)`,
+//!     rejectable via `WASM_FLAG_STRICT_CORE_2`).
+//!   - Zero-allocation payload parsers/iterators for every section: Custom, Type (`0x60`,
+//!     all Core 2.0 value/vector/ref types), Import, Function, Table, Memory (4 GiB page
+//!     limit), Tag, Global, Export, Start, Element (all 8 Core 2.0 modes `0..7`),
+//!     DataCount, Code (per-body bounds, checked `u32` locals sum overflow guard, trailing
+//!     `0x0b` verification, plus `WasmLocalIter`), and Data (all 3 modes `0..2`).
+//!   - Single-pass zero-allocation `validate_module` verifying exact section byte-length
+//!     closure, typed stack-balanced constant expressions, `start` `[] -> []` signature,
+//!     and cross-section index/count consistency (`func == code`, `datacount == data`).
+//!
+//! Validation Scope:
+//!   - Structural binary validator (NOT a full WebAssembly execution/bytecode validator):
+//!     validates binary grammar, UTF-8, LEB128, limits, constant-expression stack depth &
+//!     literal/operator types, `start` signature, and cross-section counts/indices.
+//!   - Does NOT decode function bytecode beyond locals/length/trailing-`0x0b` (so
+//!     `memory.init`/`data.drop` DataCount requirements and inner control-flow are unchecked),
+//!     and in zero-allocation O(n) mode omits `global.get` target type/immutability checks,
+//!     tag empty-result checks, active-element/table reftype matching, and duplicate export
+//!     name detection. Consumers must also cap `WasmCodeBody.total_locals` before allocating.
+//!
+//! Security & Verification Properties:
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero libc symbols (`nm -u` empty).
+//!   - Certified under `--minimal-tcb` (`domain_step=0`), `--verify-translation`, and
+//!     `--checked-exports`.
+//!   - Unknown flag bits are rejected with `ERR_INVALID_FLAGS` (fail-closed).
+//!   - All stateful iterators revalidate bounds against `wasm.len` on every step, reject
+//!     unconsumed trailing bytes on `ERR_EOF`, and enter a sticky inactive state on error.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module wasm_bin.parser;
+
+// ============================================================================
+// Status / Error Codes
+// ============================================================================
+
+pub const u32 ERR_OK = 0;
+pub const u32 ERR_EOF = 1;
+pub const u32 ERR_TRUNCATED = 2;
+pub const u32 ERR_INVALID_MAGIC = 3;
+pub const u32 ERR_INVALID_VERSION = 4;
+pub const u32 ERR_LEB_OVERLONG = 5;
+pub const u32 ERR_LEB_OVERFLOW = 6;
+pub const u32 ERR_INVALID_SECTION_ID = 7;
+pub const u32 ERR_SECTION_ORDER = 8;
+pub const u32 ERR_DUPLICATE_SECTION = 9;
+pub const u32 ERR_TRAILING_BYTES = 10;
+pub const u32 ERR_INVALID_UTF8 = 11;
+pub const u32 ERR_INVALID_TYPE = 12;
+pub const u32 ERR_INVALID_LIMITS = 13;
+pub const u32 ERR_INVALID_MUTABILITY = 14;
+pub const u32 ERR_INVALID_KIND = 15;
+pub const u32 ERR_INVALID_EXPR = 16;
+pub const u32 ERR_INVALID_ELEMENT = 17;
+pub const u32 ERR_INVALID_DATA_SEG = 18;
+pub const u32 ERR_INVALID_CODE_BODY = 19;
+pub const u32 ERR_LOCALS_OVERFLOW = 20;
+pub const u32 ERR_INDEX_OUT_OF_BOUNDS = 21;
+pub const u32 ERR_FUNC_CODE_MISMATCH = 22;
+pub const u32 ERR_DATA_COUNT_MISMATCH = 23;
+pub const u32 ERR_TOO_MANY_MEMORIES = 24;
+pub const u32 ERR_INVALID_STATE = 25;
+pub const u32 ERR_INVALID_FLAGS = 26;
+
+// ============================================================================
+// WebAssembly Core 2.0 (+ Standardized EH Tag / exnref / Extended-Const) Constants
+// ============================================================================
+
+/// Default validation mode: WebAssembly Core 2.0 plus selected standardized extensions
+/// (Exception Handling `Tag` section 13 / `EXT_TAG` / `exnref` `0x69`, Extended Constant
+/// Expressions `i32/i64` `add`/`sub`/`mul`, Multi-Memory, and relaxed `global.get` scope).
+pub const u32 WASM_FLAG_DEFAULT = 0;
+/// Strictly enforce WebAssembly Core 2.0 only (reject Tag section 13 / kind 4 / `exnref`
+/// `0x69`, reject extended-const arithmetic opcodes, enforce `<= 1` memory, and restrict
+/// `global.get` in constant expressions to imported globals).
+/// Unknown flag bits outside `WASM_FLAG_STRICT_CORE_2` are rejected with `ERR_INVALID_FLAGS`.
+pub const u32 WASM_FLAG_STRICT_CORE_2 = 1;
+
+pub const usize WASM_HEADER_LEN = 8;
+pub const u32 WASM_VERSION_1 = 1;
+pub const u32 WASM_MAX_MEM_PAGES = 65536;
+
+// Section IDs
+pub const u8 SEC_CUSTOM = 0;
+pub const u8 SEC_TYPE = 1;
+pub const u8 SEC_IMPORT = 2;
+pub const u8 SEC_FUNCTION = 3;
+pub const u8 SEC_TABLE = 4;
+pub const u8 SEC_MEMORY = 5;
+pub const u8 SEC_GLOBAL = 6;
+pub const u8 SEC_EXPORT = 7;
+pub const u8 SEC_START = 8;
+pub const u8 SEC_ELEMENT = 9;
+pub const u8 SEC_CODE = 10;
+pub const u8 SEC_DATA = 11;
+pub const u8 SEC_DATACOUNT = 12;
+pub const u8 SEC_TAG = 13;
+
+// Value / Reference / Function Type Bytes
+pub const u8 VALTYPE_I32 = 0x7fu8;
+pub const u8 VALTYPE_I64 = 0x7eu8;
+pub const u8 VALTYPE_F32 = 0x7du8;
+pub const u8 VALTYPE_F64 = 0x7cu8;
+pub const u8 VALTYPE_V128 = 0x7bu8;
+pub const u8 VALTYPE_FUNCREF = 0x70u8;
+pub const u8 VALTYPE_EXTERNREF = 0x6fu8;
+pub const u8 VALTYPE_EXNREF = 0x69u8; // Standardized Wasm Exception Handling `exnref`
+pub const u8 FUNCTYPE_TAG = 0x60u8;
+
+// External Import / Export Kinds
+pub const u8 EXT_FUNC = 0;
+pub const u8 EXT_TABLE = 1;
+pub const u8 EXT_MEM = 2;
+pub const u8 EXT_GLOBAL = 3;
+pub const u8 EXT_TAG = 4;
+
+// Element / Data Segment Modes
+pub const u8 SEG_MODE_ACTIVE = 0;
+pub const u8 SEG_MODE_PASSIVE = 1;
+pub const u8 SEG_MODE_DECLARATIVE = 2;
+
+// Constant Expression Opcodes
+const u8 OP_END = 0x0bu8;
+const u8 OP_GLOBAL_GET = 0x23u8;
+const u8 OP_I32_CONST = 0x41u8;
+const u8 OP_I64_CONST = 0x42u8;
+const u8 OP_F32_CONST = 0x43u8;
+const u8 OP_F64_CONST = 0x44u8;
+const u8 OP_I32_ADD = 0x6au8;
+const u8 OP_I32_SUB = 0x6bu8;
+const u8 OP_I32_MUL = 0x6cu8;
+const u8 OP_I64_ADD = 0x7cu8;
+const u8 OP_I64_SUB = 0x7du8;
+const u8 OP_I64_MUL = 0x7eu8;
+const u8 OP_REF_NULL = 0xd0u8;
+const u8 OP_REF_FUNC = 0xd2u8;
+const u8 OP_SIMD_PREFIX = 0xfdu8;
+const u32 SIMD_V128_CONST = 12u32;
+
+// ============================================================================
+// Public Data Structures (Zero Implicit Padding, C-ABI Compatible)
+// ============================================================================
+
+/// Validated byte or UTF-8 string span `[offset, offset + len)` within the Wasm buffer.
+pub struct WasmSpan {
+    usize offset;
+    usize len;
+}
+
+/// Parsed Wasm section descriptor returned by `section_iter_next`.
+pub struct WasmSection {
+    usize payload_offset;
+    usize payload_len;
+    u8 id;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+/// Streaming section iterator enforcing canonical Wasm section ordering.
+pub struct WasmSectionIter {
+    usize pos;
+    usize end;
+    u32 flags;
+    u8 last_rank;
+    u8 active;
+    u16 pad0;
+}
+
+/// Parsed Custom section (`id = 0`): UTF-8 name + raw data payload.
+pub struct WasmCustomSection {
+    usize name_offset;
+    usize name_len;
+    usize data_offset;
+    usize data_len;
+}
+
+/// Parsed function signature (`0x60 params results`) in Type section (`id = 1`).
+/// `wasm[params_offset .. params_offset + param_count]` and
+/// `wasm[results_offset .. results_offset + result_count]` contain validated `valtype` bytes.
+pub struct WasmFuncType {
+    usize params_offset;
+    usize results_offset;
+    u32 param_count;
+    u32 result_count;
+}
+
+/// Parsed Import entry in Import section (`id = 2`).
+/// Field interpretation by `kind`:
+///   - `EXT_FUNC (0)`: `type_or_min` = `typeidx`.
+///   - `EXT_TABLE (1)`: `elem_or_val_type` = `reftype`, `mut_or_has_max` = `has_max`, `type_or_min` = `min`, `max` = `max`.
+///   - `EXT_MEM (2)`: `mut_or_has_max` = `has_max`, `type_or_min` = `min`, `max` = `max`.
+///   - `EXT_GLOBAL (3)`: `elem_or_val_type` = `valtype`, `mut_or_has_max` = `mut` (`0` or `1`).
+///   - `EXT_TAG (4)`: `elem_or_val_type` = `attr` (`0`), `type_or_min` = `typeidx`.
+pub struct WasmImport {
+    usize module_offset;
+    usize module_len;
+    usize name_offset;
+    usize name_len;
+    u32 type_or_min;
+    u32 max;
+    u8 kind;
+    u8 elem_or_val_type;
+    u8 mut_or_has_max;
+    u8 pad0;
+    u32 pad1;
+}
+
+/// Parsed Table descriptor (`id = 4`).
+pub struct WasmTable {
+    u32 min;
+    u32 max;
+    u8 elem_type;
+    u8 has_max;
+    u16 pad0;
+}
+
+/// Parsed Memory descriptor (`id = 5`).
+pub struct WasmMemory {
+    u32 min;
+    u32 max;
+    u8 has_max;
+    u8 pad0;
+    u16 pad1;
+}
+
+/// Parsed Tag descriptor (`id = 13`, WebAssembly Exception Handling).
+pub struct WasmTag {
+    u32 type_idx;
+    u8 attr;
+    u8 pad0;
+    u16 pad1;
+}
+
+/// Parsed Global descriptor (`id = 6`).
+pub struct WasmGlobal {
+    usize expr_offset;
+    usize expr_len;
+    u8 val_type;
+    u8 is_mut;
+    u16 pad0;
+    u32 pad1;
+}
+
+/// Parsed Export entry (`id = 7`).
+pub struct WasmExport {
+    usize name_offset;
+    usize name_len;
+    u32 index;
+    u8 kind;
+    u8 pad0;
+    u16 pad1;
+}
+
+/// Parsed Element segment (`id = 9`, all 8 Core 2.0 modes `0..7`).
+pub struct WasmElemSeg {
+    usize expr_offset;
+    usize expr_len;
+    usize items_offset;
+    usize items_len;
+    u32 flags;
+    u32 table_idx;
+    u32 item_count;
+    u8 elem_type;
+    u8 mode;
+    u8 items_are_exprs;
+    u8 pad0;
+}
+
+/// Parsed item yielded by `elem_item_iter_next` for a `WasmElemSeg`.
+pub struct WasmElemItem {
+    usize expr_offset;
+    usize expr_len;
+    u32 func_idx;
+    u8 is_expr;
+    u8 pad0;
+    u16 pad1;
+}
+
+/// Parsed Code body (`id = 10`).
+pub struct WasmCodeBody {
+    usize body_offset;
+    usize body_len;
+    usize locals_offset;
+    usize expr_offset;
+    usize expr_len;
+    u32 local_decl_count;
+    u32 total_locals;
+}
+
+/// Parsed local-variable run inside a Code body.
+pub struct WasmLocalDecl {
+    u32 count;
+    u8 val_type;
+    u8 pad0;
+    u16 pad1;
+}
+
+/// Parsed Data segment (`id = 11`, all 3 Core 2.0 modes `0..2`).
+pub struct WasmDataSeg {
+    usize expr_offset;
+    usize expr_len;
+    usize data_offset;
+    usize data_len;
+    u32 mode;
+    u32 mem_idx;
+}
+
+/// Strongly-typed zero-allocation section payload iterators.
+pub struct WasmTypeIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u32 flags;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+pub struct WasmImportIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u32 flags;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+pub struct WasmFuncIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+}
+
+pub struct WasmTableIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u32 flags;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+pub struct WasmMemIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+}
+
+pub struct WasmTagIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+}
+
+pub struct WasmGlobalIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u32 flags;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+pub struct WasmExportIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u32 flags;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+pub struct WasmElemIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u32 flags;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+pub struct WasmElemItemIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u32 flags;
+    u8 elem_type;
+    u8 items_are_exprs;
+    u8 active;
+    u8 pad0;
+    u32 pad1;
+}
+
+pub struct WasmCodeIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u32 flags;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+pub struct WasmLocalIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u32 flags;
+    u32 acc_locals;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+}
+
+pub struct WasmDataIter {
+    usize pos;
+    usize end;
+    u32 remaining;
+    u32 flags;
+    u8 active;
+    u8 pad0;
+    u16 pad1;
+    u32 pad2;
+}
+
+/// Summary produced by full zero-allocation structural validation (`validate_module`).
+pub struct WasmModuleSummary {
+    u64 total_locals;
+    u32 custom_sections;
+    u32 type_count;
+    u32 import_count;
+    u32 imported_funcs;
+    u32 imported_tables;
+    u32 imported_mems;
+    u32 imported_globals;
+    u32 imported_tags;
+    u32 func_count;
+    u32 table_count;
+    u32 mem_count;
+    u32 tag_count;
+    u32 global_count;
+    u32 export_count;
+    u32 start_func;
+    u32 elem_count;
+    u32 data_count_declared;
+    u32 code_count;
+    u32 data_count;
+    u8 has_start;
+    u8 has_data_count;
+    u16 pad0;
+}
+
+// ============================================================================
+// Internal Zero-Init & Type Predicate Helpers
+// ============================================================================
+
+inline bool valid_flags(u32 flags) {
+    return (flags & ~WASM_FLAG_STRICT_CORE_2) == 0u32;
+}
+
+inline bool is_strict_core_2(u32 flags) {
+    return (flags & WASM_FLAG_STRICT_CORE_2) != 0u32;
+}
+
+inline bool is_reftype(u8 b, u32 flags) {
+    return b == VALTYPE_FUNCREF || b == VALTYPE_EXTERNREF ||
+           (!is_strict_core_2(flags) && b == VALTYPE_EXNREF);
+}
+
+inline bool is_valtype(u8 b, u32 flags) {
+    return b == VALTYPE_I32 || b == VALTYPE_I64 || b == VALTYPE_F32 || b == VALTYPE_F64 ||
+           b == VALTYPE_V128 || is_reftype(b, flags);
+}
+
+/// Map a non-custom Wasm section ID to its canonical order rank (1..13), or 0 if invalid.
+inline u8 section_order_rank(u8 id, u32 flags) {
+    match (id) {
+        1u8 => { return 1u8; }   // Type
+        2u8 => { return 2u8; }   // Import
+        3u8 => { return 3u8; }   // Function
+        4u8 => { return 4u8; }   // Table
+        5u8 => { return 5u8; }   // Memory
+        13u8 => { return is_strict_core_2(flags) ? 0u8 : 6u8; } // Tag (Wasm EH)
+        6u8 => { return 7u8; }   // Global
+        7u8 => { return 8u8; }   // Export
+        8u8 => { return 9u8; }   // Start
+        9u8 => { return 10u8; }  // Element
+        12u8 => { return 11u8; } // DataCount (must precede Code!)
+        10u8 => { return 12u8; } // Code
+        11u8 => { return 13u8; } // Data
+        _ => { return 0u8; }
+    }
+}
+
+inline WasmModuleSummary zero_summary() {
+    return {
+        .total_locals = 0u64,
+        .custom_sections = 0u32,
+        .type_count = 0u32,
+        .import_count = 0u32,
+        .imported_funcs = 0u32,
+        .imported_tables = 0u32,
+        .imported_mems = 0u32,
+        .imported_globals = 0u32,
+        .imported_tags = 0u32,
+        .func_count = 0u32,
+        .table_count = 0u32,
+        .mem_count = 0u32,
+        .tag_count = 0u32,
+        .global_count = 0u32,
+        .export_count = 0u32,
+        .start_func = 0u32,
+        .elem_count = 0u32,
+        .data_count_declared = 0u32,
+        .code_count = 0u32,
+        .data_count = 0u32,
+        .has_start = 0u8,
+        .has_data_count = 0u8,
+        .pad0 = 0u16,
+    };
+}
+
+// ============================================================================
+// 1. Header & Strict Bounded LEB128 Decoders (u32, s32, s33, s64, u64)
+// ============================================================================
+
+/// Validate the 8-byte WebAssembly binary preamble (`\0asm` + version `1`).
+pub u32 parse_header(const u8[] wasm) {
+    if (wasm.len < WASM_HEADER_LEN) {
+        return ERR_TRUNCATED;
+    }
+    if (wasm[0] != 0x00u8 || wasm[1] != b'a' || wasm[2] != b's' || wasm[3] != b'm') {
+        return ERR_INVALID_MAGIC;
+    }
+    const u32 ver = load_le32(wasm, 4);
+    if (ver != WASM_VERSION_1) {
+        return ERR_INVALID_VERSION;
+    }
+    return ERR_OK;
+}
+
+/// Strict unsigned LEB128 `u32` decoder (max 5 bytes; byte 4 upper 3 bits must be 0).
+pub u32 read_uleb_u32(
+    const u8[] buf,
+    usize pos,
+    usize end,
+    out u32 out_val,
+    out usize out_next
+)
+requires pos <= end && end <= buf.len
+modifies out_val, out_next
+ensures out_next >= pos
+ensures out_next <= end
+{
+    out_val = 0u32;
+    out_next = pos;
+    usize p = pos;
+
+    // Byte 0 (bits 0..6)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b0 = buf[p];
+    p += 1;
+    u32 acc = u32(b0 & 0x7fu8);
+    if (b0 < 0x80u8) {
+        out_val = acc;
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 1 (bits 7..13)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b1 = buf[p];
+    p += 1;
+    wrapping {
+        acc |= u32(b1 & 0x7fu8) << 7u32;
+    }
+    if (b1 < 0x80u8) {
+        out_val = acc;
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 2 (bits 14..20)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b2 = buf[p];
+    p += 1;
+    wrapping {
+        acc |= u32(b2 & 0x7fu8) << 14u32;
+    }
+    if (b2 < 0x80u8) {
+        out_val = acc;
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 3 (bits 21..27)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b3 = buf[p];
+    p += 1;
+    wrapping {
+        acc |= u32(b3 & 0x7fu8) << 21u32;
+    }
+    if (b3 < 0x80u8) {
+        out_val = acc;
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 4 (bits 28..31; continuation bit and upper 3 bits must be zero)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b4 = buf[p];
+    p += 1;
+    if (b4 >= 0x80u8) {
+        return ERR_LEB_OVERLONG;
+    }
+    if (b4 >= 0x10u8) {
+        return ERR_LEB_OVERFLOW;
+    }
+    wrapping {
+        acc |= u32(b4) << 28u32;
+    }
+    out_val = acc;
+    out_next = p;
+    return ERR_OK;
+}
+
+/// Strict signed LEB128 `s32` decoder (max 5 bytes; byte 4 bits 4..6 must match sign bit 3).
+pub u32 read_sleb_i32(
+    const u8[] buf,
+    usize pos,
+    usize end,
+    out i32 out_val,
+    out usize out_next
+)
+requires pos <= end && end <= buf.len
+modifies out_val, out_next
+ensures out_next >= pos
+ensures out_next <= end
+{
+    out_val = 0i32;
+    out_next = pos;
+    usize p = pos;
+
+    // Byte 0 (7 bits)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b0 = buf[p];
+    p += 1;
+    u32 acc = u32(b0 & 0x7fu8);
+    if (b0 < 0x80u8) {
+        if ((b0 & 0x40u8) != 0u8) {
+            acc |= 0xffff_ff80u32;
+        }
+        wrapping {
+            out_val = i32(acc);
+        }
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 1 (14 bits)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b1 = buf[p];
+    p += 1;
+    wrapping {
+        acc |= u32(b1 & 0x7fu8) << 7u32;
+    }
+    if (b1 < 0x80u8) {
+        if ((b1 & 0x40u8) != 0u8) {
+            acc |= 0xffff_c000u32;
+        }
+        wrapping {
+            out_val = i32(acc);
+        }
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 2 (21 bits)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b2 = buf[p];
+    p += 1;
+    wrapping {
+        acc |= u32(b2 & 0x7fu8) << 14u32;
+    }
+    if (b2 < 0x80u8) {
+        if ((b2 & 0x40u8) != 0u8) {
+            acc |= 0xffe0_0000u32;
+        }
+        wrapping {
+            out_val = i32(acc);
+        }
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 3 (28 bits)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b3 = buf[p];
+    p += 1;
+    wrapping {
+        acc |= u32(b3 & 0x7fu8) << 21u32;
+    }
+    if (b3 < 0x80u8) {
+        if ((b3 & 0x40u8) != 0u8) {
+            acc |= 0xf000_0000u32;
+        }
+        wrapping {
+            out_val = i32(acc);
+        }
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 4 (32 bits; bits 4..6 must equal sign bit 3)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b4 = buf[p];
+    p += 1;
+    if (b4 >= 0x80u8) {
+        return ERR_LEB_OVERLONG;
+    }
+    const u8 hi = b4 & 0x78u8;
+    if (hi != 0x00u8 && hi != 0x78u8) {
+        return ERR_LEB_OVERFLOW;
+    }
+    wrapping {
+        acc |= u32(b4 & 0x0fu8) << 28u32;
+        out_val = i32(acc);
+    }
+    out_next = p;
+    return ERR_OK;
+}
+
+/// Strict signed LEB128 `s33` decoder (max 5 bytes; WebAssembly blocktype encoding).
+/// Valid range is `[-4294967296, +4294967295]`; byte 4 bits 5..6 must match sign bit 4.
+pub u32 read_sleb_i33(
+    const u8[] buf,
+    usize pos,
+    usize end,
+    out i64 out_val,
+    out usize out_next
+)
+requires pos <= end && end <= buf.len
+modifies out_val, out_next
+ensures out_next >= pos
+ensures out_next <= end
+{
+    out_val = 0i64;
+    out_next = pos;
+    usize p = pos;
+
+    // Byte 0 (7 bits)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b0 = buf[p];
+    p += 1;
+    u64 acc = u64(b0 & 0x7fu8);
+    if (b0 < 0x80u8) {
+        if ((b0 & 0x40u8) != 0u8) {
+            acc |= 0xffff_ffff_ffff_ff80u64;
+        }
+        wrapping {
+            out_val = i64(acc);
+        }
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 1 (14 bits)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b1 = buf[p];
+    p += 1;
+    wrapping {
+        acc |= u64(b1 & 0x7fu8) << 7u64;
+    }
+    if (b1 < 0x80u8) {
+        if ((b1 & 0x40u8) != 0u8) {
+            acc |= 0xffff_ffff_ffff_c000u64;
+        }
+        wrapping {
+            out_val = i64(acc);
+        }
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 2 (21 bits)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b2 = buf[p];
+    p += 1;
+    wrapping {
+        acc |= u64(b2 & 0x7fu8) << 14u64;
+    }
+    if (b2 < 0x80u8) {
+        if ((b2 & 0x40u8) != 0u8) {
+            acc |= 0xffff_ffff_ffe0_0000u64;
+        }
+        wrapping {
+            out_val = i64(acc);
+        }
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 3 (28 bits)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b3 = buf[p];
+    p += 1;
+    wrapping {
+        acc |= u64(b3 & 0x7fu8) << 21u64;
+    }
+    if (b3 < 0x80u8) {
+        if ((b3 & 0x40u8) != 0u8) {
+            acc |= 0xffff_ffff_f000_0000u64;
+        }
+        wrapping {
+            out_val = i64(acc);
+        }
+        out_next = p;
+        return ERR_OK;
+    }
+
+    // Byte 4 (33 bits; bits 5..6 must equal sign bit 4)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b4 = buf[p];
+    p += 1;
+    if (b4 >= 0x80u8) {
+        return ERR_LEB_OVERLONG;
+    }
+    const u8 hi = b4 & 0x70u8;
+    if (hi != 0x00u8 && hi != 0x70u8) {
+        return ERR_LEB_OVERFLOW;
+    }
+    wrapping {
+        acc |= u64(b4 & 0x1fu8) << 28u64;
+    }
+    if (hi == 0x70u8) {
+        acc |= 0xffff_fffe_0000_0000u64;
+    }
+    wrapping {
+        out_val = i64(acc);
+    }
+    out_next = p;
+    return ERR_OK;
+}
+
+/// Strict signed LEB128 `s64` decoder (max 10 bytes; byte 9 must be `0x00` or `0x7f`).
+pub u32 read_sleb_i64(
+    const u8[] buf,
+    usize pos,
+    usize end,
+    out i64 out_val,
+    out usize out_next
+)
+requires pos <= end && end <= buf.len
+modifies out_val, out_next
+ensures out_next >= pos
+ensures out_next <= end
+{
+    out_val = 0i64;
+    out_next = pos;
+    usize p = pos;
+    u64 acc = 0u64;
+
+    for (u32 i = 0u32; i < 9u32; i++)
+    invariant i <= 9u32
+    invariant p >= pos && p <= end
+    decreases 9u32 - i {
+        if (p >= end) {
+            return ERR_TRUNCATED;
+        }
+        const u8 b = buf[p];
+        p += 1;
+        const u64 sh = u64(i * 7u32);
+        assert sh <= 56u64;
+        wrapping {
+            acc |= u64(b & 0x7fu8) << sh;
+        }
+        if (b < 0x80u8) {
+            if ((b & 0x40u8) != 0u8) {
+                const u64 sign_sh = sh + 7u64;
+                assert sign_sh <= 63u64;
+                wrapping {
+                    acc |= 0xffff_ffff_ffff_ffffu64 << sign_sh;
+                }
+            }
+            wrapping {
+                out_val = i64(acc);
+            }
+            out_next = p;
+            return ERR_OK;
+        }
+    }
+
+    // Byte 9 (bit 63; bits 1..6 must match sign bit 0 -> only 0x00 or 0x7f valid)
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b9 = buf[p];
+    p += 1;
+    if (b9 >= 0x80u8) {
+        return ERR_LEB_OVERLONG;
+    }
+    if (b9 != 0x00u8 && b9 != 0x7fu8) {
+        return ERR_LEB_OVERFLOW;
+    }
+    if (b9 == 0x7fu8) {
+        acc |= 0x8000_0000_0000_0000u64;
+    }
+    wrapping {
+        out_val = i64(acc);
+    }
+    out_next = p;
+    return ERR_OK;
+}
+
+/// Strict unsigned LEB128 `u64` decoder (max 10 bytes; byte 9 must be `0x00` or `0x01`).
+pub u32 read_uleb_u64(
+    const u8[] buf,
+    usize pos,
+    usize end,
+    out u64 out_val,
+    out usize out_next
+)
+requires pos <= end && end <= buf.len
+modifies out_val, out_next
+ensures out_next >= pos
+ensures out_next <= end
+{
+    out_val = 0u64;
+    out_next = pos;
+    usize p = pos;
+    u64 acc = 0u64;
+
+    for (u32 i = 0u32; i < 9u32; i++)
+    invariant i <= 9u32
+    invariant p >= pos && p <= end
+    decreases 9u32 - i {
+        if (p >= end) {
+            return ERR_TRUNCATED;
+        }
+        const u8 b = buf[p];
+        p += 1;
+        const u64 sh = u64(i * 7u32);
+        assert sh <= 56u64;
+        wrapping {
+            acc |= u64(b & 0x7fu8) << sh;
+        }
+        if (b < 0x80u8) {
+            out_val = acc;
+            out_next = p;
+            return ERR_OK;
+        }
+    }
+
+    if (p >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 b9 = buf[p];
+    p += 1;
+    if (b9 >= 0x80u8) {
+        return ERR_LEB_OVERLONG;
+    }
+    if (b9 > 0x01u8) {
+        return ERR_LEB_OVERFLOW;
+    }
+    if (b9 == 0x01u8) {
+        acc |= 0x8000_0000_0000_0000u64;
+    }
+    out_val = acc;
+    out_next = p;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 2. Strict RFC 3629 UTF-8 Validator & Name Reader
+// ============================================================================
+
+/// Validate strict RFC 3629 UTF-8 over `buf[start .. end)`.
+pub bool validate_utf8_slice(const u8[] buf, usize start, usize end)
+requires start <= end && end <= buf.len
+{
+    usize p = start;
+    while (p < end)
+    invariant p >= start
+    invariant p <= end
+    decreases end - p {
+        const u8 b0 = buf[p];
+        if (b0 < 0x80u8) {
+            p += 1;
+            continue;
+        }
+        if (b0 >= 0xc2u8 && b0 <= 0xdfu8) {
+            if (end - p < 2) {
+                return false;
+            }
+            const u8 b1 = buf[p + 1];
+            if (b1 < 0x80u8 || b1 > 0xbfu8) {
+                return false;
+            }
+            p += 2;
+            continue;
+        }
+        if (b0 >= 0xe0u8 && b0 <= 0xefu8) {
+            if (end - p < 3) {
+                return false;
+            }
+            const u8 b1 = buf[p + 1];
+            const u8 b2 = buf[p + 2];
+            if (b2 < 0x80u8 || b2 > 0xbfu8) {
+                return false;
+            }
+            if (b0 == 0xe0u8) {
+                if (b1 < 0xa0u8 || b1 > 0xbfu8) {
+                    return false;
+                }
+            } else if (b0 == 0xedu8) {
+                if (b1 < 0x80u8 || b1 > 0x9fu8) {
+                    return false;
+                }
+            } else {
+                if (b1 < 0x80u8 || b1 > 0xbfu8) {
+                    return false;
+                }
+            }
+            p += 3;
+            continue;
+        }
+        if (b0 >= 0xf0u8 && b0 <= 0xf4u8) {
+            if (end - p < 4) {
+                return false;
+            }
+            const u8 b1 = buf[p + 1];
+            const u8 b2 = buf[p + 2];
+            const u8 b3 = buf[p + 3];
+            if (b2 < 0x80u8 || b2 > 0xbfu8 || b3 < 0x80u8 || b3 > 0xbfu8) {
+                return false;
+            }
+            if (b0 == 0xf0u8) {
+                if (b1 < 0x90u8 || b1 > 0xbfu8) {
+                    return false;
+                }
+            } else if (b0 == 0xf4u8) {
+                if (b1 < 0x80u8 || b1 > 0x8fu8) {
+                    return false;
+                }
+            } else {
+                if (b1 < 0x80u8 || b1 > 0xbfu8) {
+                    return false;
+                }
+            }
+            p += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/// Read a length-prefixed UTF-8 Wasm `name` (`u32 len` + `len` RFC 3629 UTF-8 bytes).
+pub u32 read_utf8_name(
+    const u8[] buf,
+    usize pos,
+    usize end,
+    out WasmSpan out_span,
+    out usize out_next
+)
+requires pos <= end && end <= buf.len
+modifies out_span, out_next
+ensures out_span.offset <= buf.len
+ensures out_span.len <= buf.len - out_span.offset
+ensures out_next >= pos
+ensures out_next <= end
+{
+    out_span = { .offset = 0, .len = 0 };
+    out_next = pos;
+    u32 nlen32 = 0u32;
+    usize p = pos;
+    const u32 lrc = read_uleb_u32(buf, pos, end, nlen32, p);
+    if (lrc != ERR_OK) {
+        return lrc;
+    }
+    const usize nlen = usize(nlen32);
+    if (nlen > end - p) {
+        return ERR_TRUNCATED;
+    }
+    if (!validate_utf8_slice(buf, p, p + nlen)) {
+        return ERR_INVALID_UTF8;
+    }
+    out_span.offset = p;
+    out_span.len = nlen;
+    out_next = p + nlen;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 3. Limits & Constant Expression Decoders (Internal + Shared)
+// ============================================================================
+
+/// Read WebAssembly `limits` (`0x00 min` or `0x01 min max` with `min <= max`).
+/// When `is_memory` is true, enforces Core 2.0 65,536-page (4 GiB) maximum.
+u32 read_limits(
+    const u8[] buf,
+    usize pos,
+    usize end,
+    bool is_memory,
+    out u32 out_min,
+    out u32 out_max,
+    out u8 out_has_max,
+    out usize out_next
+)
+requires pos <= end && end <= buf.len
+modifies out_min, out_max, out_has_max, out_next
+ensures out_next >= pos
+ensures out_next <= end
+{
+    out_min = 0u32;
+    out_max = 0u32;
+    out_has_max = 0u8;
+    out_next = pos;
+    if (pos >= end) {
+        return ERR_TRUNCATED;
+    }
+    const u8 flag = buf[pos];
+    if (flag != 0x00u8 && flag != 0x01u8) {
+        return ERR_INVALID_LIMITS;
+    }
+    const usize p0 = pos + 1;
+    u32 mn = 0u32;
+    usize p1 = p0;
+    const u32 rc0 = read_uleb_u32(buf, p0, end, mn, p1);
+    if (rc0 != ERR_OK) {
+        return rc0;
+    }
+    if (is_memory && mn > WASM_MAX_MEM_PAGES) {
+        return ERR_INVALID_LIMITS;
+    }
+    if (flag == 0x00u8) {
+        out_min = mn;
+        out_max = 0u32;
+        out_has_max = 0u8;
+        out_next = p1;
+        return ERR_OK;
+    }
+    u32 mx = 0u32;
+    usize p2 = p1;
+    const u32 rc1 = read_uleb_u32(buf, p1, end, mx, p2);
+    if (rc1 != ERR_OK) {
+        return rc1;
+    }
+    if (mn > mx) {
+        return ERR_INVALID_LIMITS;
+    }
+    if (is_memory && mx > WASM_MAX_MEM_PAGES) {
+        return ERR_INVALID_LIMITS;
+    }
+    out_min = mn;
+    out_max = mx;
+    out_has_max = 1u8;
+    out_next = p2;
+    return ERR_OK;
+}
+
+/// Validate and skip a WebAssembly constant expression ending with `0x0b` (`end`).
+/// Enforces exact stack-depth discipline (`depth == 1` at `0x0b`; single instruction in
+/// `WASM_FLAG_STRICT_CORE_2`) and type-checks every literal, `ref.null`, `ref.func`, and
+/// extended-const arithmetic operator against `expected_type`.
+/// When `check_bounds` is true, validates `global.get` `< max_globals` and
+/// `ref.func` `< max_funcs`.
+u32 parse_const_expr(
+    const u8[] buf,
+    usize pos,
+    usize end,
+    u32 flags,
+    u8 expected_type,
+    bool check_bounds,
+    u32 max_globals,
+    u32 max_funcs,
+    out usize out_expr_len,
+    out usize out_next
+)
+requires pos <= end && end <= buf.len
+modifies out_expr_len, out_next
+ensures out_expr_len <= end - pos
+ensures out_next >= pos
+ensures out_next <= end
+{
+    out_expr_len = 0;
+    out_next = pos;
+    usize p = pos;
+    u32 depth = 0u32;
+    const bool strict = is_strict_core_2(flags);
+
+    while (p < end)
+    invariant p >= pos && p <= end
+    decreases end - p {
+        const u8 op = buf[p];
+        p += 1;
+        if (op == OP_END) {
+            if (depth != 1u32) {
+                return ERR_INVALID_EXPR;
+            }
+            out_expr_len = p - pos;
+            out_next = p;
+            return ERR_OK;
+        }
+        const usize after_op = p;
+        if (op == OP_I32_CONST) {
+            if (expected_type != VALTYPE_I32) {
+                return ERR_INVALID_TYPE;
+            }
+            if (strict && depth > 0u32) {
+                return ERR_INVALID_EXPR;
+            }
+            i32 imm32 = 0i32;
+            usize np = after_op;
+            const u32 rc = read_sleb_i32(buf, after_op, end, imm32, np);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+            if (depth == u32.max) {
+                return ERR_INVALID_EXPR;
+            }
+            depth += 1u32;
+            p = np;
+            continue;
+        }
+        if (op == OP_I64_CONST) {
+            if (expected_type != VALTYPE_I64) {
+                return ERR_INVALID_TYPE;
+            }
+            if (strict && depth > 0u32) {
+                return ERR_INVALID_EXPR;
+            }
+            i64 imm64 = 0i64;
+            usize np = after_op;
+            const u32 rc = read_sleb_i64(buf, after_op, end, imm64, np);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+            if (depth == u32.max) {
+                return ERR_INVALID_EXPR;
+            }
+            depth += 1u32;
+            p = np;
+            continue;
+        }
+        if (op == OP_F32_CONST) {
+            if (expected_type != VALTYPE_F32) {
+                return ERR_INVALID_TYPE;
+            }
+            if (strict && depth > 0u32) {
+                return ERR_INVALID_EXPR;
+            }
+            if (end - after_op < 4) {
+                return ERR_TRUNCATED;
+            }
+            if (depth == u32.max) {
+                return ERR_INVALID_EXPR;
+            }
+            depth += 1u32;
+            p = after_op + 4;
+            continue;
+        }
+        if (op == OP_F64_CONST) {
+            if (expected_type != VALTYPE_F64) {
+                return ERR_INVALID_TYPE;
+            }
+            if (strict && depth > 0u32) {
+                return ERR_INVALID_EXPR;
+            }
+            if (end - after_op < 8) {
+                return ERR_TRUNCATED;
+            }
+            if (depth == u32.max) {
+                return ERR_INVALID_EXPR;
+            }
+            depth += 1u32;
+            p = after_op + 8;
+            continue;
+        }
+        if (op == OP_SIMD_PREFIX) {
+            if (strict && depth > 0u32) {
+                return ERR_INVALID_EXPR;
+            }
+            u32 subop = 0u32;
+            usize np = after_op;
+            const u32 rc = read_uleb_u32(buf, after_op, end, subop, np);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+            if (subop != SIMD_V128_CONST) {
+                return ERR_INVALID_EXPR;
+            }
+            if (expected_type != VALTYPE_V128) {
+                return ERR_INVALID_TYPE;
+            }
+            if (end - np < 16) {
+                return ERR_TRUNCATED;
+            }
+            if (depth == u32.max) {
+                return ERR_INVALID_EXPR;
+            }
+            depth += 1u32;
+            p = np + 16;
+            continue;
+        }
+        if (op == OP_REF_NULL) {
+            if (strict && depth > 0u32) {
+                return ERR_INVALID_EXPR;
+            }
+            if (after_op >= end) {
+                return ERR_TRUNCATED;
+            }
+            const u8 rt = buf[after_op];
+            if (!is_reftype(rt, flags) || rt != expected_type) {
+                return ERR_INVALID_TYPE;
+            }
+            if (depth == u32.max) {
+                return ERR_INVALID_EXPR;
+            }
+            depth += 1u32;
+            p = after_op + 1;
+            continue;
+        }
+        if (op == OP_REF_FUNC) {
+            if (expected_type != VALTYPE_FUNCREF) {
+                return ERR_INVALID_TYPE;
+            }
+            if (strict && depth > 0u32) {
+                return ERR_INVALID_EXPR;
+            }
+            u32 fidx = 0u32;
+            usize np = after_op;
+            const u32 rc = read_uleb_u32(buf, after_op, end, fidx, np);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+            if (check_bounds && fidx >= max_funcs) {
+                return ERR_INDEX_OUT_OF_BOUNDS;
+            }
+            if (depth == u32.max) {
+                return ERR_INVALID_EXPR;
+            }
+            depth += 1u32;
+            p = np;
+            continue;
+        }
+        if (op == OP_GLOBAL_GET) {
+            if (strict && depth > 0u32) {
+                return ERR_INVALID_EXPR;
+            }
+            u32 gidx = 0u32;
+            usize np = after_op;
+            const u32 rc = read_uleb_u32(buf, after_op, end, gidx, np);
+            if (rc != ERR_OK) {
+                return rc;
+            }
+            if (check_bounds && gidx >= max_globals) {
+                return ERR_INDEX_OUT_OF_BOUNDS;
+            }
+            if (depth == u32.max) {
+                return ERR_INVALID_EXPR;
+            }
+            depth += 1u32;
+            p = np;
+            continue;
+        }
+        if (!strict && (op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_MUL)) {
+            if (expected_type != VALTYPE_I32) {
+                return ERR_INVALID_TYPE;
+            }
+            if (depth < 2u32) {
+                return ERR_INVALID_EXPR;
+            }
+            depth -= 1u32;
+            continue;
+        }
+        if (!strict && (op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_MUL)) {
+            if (expected_type != VALTYPE_I64) {
+                return ERR_INVALID_TYPE;
+            }
+            if (depth < 2u32) {
+                return ERR_INVALID_EXPR;
+            }
+            depth -= 1u32;
+            continue;
+        }
+        return ERR_INVALID_EXPR;
+    }
+    return ERR_TRUNCATED;
+}
+
+// ============================================================================
+// 4. Streaming Section Iterator (Canonical Ordering + Exact Bounds)
+// ============================================================================
+
+/// Initialize a streaming section iterator with explicit `flags`.
+pub u32 section_iter_init_with_flags(const u8[] wasm, u32 flags, out WasmSectionIter it)
+modifies it
+{
+    it = {
+        .pos = 0,
+        .end = 0,
+        .flags = 0u32,
+        .last_rank = 0u8,
+        .active = 0u8,
+        .pad0 = 0u16,
+    };
+    if (!valid_flags(flags)) {
+        return ERR_INVALID_FLAGS;
+    }
+    const u32 hrc = parse_header(wasm);
+    if (hrc != ERR_OK) {
+        return hrc;
+    }
+    it = {
+        .pos = WASM_HEADER_LEN,
+        .end = wasm.len,
+        .flags = flags,
+        .last_rank = 0u8,
+        .active = 1u8,
+        .pad0 = 0u16,
+    };
+    return ERR_OK;
+}
+
+/// Initialize a streaming section iterator with default flags (`WASM_FLAG_DEFAULT`).
+pub u32 section_iter_init(const u8[] wasm, out WasmSectionIter it)
+modifies it
+{
+    return section_iter_init_with_flags(wasm, WASM_FLAG_DEFAULT, it);
+}
+
+/// Advance the section iterator. Enforces canonical section ID ordering, rejects
+/// duplicate/unknown known sections, and proves payload fits strictly inside `wasm`.
+pub u32 section_iter_next(const u8[] wasm, out WasmSectionIter it, out WasmSection out_sec)
+modifies it, out_sec
+ensures out_sec.payload_offset <= wasm.len
+ensures out_sec.payload_len <= wasm.len - out_sec.payload_offset
+{
+    out_sec = { .payload_offset = 0, .payload_len = 0, .id = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.pos == it.end) {
+        return ERR_EOF;
+    }
+    const u8 id = wasm[it.pos];
+    usize p = it.pos + 1;
+    if (id != SEC_CUSTOM) {
+        const u8 rank = section_order_rank(id, it.flags);
+        if (rank == 0u8) {
+            it.active = 0u8;
+            return ERR_INVALID_SECTION_ID;
+        }
+        if (rank == it.last_rank) {
+            it.active = 0u8;
+            return ERR_DUPLICATE_SECTION;
+        }
+        if (rank < it.last_rank) {
+            it.active = 0u8;
+            return ERR_SECTION_ORDER;
+        }
+        it.last_rank = rank;
+    }
+
+    u32 sz32 = 0u32;
+    usize p1 = p;
+    const u32 lrc = read_uleb_u32(wasm, p, it.end, sz32, p1);
+    if (lrc != ERR_OK) {
+        it.active = 0u8;
+        return lrc;
+    }
+    p = p1;
+    const usize sz = usize(sz32);
+    if (sz > it.end - p) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    out_sec.payload_offset = p;
+    out_sec.payload_len = sz;
+    out_sec.id = id;
+    it.pos = p + sz;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 5. Per-Section Zero-Allocation Payload Decoders & Iterators
+// ============================================================================
+
+/// Helper: verify a caller-supplied `WasmSection` matches `expected_id` and fits in `wasm`.
+inline u32 check_section_bounds(const u8[] wasm, WasmSection sec, u8 expected_id, out usize out_start, out usize out_end)
+modifies out_start, out_end
+ensures out_start <= out_end
+ensures out_end <= wasm.len
+{
+    out_start = 0;
+    out_end = 0;
+    if (sec.id != expected_id) {
+        return ERR_INVALID_SECTION_ID;
+    }
+    if (sec.payload_offset > wasm.len || sec.payload_len > wasm.len - sec.payload_offset) {
+        return ERR_INVALID_STATE;
+    }
+    out_start = sec.payload_offset;
+    out_end = sec.payload_offset + sec.payload_len;
+    return ERR_OK;
+}
+
+/// Parse a Custom section (`id = 0`): validates UTF-8 `name` and returns raw data slice.
+pub u32 parse_custom_section(const u8[] wasm, WasmSection sec, out WasmCustomSection out_custom)
+modifies out_custom
+ensures out_custom.name_offset <= wasm.len
+ensures out_custom.name_len <= wasm.len - out_custom.name_offset
+ensures out_custom.data_offset <= wasm.len
+ensures out_custom.data_len <= wasm.len - out_custom.data_offset
+{
+    out_custom = { .name_offset = 0, .name_len = 0, .data_offset = 0, .data_len = 0 };
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_CUSTOM, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    WasmSpan name_span = { .offset = 0, .len = 0 };
+    usize next_p = start;
+    const u32 nrc = read_utf8_name(wasm, start, end, name_span, next_p);
+    if (nrc != ERR_OK) {
+        return nrc;
+    }
+    out_custom.name_offset = name_span.offset;
+    out_custom.name_len = name_span.len;
+    out_custom.data_offset = next_p;
+    out_custom.data_len = end - next_p;
+    return ERR_OK;
+}
+
+// ---- Type Section (`id = 1`) ----
+
+pub u32 type_iter_init_with_flags(const u8[] wasm, WasmSection sec, u32 flags, out WasmTypeIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .flags = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    if (!valid_flags(flags)) {
+        return ERR_INVALID_FLAGS;
+    }
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_TYPE, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = { .pos = p, .end = end, .remaining = cnt, .flags = flags, .active = 1u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    return ERR_OK;
+}
+
+pub u32 type_iter_init(const u8[] wasm, WasmSection sec, out WasmTypeIter it)
+modifies it
+{
+    return type_iter_init_with_flags(wasm, sec, WASM_FLAG_DEFAULT, it);
+}
+
+pub u32 type_iter_next(const u8[] wasm, out WasmTypeIter it, out WasmFuncType out_ft)
+modifies it, out_ft
+ensures out_ft.params_offset <= wasm.len
+ensures u64(out_ft.param_count) <= u64(wasm.len - out_ft.params_offset)
+ensures out_ft.results_offset <= wasm.len
+ensures u64(out_ft.result_count) <= u64(wasm.len - out_ft.results_offset)
+{
+    out_ft = { .params_offset = 0, .results_offset = 0, .param_count = 0u32, .result_count = 0u32 };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    usize p = it.pos;
+    if (p >= it.end) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    if (wasm[p] != FUNCTYPE_TAG) {
+        it.active = 0u8;
+        return ERR_INVALID_TYPE;
+    }
+    p += 1;
+
+    // Params vector
+    u32 nparams32 = 0u32;
+    usize p1 = p;
+    const u32 prc = read_uleb_u32(wasm, p, it.end, nparams32, p1);
+    if (prc != ERR_OK) {
+        it.active = 0u8;
+        return prc;
+    }
+    p = p1;
+    const usize nparams = usize(nparams32);
+    if (nparams > it.end - p) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    const usize params_off = p;
+    for (usize i = 0; i < nparams; i++)
+    invariant i <= nparams
+    decreases nparams - i {
+        assert params_off + i < it.end;
+        if (!is_valtype(wasm[params_off + i], it.flags)) {
+            it.active = 0u8;
+            return ERR_INVALID_TYPE;
+        }
+    }
+    p += nparams;
+
+    // Results vector
+    u32 nres32 = 0u32;
+    usize p2 = p;
+    const u32 rrc = read_uleb_u32(wasm, p, it.end, nres32, p2);
+    if (rrc != ERR_OK) {
+        it.active = 0u8;
+        return rrc;
+    }
+    p = p2;
+    const usize nres = usize(nres32);
+    if (nres > it.end - p) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    const usize res_off = p;
+    for (usize i = 0; i < nres; i++)
+    invariant i <= nres
+    decreases nres - i {
+        assert res_off + i < it.end;
+        if (!is_valtype(wasm[res_off + i], it.flags)) {
+            it.active = 0u8;
+            return ERR_INVALID_TYPE;
+        }
+    }
+    p += nres;
+
+    it.pos = p;
+    it.remaining -= 1u32;
+    out_ft.params_offset = params_off;
+    out_ft.results_offset = res_off;
+    out_ft.param_count = nparams32;
+    out_ft.result_count = nres32;
+    return ERR_OK;
+}
+
+// ---- Import Section (`id = 2`) ----
+
+pub u32 import_iter_init_with_flags(const u8[] wasm, WasmSection sec, u32 flags, out WasmImportIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .flags = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    if (!valid_flags(flags)) {
+        return ERR_INVALID_FLAGS;
+    }
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_IMPORT, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = { .pos = p, .end = end, .remaining = cnt, .flags = flags, .active = 1u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    return ERR_OK;
+}
+
+pub u32 import_iter_init(const u8[] wasm, WasmSection sec, out WasmImportIter it)
+modifies it
+{
+    return import_iter_init_with_flags(wasm, sec, WASM_FLAG_DEFAULT, it);
+}
+
+pub u32 import_iter_next(const u8[] wasm, out WasmImportIter it, out WasmImport out_imp)
+modifies it, out_imp
+ensures out_imp.module_offset <= wasm.len
+ensures out_imp.module_len <= wasm.len - out_imp.module_offset
+ensures out_imp.name_offset <= wasm.len
+ensures out_imp.name_len <= wasm.len - out_imp.name_offset
+{
+    out_imp = {
+        .module_offset = 0,
+        .module_len = 0,
+        .name_offset = 0,
+        .name_len = 0,
+        .type_or_min = 0u32,
+        .max = 0u32,
+        .kind = 0u8,
+        .elem_or_val_type = 0u8,
+        .mut_or_has_max = 0u8,
+        .pad0 = 0u8,
+        .pad1 = 0u32,
+    };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    usize p = it.pos;
+    WasmSpan mod_span = { .offset = 0, .len = 0 };
+    usize p1 = p;
+    const u32 mrc = read_utf8_name(wasm, p, it.end, mod_span, p1);
+    if (mrc != ERR_OK) {
+        it.active = 0u8;
+        return mrc;
+    }
+    p = p1;
+    WasmSpan nm_span = { .offset = 0, .len = 0 };
+    usize p2 = p;
+    const u32 nrc = read_utf8_name(wasm, p, it.end, nm_span, p2);
+    if (nrc != ERR_OK) {
+        it.active = 0u8;
+        return nrc;
+    }
+    p = p2;
+    if (p >= it.end) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    const u8 kind = wasm[p];
+    p += 1;
+
+    u32 type_or_min = 0u32;
+    u32 max_v = 0u32;
+    u8 elem_or_val = 0u8;
+    u8 mut_or_has_max = 0u8;
+
+    if (kind == EXT_FUNC) {
+        usize p3 = p;
+        const u32 rc = read_uleb_u32(wasm, p, it.end, type_or_min, p3);
+        if (rc != ERR_OK) {
+            it.active = 0u8;
+            return rc;
+        }
+        p = p3;
+    } else if (kind == EXT_TABLE) {
+        if (p >= it.end) {
+            it.active = 0u8;
+            return ERR_TRUNCATED;
+        }
+        elem_or_val = wasm[p];
+        p += 1;
+        if (!is_reftype(elem_or_val, it.flags)) {
+            it.active = 0u8;
+            return ERR_INVALID_TYPE;
+        }
+        usize p3 = p;
+        const u32 rc = read_limits(wasm, p, it.end, false, type_or_min, max_v, mut_or_has_max, p3);
+        if (rc != ERR_OK) {
+            it.active = 0u8;
+            return rc;
+        }
+        p = p3;
+    } else if (kind == EXT_MEM) {
+        usize p3 = p;
+        const u32 rc = read_limits(wasm, p, it.end, true, type_or_min, max_v, mut_or_has_max, p3);
+        if (rc != ERR_OK) {
+            it.active = 0u8;
+            return rc;
+        }
+        p = p3;
+    } else if (kind == EXT_GLOBAL) {
+        if (it.end - p < 2) {
+            it.active = 0u8;
+            return ERR_TRUNCATED;
+        }
+        elem_or_val = wasm[p];
+        mut_or_has_max = wasm[p + 1];
+        p += 2;
+        if (!is_valtype(elem_or_val, it.flags)) {
+            it.active = 0u8;
+            return ERR_INVALID_TYPE;
+        }
+        if (mut_or_has_max != 0u8 && mut_or_has_max != 1u8) {
+            it.active = 0u8;
+            return ERR_INVALID_MUTABILITY;
+        }
+    } else if (kind == EXT_TAG && !is_strict_core_2(it.flags)) {
+        if (p >= it.end) {
+            it.active = 0u8;
+            return ERR_TRUNCATED;
+        }
+        elem_or_val = wasm[p];
+        p += 1;
+        if (elem_or_val != 0u8) {
+            it.active = 0u8;
+            return ERR_INVALID_TYPE;
+        }
+        usize p3 = p;
+        const u32 rc = read_uleb_u32(wasm, p, it.end, type_or_min, p3);
+        if (rc != ERR_OK) {
+            it.active = 0u8;
+            return rc;
+        }
+        p = p3;
+    } else {
+        it.active = 0u8;
+        return ERR_INVALID_KIND;
+    }
+
+    it.pos = p;
+    it.remaining -= 1u32;
+    out_imp.module_offset = mod_span.offset;
+    out_imp.module_len = mod_span.len;
+    out_imp.name_offset = nm_span.offset;
+    out_imp.name_len = nm_span.len;
+    out_imp.type_or_min = type_or_min;
+    out_imp.max = max_v;
+    out_imp.kind = kind;
+    out_imp.elem_or_val_type = elem_or_val;
+    out_imp.mut_or_has_max = mut_or_has_max;
+    return ERR_OK;
+}
+
+// ---- Function Section (`id = 3`) ----
+
+pub u32 func_iter_init(const u8[] wasm, WasmSection sec, out WasmFuncIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16 };
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_FUNCTION, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = { .pos = p, .end = end, .remaining = cnt, .active = 1u8, .pad0 = 0u8, .pad1 = 0u16 };
+    return ERR_OK;
+}
+
+pub u32 func_iter_next(const u8[] wasm, out WasmFuncIter it, out u32 out_type_idx)
+modifies it, out_type_idx
+{
+    out_type_idx = 0u32;
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    u32 tidx = 0u32;
+    usize next_p = it.pos;
+    const u32 rc = read_uleb_u32(wasm, it.pos, it.end, tidx, next_p);
+    if (rc != ERR_OK) {
+        it.active = 0u8;
+        return rc;
+    }
+    it.pos = next_p;
+    it.remaining -= 1u32;
+    out_type_idx = tidx;
+    return ERR_OK;
+}
+
+// ---- Table Section (`id = 4`) ----
+
+pub u32 table_iter_init_with_flags(const u8[] wasm, WasmSection sec, u32 flags, out WasmTableIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .flags = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    if (!valid_flags(flags)) {
+        return ERR_INVALID_FLAGS;
+    }
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_TABLE, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = { .pos = p, .end = end, .remaining = cnt, .flags = flags, .active = 1u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    return ERR_OK;
+}
+
+pub u32 table_iter_init(const u8[] wasm, WasmSection sec, out WasmTableIter it)
+modifies it
+{
+    return table_iter_init_with_flags(wasm, sec, WASM_FLAG_DEFAULT, it);
+}
+
+pub u32 table_iter_next(const u8[] wasm, out WasmTableIter it, out WasmTable out_tbl)
+modifies it, out_tbl
+{
+    out_tbl = { .min = 0u32, .max = 0u32, .elem_type = 0u8, .has_max = 0u8, .pad0 = 0u16 };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    if (it.pos >= it.end) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    const u8 rt = wasm[it.pos];
+    if (!is_reftype(rt, it.flags)) {
+        it.active = 0u8;
+        return ERR_INVALID_TYPE;
+    }
+    u32 mn = 0u32;
+    u32 mx = 0u32;
+    u8 hmax = 0u8;
+    usize next_p = it.pos + 1;
+    const u32 rc = read_limits(wasm, it.pos + 1, it.end, false, mn, mx, hmax, next_p);
+    if (rc != ERR_OK) {
+        it.active = 0u8;
+        return rc;
+    }
+    it.pos = next_p;
+    it.remaining -= 1u32;
+    out_tbl = { .min = mn, .max = mx, .elem_type = rt, .has_max = hmax, .pad0 = 0u16 };
+    return ERR_OK;
+}
+
+// ---- Memory Section (`id = 5`) ----
+
+pub u32 mem_iter_init(const u8[] wasm, WasmSection sec, out WasmMemIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16 };
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_MEMORY, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = { .pos = p, .end = end, .remaining = cnt, .active = 1u8, .pad0 = 0u8, .pad1 = 0u16 };
+    return ERR_OK;
+}
+
+pub u32 mem_iter_next(const u8[] wasm, out WasmMemIter it, out WasmMemory out_mem)
+modifies it, out_mem
+{
+    out_mem = { .min = 0u32, .max = 0u32, .has_max = 0u8, .pad0 = 0u8, .pad1 = 0u16 };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    u32 mn = 0u32;
+    u32 mx = 0u32;
+    u8 hmax = 0u8;
+    usize next_p = it.pos;
+    const u32 rc = read_limits(wasm, it.pos, it.end, true, mn, mx, hmax, next_p);
+    if (rc != ERR_OK) {
+        it.active = 0u8;
+        return rc;
+    }
+    it.pos = next_p;
+    it.remaining -= 1u32;
+    out_mem = { .min = mn, .max = mx, .has_max = hmax, .pad0 = 0u8, .pad1 = 0u16 };
+    return ERR_OK;
+}
+
+// ---- Tag Section (`id = 13`, WebAssembly Exception Handling) ----
+
+pub u32 tag_iter_init(const u8[] wasm, WasmSection sec, out WasmTagIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16 };
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_TAG, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = { .pos = p, .end = end, .remaining = cnt, .active = 1u8, .pad0 = 0u8, .pad1 = 0u16 };
+    return ERR_OK;
+}
+
+pub u32 tag_iter_next(const u8[] wasm, out WasmTagIter it, out WasmTag out_tag)
+modifies it, out_tag
+{
+    out_tag = { .type_idx = 0u32, .attr = 0u8, .pad0 = 0u8, .pad1 = 0u16 };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    if (it.pos >= it.end) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    const u8 attr = wasm[it.pos];
+    if (attr != 0u8) {
+        it.active = 0u8;
+        return ERR_INVALID_TYPE;
+    }
+    u32 tidx = 0u32;
+    usize next_p = it.pos + 1;
+    const u32 rc = read_uleb_u32(wasm, it.pos + 1, it.end, tidx, next_p);
+    if (rc != ERR_OK) {
+        it.active = 0u8;
+        return rc;
+    }
+    it.pos = next_p;
+    it.remaining -= 1u32;
+    out_tag = { .type_idx = tidx, .attr = attr, .pad0 = 0u8, .pad1 = 0u16 };
+    return ERR_OK;
+}
+
+// ---- Global Section (`id = 6`) ----
+
+pub u32 global_iter_init_with_flags(const u8[] wasm, WasmSection sec, u32 flags, out WasmGlobalIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .flags = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    if (!valid_flags(flags)) {
+        return ERR_INVALID_FLAGS;
+    }
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_GLOBAL, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = { .pos = p, .end = end, .remaining = cnt, .flags = flags, .active = 1u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    return ERR_OK;
+}
+
+pub u32 global_iter_init(const u8[] wasm, WasmSection sec, out WasmGlobalIter it)
+modifies it
+{
+    return global_iter_init_with_flags(wasm, sec, WASM_FLAG_DEFAULT, it);
+}
+
+pub u32 global_iter_next(const u8[] wasm, out WasmGlobalIter it, out WasmGlobal out_glob)
+modifies it, out_glob
+ensures out_glob.expr_offset <= wasm.len
+ensures out_glob.expr_len <= wasm.len - out_glob.expr_offset
+{
+    out_glob = { .expr_offset = 0, .expr_len = 0, .val_type = 0u8, .is_mut = 0u8, .pad0 = 0u16, .pad1 = 0u32 };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    if (it.end - it.pos < 2) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    const u8 vt = wasm[it.pos];
+    const u8 mut_b = wasm[it.pos + 1];
+    if (!is_valtype(vt, it.flags)) {
+        it.active = 0u8;
+        return ERR_INVALID_TYPE;
+    }
+    if (mut_b != 0u8 && mut_b != 1u8) {
+        it.active = 0u8;
+        return ERR_INVALID_MUTABILITY;
+    }
+    const usize expr_off = it.pos + 2;
+    usize expr_len = 0;
+    usize next_p = expr_off;
+    const u32 erc = parse_const_expr(wasm, expr_off, it.end, it.flags, vt, false, 0u32, 0u32, expr_len, next_p);
+    if (erc != ERR_OK) {
+        it.active = 0u8;
+        return erc;
+    }
+    it.pos = next_p;
+    it.remaining -= 1u32;
+    out_glob.expr_offset = expr_off;
+    out_glob.expr_len = expr_len;
+    out_glob.val_type = vt;
+    out_glob.is_mut = mut_b;
+    return ERR_OK;
+}
+
+// ---- Export Section (`id = 7`) ----
+
+pub u32 export_iter_init_with_flags(const u8[] wasm, WasmSection sec, u32 flags, out WasmExportIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .flags = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    if (!valid_flags(flags)) {
+        return ERR_INVALID_FLAGS;
+    }
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_EXPORT, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = { .pos = p, .end = end, .remaining = cnt, .flags = flags, .active = 1u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    return ERR_OK;
+}
+
+pub u32 export_iter_init(const u8[] wasm, WasmSection sec, out WasmExportIter it)
+modifies it
+{
+    return export_iter_init_with_flags(wasm, sec, WASM_FLAG_DEFAULT, it);
+}
+
+pub u32 export_iter_next(const u8[] wasm, out WasmExportIter it, out WasmExport out_exp)
+modifies it, out_exp
+ensures out_exp.name_offset <= wasm.len
+ensures out_exp.name_len <= wasm.len - out_exp.name_offset
+{
+    out_exp = { .name_offset = 0, .name_len = 0, .index = 0u32, .kind = 0u8, .pad0 = 0u8, .pad1 = 0u16 };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    usize p = it.pos;
+    WasmSpan nm = { .offset = 0, .len = 0 };
+    usize p1 = p;
+    const u32 nrc = read_utf8_name(wasm, p, it.end, nm, p1);
+    if (nrc != ERR_OK) {
+        it.active = 0u8;
+        return nrc;
+    }
+    p = p1;
+    if (p >= it.end) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    const u8 kind = wasm[p];
+    p += 1;
+    const bool valid_kind = (kind <= EXT_GLOBAL) || (kind == EXT_TAG && !is_strict_core_2(it.flags));
+    if (!valid_kind) {
+        it.active = 0u8;
+        return ERR_INVALID_KIND;
+    }
+    u32 idx = 0u32;
+    usize p2 = p;
+    const u32 irc = read_uleb_u32(wasm, p, it.end, idx, p2);
+    if (irc != ERR_OK) {
+        it.active = 0u8;
+        return irc;
+    }
+    p = p2;
+    it.pos = p;
+    it.remaining -= 1u32;
+    out_exp.name_offset = nm.offset;
+    out_exp.name_len = nm.len;
+    out_exp.index = idx;
+    out_exp.kind = kind;
+    return ERR_OK;
+}
+
+// ---- Start Section (`id = 8`) ----
+
+pub u32 parse_start_section(const u8[] wasm, WasmSection sec, out u32 out_func_idx)
+modifies out_func_idx
+{
+    out_func_idx = 0u32;
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_START, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 fidx = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, fidx, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (p != end) {
+        return ERR_TRAILING_BYTES;
+    }
+    out_func_idx = fidx;
+    return ERR_OK;
+}
+
+// ---- Element Section (`id = 9`, all 8 Core 2.0 modes `0..7`) ----
+
+pub u32 elem_iter_init_with_flags(const u8[] wasm, WasmSection sec, u32 flags, out WasmElemIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .flags = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    if (!valid_flags(flags)) {
+        return ERR_INVALID_FLAGS;
+    }
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_ELEMENT, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = { .pos = p, .end = end, .remaining = cnt, .flags = flags, .active = 1u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    return ERR_OK;
+}
+
+pub u32 elem_iter_init(const u8[] wasm, WasmSection sec, out WasmElemIter it)
+modifies it
+{
+    return elem_iter_init_with_flags(wasm, sec, WASM_FLAG_DEFAULT, it);
+}
+
+u32 decode_elem_seg(
+    const u8[] wasm,
+    usize start_p,
+    usize end,
+    u32 val_flags,
+    bool check_bounds,
+    u32 max_tables,
+    u32 max_funcs,
+    u32 max_globals,
+    out WasmElemSeg out_seg,
+    out usize out_next
+)
+requires start_p <= end && end <= wasm.len
+modifies out_seg, out_next
+ensures out_seg.expr_offset <= wasm.len
+ensures out_seg.expr_len <= wasm.len - out_seg.expr_offset
+ensures out_seg.items_offset <= wasm.len
+ensures out_seg.items_len <= wasm.len - out_seg.items_offset
+ensures out_next >= start_p
+ensures out_next <= end
+{
+    out_seg = {
+        .expr_offset = 0,
+        .expr_len = 0,
+        .items_offset = 0,
+        .items_len = 0,
+        .flags = 0u32,
+        .table_idx = 0u32,
+        .item_count = 0u32,
+        .elem_type = 0u8,
+        .mode = 0u8,
+        .items_are_exprs = 0u8,
+        .pad0 = 0u8,
+    };
+    out_next = start_p;
+    usize p = start_p;
+
+    u32 eflags = 0u32;
+    usize p1 = p;
+    const u32 frc = read_uleb_u32(wasm, p, end, eflags, p1);
+    if (frc != ERR_OK) {
+        return frc;
+    }
+    p = p1;
+    if (eflags > 7u32) {
+        return ERR_INVALID_ELEMENT;
+    }
+
+    const bool is_active = ((eflags & 1u32) == 0u32);
+    const bool has_explicit_table = is_active && ((eflags & 2u32) != 0u32);
+    const bool is_declarative = (!is_active) && ((eflags & 2u32) != 0u32);
+    const bool items_expr = ((eflags & 4u32) != 0u32);
+
+    u32 table_idx = 0u32;
+    usize expr_off = 0;
+    usize expr_len = 0;
+    if (is_active) {
+        if (has_explicit_table) {
+            usize p2 = p;
+            const u32 trc = read_uleb_u32(wasm, p, end, table_idx, p2);
+            if (trc != ERR_OK) {
+                return trc;
+            }
+            p = p2;
+        }
+        if (check_bounds && table_idx >= max_tables) {
+            return ERR_INDEX_OUT_OF_BOUNDS;
+        }
+        const usize eo = p;
+        usize el = 0;
+        usize p3 = eo;
+        const u32 erc = parse_const_expr(
+            wasm, eo, end, val_flags, VALTYPE_I32, check_bounds, max_globals, max_funcs, el, p3
+        );
+        if (erc != ERR_OK) {
+            return erc;
+        }
+        expr_off = eo;
+        expr_len = el;
+        p = p3;
+    }
+
+    u8 elem_type = VALTYPE_FUNCREF;
+    if (!items_expr) {
+        if (eflags != 0u32) {
+            if (p >= end) {
+                return ERR_TRUNCATED;
+            }
+            const u8 ek = wasm[p];
+            p += 1;
+            if (ek != 0x00u8) {
+                return ERR_INVALID_ELEMENT;
+            }
+        }
+    } else {
+        if (eflags != 4u32) {
+            if (p >= end) {
+                return ERR_TRUNCATED;
+            }
+            const u8 rt = wasm[p];
+            p += 1;
+            if (!is_reftype(rt, val_flags)) {
+                return ERR_INVALID_TYPE;
+            }
+            elem_type = rt;
+        }
+    }
+
+    u32 item_cnt = 0u32;
+    usize p4 = p;
+    const u32 crc = read_uleb_u32(wasm, p, end, item_cnt, p4);
+    if (crc != ERR_OK) {
+        return crc;
+    }
+    p = p4;
+    const usize items_off = p;
+    if (!items_expr) {
+        // Each funcidx takes >= 1 byte, so `item_cnt` cannot exceed `end - p`.
+        if (u64(item_cnt) > u64(end - p)) {
+            return ERR_TRUNCATED;
+        }
+        for (u32 i = 0u32; i < item_cnt; i++)
+        invariant i <= item_cnt
+        invariant p >= items_off && p <= end
+        decreases item_cnt - i {
+            u32 fidx = 0u32;
+            usize np = p;
+            const u32 irc = read_uleb_u32(wasm, p, end, fidx, np);
+            if (irc != ERR_OK) {
+                return irc;
+            }
+            p = np;
+            if (check_bounds && fidx >= max_funcs) {
+                return ERR_INDEX_OUT_OF_BOUNDS;
+            }
+        }
+    } else {
+        // Each init expr takes >= 2 bytes (`op ... 0x0b`), so `item_cnt` cannot exceed `end - p`.
+        if (u64(item_cnt) > u64(end - p)) {
+            return ERR_TRUNCATED;
+        }
+        for (u32 i = 0u32; i < item_cnt; i++)
+        invariant i <= item_cnt
+        invariant p >= items_off && p <= end
+        decreases item_cnt - i {
+            usize sub_len = 0;
+            usize np = p;
+            const u32 erc = parse_const_expr(
+                wasm, p, end, val_flags, elem_type, check_bounds, max_globals, max_funcs, sub_len, np
+            );
+            if (erc != ERR_OK) {
+                return erc;
+            }
+            p = np;
+        }
+    }
+
+    if (expr_len > wasm.len - expr_off || p < start_p) {
+        return ERR_INVALID_STATE;
+    }
+    out_seg.expr_offset = expr_off;
+    out_seg.expr_len = expr_len;
+    out_seg.items_offset = items_off;
+    out_seg.items_len = p - items_off;
+    out_seg.flags = eflags;
+    out_seg.table_idx = table_idx;
+    out_seg.item_count = item_cnt;
+    out_seg.elem_type = elem_type;
+    out_seg.mode = is_active ? SEG_MODE_ACTIVE : (is_declarative ? SEG_MODE_DECLARATIVE : SEG_MODE_PASSIVE);
+    out_seg.items_are_exprs = items_expr ? 1u8 : 0u8;
+    out_next = p;
+    return ERR_OK;
+}
+
+pub u32 elem_iter_next(const u8[] wasm, out WasmElemIter it, out WasmElemSeg out_seg)
+modifies it, out_seg
+ensures out_seg.expr_offset <= wasm.len
+ensures out_seg.expr_len <= wasm.len - out_seg.expr_offset
+ensures out_seg.items_offset <= wasm.len
+ensures out_seg.items_len <= wasm.len - out_seg.items_offset
+{
+    out_seg = {
+        .expr_offset = 0,
+        .expr_len = 0,
+        .items_offset = 0,
+        .items_len = 0,
+        .flags = 0u32,
+        .table_idx = 0u32,
+        .item_count = 0u32,
+        .elem_type = 0u8,
+        .mode = 0u8,
+        .items_are_exprs = 0u8,
+        .pad0 = 0u8,
+    };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    usize next_p = it.pos;
+    const u32 rc = decode_elem_seg(wasm, it.pos, it.end, it.flags, false, 0u32, 0u32, 0u32, out_seg, next_p);
+    if (rc != ERR_OK) {
+        it.active = 0u8;
+        return rc;
+    }
+    it.pos = next_p;
+    it.remaining -= 1u32;
+    return ERR_OK;
+}
+
+/// Initialize a zero-allocation iterator over the items (`funcidx` or validated init
+/// expressions) inside a parsed `WasmElemSeg`.
+pub u32 elem_item_iter_init_with_flags(
+    const u8[] wasm,
+    WasmElemSeg seg,
+    u32 flags,
+    out WasmElemItemIter it
+)
+modifies it
+{
+    it = {
+        .pos = 0,
+        .end = 0,
+        .remaining = 0u32,
+        .flags = 0u32,
+        .elem_type = 0u8,
+        .items_are_exprs = 0u8,
+        .active = 0u8,
+        .pad0 = 0u8,
+        .pad1 = 0u32,
+    };
+    if (!valid_flags(flags)) {
+        return ERR_INVALID_FLAGS;
+    }
+    if (seg.items_offset > wasm.len || seg.items_len > wasm.len - seg.items_offset) {
+        return ERR_INVALID_STATE;
+    }
+    if (seg.items_are_exprs > 1u8 || !is_reftype(seg.elem_type, flags)) {
+        return ERR_INVALID_STATE;
+    }
+    it = {
+        .pos = seg.items_offset,
+        .end = seg.items_offset + seg.items_len,
+        .remaining = seg.item_count,
+        .flags = flags,
+        .elem_type = seg.elem_type,
+        .items_are_exprs = seg.items_are_exprs,
+        .active = 1u8,
+        .pad0 = 0u8,
+        .pad1 = 0u32,
+    };
+    return ERR_OK;
+}
+
+/// Initialize an element-segment item iterator with default flags (`WASM_FLAG_DEFAULT`).
+pub u32 elem_item_iter_init(const u8[] wasm, WasmElemSeg seg, out WasmElemItemIter it)
+modifies it
+{
+    return elem_item_iter_init_with_flags(wasm, seg, WASM_FLAG_DEFAULT, it);
+}
+
+/// Advance an element-segment item iterator (`funcidx` or typed constant expression).
+pub u32 elem_item_iter_next(const u8[] wasm, out WasmElemItemIter it, out WasmElemItem out_item)
+modifies it, out_item
+ensures out_item.expr_offset <= wasm.len
+ensures out_item.expr_len <= wasm.len - out_item.expr_offset
+{
+    out_item = { .expr_offset = 0, .expr_len = 0, .func_idx = 0u32, .is_expr = 0u8, .pad0 = 0u8, .pad1 = 0u16 };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end || it.items_are_exprs > 1u8) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    if (it.items_are_exprs == 0u8) {
+        u32 fidx = 0u32;
+        usize np = it.pos;
+        const u32 rc = read_uleb_u32(wasm, it.pos, it.end, fidx, np);
+        if (rc != ERR_OK) {
+            it.active = 0u8;
+            return rc;
+        }
+        it.pos = np;
+        it.remaining -= 1u32;
+        out_item.func_idx = fidx;
+        out_item.is_expr = 0u8;
+        return ERR_OK;
+    }
+    const usize eo = it.pos;
+    const usize end = it.end;
+    usize el = 0;
+    usize np = eo;
+    const u32 erc = parse_const_expr(
+        wasm, eo, end, it.flags, it.elem_type, false, 0u32, 0u32, el, np
+    );
+    if (erc != ERR_OK) {
+        it.active = 0u8;
+        return erc;
+    }
+    assert el <= end - eo;
+    assert el <= wasm.len - eo;
+    out_item.expr_offset = eo;
+    out_item.expr_len = el;
+    out_item.is_expr = 1u8;
+    it.pos = np;
+    it.remaining -= 1u32;
+    return ERR_OK;
+}
+
+// ---- DataCount Section (`id = 12`) ----
+
+pub u32 parse_datacount_section(const u8[] wasm, WasmSection sec, out u32 out_data_count)
+modifies out_data_count
+{
+    out_data_count = 0u32;
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_DATACOUNT, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (p != end) {
+        return ERR_TRAILING_BYTES;
+    }
+    out_data_count = cnt;
+    return ERR_OK;
+}
+
+// ---- Code Section (`id = 10`) & Per-Body Local Iterator ----
+
+pub u32 code_iter_init_with_flags(const u8[] wasm, WasmSection sec, u32 flags, out WasmCodeIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .flags = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    if (!valid_flags(flags)) {
+        return ERR_INVALID_FLAGS;
+    }
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_CODE, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = { .pos = p, .end = end, .remaining = cnt, .flags = flags, .active = 1u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    return ERR_OK;
+}
+
+pub u32 code_iter_init(const u8[] wasm, WasmSection sec, out WasmCodeIter it)
+modifies it
+{
+    return code_iter_init_with_flags(wasm, sec, WASM_FLAG_DEFAULT, it);
+}
+
+pub u32 code_iter_next(const u8[] wasm, out WasmCodeIter it, out WasmCodeBody out_body)
+modifies it, out_body
+ensures out_body.body_offset <= wasm.len
+ensures out_body.body_len <= wasm.len - out_body.body_offset
+ensures out_body.locals_offset <= wasm.len
+ensures out_body.expr_offset <= wasm.len
+ensures out_body.expr_len <= wasm.len - out_body.expr_offset
+{
+    out_body = {
+        .body_offset = 0,
+        .body_len = 0,
+        .locals_offset = 0,
+        .expr_offset = 0,
+        .expr_len = 0,
+        .local_decl_count = 0u32,
+        .total_locals = 0u32,
+    };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    usize p = it.pos;
+    u32 body_sz32 = 0u32;
+    usize p1 = p;
+    const u32 brc = read_uleb_u32(wasm, p, it.end, body_sz32, p1);
+    if (brc != ERR_OK) {
+        it.active = 0u8;
+        return brc;
+    }
+    p = p1;
+    const usize body_sz = usize(body_sz32);
+    if (body_sz > it.end - p) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    const usize body_off = p;
+    const usize body_end = body_off + body_sz;
+
+    // Parse compressed local-variable declarations with strict u32 sum overflow check!
+    u32 decl_cnt = 0u32;
+    usize p2 = p;
+    const u32 drc = read_uleb_u32(wasm, p, body_end, decl_cnt, p2);
+    if (drc != ERR_OK) {
+        it.active = 0u8;
+        return drc;
+    }
+    p = p2;
+    const usize locals_off = p;
+    // Each local decl takes >= 2 bytes (u32 run_count + valtype).
+    if (u64(decl_cnt) > u64(body_end - p)) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    u32 total_locals = 0u32;
+    for (u32 i = 0u32; i < decl_cnt; i++)
+    invariant i <= decl_cnt
+    invariant p >= locals_off && p <= body_end
+    decreases decl_cnt - i {
+        u32 run_cnt = 0u32;
+        usize np = p;
+        const u32 rrc = read_uleb_u32(wasm, p, body_end, run_cnt, np);
+        if (rrc != ERR_OK) {
+            it.active = 0u8;
+            return rrc;
+        }
+        p = np;
+        if (p >= body_end) {
+            it.active = 0u8;
+            return ERR_TRUNCATED;
+        }
+        const u8 vt = wasm[p];
+        p += 1;
+        if (!is_valtype(vt, it.flags)) {
+            it.active = 0u8;
+            return ERR_INVALID_TYPE;
+        }
+        if (run_cnt > u32.max - total_locals) {
+            it.active = 0u8;
+            return ERR_LOCALS_OVERFLOW;
+        }
+        total_locals += run_cnt;
+    }
+
+    // Function body expression must be non-empty and terminate with `0x0b` (`end`).
+    if (p >= body_end) {
+        it.active = 0u8;
+        return ERR_INVALID_CODE_BODY;
+    }
+    if (wasm[body_end - 1] != OP_END) {
+        it.active = 0u8;
+        return ERR_INVALID_CODE_BODY;
+    }
+
+    it.pos = body_end;
+    it.remaining -= 1u32;
+    out_body.body_offset = body_off;
+    out_body.body_len = body_sz;
+    out_body.locals_offset = locals_off;
+    out_body.expr_offset = p;
+    out_body.expr_len = body_end - p;
+    out_body.local_decl_count = decl_cnt;
+    out_body.total_locals = total_locals;
+    return ERR_OK;
+}
+
+/// Initialize an iterator over the `(count, valtype)` local runs of a parsed `WasmCodeBody`.
+/// Rejects zeroed, out-of-bounds, or internally inconsistent `WasmCodeBody` descriptors.
+pub u32 local_iter_init_with_flags(const u8[] wasm, WasmCodeBody body, u32 flags, out WasmLocalIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .flags = 0u32, .acc_locals = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16 };
+    if (!valid_flags(flags)) {
+        return ERR_INVALID_FLAGS;
+    }
+    if (body.body_len == 0 || body.expr_len == 0) {
+        return ERR_INVALID_STATE;
+    }
+    if (body.body_offset > wasm.len || body.body_len > wasm.len - body.body_offset) {
+        return ERR_INVALID_STATE;
+    }
+    const usize body_end = body.body_offset + body.body_len;
+    if (body.locals_offset < body.body_offset || body.locals_offset > body.expr_offset) {
+        return ERR_INVALID_STATE;
+    }
+    if (body.expr_offset > body_end || body.expr_len != body_end - body.expr_offset) {
+        return ERR_INVALID_STATE;
+    }
+    if (wasm[body_end - 1] != OP_END) {
+        return ERR_INVALID_STATE;
+    }
+    it = {
+        .pos = body.locals_offset,
+        .end = body.expr_offset,
+        .remaining = body.local_decl_count,
+        .flags = flags,
+        .acc_locals = 0u32,
+        .active = 1u8,
+        .pad0 = 0u8,
+        .pad1 = 0u16,
+    };
+    return ERR_OK;
+}
+
+/// Initialize an iterator over the `(count, valtype)` local runs with default flags.
+pub u32 local_iter_init(const u8[] wasm, WasmCodeBody body, out WasmLocalIter it)
+modifies it
+{
+    return local_iter_init_with_flags(wasm, body, WASM_FLAG_DEFAULT, it);
+}
+
+/// Advance the local-variable run iterator, enforcing checked `u32` total-locals bounds.
+pub u32 local_iter_next(const u8[] wasm, out WasmLocalIter it, out WasmLocalDecl out_decl)
+modifies it, out_decl
+{
+    out_decl = { .count = 0u32, .val_type = 0u8, .pad0 = 0u8, .pad1 = 0u16 };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    u32 run_cnt = 0u32;
+    usize p1 = it.pos;
+    const u32 rc = read_uleb_u32(wasm, it.pos, it.end, run_cnt, p1);
+    if (rc != ERR_OK) {
+        it.active = 0u8;
+        return rc;
+    }
+    usize p = p1;
+    if (p >= it.end) {
+        it.active = 0u8;
+        return ERR_TRUNCATED;
+    }
+    const u8 vt = wasm[p];
+    p += 1;
+    if (!is_valtype(vt, it.flags)) {
+        it.active = 0u8;
+        return ERR_INVALID_TYPE;
+    }
+    if (run_cnt > u32.max - it.acc_locals) {
+        it.active = 0u8;
+        return ERR_LOCALS_OVERFLOW;
+    }
+    it.acc_locals += run_cnt;
+    it.pos = p;
+    it.remaining -= 1u32;
+    out_decl = { .count = run_cnt, .val_type = vt, .pad0 = 0u8, .pad1 = 0u16 };
+    return ERR_OK;
+}
+
+// ---- Data Section (`id = 11`, all 3 Core 2.0 modes `0..2`) ----
+
+pub u32 data_iter_init_with_flags(const u8[] wasm, WasmSection sec, u32 flags, out WasmDataIter it)
+modifies it
+{
+    it = { .pos = 0, .end = 0, .remaining = 0u32, .flags = 0u32, .active = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    if (!valid_flags(flags)) {
+        return ERR_INVALID_FLAGS;
+    }
+    usize start = 0;
+    usize end = 0;
+    const u32 brc = check_section_bounds(wasm, sec, SEC_DATA, start, end);
+    if (brc != ERR_OK) {
+        return brc;
+    }
+    u32 cnt = 0u32;
+    usize p = start;
+    const u32 rc = read_uleb_u32(wasm, start, end, cnt, p);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    it = { .pos = p, .end = end, .remaining = cnt, .flags = flags, .active = 1u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    return ERR_OK;
+}
+
+pub u32 data_iter_init(const u8[] wasm, WasmSection sec, out WasmDataIter it)
+modifies it
+{
+    return data_iter_init_with_flags(wasm, sec, WASM_FLAG_DEFAULT, it);
+}
+
+u32 decode_data_seg(
+    const u8[] wasm,
+    usize start_p,
+    usize end,
+    u32 val_flags,
+    bool check_bounds,
+    u32 max_mems,
+    u32 max_funcs,
+    u32 max_globals,
+    out WasmDataSeg out_seg,
+    out usize out_next
+)
+requires start_p <= end && end <= wasm.len
+modifies out_seg, out_next
+ensures out_seg.expr_offset <= wasm.len
+ensures out_seg.expr_len <= wasm.len - out_seg.expr_offset
+ensures out_seg.data_offset <= wasm.len
+ensures out_seg.data_len <= wasm.len - out_seg.data_offset
+ensures out_next >= start_p
+ensures out_next <= end
+{
+    out_seg = { .expr_offset = 0, .expr_len = 0, .data_offset = 0, .data_len = 0, .mode = 0u32, .mem_idx = 0u32 };
+    out_next = start_p;
+    usize p = start_p;
+
+    u32 mode = 0u32;
+    usize p1 = p;
+    const u32 mrc = read_uleb_u32(wasm, p, end, mode, p1);
+    if (mrc != ERR_OK) {
+        return mrc;
+    }
+    p = p1;
+    if (mode > 2u32) {
+        return ERR_INVALID_DATA_SEG;
+    }
+
+    u32 mem_idx = 0u32;
+    usize expr_off = 0;
+    usize expr_len = 0;
+    if (mode == 0u32 || mode == 2u32) {
+        if (mode == 2u32) {
+            usize p2 = p;
+            const u32 irc = read_uleb_u32(wasm, p, end, mem_idx, p2);
+            if (irc != ERR_OK) {
+                return irc;
+            }
+            p = p2;
+        }
+        if (check_bounds && mem_idx >= max_mems) {
+            return ERR_INDEX_OUT_OF_BOUNDS;
+        }
+        const usize eo = p;
+        usize el = 0;
+        usize p3 = eo;
+        const u32 erc = parse_const_expr(
+            wasm, eo, end, val_flags, VALTYPE_I32, check_bounds, max_globals, max_funcs, el, p3
+        );
+        if (erc != ERR_OK) {
+            return erc;
+        }
+        expr_off = eo;
+        expr_len = el;
+        p = p3;
+    }
+
+    u32 dlen32 = 0u32;
+    usize p4 = p;
+    const u32 lrc = read_uleb_u32(wasm, p, end, dlen32, p4);
+    if (lrc != ERR_OK) {
+        return lrc;
+    }
+    p = p4;
+    const usize dlen = usize(dlen32);
+    if (dlen > end - p) {
+        return ERR_TRUNCATED;
+    }
+    if (expr_len > wasm.len - expr_off || p + dlen < start_p) {
+        return ERR_INVALID_STATE;
+    }
+
+    out_seg.expr_offset = expr_off;
+    out_seg.expr_len = expr_len;
+    out_seg.data_offset = p;
+    out_seg.data_len = dlen;
+    out_seg.mode = mode;
+    out_seg.mem_idx = mem_idx;
+    out_next = p + dlen;
+    return ERR_OK;
+}
+
+pub u32 data_iter_next(const u8[] wasm, out WasmDataIter it, out WasmDataSeg out_seg)
+modifies it, out_seg
+ensures out_seg.expr_offset <= wasm.len
+ensures out_seg.expr_len <= wasm.len - out_seg.expr_offset
+ensures out_seg.data_offset <= wasm.len
+ensures out_seg.data_len <= wasm.len - out_seg.data_offset
+{
+    out_seg = { .expr_offset = 0, .expr_len = 0, .data_offset = 0, .data_len = 0, .mode = 0u32, .mem_idx = 0u32 };
+    if (it.active != 1u8 || it.end > wasm.len || it.pos > it.end) {
+        it.active = 0u8;
+        return ERR_INVALID_STATE;
+    }
+    if (it.remaining == 0u32) {
+        if (it.pos != it.end) {
+            it.active = 0u8;
+            return ERR_TRAILING_BYTES;
+        }
+        return ERR_EOF;
+    }
+    usize next_p = it.pos;
+    const u32 rc = decode_data_seg(wasm, it.pos, it.end, it.flags, false, 0u32, 0u32, 0u32, out_seg, next_p);
+    if (rc != ERR_OK) {
+        it.active = 0u8;
+        return rc;
+    }
+    it.pos = next_p;
+    it.remaining -= 1u32;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 6. Full Zero-Allocation Module Structural Validator
+// ============================================================================
+
+inline u32 checked_add_u32(u32 a, u32 b, out u32 out_sum)
+modifies out_sum
+{
+    out_sum = 0u32;
+    if (b > u32.max - a) {
+        return ERR_INDEX_OUT_OF_BOUNDS;
+    }
+    out_sum = a + b;
+    return ERR_OK;
+}
+
+/// Verify in O(n) with zero allocation that `start` function `sf` has signature `[] -> []`.
+u32 verify_start_func_sig(
+    const u8[] wasm,
+    u32 flags,
+    bool has_type_sec,
+    WasmSection type_sec,
+    bool has_import_sec,
+    WasmSection import_sec,
+    bool has_func_sec,
+    WasmSection func_sec,
+    u32 imported_funcs,
+    u32 sf
+) {
+    u32 target_type_idx = 0u32;
+    bool found_type_idx = false;
+
+    if (sf < imported_funcs) {
+        if (!has_import_sec) {
+            return ERR_INVALID_STATE;
+        }
+        WasmImportIter iit;
+        const u32 rc0 = import_iter_init_with_flags(wasm, import_sec, flags, iit);
+        if (rc0 != ERR_OK) {
+            return rc0;
+        }
+        const u32 n = iit.remaining;
+        if (u64(n) > u64(import_sec.payload_len)) {
+            return ERR_TRUNCATED;
+        }
+        u32 fseen = 0u32;
+        for (u32 i = 0u32; i < n; i++)
+        invariant i <= n
+        invariant fseen <= sf
+        decreases n - i {
+            WasmImport imp;
+            const u32 irc = import_iter_next(wasm, iit, imp);
+            if (irc != ERR_OK) {
+                return irc;
+            }
+            if (imp.kind == EXT_FUNC) {
+                if (fseen == sf) {
+                    target_type_idx = imp.type_or_min;
+                    found_type_idx = true;
+                    break;
+                }
+                fseen += 1u32;
+            }
+        }
+    } else {
+        if (!has_func_sec) {
+            return ERR_INVALID_STATE;
+        }
+        const u32 local_idx = sf - imported_funcs;
+        WasmFuncIter fit;
+        const u32 rc0 = func_iter_init(wasm, func_sec, fit);
+        if (rc0 != ERR_OK) {
+            return rc0;
+        }
+        const u32 n = fit.remaining;
+        if (u64(n) > u64(func_sec.payload_len)) {
+            return ERR_TRUNCATED;
+        }
+        for (u32 i = 0u32; i < n; i++)
+        invariant i <= n
+        decreases n - i {
+            u32 tidx = 0u32;
+            const u32 frc = func_iter_next(wasm, fit, tidx);
+            if (frc != ERR_OK) {
+                return frc;
+            }
+            if (i == local_idx) {
+                target_type_idx = tidx;
+                found_type_idx = true;
+                break;
+            }
+        }
+    }
+
+    if (!found_type_idx || !has_type_sec) {
+        return ERR_INDEX_OUT_OF_BOUNDS;
+    }
+
+    WasmTypeIter tit;
+    const u32 trc0 = type_iter_init_with_flags(wasm, type_sec, flags, tit);
+    if (trc0 != ERR_OK) {
+        return trc0;
+    }
+    const u32 tn = tit.remaining;
+    if (u64(tn) > u64(type_sec.payload_len)) {
+        return ERR_TRUNCATED;
+    }
+    for (u32 i = 0u32; i < tn; i++)
+    invariant i <= tn
+    decreases tn - i {
+        WasmFuncType ft;
+        const u32 trc = type_iter_next(wasm, tit, ft);
+        if (trc != ERR_OK) {
+            return trc;
+        }
+        if (i == target_type_idx) {
+            if (ft.param_count != 0u32 || ft.result_count != 0u32) {
+                return ERR_INVALID_TYPE;
+            }
+            return ERR_OK;
+        }
+    }
+    return ERR_INDEX_OUT_OF_BOUNDS;
+}
+
+/// Zero-allocation structural validator over a complete WebAssembly binary module.
+/// Validates header, canonical section order, exact section byte consumption, UTF-8 names,
+/// types, limits, typed stack-balanced constant expressions, `start` `[] -> []` signature,
+/// locals overflow, and cross-section index/count invariants.
+/// Note: structural validator only — does not decode function bytecode beyond locals/length/
+/// trailing-`0x0b`, does not verify `global.get` target mutability/type, tag empty results,
+/// active-element/table reftype match, or duplicate export names.
+pub u32 validate_module_with_flags(const u8[] wasm, u32 flags, out WasmModuleSummary summary)
+modifies summary
+{
+    summary = zero_summary();
+    WasmSectionIter sit;
+    const u32 init_rc = section_iter_init_with_flags(wasm, flags, sit);
+    if (init_rc != ERR_OK) {
+        return init_rc;
+    }
+
+    WasmModuleSummary acc = zero_summary();
+    const bool strict = is_strict_core_2(flags);
+    WasmSection type_sec = { .payload_offset = 0, .payload_len = 0, .id = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    WasmSection import_sec = { .payload_offset = 0, .payload_len = 0, .id = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    WasmSection func_sec = { .payload_offset = 0, .payload_len = 0, .id = 0u8, .pad0 = 0u8, .pad1 = 0u16, .pad2 = 0u32 };
+    bool has_type_sec = false;
+    bool has_import_sec = false;
+    bool has_func_sec = false;
+    bool saw_eof = false;
+
+    // Every section consumes >= 2 bytes (1-byte ID + >=1-byte LEB size), so `wasm.len` bounds steps.
+    const usize max_secs = wasm.len;
+    for (usize step = 0; step < max_secs; step++)
+    invariant step <= max_secs
+    decreases max_secs - step {
+        WasmSection sec;
+        const u32 src = section_iter_next(wasm, sit, sec);
+        if (src == ERR_EOF) {
+            saw_eof = true;
+            break;
+        }
+        if (src != ERR_OK) {
+            return src;
+        }
+
+        if (sec.id == SEC_CUSTOM) {
+            WasmCustomSection cs;
+            const u32 crc = parse_custom_section(wasm, sec, cs);
+            if (crc != ERR_OK) {
+                return crc;
+            }
+            if (acc.custom_sections < u32.max) {
+                acc.custom_sections += 1u32;
+            }
+        } else if (sec.id == SEC_TYPE) {
+            type_sec = sec;
+            has_type_sec = true;
+            WasmTypeIter tit;
+            const u32 rc0 = type_iter_init_with_flags(wasm, sec, flags, tit);
+            if (rc0 != ERR_OK) {
+                return rc0;
+            }
+            const u32 n = tit.remaining;
+            acc.type_count = n;
+            if (u64(n) > u64(sec.payload_len)) {
+                return ERR_TRUNCATED;
+            }
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                WasmFuncType ft;
+                const u32 trc = type_iter_next(wasm, tit, ft);
+                if (trc != ERR_OK) {
+                    return trc;
+                }
+            }
+            WasmFuncType ft_eof;
+            const u32 eof_rc = type_iter_next(wasm, tit, ft_eof);
+            if (eof_rc != ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == SEC_IMPORT) {
+            import_sec = sec;
+            has_import_sec = true;
+            WasmImportIter iit;
+            const u32 rc0 = import_iter_init_with_flags(wasm, sec, flags, iit);
+            if (rc0 != ERR_OK) {
+                return rc0;
+            }
+            const u32 n = iit.remaining;
+            acc.import_count = n;
+            if (u64(n) > u64(sec.payload_len)) {
+                return ERR_TRUNCATED;
+            }
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                WasmImport imp;
+                const u32 irc = import_iter_next(wasm, iit, imp);
+                if (irc != ERR_OK) {
+                    return irc;
+                }
+                if (imp.kind == EXT_FUNC) {
+                    if (imp.type_or_min >= acc.type_count) {
+                        return ERR_INDEX_OUT_OF_BOUNDS;
+                    }
+                    const u32 arc = checked_add_u32(acc.imported_funcs, 1u32, acc.imported_funcs);
+                    if (arc != ERR_OK) {
+                        return arc;
+                    }
+                } else if (imp.kind == EXT_TABLE) {
+                    const u32 arc = checked_add_u32(acc.imported_tables, 1u32, acc.imported_tables);
+                    if (arc != ERR_OK) {
+                        return arc;
+                    }
+                } else if (imp.kind == EXT_MEM) {
+                    const u32 arc = checked_add_u32(acc.imported_mems, 1u32, acc.imported_mems);
+                    if (arc != ERR_OK) {
+                        return arc;
+                    }
+                    if (strict && acc.imported_mems > 1u32) {
+                        return ERR_TOO_MANY_MEMORIES;
+                    }
+                } else if (imp.kind == EXT_GLOBAL) {
+                    const u32 arc = checked_add_u32(acc.imported_globals, 1u32, acc.imported_globals);
+                    if (arc != ERR_OK) {
+                        return arc;
+                    }
+                } else if (imp.kind == EXT_TAG) {
+                    if (imp.type_or_min >= acc.type_count) {
+                        return ERR_INDEX_OUT_OF_BOUNDS;
+                    }
+                    const u32 arc = checked_add_u32(acc.imported_tags, 1u32, acc.imported_tags);
+                    if (arc != ERR_OK) {
+                        return arc;
+                    }
+                }
+            }
+            WasmImport imp_eof;
+            const u32 eof_rc = import_iter_next(wasm, iit, imp_eof);
+            if (eof_rc != ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == SEC_FUNCTION) {
+            func_sec = sec;
+            has_func_sec = true;
+            WasmFuncIter fit;
+            const u32 rc0 = func_iter_init(wasm, sec, fit);
+            if (rc0 != ERR_OK) {
+                return rc0;
+            }
+            const u32 n = fit.remaining;
+            acc.func_count = n;
+            if (u64(n) > u64(sec.payload_len)) {
+                return ERR_TRUNCATED;
+            }
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                u32 tidx = 0u32;
+                const u32 frc = func_iter_next(wasm, fit, tidx);
+                if (frc != ERR_OK) {
+                    return frc;
+                }
+                if (tidx >= acc.type_count) {
+                    return ERR_INDEX_OUT_OF_BOUNDS;
+                }
+            }
+            u32 f_eof = 0u32;
+            const u32 eof_rc = func_iter_next(wasm, fit, f_eof);
+            if (eof_rc != ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == SEC_TABLE) {
+            WasmTableIter tbit;
+            const u32 rc0 = table_iter_init_with_flags(wasm, sec, flags, tbit);
+            if (rc0 != ERR_OK) {
+                return rc0;
+            }
+            const u32 n = tbit.remaining;
+            acc.table_count = n;
+            if (u64(n) > u64(sec.payload_len)) {
+                return ERR_TRUNCATED;
+            }
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                WasmTable tbl;
+                const u32 trc = table_iter_next(wasm, tbit, tbl);
+                if (trc != ERR_OK) {
+                    return trc;
+                }
+            }
+            WasmTable tbl_eof;
+            const u32 eof_rc = table_iter_next(wasm, tbit, tbl_eof);
+            if (eof_rc != ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == SEC_MEMORY) {
+            WasmMemIter mit;
+            const u32 rc0 = mem_iter_init(wasm, sec, mit);
+            if (rc0 != ERR_OK) {
+                return rc0;
+            }
+            const u32 n = mit.remaining;
+            acc.mem_count = n;
+            u32 tot_mems = 0u32;
+            const u32 msum_rc = checked_add_u32(acc.imported_mems, acc.mem_count, tot_mems);
+            if (msum_rc != ERR_OK) {
+                return msum_rc;
+            }
+            if (strict && tot_mems > 1u32) {
+                return ERR_TOO_MANY_MEMORIES;
+            }
+            if (u64(n) > u64(sec.payload_len)) {
+                return ERR_TRUNCATED;
+            }
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                WasmMemory mem;
+                const u32 mrc = mem_iter_next(wasm, mit, mem);
+                if (mrc != ERR_OK) {
+                    return mrc;
+                }
+            }
+            WasmMemory mem_eof;
+            const u32 eof_rc = mem_iter_next(wasm, mit, mem_eof);
+            if (eof_rc != ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == SEC_TAG) {
+            WasmTagIter tgit;
+            const u32 rc0 = tag_iter_init(wasm, sec, tgit);
+            if (rc0 != ERR_OK) {
+                return rc0;
+            }
+            const u32 n = tgit.remaining;
+            acc.tag_count = n;
+            if (u64(n) > u64(sec.payload_len)) {
+                return ERR_TRUNCATED;
+            }
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                WasmTag tg;
+                const u32 trc = tag_iter_next(wasm, tgit, tg);
+                if (trc != ERR_OK) {
+                    return trc;
+                }
+                if (tg.type_idx >= acc.type_count) {
+                    return ERR_INDEX_OUT_OF_BOUNDS;
+                }
+            }
+            WasmTag tg_eof;
+            const u32 eof_rc = tag_iter_next(wasm, tgit, tg_eof);
+            if (eof_rc != ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == SEC_GLOBAL) {
+            usize g_start = 0;
+            usize g_end = 0;
+            const u32 brc = check_section_bounds(wasm, sec, SEC_GLOBAL, g_start, g_end);
+            if (brc != ERR_OK) {
+                return brc;
+            }
+            u32 gcnt = 0u32;
+            usize p = g_start;
+            const u32 crc = read_uleb_u32(wasm, g_start, g_end, gcnt, p);
+            if (crc != ERR_OK) {
+                return crc;
+            }
+            acc.global_count = gcnt;
+            u32 tot_funcs = 0u32;
+            const u32 fsum_rc = checked_add_u32(acc.imported_funcs, acc.func_count, tot_funcs);
+            if (fsum_rc != ERR_OK) {
+                return fsum_rc;
+            }
+            if (u64(gcnt) > u64(g_end - p)) {
+                return ERR_TRUNCATED;
+            }
+            for (u32 i = 0u32; i < gcnt; i++)
+            invariant i <= gcnt
+            invariant p >= g_start && p <= g_end
+            decreases gcnt - i {
+                if (g_end - p < 2) {
+                    return ERR_TRUNCATED;
+                }
+                const u8 vt = wasm[p];
+                const u8 mb = wasm[p + 1];
+                p += 2;
+                if (!is_valtype(vt, flags)) {
+                    return ERR_INVALID_TYPE;
+                }
+                if (mb != 0u8 && mb != 1u8) {
+                    return ERR_INVALID_MUTABILITY;
+                }
+                // In Core 2.0, global init may reference imported globals; in relaxed mode, earlier globals too.
+                u32 max_g = acc.imported_globals;
+                if (!strict) {
+                    const u32 gsum = checked_add_u32(acc.imported_globals, i, max_g);
+                    if (gsum != ERR_OK) {
+                        return gsum;
+                    }
+                }
+                usize elen = 0;
+                usize np = p;
+                const u32 erc = parse_const_expr(wasm, p, g_end, flags, vt, true, max_g, tot_funcs, elen, np);
+                if (erc != ERR_OK) {
+                    return erc;
+                }
+                p = np;
+            }
+            if (p != g_end) {
+                return ERR_TRAILING_BYTES;
+            }
+        } else if (sec.id == SEC_EXPORT) {
+            WasmExportIter eit;
+            const u32 rc0 = export_iter_init_with_flags(wasm, sec, flags, eit);
+            if (rc0 != ERR_OK) {
+                return rc0;
+            }
+            const u32 n = eit.remaining;
+            acc.export_count = n;
+            u32 tot_funcs = 0u32;
+            u32 tot_tables = 0u32;
+            u32 tot_mems = 0u32;
+            u32 tot_globals = 0u32;
+            u32 tot_tags = 0u32;
+            if (checked_add_u32(acc.imported_funcs, acc.func_count, tot_funcs) != ERR_OK ||
+                checked_add_u32(acc.imported_tables, acc.table_count, tot_tables) != ERR_OK ||
+                checked_add_u32(acc.imported_mems, acc.mem_count, tot_mems) != ERR_OK ||
+                checked_add_u32(acc.imported_globals, acc.global_count, tot_globals) != ERR_OK ||
+                checked_add_u32(acc.imported_tags, acc.tag_count, tot_tags) != ERR_OK) {
+                return ERR_INDEX_OUT_OF_BOUNDS;
+            }
+            if (u64(n) > u64(sec.payload_len)) {
+                return ERR_TRUNCATED;
+            }
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                WasmExport exp;
+                const u32 erc = export_iter_next(wasm, eit, exp);
+                if (erc != ERR_OK) {
+                    return erc;
+                }
+                if (exp.kind == EXT_FUNC && exp.index >= tot_funcs) {
+                    return ERR_INDEX_OUT_OF_BOUNDS;
+                }
+                if (exp.kind == EXT_TABLE && exp.index >= tot_tables) {
+                    return ERR_INDEX_OUT_OF_BOUNDS;
+                }
+                if (exp.kind == EXT_MEM && exp.index >= tot_mems) {
+                    return ERR_INDEX_OUT_OF_BOUNDS;
+                }
+                if (exp.kind == EXT_GLOBAL && exp.index >= tot_globals) {
+                    return ERR_INDEX_OUT_OF_BOUNDS;
+                }
+                if (exp.kind == EXT_TAG && exp.index >= tot_tags) {
+                    return ERR_INDEX_OUT_OF_BOUNDS;
+                }
+            }
+            WasmExport exp_eof;
+            const u32 eof_rc = export_iter_next(wasm, eit, exp_eof);
+            if (eof_rc != ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == SEC_START) {
+            u32 sf = 0u32;
+            const u32 rc0 = parse_start_section(wasm, sec, sf);
+            if (rc0 != ERR_OK) {
+                return rc0;
+            }
+            u32 tot_funcs = 0u32;
+            if (checked_add_u32(acc.imported_funcs, acc.func_count, tot_funcs) != ERR_OK) {
+                return ERR_INDEX_OUT_OF_BOUNDS;
+            }
+            if (sf >= tot_funcs) {
+                return ERR_INDEX_OUT_OF_BOUNDS;
+            }
+            const u32 sig_rc = verify_start_func_sig(
+                wasm, flags,
+                has_type_sec, type_sec,
+                has_import_sec, import_sec,
+                has_func_sec, func_sec,
+                acc.imported_funcs, sf
+            );
+            if (sig_rc != ERR_OK) {
+                return sig_rc;
+            }
+            acc.start_func = sf;
+            acc.has_start = 1u8;
+        } else if (sec.id == SEC_ELEMENT) {
+            usize e_start = 0;
+            usize e_end = 0;
+            const u32 brc = check_section_bounds(wasm, sec, SEC_ELEMENT, e_start, e_end);
+            if (brc != ERR_OK) {
+                return brc;
+            }
+            u32 ecnt = 0u32;
+            usize p = e_start;
+            const u32 crc = read_uleb_u32(wasm, e_start, e_end, ecnt, p);
+            if (crc != ERR_OK) {
+                return crc;
+            }
+            acc.elem_count = ecnt;
+            u32 tot_tables = 0u32;
+            u32 tot_funcs = 0u32;
+            u32 tot_globals = 0u32;
+            if (checked_add_u32(acc.imported_tables, acc.table_count, tot_tables) != ERR_OK ||
+                checked_add_u32(acc.imported_funcs, acc.func_count, tot_funcs) != ERR_OK ||
+                checked_add_u32(acc.imported_globals, acc.global_count, tot_globals) != ERR_OK) {
+                return ERR_INDEX_OUT_OF_BOUNDS;
+            }
+            const u32 elem_max_g = strict ? acc.imported_globals : tot_globals;
+            if (u64(ecnt) > u64(e_end - p)) {
+                return ERR_TRUNCATED;
+            }
+            for (u32 i = 0u32; i < ecnt; i++)
+            invariant i <= ecnt
+            invariant p >= e_start && p <= e_end
+            decreases ecnt - i {
+                WasmElemSeg seg;
+                usize np = p;
+                const u32 drc = decode_elem_seg(
+                    wasm, p, e_end, flags, true, tot_tables, tot_funcs, elem_max_g, seg, np
+                );
+                if (drc != ERR_OK) {
+                    return drc;
+                }
+                p = np;
+            }
+            if (p != e_end) {
+                return ERR_TRAILING_BYTES;
+            }
+        } else if (sec.id == SEC_DATACOUNT) {
+            u32 dc = 0u32;
+            const u32 rc0 = parse_datacount_section(wasm, sec, dc);
+            if (rc0 != ERR_OK) {
+                return rc0;
+            }
+            acc.data_count_declared = dc;
+            acc.has_data_count = 1u8;
+        } else if (sec.id == SEC_CODE) {
+            WasmCodeIter cit;
+            const u32 rc0 = code_iter_init_with_flags(wasm, sec, flags, cit);
+            if (rc0 != ERR_OK) {
+                return rc0;
+            }
+            const u32 n = cit.remaining;
+            acc.code_count = n;
+            if (acc.code_count != acc.func_count) {
+                return ERR_FUNC_CODE_MISMATCH;
+            }
+            if (u64(n) > u64(sec.payload_len)) {
+                return ERR_TRUNCATED;
+            }
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                WasmCodeBody body;
+                const u32 crc = code_iter_next(wasm, cit, body);
+                if (crc != ERR_OK) {
+                    return crc;
+                }
+                const u64 bl = u64(body.total_locals);
+                if (bl <= u64.max - acc.total_locals) {
+                    acc.total_locals += bl;
+                } else {
+                    acc.total_locals = u64.max;
+                }
+            }
+            WasmCodeBody body_eof;
+            const u32 eof_rc = code_iter_next(wasm, cit, body_eof);
+            if (eof_rc != ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == SEC_DATA) {
+            usize d_start = 0;
+            usize d_end = 0;
+            const u32 brc = check_section_bounds(wasm, sec, SEC_DATA, d_start, d_end);
+            if (brc != ERR_OK) {
+                return brc;
+            }
+            u32 dcnt = 0u32;
+            usize p = d_start;
+            const u32 crc = read_uleb_u32(wasm, d_start, d_end, dcnt, p);
+            if (crc != ERR_OK) {
+                return crc;
+            }
+            acc.data_count = dcnt;
+            if (acc.has_data_count == 1u8 && acc.data_count_declared != dcnt) {
+                return ERR_DATA_COUNT_MISMATCH;
+            }
+            u32 tot_mems = 0u32;
+            u32 tot_funcs = 0u32;
+            u32 tot_globals = 0u32;
+            if (checked_add_u32(acc.imported_mems, acc.mem_count, tot_mems) != ERR_OK ||
+                checked_add_u32(acc.imported_funcs, acc.func_count, tot_funcs) != ERR_OK ||
+                checked_add_u32(acc.imported_globals, acc.global_count, tot_globals) != ERR_OK) {
+                return ERR_INDEX_OUT_OF_BOUNDS;
+            }
+            const u32 data_max_g = strict ? acc.imported_globals : tot_globals;
+            if (u64(dcnt) > u64(d_end - p)) {
+                return ERR_TRUNCATED;
+            }
+            for (u32 i = 0u32; i < dcnt; i++)
+            invariant i <= dcnt
+            invariant p >= d_start && p <= d_end
+            decreases dcnt - i {
+                WasmDataSeg dseg;
+                usize np = p;
+                const u32 drc = decode_data_seg(
+                    wasm, p, d_end, flags, true, tot_mems, tot_funcs, data_max_g, dseg, np
+                );
+                if (drc != ERR_OK) {
+                    return drc;
+                }
+                p = np;
+            }
+            if (p != d_end) {
+                return ERR_TRAILING_BYTES;
+            }
+        }
+    }
+
+    if (!saw_eof) {
+        return ERR_INVALID_STATE;
+    }
+
+    // Final cross-section closure checks (handles missing Code or missing Data section).
+    if (acc.func_count != acc.code_count) {
+        return ERR_FUNC_CODE_MISMATCH;
+    }
+    if (acc.has_data_count == 1u8 && acc.data_count_declared != acc.data_count) {
+        return ERR_DATA_COUNT_MISMATCH;
+    }
+
+    summary = acc;
+    return ERR_OK;
+}
+
+/// Full zero-allocation structural validator using default flags (`WASM_FLAG_DEFAULT`).
+pub u32 validate_module(const u8[] wasm, out WasmModuleSummary summary)
+modifies summary
+{
+    return validate_module_with_flags(wasm, WASM_FLAG_DEFAULT, summary);
+}
+
+// ============================================================================
+// Drop-in C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+export c u32 rhn_wasm_parse_header(noalias const u8[] wasm) {
+    return parse_header(wasm);
+}
+
+export c u32 rhn_wasm_read_uleb_u32(
+    noalias const u8[] buf,
+    usize pos,
+    usize end,
+    out u32 out_val,
+    out usize out_next
+)
+modifies out_val, out_next
+{
+    out_val = 0u32;
+    out_next = 0;
+    if (pos > end || end > buf.len) {
+        return ERR_INVALID_STATE;
+    }
+    return read_uleb_u32(buf, pos, end, out_val, out_next);
+}
+
+export c u32 rhn_wasm_read_sleb_i32(
+    noalias const u8[] buf,
+    usize pos,
+    usize end,
+    out i32 out_val,
+    out usize out_next
+)
+modifies out_val, out_next
+{
+    out_val = 0i32;
+    out_next = 0;
+    if (pos > end || end > buf.len) {
+        return ERR_INVALID_STATE;
+    }
+    return read_sleb_i32(buf, pos, end, out_val, out_next);
+}
+
+export c u32 rhn_wasm_read_sleb_i33(
+    noalias const u8[] buf,
+    usize pos,
+    usize end,
+    out i64 out_val,
+    out usize out_next
+)
+modifies out_val, out_next
+{
+    out_val = 0i64;
+    out_next = 0;
+    if (pos > end || end > buf.len) {
+        return ERR_INVALID_STATE;
+    }
+    return read_sleb_i33(buf, pos, end, out_val, out_next);
+}
+
+export c u32 rhn_wasm_read_sleb_i64(
+    noalias const u8[] buf,
+    usize pos,
+    usize end,
+    out i64 out_val,
+    out usize out_next
+)
+modifies out_val, out_next
+{
+    out_val = 0i64;
+    out_next = 0;
+    if (pos > end || end > buf.len) {
+        return ERR_INVALID_STATE;
+    }
+    return read_sleb_i64(buf, pos, end, out_val, out_next);
+}
+
+export c u32 rhn_wasm_read_uleb_u64(
+    noalias const u8[] buf,
+    usize pos,
+    usize end,
+    out u64 out_val,
+    out usize out_next
+)
+modifies out_val, out_next
+{
+    out_val = 0u64;
+    out_next = 0;
+    if (pos > end || end > buf.len) {
+        return ERR_INVALID_STATE;
+    }
+    return read_uleb_u64(buf, pos, end, out_val, out_next);
+}
+
+export c u32 rhn_wasm_read_utf8_name(
+    noalias const u8[] buf,
+    usize pos,
+    usize end,
+    out WasmSpan out_span,
+    out usize out_next
+)
+modifies out_span, out_next
+{
+    out_span = { .offset = 0, .len = 0 };
+    out_next = 0;
+    if (pos > end || end > buf.len) {
+        return ERR_INVALID_STATE;
+    }
+    return read_utf8_name(buf, pos, end, out_span, out_next);
+}
+
+export c u32 rhn_wasm_section_iter_init(noalias const u8[] wasm, out WasmSectionIter it)
+modifies it
+{
+    return section_iter_init(wasm, it);
+}
+
+export c u32 rhn_wasm_section_iter_init_with_flags(
+    noalias const u8[] wasm,
+    u32 flags,
+    out WasmSectionIter it
+)
+modifies it
+{
+    return section_iter_init_with_flags(wasm, flags, it);
+}
+
+export c u32 rhn_wasm_section_iter_next(
+    noalias const u8[] wasm,
+    out WasmSectionIter it,
+    out WasmSection out_sec
+)
+modifies it, out_sec
+{
+    return section_iter_next(wasm, it, out_sec);
+}
+
+export c u32 rhn_wasm_parse_custom_section(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmCustomSection out_custom
+)
+modifies out_custom
+{
+    return parse_custom_section(wasm, sec, out_custom);
+}
+
+export c u32 rhn_wasm_type_iter_init(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmTypeIter it
+)
+modifies it
+{
+    return type_iter_init(wasm, sec, it);
+}
+
+export c u32 rhn_wasm_type_iter_init_with_flags(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    u32 flags,
+    out WasmTypeIter it
+)
+modifies it
+{
+    return type_iter_init_with_flags(wasm, sec, flags, it);
+}
+
+export c u32 rhn_wasm_type_iter_next(
+    noalias const u8[] wasm,
+    out WasmTypeIter it,
+    out WasmFuncType out_ft
+)
+modifies it, out_ft
+{
+    return type_iter_next(wasm, it, out_ft);
+}
+
+export c u32 rhn_wasm_import_iter_init(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmImportIter it
+)
+modifies it
+{
+    return import_iter_init(wasm, sec, it);
+}
+
+export c u32 rhn_wasm_import_iter_init_with_flags(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    u32 flags,
+    out WasmImportIter it
+)
+modifies it
+{
+    return import_iter_init_with_flags(wasm, sec, flags, it);
+}
+
+export c u32 rhn_wasm_import_iter_next(
+    noalias const u8[] wasm,
+    out WasmImportIter it,
+    out WasmImport out_imp
+)
+modifies it, out_imp
+{
+    return import_iter_next(wasm, it, out_imp);
+}
+
+export c u32 rhn_wasm_func_iter_init(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmFuncIter it
+)
+modifies it
+{
+    return func_iter_init(wasm, sec, it);
+}
+
+export c u32 rhn_wasm_func_iter_next(
+    noalias const u8[] wasm,
+    out WasmFuncIter it,
+    out u32 out_type_idx
+)
+modifies it, out_type_idx
+{
+    return func_iter_next(wasm, it, out_type_idx);
+}
+
+export c u32 rhn_wasm_table_iter_init(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmTableIter it
+)
+modifies it
+{
+    return table_iter_init(wasm, sec, it);
+}
+
+export c u32 rhn_wasm_table_iter_init_with_flags(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    u32 flags,
+    out WasmTableIter it
+)
+modifies it
+{
+    return table_iter_init_with_flags(wasm, sec, flags, it);
+}
+
+export c u32 rhn_wasm_table_iter_next(
+    noalias const u8[] wasm,
+    out WasmTableIter it,
+    out WasmTable out_tbl
+)
+modifies it, out_tbl
+{
+    return table_iter_next(wasm, it, out_tbl);
+}
+
+export c u32 rhn_wasm_mem_iter_init(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmMemIter it
+)
+modifies it
+{
+    return mem_iter_init(wasm, sec, it);
+}
+
+export c u32 rhn_wasm_mem_iter_next(
+    noalias const u8[] wasm,
+    out WasmMemIter it,
+    out WasmMemory out_mem
+)
+modifies it, out_mem
+{
+    return mem_iter_next(wasm, it, out_mem);
+}
+
+export c u32 rhn_wasm_tag_iter_init(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmTagIter it
+)
+modifies it
+{
+    return tag_iter_init(wasm, sec, it);
+}
+
+export c u32 rhn_wasm_tag_iter_next(
+    noalias const u8[] wasm,
+    out WasmTagIter it,
+    out WasmTag out_tag
+)
+modifies it, out_tag
+{
+    return tag_iter_next(wasm, it, out_tag);
+}
+
+export c u32 rhn_wasm_global_iter_init(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmGlobalIter it
+)
+modifies it
+{
+    return global_iter_init(wasm, sec, it);
+}
+
+export c u32 rhn_wasm_global_iter_init_with_flags(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    u32 flags,
+    out WasmGlobalIter it
+)
+modifies it
+{
+    return global_iter_init_with_flags(wasm, sec, flags, it);
+}
+
+export c u32 rhn_wasm_global_iter_next(
+    noalias const u8[] wasm,
+    out WasmGlobalIter it,
+    out WasmGlobal out_glob
+)
+modifies it, out_glob
+{
+    return global_iter_next(wasm, it, out_glob);
+}
+
+export c u32 rhn_wasm_export_iter_init(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmExportIter it
+)
+modifies it
+{
+    return export_iter_init(wasm, sec, it);
+}
+
+export c u32 rhn_wasm_export_iter_init_with_flags(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    u32 flags,
+    out WasmExportIter it
+)
+modifies it
+{
+    return export_iter_init_with_flags(wasm, sec, flags, it);
+}
+
+export c u32 rhn_wasm_export_iter_next(
+    noalias const u8[] wasm,
+    out WasmExportIter it,
+    out WasmExport out_exp
+)
+modifies it, out_exp
+{
+    return export_iter_next(wasm, it, out_exp);
+}
+
+export c u32 rhn_wasm_parse_start_section(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out u32 out_func_idx
+)
+modifies out_func_idx
+{
+    return parse_start_section(wasm, sec, out_func_idx);
+}
+
+export c u32 rhn_wasm_elem_iter_init(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmElemIter it
+)
+modifies it
+{
+    return elem_iter_init(wasm, sec, it);
+}
+
+export c u32 rhn_wasm_elem_iter_init_with_flags(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    u32 flags,
+    out WasmElemIter it
+)
+modifies it
+{
+    return elem_iter_init_with_flags(wasm, sec, flags, it);
+}
+
+export c u32 rhn_wasm_elem_iter_next(
+    noalias const u8[] wasm,
+    out WasmElemIter it,
+    out WasmElemSeg out_seg
+)
+modifies it, out_seg
+{
+    return elem_iter_next(wasm, it, out_seg);
+}
+
+export c u32 rhn_wasm_elem_item_iter_init(
+    noalias const u8[] wasm,
+    out WasmElemSeg seg,
+    out WasmElemItemIter it
+)
+modifies it
+{
+    return elem_item_iter_init(wasm, seg, it);
+}
+
+export c u32 rhn_wasm_elem_item_iter_init_with_flags(
+    noalias const u8[] wasm,
+    out WasmElemSeg seg,
+    u32 flags,
+    out WasmElemItemIter it
+)
+modifies it
+{
+    return elem_item_iter_init_with_flags(wasm, seg, flags, it);
+}
+
+export c u32 rhn_wasm_elem_item_iter_next(
+    noalias const u8[] wasm,
+    out WasmElemItemIter it,
+    out WasmElemItem out_item
+)
+modifies it, out_item
+{
+    return elem_item_iter_next(wasm, it, out_item);
+}
+
+export c u32 rhn_wasm_parse_datacount_section(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out u32 out_data_count
+)
+modifies out_data_count
+{
+    return parse_datacount_section(wasm, sec, out_data_count);
+}
+
+export c u32 rhn_wasm_code_iter_init(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmCodeIter it
+)
+modifies it
+{
+    return code_iter_init(wasm, sec, it);
+}
+
+export c u32 rhn_wasm_code_iter_init_with_flags(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    u32 flags,
+    out WasmCodeIter it
+)
+modifies it
+{
+    return code_iter_init_with_flags(wasm, sec, flags, it);
+}
+
+export c u32 rhn_wasm_code_iter_next(
+    noalias const u8[] wasm,
+    out WasmCodeIter it,
+    out WasmCodeBody out_body
+)
+modifies it, out_body
+{
+    return code_iter_next(wasm, it, out_body);
+}
+
+export c u32 rhn_wasm_local_iter_init(
+    noalias const u8[] wasm,
+    out WasmCodeBody body,
+    out WasmLocalIter it
+)
+modifies it
+{
+    return local_iter_init(wasm, body, it);
+}
+
+export c u32 rhn_wasm_local_iter_init_with_flags(
+    noalias const u8[] wasm,
+    out WasmCodeBody body,
+    u32 flags,
+    out WasmLocalIter it
+)
+modifies it
+{
+    return local_iter_init_with_flags(wasm, body, flags, it);
+}
+
+export c u32 rhn_wasm_local_iter_next(
+    noalias const u8[] wasm,
+    out WasmLocalIter it,
+    out WasmLocalDecl out_decl
+)
+modifies it, out_decl
+{
+    return local_iter_next(wasm, it, out_decl);
+}
+
+export c u32 rhn_wasm_data_iter_init(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    out WasmDataIter it
+)
+modifies it
+{
+    return data_iter_init(wasm, sec, it);
+}
+
+export c u32 rhn_wasm_data_iter_init_with_flags(
+    noalias const u8[] wasm,
+    out WasmSection sec,
+    u32 flags,
+    out WasmDataIter it
+)
+modifies it
+{
+    return data_iter_init_with_flags(wasm, sec, flags, it);
+}
+
+export c u32 rhn_wasm_data_iter_next(
+    noalias const u8[] wasm,
+    out WasmDataIter it,
+    out WasmDataSeg out_seg
+)
+modifies it, out_seg
+{
+    return data_iter_next(wasm, it, out_seg);
+}
+
+export c u32 rhn_wasm_validate_module(noalias const u8[] wasm, out WasmModuleSummary summary)
+modifies summary
+{
+    return validate_module(wasm, summary);
+}
+
+export c u32 rhn_wasm_validate_module_with_flags(
+    noalias const u8[] wasm,
+    u32 flags,
+    out WasmModuleSummary summary
+)
+modifies summary
+{
+    return validate_module_with_flags(wasm, flags, summary);
+}

@@ -1,0 +1,259 @@
+//! Native Rhenium `.rhi` client composition test for `wasm_bin.parser`.
+//! Verifies that full module validation, section streaming, per-section iterators
+//! (Custom, Type, Import, Global, Export, Element + ElemItem, Code + Local, Data),
+//! error propagation, and statically proved zero-copy slicing compose cleanly under
+//! `--check --minimal-tcb` via the generated `wasm_bin.parser.rhi` interface.
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module wasm_bin.pos_wasm_client;
+
+import wasm_bin.parser as wp;
+
+pub struct WasmClientStats {
+    u64 custom_bytes;
+    u64 import_name_bytes;
+    u64 export_name_bytes;
+    u64 elem_items;
+    u64 bytecode_bytes;
+    u64 data_bytes;
+    u64 local_runs;
+    u32 section_count;
+}
+
+pub u32 inspect_wasm_native(const u8[] wasm, out WasmClientStats stats)
+modifies stats
+{
+    stats = {
+        .custom_bytes = 0u64,
+        .import_name_bytes = 0u64,
+        .export_name_bytes = 0u64,
+        .elem_items = 0u64,
+        .bytecode_bytes = 0u64,
+        .data_bytes = 0u64,
+        .local_runs = 0u64,
+        .section_count = 0u32,
+    };
+
+    wp.WasmModuleSummary summary;
+    const u32 vrc = wp.validate_module(wasm, summary);
+    if (vrc != wp.ERR_OK) {
+        return vrc;
+    }
+
+    wp.WasmSectionIter sit;
+    const u32 irc = wp.section_iter_init(wasm, sit);
+    if (irc != wp.ERR_OK) {
+        return irc;
+    }
+
+    bool saw_eof = false;
+    const usize max_secs = wasm.len;
+    for (usize s = 0; s < max_secs; s++)
+    invariant s <= max_secs
+    decreases max_secs - s {
+        wp.WasmSection sec;
+        const u32 src = wp.section_iter_next(wasm, sit, sec);
+        if (src == wp.ERR_EOF) {
+            saw_eof = true;
+            break;
+        }
+        if (src != wp.ERR_OK) {
+            return src;
+        }
+        if (stats.section_count < u32.max) {
+            stats.section_count += 1u32;
+        }
+
+        if (sec.id == wp.SEC_CUSTOM) {
+            wp.WasmCustomSection cs;
+            const u32 crc = wp.parse_custom_section(wasm, sec, cs);
+            if (crc != wp.ERR_OK) {
+                return crc;
+            }
+            const const u8[] cname = wasm[cs.name_offset..cs.name_offset + cs.name_len];
+            const const u8[] cdata = wasm[cs.data_offset..cs.data_offset + cs.data_len];
+            wrapping {
+                stats.custom_bytes += u64(cname.len) + u64(cdata.len);
+            }
+        } else if (sec.id == wp.SEC_IMPORT) {
+            wp.WasmImportIter iit;
+            const u32 rc0 = wp.import_iter_init(wasm, sec, iit);
+            if (rc0 != wp.ERR_OK) {
+                return rc0;
+            }
+            const u32 n = iit.remaining;
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                wp.WasmImport imp;
+                const u32 rc1 = wp.import_iter_next(wasm, iit, imp);
+                if (rc1 != wp.ERR_OK) {
+                    return rc1;
+                }
+                const const u8[] mname = wasm[imp.module_offset..imp.module_offset + imp.module_len];
+                const const u8[] fname = wasm[imp.name_offset..imp.name_offset + imp.name_len];
+                wrapping {
+                    stats.import_name_bytes += u64(mname.len) + u64(fname.len);
+                }
+            }
+            wp.WasmImport imp_eof;
+            const u32 eof_rc = wp.import_iter_next(wasm, iit, imp_eof);
+            if (eof_rc != wp.ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == wp.SEC_EXPORT) {
+            wp.WasmExportIter eit;
+            const u32 rc0 = wp.export_iter_init(wasm, sec, eit);
+            if (rc0 != wp.ERR_OK) {
+                return rc0;
+            }
+            const u32 n = eit.remaining;
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                wp.WasmExport exp;
+                const u32 rc1 = wp.export_iter_next(wasm, eit, exp);
+                if (rc1 != wp.ERR_OK) {
+                    return rc1;
+                }
+                const const u8[] ename = wasm[exp.name_offset..exp.name_offset + exp.name_len];
+                wrapping {
+                    stats.export_name_bytes += u64(ename.len);
+                }
+            }
+            wp.WasmExport exp_eof;
+            const u32 eof_rc = wp.export_iter_next(wasm, eit, exp_eof);
+            if (eof_rc != wp.ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == wp.SEC_ELEMENT) {
+            wp.WasmElemIter elit;
+            const u32 rc0 = wp.elem_iter_init(wasm, sec, elit);
+            if (rc0 != wp.ERR_OK) {
+                return rc0;
+            }
+            const u32 n = elit.remaining;
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                wp.WasmElemSeg seg;
+                const u32 rc1 = wp.elem_iter_next(wasm, elit, seg);
+                if (rc1 != wp.ERR_OK) {
+                    return rc1;
+                }
+                wp.WasmElemItemIter item_it;
+                const u32 rc2 = wp.elem_item_iter_init(wasm, seg, item_it);
+                if (rc2 != wp.ERR_OK) {
+                    return rc2;
+                }
+                const u32 ni = item_it.remaining;
+                for (u32 j = 0u32; j < ni; j++)
+                invariant j <= ni
+                decreases ni - j {
+                    wp.WasmElemItem item;
+                    const u32 rc3 = wp.elem_item_iter_next(wasm, item_it, item);
+                    if (rc3 != wp.ERR_OK) {
+                        return rc3;
+                    }
+                    if (item.is_expr == 1u8) {
+                        const const u8[] ebytes = wasm[item.expr_offset..item.expr_offset + item.expr_len];
+                        if (ebytes.len == 0) {
+                            return wp.ERR_INVALID_EXPR;
+                        }
+                    }
+                    wrapping {
+                        stats.elem_items += 1u64;
+                    }
+                }
+                wp.WasmElemItem item_eof;
+                const u32 ieof = wp.elem_item_iter_next(wasm, item_it, item_eof);
+                if (ieof != wp.ERR_EOF) {
+                    return ieof;
+                }
+            }
+            wp.WasmElemSeg seg_eof;
+            const u32 eof_rc = wp.elem_iter_next(wasm, elit, seg_eof);
+            if (eof_rc != wp.ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == wp.SEC_CODE) {
+            wp.WasmCodeIter cit;
+            const u32 rc0 = wp.code_iter_init(wasm, sec, cit);
+            if (rc0 != wp.ERR_OK) {
+                return rc0;
+            }
+            const u32 n = cit.remaining;
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                wp.WasmCodeBody body;
+                const u32 rc1 = wp.code_iter_next(wasm, cit, body);
+                if (rc1 != wp.ERR_OK) {
+                    return rc1;
+                }
+                const const u8[] code = wasm[body.expr_offset..body.expr_offset + body.expr_len];
+                wrapping {
+                    stats.bytecode_bytes += u64(code.len);
+                }
+                wp.WasmLocalIter lit;
+                const u32 rc2 = wp.local_iter_init(wasm, body, lit);
+                if (rc2 != wp.ERR_OK) {
+                    return rc2;
+                }
+                const u32 nl = lit.remaining;
+                for (u32 j = 0u32; j < nl; j++)
+                invariant j <= nl
+                decreases nl - j {
+                    wp.WasmLocalDecl decl;
+                    const u32 rc3 = wp.local_iter_next(wasm, lit, decl);
+                    if (rc3 != wp.ERR_OK) {
+                        return rc3;
+                    }
+                    wrapping {
+                        stats.local_runs += 1u64;
+                    }
+                }
+                wp.WasmLocalDecl decl_eof;
+                const u32 leof = wp.local_iter_next(wasm, lit, decl_eof);
+                if (leof != wp.ERR_EOF) {
+                    return leof;
+                }
+            }
+            wp.WasmCodeBody body_eof;
+            const u32 eof_rc = wp.code_iter_next(wasm, cit, body_eof);
+            if (eof_rc != wp.ERR_EOF) {
+                return eof_rc;
+            }
+        } else if (sec.id == wp.SEC_DATA) {
+            wp.WasmDataIter dit;
+            const u32 rc0 = wp.data_iter_init(wasm, sec, dit);
+            if (rc0 != wp.ERR_OK) {
+                return rc0;
+            }
+            const u32 n = dit.remaining;
+            for (u32 i = 0u32; i < n; i++)
+            invariant i <= n
+            decreases n - i {
+                wp.WasmDataSeg dseg;
+                const u32 rc1 = wp.data_iter_next(wasm, dit, dseg);
+                if (rc1 != wp.ERR_OK) {
+                    return rc1;
+                }
+                const const u8[] payload = wasm[dseg.data_offset..dseg.data_offset + dseg.data_len];
+                wrapping {
+                    stats.data_bytes += u64(payload.len);
+                }
+            }
+            wp.WasmDataSeg dseg_eof;
+            const u32 eof_rc = wp.data_iter_next(wasm, dit, dseg_eof);
+            if (eof_rc != wp.ERR_EOF) {
+                return eof_rc;
+            }
+        }
+    }
+
+    if (!saw_eof) {
+        return wp.ERR_INVALID_STATE;
+    }
+    return wp.ERR_OK;
+}
