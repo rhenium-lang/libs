@@ -1,13 +1,14 @@
 # Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 .DELETE_ON_ERROR:
-.PHONY: all lib verify check-symbols check-traps check-stack check-cxx-headers check test test-rhenium-clients clean
+.PHONY: all lib verify check-symbols check-traps check-stack check-cxx-headers check test test-portable test-rhenium-clients clean
 
 RHENIUMC            ?= rheniumc
 RHENIUM_VERIFY_CERT ?= rhenium-verify-cert
 AR                  ?= ar
 NM                  ?= nm
 OBJDUMP             ?= objdump
+OBJCOPY             ?= objcopy
 CXX                 ?= c++
 
 BUILD_DIR       ?= build
@@ -112,11 +113,29 @@ lib: $(LIB) $(IFACES) $(HEADERS) verify
 $(BUILD_DIR)/test_jpeg: test/test_jpeg.c $(LIB) $(HEADERS) $(CONFIG_STAMP)
 	"$(CC)" $(CFLAGS) $(JPEG_CFLAGS) -I"$(BUILD_DIR)" "$<" "$(LIB)" $(JPEG_LIBS) -lm -o "$@"
 
+$(BUILD_DIR)/jpeg_codec_noavx2.o: $(OBJS)
+	@if "$(NM)" "$<" | grep -q __rhenium_cpu_mask; then \
+		"$(OBJCOPY)" --globalize-symbol=__rhenium_cpu_mask "$<" "$@"; \
+	else \
+		cp "$<" "$@"; \
+	fi
+
+$(BUILD_DIR)/test_jpeg_portable: test/test_jpeg.c $(BUILD_DIR)/jpeg_codec_noavx2.o $(HEADERS) $(CONFIG_STAMP)
+	"$(CC)" $(CFLAGS) $(JPEG_CFLAGS) -DTEST_NO_AVX2 -I"$(BUILD_DIR)" "$<" "$(BUILD_DIR)/jpeg_codec_noavx2.o" $(JPEG_LIBS) -lm -o "$@"
+
+test-portable: $(BUILD_DIR)/test_jpeg_portable
+	@if "$(NM)" "$(BUILD_DIR)/jpeg_codec.o" | grep -q __rhenium_cpu_mask; then \
+		echo "Running full test suite with AVX2 dispatch disabled (portable 128-bit/scalar path)..."; \
+		"$(RUN_DIR)/test_jpeg_portable"; \
+	else \
+		echo "PASS: target has no runtime AVX2 dispatch (portable 128-bit/scalar path covered by test_jpeg)"; \
+	fi
+
 test-rhenium-clients: $(IFACES)
 	"$(RHENIUMC)" test/pos_jpeg_client.rhn --check --minimal-tcb $(_CACHE_FLAG) -I "$(IFACE_DIR)"
 	@echo "PASS: native Rhenium jpeg.codec client contracts compose cleanly under --minimal-tcb"
 
-test: lib check-symbols check-traps check-stack check-cxx-headers test-rhenium-clients $(BUILD_DIR)/test_jpeg
+test: lib check-symbols check-traps check-stack check-cxx-headers test-rhenium-clients $(BUILD_DIR)/test_jpeg test-portable
 	"$(RUN_DIR)/test_jpeg"
 
 check: test

@@ -54,3 +54,49 @@ modifies work, prog_buf, dec_rgba, info, out_dec_n
         stream, work, prog_buf, jpeg.JPEG_FLAG_BOX_UPSAMPLE, dec_rgba, info, out_dec_n
     );
 }
+
+pub i32 test_jpeg_decode_rgb16_native(
+    noalias const u8[] stream,
+    out jpeg.JpegWorkspace work,
+    noalias i16[] prog_buf,
+    noalias u16[] dec_rgb16,
+    out jpeg.JpegInfo info,
+    out usize out_dec_elems
+)
+requires stream.len <= jpeg.MAX_STREAM_BYTES
+requires prog_buf.len <= jpeg.MAX_PROGRESSIVE_COEFF_LEN
+requires dec_rgb16.len <= jpeg.MAX_PIXEL16_ELEMS
+modifies work, prog_buf, dec_rgb16, info, out_dec_elems
+{
+    return jpeg.jpeg_decode_rgb16_ex(
+        stream, work, prog_buf, jpeg.JPEG_FLAG_NATIVE_12BIT, dec_rgb16, info, out_dec_elems
+    );
+}
+
+pub i32 test_jpeg_stream_row_band(
+    noalias const u8[] stream,
+    out jpeg.JpegWorkspace work,
+    out jpeg.JpegStreamDecoder dec,
+    out jpeg.JpegInfo info,
+    noalias u8[] strip_buf,
+    out u32 out_rows,
+    out usize out_written
+)
+requires stream.len <= jpeg.MAX_STREAM_BYTES
+requires strip_buf.len <= jpeg.MAX_PIXEL_BYTES
+modifies work, dec, info, strip_buf, out_rows, out_written
+{
+    out_rows = 0u32;
+    out_written = 0;
+    const i32 irc = jpeg.jpeg_stream_init(
+        stream, work, jpeg.JPEG_FLAG_FANCY_UPSAMPLE, 3, dec, info
+    );
+    if (irc != jpeg.ERR_OK) {
+        return irc;
+    }
+    const u32 max_rows = jpeg.jpeg_stream_max_strip_rows(dec);
+    if (max_rows == 0u32) {
+        return jpeg.ERR_INVALID_HEADER;
+    }
+    return jpeg.jpeg_stream_next_mcu_row(stream, work, dec, strip_buf, out_rows, out_written);
+}

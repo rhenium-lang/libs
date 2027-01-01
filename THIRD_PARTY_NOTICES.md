@@ -72,7 +72,7 @@ THE SOFTWARE.
 
 - **Upstream projects:** [https://www.ijg.org/](https://www.ijg.org/) (`libjpeg`) and [https://libjpeg-turbo.org/](https://libjpeg-turbo.org/) (`libjpeg-turbo`)
 - **Effective SPDX:** `(Apache-2.0 OR MIT) AND IJG AND BSD-3-Clause AND Zlib`
-- **Attribution notice:** This software is based in part on the work of the Independent JPEG Group. The 13-bit fixed-point Loeffler 8×8 integer IDCT/FDCT scaling constants, butterfly structure (`idct_1d_4`/`idct_1d_8_avx2`, `fdct_1d_4`/`fdct_1d_8_avx2`), column-first pass order, colorspace precedence, and fancy triangle chroma upsampling conventions follow IJG's `jidctint.c` / `jfdctint.c` and `libjpeg-turbo` reference formulations alongside ITU-T T.81 Annex K tables.
+- **Attribution notice:** This software is based in part on the work of the Independent JPEG Group. The 13-bit fixed-point Loeffler 8×8 integer IDCT/FDCT scaling constants, butterfly structure, column-first pass order, colorspace precedence (including CMYK/YCCK), fancy triangle chroma upsampling, and Huffman/arithmetic decoding conventions in `jpeg/jpeg_codec.rhn` follow IJG's `jidctint.c` / `jfdctint.c` / `jdarith.c` and `libjpeg-turbo` reference formulations alongside ITU-T T.81 Annex D/K tables.
 - **Licenses:**
 
 #### Independent JPEG Group (IJG) License
