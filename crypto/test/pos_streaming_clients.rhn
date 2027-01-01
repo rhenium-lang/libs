@@ -1,0 +1,100 @@
+//! Native Rhenium streaming-client composition test across all four streaming states:
+//! verifies consecutive `update` calls + `final`/`finalize_seek` compose cleanly under
+//! `--check --minimal-tcb` using the generated `.rhi` module interfaces.
+// Copyright (c) 2026 Stanislav Pidhorskyi
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.pos_streaming_clients;
+
+import crypto.chacha20_poly1305 as cp;
+import crypto.sha256 as s;
+import crypto.blake3 as b3;
+
+pub void test_poly1305_multi_update(
+    const secret u8[] key,
+    const u8[] a,
+    const u8[] b,
+    noalias secret u8[] tag
+)
+requires key.len == 32
+requires a.len <= cp.MAX_MSG_SIZE && b.len <= cp.MAX_MSG_SIZE
+requires tag.len == 16
+modifies tag
+{
+    cp.Poly1305State st;
+    cp.poly1305_init(st, key);
+    cp.poly1305_update(st, a);
+    cp.poly1305_update(st, b);
+    cp.poly1305_final(st, tag);
+}
+
+pub bool test_sha256_multi_update(
+    const secret u8[] a,
+    const secret u8[] b,
+    noalias secret u8[] digest
+)
+requires a.len <= s.MAX_MSG_SIZE && b.len <= s.MAX_MSG_SIZE
+requires digest.len == 32
+modifies digest
+{
+    s.Sha256State st;
+    s.sha256_init(st);
+    if (!s.sha256_update(st, a)) {
+        s.sha256_zeroize(st);
+        return false;
+    }
+    if (!s.sha256_update(st, b)) {
+        s.sha256_zeroize(st);
+        return false;
+    }
+    return s.sha256_final_secret(st, digest);
+}
+
+pub bool test_hmac_sha256_multi_update(
+    const secret u8[] key,
+    const secret u8[] a,
+    const secret u8[] b,
+    noalias secret u8[] mac
+)
+requires key.len <= s.MAX_MSG_SIZE
+requires a.len <= s.MAX_MSG_SIZE && b.len <= s.MAX_MSG_SIZE
+requires mac.len == 32
+modifies mac
+{
+    s.HmacSha256State st;
+    s.hmac_sha256_init(st, key);
+    if (!s.hmac_sha256_update(st, a)) {
+        s.hmac_sha256_zeroize(st);
+        return false;
+    }
+    if (!s.hmac_sha256_update(st, b)) {
+        s.hmac_sha256_zeroize(st);
+        return false;
+    }
+    return s.hmac_sha256_final_secret(st, mac);
+}
+
+pub bool test_blake3_multi_update(
+    const secret u8[] key,
+    const secret u8[] a,
+    const secret u8[] b,
+    noalias u8[] out_buf
+)
+requires key.len == 32
+requires a.len <= b3.MAX_MSG_SIZE && b.len <= b3.MAX_MSG_SIZE
+requires out_buf.len <= b3.MAX_MSG_SIZE
+modifies out_buf
+{
+    b3.Blake3Hasher h;
+    b3.blake3_init_keyed(h, key);
+    if (!b3.blake3_update(h, a)) {
+        b3.blake3_zeroize(h);
+        return false;
+    }
+    if (!b3.blake3_update(h, b)) {
+        b3.blake3_zeroize(h);
+        return false;
+    }
+    const bool ok = b3.blake3_finalize_seek(h, 0u64, out_buf);
+    b3.blake3_zeroize(h);
+    return ok;
+}

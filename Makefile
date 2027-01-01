@@ -30,6 +30,7 @@ lib:
 	$(MAKE) -C zlib      lib $(MAKE_VARS)
 	$(MAKE) -C png       lib $(MAKE_VARS)
 	$(MAKE) -C json_pull lib $(MAKE_VARS)
+	$(MAKE) -C crypto    lib $(MAKE_VARS)
 
 test:
 	$(MAKE) -C decimal   test $(MAKE_VARS)
@@ -37,13 +38,16 @@ test:
 	$(MAKE) -C zlib      test $(MAKE_VARS)
 	$(MAKE) -C png       test $(MAKE_VARS)
 	$(MAKE) -C json_pull test $(MAKE_VARS)
+	$(MAKE) -C crypto    test $(MAKE_VARS)
 
 check: test
 
 bench:
 	$(MAKE) -C png bench $(MAKE_VARS)
+	$(MAKE) -C crypto bench $(MAKE_VARS)
 
 clean:
+	$(MAKE) -C crypto    clean
 	$(MAKE) -C json_pull clean
 	$(MAKE) -C png       clean
 	$(MAKE) -C zlib      clean
@@ -52,10 +56,10 @@ clean:
 
 help:
 	@echo "rhenium-lang/libs targets:"
-	@echo "  make lib    - Build & certify verified decimal, lz4, zlib (v1+v2), png, and json_pull libraries"
+	@echo "  make lib    - Build & certify verified decimal, lz4, zlib (v1+v2), png, json_pull, and crypto libraries"
 	@echo "  make check  - Build, verify .rhcert v5 proofs (--minimal-tcb), and run cross-verification suites"
 	@echo "  make test   - Alias for make check"
-	@echo "  make bench  - Run SIMD-accelerated Rhenium vs. system C libpng/zlib benchmark"
+	@echo "  make bench  - Run SIMD-accelerated Rhenium benchmarks (png vs libpng/zlib and crypto vs OpenSSL)"
 	@echo "  make clean  - Remove all build artifacts"
 	@echo ""
 	@echo "Overrides: RHENIUM_ROOT=... RHENIUMC=... RHENIUM_VERIFY_CERT=... CC=... AR=... RHN_FLAGS=... CFLAGS=..."

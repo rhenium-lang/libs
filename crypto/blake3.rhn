@@ -1,0 +1,2495 @@
+//! Clean-room BLAKE3 cryptographic hash, keyed MAC, KDF, and XOF in Rhenium.
+//!
+//! Implements the full public BLAKE3 specification: single-chunk and arbitrary-depth
+//! multi-chunk Merkle tree hashing with a stack-only 54-CV stack (`secret u32[432]`,
+//! supporting streams up to 2^64 - 1 bytes with zero heap allocation under
+//! `--no-abort-alloc`), keyed hashing with `secret` 32-byte keys, derive-key mode,
+//! and seekable arbitrary-length XOF output.
+//!
+//! All key words, chaining values, message buffers, and round states carry the `secret`
+//! qualifier so Rhenium statically forbids secret-dependent branches, memory indices,
+//! divisions, and shift counts at compile time. Explicit `declassify(...)` appears only
+//! at public digest output boundaries and the `ct_select`-barriered keyed verification
+//! boolean.
+//!
+//! Zeroization note: `rhn_blake3_zeroize` operates on caller-owned `Blake3Hasher` state
+//! and is preserved at `-O3`. Selected non-escaping internal stack temporaries (padded
+//! blocks, single-chunk key/state arrays, XOF output blocks) are wiped in source as
+//! defense-in-depth, though LLVM `-O3` dead-store elimination removes dead writes to
+//! stack frames until a volatile zeroize intrinsic is available.
+//!
+//! Vectorization and portability:
+//!   - Single-block portable 128-bit SIMD (`secret u32x4` + `vshuffle`) compiles to
+//!     native SSE2 on baseline x86-64 and NEON on AArch64.
+//!   - Portable 4-chunk parallel 128-bit SIMD (`secret u32x4` x 16, 4 KiB per call)
+//!     with vectorized 4x4 `vzip`/`vshuffle` message transpose runs on both x86-64 and
+//!     AArch64 with zero `unsafe`.
+//!   - Runtime `cpu_has` dispatch automatically upgrades multi-chunk hashing to 16-chunk
+//!     AVX-512 (`u32x16`, 16 KiB/call) and 8-chunk AVX2 (`u32x8`, 8 KiB/call) on capable
+//!     x86-64 CPUs; cross-architecture feature checks fold to `false` at codegen.
+// Copyright (c) 2026 Stanislav Pidhorskyi
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.blake3;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_AUTH_FAILED = -2;
+pub const i32 ERR_MSG_TOO_LONG = -3;
+
+pub const usize BLAKE3_KEY_LEN = 32;
+pub const usize BLAKE3_OUT_LEN = 32;
+pub const usize BLAKE3_BLOCK_LEN = 64;
+pub const usize BLAKE3_CHUNK_LEN = 1024;
+pub const usize BLAKE3_MAX_CV_STACK = 54;
+pub const usize MAX_MSG_SIZE = 268_435_456; // 256 MiB per call
+
+// Maximum chunk counter supporting streams strictly below 2^64 bytes (0..2^64-1)
+// on a 54-entry CV stack (final chunk index 2^54 - 1 holds at most 1023 bytes).
+pub const u64 BLAKE3_MAX_CHUNK_COUNTER = 18_014_398_509_481_983u64;
+pub const u64 BLAKE3_MAX_INPUT_BYTES = 18_446_744_073_709_551_615u64;
+
+// Standard BLAKE3 IV (first 8 fractional-sqrt prime constants).
+const u32 IV0 = 0x6A09E667u32;
+const u32 IV1 = 0xBB67AE85u32;
+const u32 IV2 = 0x3C6EF372u32;
+const u32 IV3 = 0xA54FF53Au32;
+const u32 IV4 = 0x510E527Fu32;
+const u32 IV5 = 0x9B05688Cu32;
+const u32 IV6 = 0x1F83D9ABu32;
+const u32 IV7 = 0x5BE0CD19u32;
+
+// Domain separation flags per BLAKE3 specification Section 2.1.
+const u32 FLAG_CHUNK_START = 1u32;
+const u32 FLAG_CHUNK_END = 2u32;
+const u32 FLAG_PARENT = 4u32;
+const u32 FLAG_ROOT = 8u32;
+const u32 FLAG_KEYED_HASH = 16u32;
+const u32 FLAG_DERIVE_KEY_CONTEXT = 32u32;
+const u32 FLAG_DERIVE_KEY_MATERIAL = 64u32;
+
+// ============================================================================
+// Constant-Time Opaque-Zero, Copy, & Tag Comparison Helpers
+// (Avoids libc loop idioms in inner routines; note that LLVM may lower large
+// stack-local `Blake3Hasher` / `cvs16` zero-initialization to `memset`.)
+// ============================================================================
+
+inline secret u8 ct_opaque_zero_u8() {
+    const secret bool f = false;
+    return ct_select(f, 1u8, 0u8);
+}
+
+inline secret u32 ct_opaque_zero_u32() {
+    const secret bool f = false;
+    return ct_select(f, 1u32, 0u32);
+}
+
+inline secret u8x16 ct_opaque_zero_u8x16() {
+    const secret bool f = false;
+    return ct_select(f, u8x16(1), u8x16(0));
+}
+
+inline void wipe_secret_slice(secret u8[] buf)
+modifies buf
+{
+    const secret u8x16 z16 = ct_opaque_zero_u8x16();
+    const secret u8 z1 = ct_opaque_zero_u8();
+    usize i = 0;
+    while (buf.len - i >= 16)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        assert i + 16 <= buf.len;
+        vstore_bytes(buf, i, vload_bytes(u8x16, buf, i) & z16);
+        i += 16;
+    }
+    while (i < buf.len)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        buf[i] = buf[i] & z1;
+        i++;
+    }
+}
+
+inline void copy_secret_small(
+    secret u8[] dst,
+    usize dst_off,
+    const secret u8[] src,
+    usize src_off,
+    usize count
+)
+requires dst_off <= dst.len && count <= dst.len - dst_off
+requires src_off <= src.len && count <= src.len - src_off
+modifies dst
+{
+    const secret u8 z1 = ct_opaque_zero_u8();
+    for (usize i = 0; i < count; i++)
+    invariant i <= count
+    decreases count - i {
+        assert dst_off + i < dst.len && src_off + i < src.len;
+        dst[dst_off + i] = src[src_off + i] ^ z1;
+    }
+}
+
+/// Constant-time 32-byte tag equality returning `secret bool`.
+pub secret bool ct_eq_32(const secret u8[] a, const secret u8[] b)
+requires a.len == 32
+requires b.len == 32
+{
+    secret u8 diff = 0;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+}
+
+inline bool ct_declassify_eq(secret bool eq) {
+    return declassify(ct_select(eq, 1u8, 0u8)) != 0u8;
+}
+
+// ============================================================================
+// Portable SIMD Vector Right-Rotates & BLAKE3 Quarter-Rounds
+// ============================================================================
+
+inline secret u32x4 vrotr32_4(secret u32x4 v, u32 shift)
+requires shift >= 1 && shift <= 31
+{
+    wrapping {
+        return (v >> shift) | (v << (32u32 - shift));
+    }
+}
+
+inline target_feature("avx2") secret u32x8 vrotr32_8(secret u32x8 v, u32 shift)
+requires shift >= 1 && shift <= 31
+{
+    wrapping {
+        return (v >> shift) | (v << (32u32 - shift));
+    }
+}
+
+inline target_feature("avx512f,avx512vl") secret u32x16 vrotr32_16(secret u32x16 v, u32 shift)
+requires shift >= 1 && shift <= 31
+{
+    wrapping {
+        return (v >> shift) | (v << (32u32 - shift));
+    }
+}
+
+inline void g_x4(
+    out secret u32x4 a,
+    out secret u32x4 b,
+    out secret u32x4 c,
+    out secret u32x4 d,
+    secret u32x4 mx,
+    secret u32x4 my
+)
+{
+    wrapping {
+        a = a + b + mx;
+        d ^= a;
+    }
+    d = vrotr32_4(d, 16u32);
+    wrapping {
+        c += d;
+        b ^= c;
+    }
+    b = vrotr32_4(b, 12u32);
+    wrapping {
+        a = a + b + my;
+        d ^= a;
+    }
+    d = vrotr32_4(d, 8u32);
+    wrapping {
+        c += d;
+        b ^= c;
+    }
+    b = vrotr32_4(b, 7u32);
+}
+
+inline target_feature("avx2") void g_x8(
+    out secret u32x8 a,
+    out secret u32x8 b,
+    out secret u32x8 c,
+    out secret u32x8 d,
+    secret u32x8 mx,
+    secret u32x8 my
+)
+{
+    wrapping {
+        a = a + b + mx;
+        d ^= a;
+    }
+    d = vrotr32_8(d, 16u32);
+    wrapping {
+        c += d;
+        b ^= c;
+    }
+    b = vrotr32_8(b, 12u32);
+    wrapping {
+        a = a + b + my;
+        d ^= a;
+    }
+    d = vrotr32_8(d, 8u32);
+    wrapping {
+        c += d;
+        b ^= c;
+    }
+    b = vrotr32_8(b, 7u32);
+}
+
+inline target_feature("avx512f,avx512vl") void g_x16(
+    out secret u32x16 a,
+    out secret u32x16 b,
+    out secret u32x16 c,
+    out secret u32x16 d,
+    secret u32x16 mx,
+    secret u32x16 my
+)
+{
+    wrapping {
+        a = a + b + mx;
+        d ^= a;
+    }
+    d = vrotr32_16(d, 16u32);
+    wrapping {
+        c += d;
+        b ^= c;
+    }
+    b = vrotr32_16(b, 12u32);
+    wrapping {
+        a = a + b + my;
+        d ^= a;
+    }
+    d = vrotr32_16(d, 8u32);
+    wrapping {
+        c += d;
+        b ^= c;
+    }
+    b = vrotr32_16(b, 7u32);
+}
+
+// ============================================================================
+// Single-Block Portable 128-bit SIMD Compression (`secret u32x4` + `vshuffle`)
+// ============================================================================
+
+inline void blake3_round_1x(
+    out secret u32x4 r0,
+    out secret u32x4 r1,
+    out secret u32x4 r2,
+    out secret u32x4 r3,
+    secret u32x4 mx_col,
+    secret u32x4 my_col,
+    secret u32x4 mx_diag,
+    secret u32x4 my_diag
+)
+{
+    g_x4(r0, r1, r2, r3, mx_col, my_col);
+    r1 = vshuffle(r1, r1, 1, 2, 3, 0);
+    r2 = vshuffle(r2, r2, 2, 3, 0, 1);
+    r3 = vshuffle(r3, r3, 3, 0, 1, 2);
+    g_x4(r0, r1, r2, r3, mx_diag, my_diag);
+    r1 = vshuffle(r1, r1, 3, 0, 1, 2);
+    r2 = vshuffle(r2, r2, 2, 3, 0, 1);
+    r3 = vshuffle(r3, r3, 1, 2, 3, 0);
+}
+
+// Compress a 16-word message block and write full 16-word XOF output into `out16`.
+void blake3_compress_xof_1x(
+    const secret u32[] cv,
+    const secret u32[] m,
+    u64 counter,
+    u32 block_len,
+    u32 flags,
+    secret u32[] out16
+)
+requires cv.len == 8
+requires m.len == 16
+requires out16.len == 16
+modifies out16
+{
+    const secret u32x4 cv0 = u32x4{ cv[0], cv[1], cv[2], cv[3] };
+    const secret u32x4 cv1 = u32x4{ cv[4], cv[5], cv[6], cv[7] };
+    secret u32x4 r0 = cv0;
+    secret u32x4 r1 = cv1;
+    secret u32x4 r2 = u32x4{ IV0, IV1, IV2, IV3 };
+    secret u32x4 r3 = u32x4{ u32(counter & 0xFFFF_FFFFu64), u32(counter >> 32u64), block_len, flags };
+
+    const secret u32 m0 = m[0];
+    const secret u32 m1 = m[1];
+    const secret u32 m2 = m[2];
+    const secret u32 m3 = m[3];
+    const secret u32 m4 = m[4];
+    const secret u32 m5 = m[5];
+    const secret u32 m6 = m[6];
+    const secret u32 m7 = m[7];
+    const secret u32 m8 = m[8];
+    const secret u32 m9 = m[9];
+    const secret u32 m10 = m[10];
+    const secret u32 m11 = m[11];
+    const secret u32 m12 = m[12];
+    const secret u32 m13 = m[13];
+    const secret u32 m14 = m[14];
+    const secret u32 m15 = m[15];
+
+    // 7 rounds with pre-permuted BLAKE3 schedule.
+    // Round 0: [0,1,2,3,4,5,6,7, 8,9,10,11,12,13,14,15]
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m0, m2, m4, m6 }, u32x4{ m1, m3, m5, m7 },
+        u32x4{ m8, m10, m12, m14 }, u32x4{ m9, m11, m13, m15 });
+    // Round 1: [2,6,3,10,7,0,4,13, 1,11,12,5,9,14,15,8]
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m2, m3, m7, m4 }, u32x4{ m6, m10, m0, m13 },
+        u32x4{ m1, m12, m9, m15 }, u32x4{ m11, m5, m14, m8 });
+    // Round 2: [3,4,10,12,13,2,7,14, 6,5,9,0,11,15,8,1]
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m3, m10, m13, m7 }, u32x4{ m4, m12, m2, m14 },
+        u32x4{ m6, m9, m11, m8 }, u32x4{ m5, m0, m15, m1 });
+    // Round 3: [10,7,12,9,14,3,13,15, 4,0,11,2,5,8,1,6]
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m10, m12, m14, m13 }, u32x4{ m7, m9, m3, m15 },
+        u32x4{ m4, m11, m5, m1 }, u32x4{ m0, m2, m8, m6 });
+    // Round 4: [12,13,9,11,15,10,14,8, 7,2,5,3,0,1,6,4]
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m12, m9, m15, m14 }, u32x4{ m13, m11, m10, m8 },
+        u32x4{ m7, m5, m0, m6 }, u32x4{ m2, m3, m1, m4 });
+    // Round 5: [9,14,11,5,8,12,15,1, 13,3,0,10,2,6,4,7]
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m9, m11, m8, m15 }, u32x4{ m14, m5, m12, m1 },
+        u32x4{ m13, m0, m2, m4 }, u32x4{ m3, m10, m6, m7 });
+    // Round 6: [11,15,5,0,1,9,8,6, 14,10,2,12,3,4,7,13]
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m11, m5, m1, m8 }, u32x4{ m15, m0, m9, m6 },
+        u32x4{ m14, m2, m3, m7 }, u32x4{ m10, m12, m4, m13 });
+
+    const secret u32x4 o0 = r0 ^ r2;
+    const secret u32x4 o1 = r1 ^ r3;
+    const secret u32x4 o2 = r2 ^ cv0;
+    const secret u32x4 o3 = r3 ^ cv1;
+    vstore(out16, 0, o0);
+    vstore(out16, 4, o1);
+    vstore(out16, 8, o2);
+    vstore(out16, 12, o3);
+}
+
+// Compress a 64-byte block slice directly into an 8-word chaining value `out_cv`.
+void blake3_compress_cv_bytes(
+    const secret u32[] cv,
+    const secret u8[] block,
+    usize block_off,
+    u64 counter,
+    u32 block_len,
+    u32 flags,
+    secret u32[] out_cv
+)
+requires cv.len == 8
+requires block.len <= MAX_MSG_SIZE
+requires block_off <= block.len
+requires block_off + 64 <= block.len
+requires out_cv.len == 8
+modifies out_cv
+{
+    secret u32x4 r0 = u32x4{ cv[0], cv[1], cv[2], cv[3] };
+    secret u32x4 r1 = u32x4{ cv[4], cv[5], cv[6], cv[7] };
+    secret u32x4 r2 = u32x4{ IV0, IV1, IV2, IV3 };
+    secret u32x4 r3 = u32x4{ u32(counter & 0xFFFF_FFFFu64), u32(counter >> 32u64), block_len, flags };
+
+    const secret u32 m0 = load_le32(block, block_off + 0);
+    const secret u32 m1 = load_le32(block, block_off + 4);
+    const secret u32 m2 = load_le32(block, block_off + 8);
+    const secret u32 m3 = load_le32(block, block_off + 12);
+    const secret u32 m4 = load_le32(block, block_off + 16);
+    const secret u32 m5 = load_le32(block, block_off + 20);
+    const secret u32 m6 = load_le32(block, block_off + 24);
+    const secret u32 m7 = load_le32(block, block_off + 28);
+    const secret u32 m8 = load_le32(block, block_off + 32);
+    const secret u32 m9 = load_le32(block, block_off + 36);
+    const secret u32 m10 = load_le32(block, block_off + 40);
+    const secret u32 m11 = load_le32(block, block_off + 44);
+    const secret u32 m12 = load_le32(block, block_off + 48);
+    const secret u32 m13 = load_le32(block, block_off + 52);
+    const secret u32 m14 = load_le32(block, block_off + 56);
+    const secret u32 m15 = load_le32(block, block_off + 60);
+
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m0, m2, m4, m6 }, u32x4{ m1, m3, m5, m7 },
+        u32x4{ m8, m10, m12, m14 }, u32x4{ m9, m11, m13, m15 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m2, m3, m7, m4 }, u32x4{ m6, m10, m0, m13 },
+        u32x4{ m1, m12, m9, m15 }, u32x4{ m11, m5, m14, m8 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m3, m10, m13, m7 }, u32x4{ m4, m12, m2, m14 },
+        u32x4{ m6, m9, m11, m8 }, u32x4{ m5, m0, m15, m1 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m10, m12, m14, m13 }, u32x4{ m7, m9, m3, m15 },
+        u32x4{ m4, m11, m5, m1 }, u32x4{ m0, m2, m8, m6 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m12, m9, m15, m14 }, u32x4{ m13, m11, m10, m8 },
+        u32x4{ m7, m5, m0, m6 }, u32x4{ m2, m3, m1, m4 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m9, m11, m8, m15 }, u32x4{ m14, m5, m12, m1 },
+        u32x4{ m13, m0, m2, m4 }, u32x4{ m3, m10, m6, m7 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m11, m5, m1, m8 }, u32x4{ m15, m0, m9, m6 },
+        u32x4{ m14, m2, m3, m7 }, u32x4{ m10, m12, m4, m13 });
+
+    vstore(out_cv, 0, r0 ^ r2);
+    vstore(out_cv, 4, r1 ^ r3);
+}
+
+// Compress a parent node (left_cv || right_cv) into an 8-word chaining value `out_cv`.
+void blake3_parent_cv(
+    const secret u32[] key_words,
+    const secret u32[] left_cv,
+    const secret u32[] right_cv,
+    u32 base_flags,
+    secret u32[] out_cv
+)
+requires key_words.len == 8
+requires left_cv.len == 8
+requires right_cv.len == 8
+requires out_cv.len == 8
+modifies out_cv
+{
+    secret u32x4 r0 = u32x4{ key_words[0], key_words[1], key_words[2], key_words[3] };
+    secret u32x4 r1 = u32x4{ key_words[4], key_words[5], key_words[6], key_words[7] };
+    secret u32x4 r2 = u32x4{ IV0, IV1, IV2, IV3 };
+    secret u32x4 r3 = u32x4{ 0u32, 0u32, 64u32, base_flags | FLAG_PARENT };
+
+    const secret u32 m0 = left_cv[0];
+    const secret u32 m1 = left_cv[1];
+    const secret u32 m2 = left_cv[2];
+    const secret u32 m3 = left_cv[3];
+    const secret u32 m4 = left_cv[4];
+    const secret u32 m5 = left_cv[5];
+    const secret u32 m6 = left_cv[6];
+    const secret u32 m7 = left_cv[7];
+    const secret u32 m8 = right_cv[0];
+    const secret u32 m9 = right_cv[1];
+    const secret u32 m10 = right_cv[2];
+    const secret u32 m11 = right_cv[3];
+    const secret u32 m12 = right_cv[4];
+    const secret u32 m13 = right_cv[5];
+    const secret u32 m14 = right_cv[6];
+    const secret u32 m15 = right_cv[7];
+
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m0, m2, m4, m6 }, u32x4{ m1, m3, m5, m7 },
+        u32x4{ m8, m10, m12, m14 }, u32x4{ m9, m11, m13, m15 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m2, m3, m7, m4 }, u32x4{ m6, m10, m0, m13 },
+        u32x4{ m1, m12, m9, m15 }, u32x4{ m11, m5, m14, m8 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m3, m10, m13, m7 }, u32x4{ m4, m12, m2, m14 },
+        u32x4{ m6, m9, m11, m8 }, u32x4{ m5, m0, m15, m1 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m10, m12, m14, m13 }, u32x4{ m7, m9, m3, m15 },
+        u32x4{ m4, m11, m5, m1 }, u32x4{ m0, m2, m8, m6 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m12, m9, m15, m14 }, u32x4{ m13, m11, m10, m8 },
+        u32x4{ m7, m5, m0, m6 }, u32x4{ m2, m3, m1, m4 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m9, m11, m8, m15 }, u32x4{ m14, m5, m12, m1 },
+        u32x4{ m13, m0, m2, m4 }, u32x4{ m3, m10, m6, m7 });
+    blake3_round_1x(r0, r1, r2, r3,
+        u32x4{ m11, m5, m1, m8 }, u32x4{ m15, m0, m9, m6 },
+        u32x4{ m14, m2, m3, m7 }, u32x4{ m10, m12, m4, m13 });
+
+    vstore(out_cv, 0, r0 ^ r2);
+    vstore(out_cv, 4, r1 ^ r3);
+}
+
+// ============================================================================
+// Portable 4-Chunk Parallel 128-bit SIMD Compression (`secret u32x4`, 4 KiB)
+// Compiles to SSE2 on baseline x86-64 and NEON on AArch64.
+// ============================================================================
+
+inline void transpose_load_4x4(
+    const secret u8[] data,
+    usize base0,
+    usize base1,
+    usize base2,
+    usize base3,
+    out secret u32x4 m0,
+    out secret u32x4 m1,
+    out secret u32x4 m2,
+    out secret u32x4 m3
+)
+requires data.len <= MAX_MSG_SIZE
+requires base0 <= data.len && base0 + 16 <= data.len
+requires base1 <= data.len && base1 + 16 <= data.len
+requires base2 <= data.len && base2 + 16 <= data.len
+requires base3 <= data.len && base3 + 16 <= data.len
+{
+    const secret u32x4 r0 = vload_bytes(u32x4, data, base0);
+    const secret u32x4 r1 = vload_bytes(u32x4, data, base1);
+    const secret u32x4 r2 = vload_bytes(u32x4, data, base2);
+    const secret u32x4 r3 = vload_bytes(u32x4, data, base3);
+    const secret u32x4 t0 = vzip_lo(r0, r1);
+    const secret u32x4 t1 = vzip_hi(r0, r1);
+    const secret u32x4 t2 = vzip_lo(r2, r3);
+    const secret u32x4 t3 = vzip_hi(r2, r3);
+    m0 = vshuffle(t0, t2, 0, 1, 4, 5);
+    m1 = vshuffle(t0, t2, 2, 3, 6, 7);
+    m2 = vshuffle(t1, t3, 0, 1, 4, 5);
+    m3 = vshuffle(t1, t3, 2, 3, 6, 7);
+}
+
+inline void blake3_round_4x(
+    out secret u32x4 v0, out secret u32x4 v1, out secret u32x4 v2, out secret u32x4 v3,
+    out secret u32x4 v4, out secret u32x4 v5, out secret u32x4 v6, out secret u32x4 v7,
+    out secret u32x4 v8, out secret u32x4 v9, out secret u32x4 v10, out secret u32x4 v11,
+    out secret u32x4 v12, out secret u32x4 v13, out secret u32x4 v14, out secret u32x4 v15,
+    secret u32x4 m0, secret u32x4 m1, secret u32x4 m2, secret u32x4 m3,
+    secret u32x4 m4, secret u32x4 m5, secret u32x4 m6, secret u32x4 m7,
+    secret u32x4 m8, secret u32x4 m9, secret u32x4 m10, secret u32x4 m11,
+    secret u32x4 m12, secret u32x4 m13, secret u32x4 m14, secret u32x4 m15
+)
+{
+    g_x4(v0, v4, v8, v12, m0, m1);
+    g_x4(v1, v5, v9, v13, m2, m3);
+    g_x4(v2, v6, v10, v14, m4, m5);
+    g_x4(v3, v7, v11, v15, m6, m7);
+    g_x4(v0, v5, v10, v15, m8, m9);
+    g_x4(v1, v6, v11, v12, m10, m11);
+    g_x4(v2, v7, v8, v13, m12, m13);
+    g_x4(v3, v4, v9, v14, m14, m15);
+}
+
+void blake3_hash_4chunks_portable(
+    const secret u32[] key_words,
+    const secret u8[] data,
+    usize offset,
+    u64 base_counter,
+    u32 base_flags,
+    secret u32[] out_cvs
+)
+requires key_words.len == 8
+requires data.len <= MAX_MSG_SIZE
+requires offset <= data.len
+requires offset + 4096 <= data.len
+requires base_counter <= BLAKE3_MAX_CHUNK_COUNTER
+requires out_cvs.len == 32
+modifies out_cvs
+{
+    secret u32x4 cv0 = u32x4(key_words[0]);
+    secret u32x4 cv1 = u32x4(key_words[1]);
+    secret u32x4 cv2 = u32x4(key_words[2]);
+    secret u32x4 cv3 = u32x4(key_words[3]);
+    secret u32x4 cv4 = u32x4(key_words[4]);
+    secret u32x4 cv5 = u32x4(key_words[5]);
+    secret u32x4 cv6 = u32x4(key_words[6]);
+    secret u32x4 cv7 = u32x4(key_words[7]);
+
+    const u64 c0 = base_counter;
+    const u64 c1 = base_counter + 1u64;
+    const u64 c2 = base_counter + 2u64;
+    const u64 c3 = base_counter + 3u64;
+    const u32x4 ctr_lo = u32x4{
+        u32(c0 & 0xFFFF_FFFFu64), u32(c1 & 0xFFFF_FFFFu64),
+        u32(c2 & 0xFFFF_FFFFu64), u32(c3 & 0xFFFF_FFFFu64),
+    };
+    const u32x4 ctr_hi = u32x4{
+        u32(c0 >> 32u64), u32(c1 >> 32u64),
+        u32(c2 >> 32u64), u32(c3 >> 32u64),
+    };
+
+    for (usize blk = 0; blk < 16; blk++)
+    invariant blk <= 16
+    decreases 16 - blk {
+        u32 bflags = base_flags;
+        if (blk == 0) {
+            bflags |= FLAG_CHUNK_START;
+        }
+        if (blk == 15) {
+            bflags |= FLAG_CHUNK_END;
+        }
+        const usize boff = offset + blk * 64;
+        assert boff + 3072 + 64 <= data.len;
+
+        secret u32x4 m0 = u32x4(0u32);
+        secret u32x4 m1 = u32x4(0u32);
+        secret u32x4 m2 = u32x4(0u32);
+        secret u32x4 m3 = u32x4(0u32);
+        secret u32x4 m4 = u32x4(0u32);
+        secret u32x4 m5 = u32x4(0u32);
+        secret u32x4 m6 = u32x4(0u32);
+        secret u32x4 m7 = u32x4(0u32);
+        secret u32x4 m8 = u32x4(0u32);
+        secret u32x4 m9 = u32x4(0u32);
+        secret u32x4 m10 = u32x4(0u32);
+        secret u32x4 m11 = u32x4(0u32);
+        secret u32x4 m12 = u32x4(0u32);
+        secret u32x4 m13 = u32x4(0u32);
+        secret u32x4 m14 = u32x4(0u32);
+        secret u32x4 m15 = u32x4(0u32);
+
+        transpose_load_4x4(data, boff + 0, boff + 1024, boff + 2048, boff + 3072, m0, m1, m2, m3);
+        transpose_load_4x4(data, boff + 16, boff + 1040, boff + 2064, boff + 3088, m4, m5, m6, m7);
+        transpose_load_4x4(data, boff + 32, boff + 1056, boff + 2080, boff + 3104, m8, m9, m10, m11);
+        transpose_load_4x4(data, boff + 48, boff + 1072, boff + 2096, boff + 3120, m12, m13, m14, m15);
+
+        secret u32x4 v0 = cv0;
+        secret u32x4 v1 = cv1;
+        secret u32x4 v2 = cv2;
+        secret u32x4 v3 = cv3;
+        secret u32x4 v4 = cv4;
+        secret u32x4 v5 = cv5;
+        secret u32x4 v6 = cv6;
+        secret u32x4 v7 = cv7;
+        secret u32x4 v8 = u32x4(IV0);
+        secret u32x4 v9 = u32x4(IV1);
+        secret u32x4 v10 = u32x4(IV2);
+        secret u32x4 v11 = u32x4(IV3);
+        secret u32x4 v12 = ctr_lo;
+        secret u32x4 v13 = ctr_hi;
+        secret u32x4 v14 = u32x4(64u32);
+        secret u32x4 v15 = u32x4(bflags);
+
+        // 7 rounds, zero shuffles.
+        blake3_round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+        blake3_round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8);
+        blake3_round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m3, m4, m10, m12, m13, m2, m7, m14, m6, m5, m9, m0, m11, m15, m8, m1);
+        blake3_round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m10, m7, m12, m9, m14, m3, m13, m15, m4, m0, m11, m2, m5, m8, m1, m6);
+        blake3_round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m12, m13, m9, m11, m15, m10, m14, m8, m7, m2, m5, m3, m0, m1, m6, m4);
+        blake3_round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m9, m14, m11, m5, m8, m12, m15, m1, m13, m3, m0, m10, m2, m6, m4, m7);
+        blake3_round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m11, m15, m5, m0, m1, m9, m8, m6, m14, m10, m2, m12, m3, m4, m7, m13);
+
+        cv0 = v0 ^ v8;
+        cv1 = v1 ^ v9;
+        cv2 = v2 ^ v10;
+        cv3 = v3 ^ v11;
+        cv4 = v4 ^ v12;
+        cv5 = v5 ^ v13;
+        cv6 = v6 ^ v14;
+        cv7 = v7 ^ v15;
+    }
+
+    // Transpose 4x4 low halves and high halves of 4 chunk CVs into `out_cvs[0..32]`.
+    const secret u32x4 a0 = vzip_lo(cv0, cv1);
+    const secret u32x4 a1 = vzip_hi(cv0, cv1);
+    const secret u32x4 a2 = vzip_lo(cv2, cv3);
+    const secret u32x4 a3 = vzip_hi(cv2, cv3);
+    vstore(out_cvs, 0, vshuffle(a0, a2, 0, 1, 4, 5));
+    vstore(out_cvs, 8, vshuffle(a0, a2, 2, 3, 6, 7));
+    vstore(out_cvs, 16, vshuffle(a1, a3, 0, 1, 4, 5));
+    vstore(out_cvs, 24, vshuffle(a1, a3, 2, 3, 6, 7));
+
+    const secret u32x4 b0 = vzip_lo(cv4, cv5);
+    const secret u32x4 b1 = vzip_hi(cv4, cv5);
+    const secret u32x4 b2 = vzip_lo(cv6, cv7);
+    const secret u32x4 b3 = vzip_hi(cv6, cv7);
+    vstore(out_cvs, 4, vshuffle(b0, b2, 0, 1, 4, 5));
+    vstore(out_cvs, 12, vshuffle(b0, b2, 2, 3, 6, 7));
+    vstore(out_cvs, 20, vshuffle(b1, b3, 0, 1, 4, 5));
+    vstore(out_cvs, 28, vshuffle(b1, b3, 2, 3, 6, 7));
+}
+
+// ============================================================================
+// High-Throughput AVX2 8-Chunk Parallel Compression (`secret u32x8`, 8 KiB)
+// ============================================================================
+
+inline target_feature("avx2") void blake3_round_8x(
+    out secret u32x8 v0, out secret u32x8 v1, out secret u32x8 v2, out secret u32x8 v3,
+    out secret u32x8 v4, out secret u32x8 v5, out secret u32x8 v6, out secret u32x8 v7,
+    out secret u32x8 v8, out secret u32x8 v9, out secret u32x8 v10, out secret u32x8 v11,
+    out secret u32x8 v12, out secret u32x8 v13, out secret u32x8 v14, out secret u32x8 v15,
+    secret u32x8 m0, secret u32x8 m1, secret u32x8 m2, secret u32x8 m3,
+    secret u32x8 m4, secret u32x8 m5, secret u32x8 m6, secret u32x8 m7,
+    secret u32x8 m8, secret u32x8 m9, secret u32x8 m10, secret u32x8 m11,
+    secret u32x8 m12, secret u32x8 m13, secret u32x8 m14, secret u32x8 m15
+)
+{
+    g_x8(v0, v4, v8, v12, m0, m1);
+    g_x8(v1, v5, v9, v13, m2, m3);
+    g_x8(v2, v6, v10, v14, m4, m5);
+    g_x8(v3, v7, v11, v15, m6, m7);
+    g_x8(v0, v5, v10, v15, m8, m9);
+    g_x8(v1, v6, v11, v12, m10, m11);
+    g_x8(v2, v7, v8, v13, m12, m13);
+    g_x8(v3, v4, v9, v14, m14, m15);
+}
+
+inline target_feature("avx2") secret u32x8 load_word_8chunks(
+    const secret u8[] data,
+    usize boff,
+    usize word_byte_off
+)
+requires data.len <= MAX_MSG_SIZE
+requires boff <= data.len
+requires word_byte_off <= 60
+requires boff + 7168 + 64 <= data.len
+{
+    const usize p = boff + word_byte_off;
+    assert p + 7168 + 4 <= data.len;
+    return u32x8{
+        load_le32(data, p + 0),
+        load_le32(data, p + 1024),
+        load_le32(data, p + 2048),
+        load_le32(data, p + 3072),
+        load_le32(data, p + 4096),
+        load_le32(data, p + 5120),
+        load_le32(data, p + 6144),
+        load_le32(data, p + 7168),
+    };
+}
+
+target_feature("avx2") void blake3_hash_8chunks_avx2(
+    const secret u32[] key_words,
+    const secret u8[] data,
+    usize offset,
+    u64 base_counter,
+    u32 base_flags,
+    secret u32[] out_cvs
+)
+requires key_words.len == 8
+requires data.len <= MAX_MSG_SIZE
+requires offset <= data.len
+requires offset + 8192 <= data.len
+requires base_counter <= BLAKE3_MAX_CHUNK_COUNTER
+requires out_cvs.len == 64
+modifies out_cvs
+{
+    secret u32x8 cv0 = u32x8(key_words[0]);
+    secret u32x8 cv1 = u32x8(key_words[1]);
+    secret u32x8 cv2 = u32x8(key_words[2]);
+    secret u32x8 cv3 = u32x8(key_words[3]);
+    secret u32x8 cv4 = u32x8(key_words[4]);
+    secret u32x8 cv5 = u32x8(key_words[5]);
+    secret u32x8 cv6 = u32x8(key_words[6]);
+    secret u32x8 cv7 = u32x8(key_words[7]);
+
+    const u64 c0 = base_counter;
+    const u64 c1 = base_counter + 1u64;
+    const u64 c2 = base_counter + 2u64;
+    const u64 c3 = base_counter + 3u64;
+    const u64 c4 = base_counter + 4u64;
+    const u64 c5 = base_counter + 5u64;
+    const u64 c6 = base_counter + 6u64;
+    const u64 c7 = base_counter + 7u64;
+    const u32x8 ctr_lo = u32x8{
+        u32(c0 & 0xFFFF_FFFFu64), u32(c1 & 0xFFFF_FFFFu64),
+        u32(c2 & 0xFFFF_FFFFu64), u32(c3 & 0xFFFF_FFFFu64),
+        u32(c4 & 0xFFFF_FFFFu64), u32(c5 & 0xFFFF_FFFFu64),
+        u32(c6 & 0xFFFF_FFFFu64), u32(c7 & 0xFFFF_FFFFu64),
+    };
+    const u32x8 ctr_hi = u32x8{
+        u32(c0 >> 32u64), u32(c1 >> 32u64),
+        u32(c2 >> 32u64), u32(c3 >> 32u64),
+        u32(c4 >> 32u64), u32(c5 >> 32u64),
+        u32(c6 >> 32u64), u32(c7 >> 32u64),
+    };
+
+    for (usize blk = 0; blk < 16; blk++)
+    invariant blk <= 16
+    decreases 16 - blk {
+        u32 bflags = base_flags;
+        if (blk == 0) {
+            bflags |= FLAG_CHUNK_START;
+        }
+        if (blk == 15) {
+            bflags |= FLAG_CHUNK_END;
+        }
+        const usize boff = offset + blk * 64;
+        assert boff + 7168 + 64 <= data.len;
+
+        const secret u32x8 m0 = load_word_8chunks(data, boff, 0);
+        const secret u32x8 m1 = load_word_8chunks(data, boff, 4);
+        const secret u32x8 m2 = load_word_8chunks(data, boff, 8);
+        const secret u32x8 m3 = load_word_8chunks(data, boff, 12);
+        const secret u32x8 m4 = load_word_8chunks(data, boff, 16);
+        const secret u32x8 m5 = load_word_8chunks(data, boff, 20);
+        const secret u32x8 m6 = load_word_8chunks(data, boff, 24);
+        const secret u32x8 m7 = load_word_8chunks(data, boff, 28);
+        const secret u32x8 m8 = load_word_8chunks(data, boff, 32);
+        const secret u32x8 m9 = load_word_8chunks(data, boff, 36);
+        const secret u32x8 m10 = load_word_8chunks(data, boff, 40);
+        const secret u32x8 m11 = load_word_8chunks(data, boff, 44);
+        const secret u32x8 m12 = load_word_8chunks(data, boff, 48);
+        const secret u32x8 m13 = load_word_8chunks(data, boff, 52);
+        const secret u32x8 m14 = load_word_8chunks(data, boff, 56);
+        const secret u32x8 m15 = load_word_8chunks(data, boff, 60);
+
+        secret u32x8 v0 = cv0;
+        secret u32x8 v1 = cv1;
+        secret u32x8 v2 = cv2;
+        secret u32x8 v3 = cv3;
+        secret u32x8 v4 = cv4;
+        secret u32x8 v5 = cv5;
+        secret u32x8 v6 = cv6;
+        secret u32x8 v7 = cv7;
+        secret u32x8 v8 = u32x8(IV0);
+        secret u32x8 v9 = u32x8(IV1);
+        secret u32x8 v10 = u32x8(IV2);
+        secret u32x8 v11 = u32x8(IV3);
+        secret u32x8 v12 = ctr_lo;
+        secret u32x8 v13 = ctr_hi;
+        secret u32x8 v14 = u32x8(64u32);
+        secret u32x8 v15 = u32x8(bflags);
+
+        blake3_round_8x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+        blake3_round_8x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8);
+        blake3_round_8x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m3, m4, m10, m12, m13, m2, m7, m14, m6, m5, m9, m0, m11, m15, m8, m1);
+        blake3_round_8x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m10, m7, m12, m9, m14, m3, m13, m15, m4, m0, m11, m2, m5, m8, m1, m6);
+        blake3_round_8x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m12, m13, m9, m11, m15, m10, m14, m8, m7, m2, m5, m3, m0, m1, m6, m4);
+        blake3_round_8x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m9, m14, m11, m5, m8, m12, m15, m1, m13, m3, m0, m10, m2, m6, m4, m7);
+        blake3_round_8x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m11, m15, m5, m0, m1, m9, m8, m6, m14, m10, m2, m12, m3, m4, m7, m13);
+
+        cv0 = v0 ^ v8;
+        cv1 = v1 ^ v9;
+        cv2 = v2 ^ v10;
+        cv3 = v3 ^ v11;
+        cv4 = v4 ^ v12;
+        cv5 = v5 ^ v13;
+        cv6 = v6 ^ v14;
+        cv7 = v7 ^ v15;
+    }
+
+    for (usize lane = 0; lane < 8; lane++)
+    invariant lane <= 8
+    decreases 8 - lane {
+        const usize base = lane * 8;
+        assert base + 8 <= 64;
+        out_cvs[base + 0] = cv0[lane];
+        out_cvs[base + 1] = cv1[lane];
+        out_cvs[base + 2] = cv2[lane];
+        out_cvs[base + 3] = cv3[lane];
+        out_cvs[base + 4] = cv4[lane];
+        out_cvs[base + 5] = cv5[lane];
+        out_cvs[base + 6] = cv6[lane];
+        out_cvs[base + 7] = cv7[lane];
+    }
+}
+
+// ============================================================================
+// High-Throughput AVX-512 16-Chunk Parallel Compression (`secret u32x16`, 16 KiB)
+// ============================================================================
+
+inline target_feature("avx512f,avx512vl") void blake3_round_16x(
+    out secret u32x16 v0, out secret u32x16 v1, out secret u32x16 v2, out secret u32x16 v3,
+    out secret u32x16 v4, out secret u32x16 v5, out secret u32x16 v6, out secret u32x16 v7,
+    out secret u32x16 v8, out secret u32x16 v9, out secret u32x16 v10, out secret u32x16 v11,
+    out secret u32x16 v12, out secret u32x16 v13, out secret u32x16 v14, out secret u32x16 v15,
+    secret u32x16 m0, secret u32x16 m1, secret u32x16 m2, secret u32x16 m3,
+    secret u32x16 m4, secret u32x16 m5, secret u32x16 m6, secret u32x16 m7,
+    secret u32x16 m8, secret u32x16 m9, secret u32x16 m10, secret u32x16 m11,
+    secret u32x16 m12, secret u32x16 m13, secret u32x16 m14, secret u32x16 m15
+)
+{
+    g_x16(v0, v4, v8, v12, m0, m1);
+    g_x16(v1, v5, v9, v13, m2, m3);
+    g_x16(v2, v6, v10, v14, m4, m5);
+    g_x16(v3, v7, v11, v15, m6, m7);
+    g_x16(v0, v5, v10, v15, m8, m9);
+    g_x16(v1, v6, v11, v12, m10, m11);
+    g_x16(v2, v7, v8, v13, m12, m13);
+    g_x16(v3, v4, v9, v14, m14, m15);
+}
+
+inline target_feature("avx512f,avx512vl") secret u32x16 load_word_16chunks(
+    const secret u8[] data,
+    usize boff,
+    usize word_byte_off
+)
+requires data.len <= MAX_MSG_SIZE
+requires boff <= data.len
+requires word_byte_off <= 60
+requires boff + 15360 + 64 <= data.len
+{
+    const usize p = boff + word_byte_off;
+    assert p + 15360 + 4 <= data.len;
+    return u32x16{
+        load_le32(data, p + 0),
+        load_le32(data, p + 1024),
+        load_le32(data, p + 2048),
+        load_le32(data, p + 3072),
+        load_le32(data, p + 4096),
+        load_le32(data, p + 5120),
+        load_le32(data, p + 6144),
+        load_le32(data, p + 7168),
+        load_le32(data, p + 8192),
+        load_le32(data, p + 9216),
+        load_le32(data, p + 10240),
+        load_le32(data, p + 11264),
+        load_le32(data, p + 12288),
+        load_le32(data, p + 13312),
+        load_le32(data, p + 14336),
+        load_le32(data, p + 15360),
+    };
+}
+
+target_feature("avx512f,avx512vl") void blake3_hash_16chunks_avx512(
+    const secret u32[] key_words,
+    const secret u8[] data,
+    usize offset,
+    u64 base_counter,
+    u32 base_flags,
+    secret u32[] out_cvs
+)
+requires key_words.len == 8
+requires data.len <= MAX_MSG_SIZE
+requires offset <= data.len
+requires offset + 16384 <= data.len
+requires base_counter <= BLAKE3_MAX_CHUNK_COUNTER
+requires out_cvs.len == 128
+modifies out_cvs
+{
+    secret u32x16 cv0 = u32x16(key_words[0]);
+    secret u32x16 cv1 = u32x16(key_words[1]);
+    secret u32x16 cv2 = u32x16(key_words[2]);
+    secret u32x16 cv3 = u32x16(key_words[3]);
+    secret u32x16 cv4 = u32x16(key_words[4]);
+    secret u32x16 cv5 = u32x16(key_words[5]);
+    secret u32x16 cv6 = u32x16(key_words[6]);
+    secret u32x16 cv7 = u32x16(key_words[7]);
+
+    const u64 c0 = base_counter;
+    const u64 c1 = base_counter + 1u64;
+    const u64 c2 = base_counter + 2u64;
+    const u64 c3 = base_counter + 3u64;
+    const u64 c4 = base_counter + 4u64;
+    const u64 c5 = base_counter + 5u64;
+    const u64 c6 = base_counter + 6u64;
+    const u64 c7 = base_counter + 7u64;
+    const u64 c8 = base_counter + 8u64;
+    const u64 c9 = base_counter + 9u64;
+    const u64 c10 = base_counter + 10u64;
+    const u64 c11 = base_counter + 11u64;
+    const u64 c12 = base_counter + 12u64;
+    const u64 c13 = base_counter + 13u64;
+    const u64 c14 = base_counter + 14u64;
+    const u64 c15 = base_counter + 15u64;
+    const u32x16 ctr_lo = u32x16{
+        u32(c0 & 0xFFFF_FFFFu64), u32(c1 & 0xFFFF_FFFFu64),
+        u32(c2 & 0xFFFF_FFFFu64), u32(c3 & 0xFFFF_FFFFu64),
+        u32(c4 & 0xFFFF_FFFFu64), u32(c5 & 0xFFFF_FFFFu64),
+        u32(c6 & 0xFFFF_FFFFu64), u32(c7 & 0xFFFF_FFFFu64),
+        u32(c8 & 0xFFFF_FFFFu64), u32(c9 & 0xFFFF_FFFFu64),
+        u32(c10 & 0xFFFF_FFFFu64), u32(c11 & 0xFFFF_FFFFu64),
+        u32(c12 & 0xFFFF_FFFFu64), u32(c13 & 0xFFFF_FFFFu64),
+        u32(c14 & 0xFFFF_FFFFu64), u32(c15 & 0xFFFF_FFFFu64),
+    };
+    const u32x16 ctr_hi = u32x16{
+        u32(c0 >> 32u64), u32(c1 >> 32u64),
+        u32(c2 >> 32u64), u32(c3 >> 32u64),
+        u32(c4 >> 32u64), u32(c5 >> 32u64),
+        u32(c6 >> 32u64), u32(c7 >> 32u64),
+        u32(c8 >> 32u64), u32(c9 >> 32u64),
+        u32(c10 >> 32u64), u32(c11 >> 32u64),
+        u32(c12 >> 32u64), u32(c13 >> 32u64),
+        u32(c14 >> 32u64), u32(c15 >> 32u64),
+    };
+
+    for (usize blk = 0; blk < 16; blk++)
+    invariant blk <= 16
+    decreases 16 - blk {
+        u32 bflags = base_flags;
+        if (blk == 0) {
+            bflags |= FLAG_CHUNK_START;
+        }
+        if (blk == 15) {
+            bflags |= FLAG_CHUNK_END;
+        }
+        const usize boff = offset + blk * 64;
+        assert boff + 15360 + 64 <= data.len;
+
+        const secret u32x16 m0 = load_word_16chunks(data, boff, 0);
+        const secret u32x16 m1 = load_word_16chunks(data, boff, 4);
+        const secret u32x16 m2 = load_word_16chunks(data, boff, 8);
+        const secret u32x16 m3 = load_word_16chunks(data, boff, 12);
+        const secret u32x16 m4 = load_word_16chunks(data, boff, 16);
+        const secret u32x16 m5 = load_word_16chunks(data, boff, 20);
+        const secret u32x16 m6 = load_word_16chunks(data, boff, 24);
+        const secret u32x16 m7 = load_word_16chunks(data, boff, 28);
+        const secret u32x16 m8 = load_word_16chunks(data, boff, 32);
+        const secret u32x16 m9 = load_word_16chunks(data, boff, 36);
+        const secret u32x16 m10 = load_word_16chunks(data, boff, 40);
+        const secret u32x16 m11 = load_word_16chunks(data, boff, 44);
+        const secret u32x16 m12 = load_word_16chunks(data, boff, 48);
+        const secret u32x16 m13 = load_word_16chunks(data, boff, 52);
+        const secret u32x16 m14 = load_word_16chunks(data, boff, 56);
+        const secret u32x16 m15 = load_word_16chunks(data, boff, 60);
+
+        secret u32x16 v0 = cv0;
+        secret u32x16 v1 = cv1;
+        secret u32x16 v2 = cv2;
+        secret u32x16 v3 = cv3;
+        secret u32x16 v4 = cv4;
+        secret u32x16 v5 = cv5;
+        secret u32x16 v6 = cv6;
+        secret u32x16 v7 = cv7;
+        secret u32x16 v8 = u32x16(IV0);
+        secret u32x16 v9 = u32x16(IV1);
+        secret u32x16 v10 = u32x16(IV2);
+        secret u32x16 v11 = u32x16(IV3);
+        secret u32x16 v12 = ctr_lo;
+        secret u32x16 v13 = ctr_hi;
+        secret u32x16 v14 = u32x16(64u32);
+        secret u32x16 v15 = u32x16(bflags);
+
+        blake3_round_16x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+        blake3_round_16x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8);
+        blake3_round_16x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m3, m4, m10, m12, m13, m2, m7, m14, m6, m5, m9, m0, m11, m15, m8, m1);
+        blake3_round_16x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m10, m7, m12, m9, m14, m3, m13, m15, m4, m0, m11, m2, m5, m8, m1, m6);
+        blake3_round_16x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m12, m13, m9, m11, m15, m10, m14, m8, m7, m2, m5, m3, m0, m1, m6, m4);
+        blake3_round_16x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m9, m14, m11, m5, m8, m12, m15, m1, m13, m3, m0, m10, m2, m6, m4, m7);
+        blake3_round_16x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+            m11, m15, m5, m0, m1, m9, m8, m6, m14, m10, m2, m12, m3, m4, m7, m13);
+
+        cv0 = v0 ^ v8;
+        cv1 = v1 ^ v9;
+        cv2 = v2 ^ v10;
+        cv3 = v3 ^ v11;
+        cv4 = v4 ^ v12;
+        cv5 = v5 ^ v13;
+        cv6 = v6 ^ v14;
+        cv7 = v7 ^ v15;
+    }
+
+    for (usize lane = 0; lane < 16; lane++)
+    invariant lane <= 16
+    decreases 16 - lane {
+        const usize base = lane * 8;
+        assert base + 8 <= 128;
+        out_cvs[base + 0] = cv0[lane];
+        out_cvs[base + 1] = cv1[lane];
+        out_cvs[base + 2] = cv2[lane];
+        out_cvs[base + 3] = cv3[lane];
+        out_cvs[base + 4] = cv4[lane];
+        out_cvs[base + 5] = cv5[lane];
+        out_cvs[base + 6] = cv6[lane];
+        out_cvs[base + 7] = cv7[lane];
+    }
+}
+
+// ============================================================================
+// Stack-Only Merkle Tree Streaming `Blake3Hasher` (zero heap allocation)
+// ============================================================================
+
+const u32 STATE_INACTIVE = 0u32;
+const u32 STATE_ACTIVE = 1u32;
+const u32 STATE_OVERFLOW = 2u32;
+
+/// Caller-owned stack-only BLAKE3 streaming hasher (zero heap allocation).
+/// Initialize only with `blake3_init`, `blake3_init_keyed`, or `blake3_init_derive_key`.
+pub struct Blake3Hasher {
+    secret u32[8] key_words;
+    secret u32[8] cv;
+    secret u8[64] buf;
+    secret u32[432] cv_stack; // 54 chaining values * 8 words (supports up to 2^64 - 1 bytes)
+    u64 chunk_counter;
+    u8 buf_len;
+    u8 blocks_compressed;
+    u8 cv_stack_len;
+    u8 flags;
+    u32 state_status; // 0 = inactive/zeroized, 1 = active, 2 = sticky overflow (>= 2^64 bytes)
+}
+
+inline u64 popcount64(u64 x) {
+    u64 v = x;
+    wrapping {
+        v = v - ((v >> 1u64) & 0x5555555555555555u64);
+        v = (v & 0x3333333333333333u64) + ((v >> 2u64) & 0x3333333333333333u64);
+        v = (v + (v >> 4u64)) & 0x0F0F0F0F0F0F0F0Fu64;
+        return (v * 0x0101010101010101u64) >> 56u64;
+    }
+}
+
+// Validate structural invariants of a caller-supplied C ABI `Blake3Hasher`.
+// Returns ERR_OK (0) if structurally valid and active (`state_status == 1`),
+// ERR_MSG_TOO_LONG (-3) if sticky-overflowed (`state_status == 2`), or
+// ERR_INVALID_ARG (-1) if zeroized/uninitialized (`state_status == 0`) or corrupted.
+inline i32 blake3_validate_c_state(out Blake3Hasher h)
+ensures h.buf_len == old(h.buf_len)
+ensures h.blocks_compressed == old(h.blocks_compressed)
+ensures h.cv_stack_len == old(h.cv_stack_len)
+ensures h.chunk_counter == old(h.chunk_counter)
+ensures h.flags == old(h.flags)
+ensures h.state_status == old(h.state_status)
+{
+    if (h.state_status == STATE_OVERFLOW) {
+        return ERR_MSG_TOO_LONG;
+    }
+    if (h.state_status != STATE_ACTIVE) {
+        return ERR_INVALID_ARG;
+    }
+    if (h.buf_len > 64u8 || h.blocks_compressed > 15u8 || h.cv_stack_len > 54u8) {
+        return ERR_INVALID_ARG;
+    }
+    if (h.chunk_counter > BLAKE3_MAX_CHUNK_COUNTER) {
+        return ERR_INVALID_ARG;
+    }
+    if (h.flags != 0u8 && h.flags != u8(FLAG_KEYED_HASH) && h.flags != u8(FLAG_DERIVE_KEY_MATERIAL)) {
+        return ERR_INVALID_ARG;
+    }
+    if ((h.blocks_compressed > 0u8 || h.chunk_counter > 0u64) && h.buf_len == 0u8) {
+        return ERR_INVALID_ARG;
+    }
+    if (u64(h.cv_stack_len) != popcount64(h.chunk_counter)) {
+        return ERR_INVALID_ARG;
+    }
+    if (h.chunk_counter == BLAKE3_MAX_CHUNK_COUNTER && h.blocks_compressed == 15u8 && h.buf_len == 64u8) {
+        return ERR_INVALID_ARG;
+    }
+    return ERR_OK;
+}
+
+/// Zeroize all key material, chaining values, CV stack, and buffer inside `h`.
+/// Marks `h` inactive (`state_status = 0`); callers must re-initialize before reuse.
+pub void blake3_zeroize(out Blake3Hasher h)
+ensures h.state_status == 0u32
+ensures h.buf_len == 0u8
+ensures h.blocks_compressed == 0u8
+ensures h.cv_stack_len == 0u8
+modifies h
+{
+    const secret u32x4 z4 = u32x4(ct_opaque_zero_u32());
+    vstore(h.key_words, 0, vload(u32x4, h.key_words, 0) & z4);
+    vstore(h.key_words, 4, vload(u32x4, h.key_words, 4) & z4);
+    vstore(h.cv, 0, vload(u32x4, h.cv, 0) & z4);
+    vstore(h.cv, 4, vload(u32x4, h.cv, 4) & z4);
+    wipe_secret_slice(h.buf);
+    for (usize i = 0; i < 108; i++)
+    invariant i <= 108
+    decreases 108 - i {
+        const usize off = i * 4;
+        assert off + 4 <= 432;
+        vstore(h.cv_stack, off, vload(u32x4, h.cv_stack, off) & z4);
+    }
+    h.chunk_counter = 0u64;
+    h.buf_len = 0u8;
+    h.blocks_compressed = 0u8;
+    h.cv_stack_len = 0u8;
+    h.flags = 0u8;
+    h.state_status = STATE_INACTIVE;
+}
+
+void blake3_init_internal(out Blake3Hasher h, const secret u32[] key_words, u8 flags)
+requires key_words.len == 8
+ensures h.buf_len == 0u8
+ensures h.blocks_compressed == 0u8
+ensures h.cv_stack_len == 0u8
+ensures h.state_status == 1u32
+modifies h
+{
+    const secret u32x4 z4 = u32x4(ct_opaque_zero_u32());
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        h.key_words[i] = key_words[i];
+        h.cv[i] = key_words[i];
+    }
+    wipe_secret_slice(h.buf);
+    for (usize i = 0; i < 108; i++)
+    invariant i <= 108
+    decreases 108 - i {
+        const usize off = i * 4;
+        assert off + 4 <= 432;
+        vstore(h.cv_stack, off, vload(u32x4, h.cv_stack, off) & z4);
+    }
+    h.chunk_counter = 0u64;
+    h.buf_len = 0u8;
+    h.blocks_compressed = 0u8;
+    h.cv_stack_len = 0u8;
+    h.flags = flags;
+    h.state_status = STATE_ACTIVE;
+}
+
+/// Initialize a standard (unkeyed) BLAKE3 hasher.
+pub void blake3_init(out Blake3Hasher h)
+ensures h.buf_len == 0u8
+ensures h.blocks_compressed == 0u8
+ensures h.cv_stack_len == 0u8
+ensures h.state_status == 1u32
+modifies h
+{
+    const secret u32[8] iv = { IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7 };
+    blake3_init_internal(h, iv, 0u8);
+}
+
+/// Initialize a keyed BLAKE3 hasher using a 32-byte `secret` key.
+pub void blake3_init_keyed(out Blake3Hasher h, const secret u8[] key)
+requires key.len == 32
+ensures h.buf_len == 0u8
+ensures h.blocks_compressed == 0u8
+ensures h.cv_stack_len == 0u8
+ensures h.state_status == 1u32
+modifies h
+{
+    secret u32[8] kw;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        assert i * 4 + 4 <= 32;
+        kw[i] = load_le32(key, i * 4);
+    }
+    blake3_init_internal(h, kw, u8(FLAG_KEYED_HASH));
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        kw[i] = z32;
+    }
+}
+
+// Merge completed balanced subtrees and push `new_cv` onto `h.cv_stack`.
+// Must only be called when at least one more byte follows this chunk!
+bool add_chunk_cv(out Blake3Hasher h, const secret u32[] new_cv)
+requires new_cv.len == 8
+requires h.buf_len <= 64u8
+requires h.blocks_compressed <= 15u8
+requires h.cv_stack_len <= 54u8
+requires h.state_status >= 1u32 && h.state_status <= 2u32
+ensures h.buf_len == old(h.buf_len)
+ensures h.blocks_compressed == old(h.blocks_compressed)
+ensures h.cv_stack_len <= 54u8
+ensures h.state_status >= 1u32 && h.state_status <= 2u32
+modifies h
+{
+    if (h.state_status != STATE_ACTIVE || h.chunk_counter >= BLAKE3_MAX_CHUNK_COUNTER) {
+        h.state_status = STATE_OVERFLOW;
+        return false;
+    }
+    secret u32[8] cur;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        cur[i] = new_cv[i];
+    }
+    const u8 orig_buf_len = h.buf_len;
+    const u8 orig_blocks = h.blocks_compressed;
+    const u32 orig_status = h.state_status;
+    u64 total_chunks = h.chunk_counter + 1u64;
+    while ((total_chunks & 1u64) == 0u64 && h.cv_stack_len > 0u8)
+    invariant h.cv_stack_len <= 54u8
+    invariant h.buf_len == orig_buf_len
+    invariant h.blocks_compressed == orig_blocks
+    invariant h.state_status == orig_status
+    decreases h.cv_stack_len {
+        h.cv_stack_len -= 1u8;
+        const usize top_base = usize(h.cv_stack_len) * 8;
+        assert top_base + 8 <= 432;
+        secret u32[8] left_cv;
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            left_cv[i] = h.cv_stack[top_base + i];
+        }
+        secret u32[8] merged;
+        blake3_parent_cv(h.key_words, left_cv, cur, u32(h.flags), merged);
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            cur[i] = merged[i];
+        }
+        total_chunks >>= 1u64;
+    }
+    if (h.cv_stack_len >= 54u8) {
+        h.state_status = STATE_OVERFLOW;
+        return false;
+    }
+    const usize push_base = usize(h.cv_stack_len) * 8;
+    assert push_base + 8 <= 432;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        h.cv_stack[push_base + i] = cur[i];
+    }
+    h.cv_stack_len += 1u8;
+    h.chunk_counter += 1u64;
+    return true;
+}
+
+// Reset current chunk state after completing a chunk (preserving cv_stack, chunk_counter, state_status).
+inline void reset_current_chunk(out Blake3Hasher h)
+ensures h.buf_len == 0u8
+ensures h.blocks_compressed == 0u8
+ensures h.cv_stack_len == old(h.cv_stack_len)
+ensures h.state_status == old(h.state_status)
+modifies h
+{
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        h.cv[i] = h.key_words[i];
+    }
+    h.buf_len = 0u8;
+    h.blocks_compressed = 0u8;
+}
+
+// Flush a full 64-byte `h.buf` when at least one more byte follows in the stream.
+bool flush_full_buf_nonfinal(out Blake3Hasher h)
+requires h.buf_len == 64u8
+requires h.blocks_compressed <= 15u8
+requires h.cv_stack_len <= 54u8
+requires h.state_status >= 1u32 && h.state_status <= 2u32
+ensures h.buf_len == 0u8
+ensures h.blocks_compressed <= 15u8
+ensures h.cv_stack_len <= 54u8
+ensures h.state_status >= 1u32 && h.state_status <= 2u32
+modifies h
+{
+    u32 bflags = u32(h.flags);
+    if (h.blocks_compressed == 0u8) {
+        bflags |= FLAG_CHUNK_START;
+    }
+    if (h.blocks_compressed == 15u8) {
+        bflags |= FLAG_CHUNK_END;
+        secret u32[8] chunk_cv;
+        blake3_compress_cv_bytes(h.cv, h.buf, 0, h.chunk_counter, 64u32, bflags, chunk_cv);
+        h.buf_len = 0u8;
+        h.blocks_compressed = 0u8;
+        if (!add_chunk_cv(h, chunk_cv)) {
+            return false;
+        }
+        reset_current_chunk(h);
+        return true;
+    }
+    secret u32[8] next_cv;
+    blake3_compress_cv_bytes(h.cv, h.buf, 0, h.chunk_counter, 64u32, bflags, next_cv);
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        h.cv[i] = next_cv[i];
+    }
+    h.buf_len = 0u8;
+    h.blocks_compressed += 1u8;
+    return true;
+}
+
+// Hash one complete 1024-byte non-final chunk directly from `data[off..off+1024]`.
+void compress_one_full_chunk(
+    const secret u32[] key_words,
+    const secret u8[] data,
+    usize off,
+    u64 chunk_counter,
+    u32 base_flags,
+    secret u32[] out_cv
+)
+requires key_words.len == 8
+requires data.len <= MAX_MSG_SIZE
+requires off <= data.len
+requires off + 1024 <= data.len
+requires out_cv.len == 8
+modifies out_cv
+{
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        out_cv[i] = key_words[i];
+    }
+    for (usize blk = 0; blk < 16; blk++)
+    invariant blk <= 16
+    decreases 16 - blk {
+        u32 bflags = base_flags;
+        if (blk == 0) {
+            bflags |= FLAG_CHUNK_START;
+        }
+        if (blk == 15) {
+            bflags |= FLAG_CHUNK_END;
+        }
+        const usize boff = off + blk * 64;
+        assert boff + 64 <= data.len;
+        secret u32[8] next_cv;
+        blake3_compress_cv_bytes(out_cv, data, boff, chunk_counter, 64u32, bflags, next_cv);
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            out_cv[i] = next_cv[i];
+        }
+    }
+}
+
+/// Stream `data` into `h`, automatically dispatching multi-chunk AVX-512 / AVX2 / 4-chunk
+/// portable SIMD compression when aligned on chunk boundaries.
+/// Returns `false` if the strict < 2^64-byte BLAKE3 stream limit (2^64 - 1 bytes) is exceeded.
+pub bool blake3_update(out Blake3Hasher h, const secret u8[] data)
+requires data.len <= MAX_MSG_SIZE
+requires h.buf_len <= 64u8
+requires h.blocks_compressed <= 15u8
+requires h.cv_stack_len <= 54u8
+requires h.state_status >= 1u32 && h.state_status <= 2u32
+ensures h.buf_len <= 64u8
+ensures h.blocks_compressed <= 15u8
+ensures h.cv_stack_len <= 54u8
+ensures h.state_status >= 1u32 && h.state_status <= 2u32
+modifies h
+{
+    if (h.state_status != STATE_ACTIVE) {
+        h.state_status = STATE_OVERFLOW;
+        return false;
+    }
+    // Enforce the strict BLAKE3 domain 0 <= total_bytes <= 2^64 - 1 before mutating state.
+    const u64 chunk_bytes = u64(h.blocks_compressed) * 64u64 + u64(h.buf_len);
+    if (h.chunk_counter > BLAKE3_MAX_CHUNK_COUNTER) {
+        h.state_status = STATE_OVERFLOW;
+        return false;
+    }
+    const u64 base_bytes = h.chunk_counter * 1024u64;
+    if (chunk_bytes > BLAKE3_MAX_INPUT_BYTES - base_bytes) {
+        h.state_status = STATE_OVERFLOW;
+        return false;
+    }
+    const u64 cur_bytes = base_bytes + chunk_bytes;
+    if (u64(data.len) > BLAKE3_MAX_INPUT_BYTES - cur_bytes) {
+        h.state_status = STATE_OVERFLOW;
+        return false;
+    }
+    const usize n = data.len;
+    usize pos = 0;
+
+    // Step 1: If we are mid-chunk (buf_len > 0 or blocks_compressed > 0), finish or advance
+    // the current chunk lazily (never flushing the last block until >= 1 more byte follows).
+    while (pos < n && (h.buf_len > 0u8 || h.blocks_compressed > 0u8))
+    invariant pos <= n
+    invariant h.buf_len <= 64u8
+    invariant h.blocks_compressed <= 15u8
+    invariant h.cv_stack_len <= 54u8
+    invariant h.state_status >= 1u32 && h.state_status <= 2u32
+    decreases n - pos {
+        if (h.buf_len == 64u8) {
+            if (!flush_full_buf_nonfinal(h)) {
+                return false;
+            }
+            if (h.blocks_compressed == 0u8) {
+                // Current chunk just completed; break to check multi-chunk SIMD fast paths.
+                break;
+            }
+        }
+        assert h.buf_len < 64u8;
+        const usize blen = usize(h.buf_len);
+        const usize want = 64 - blen;
+        const usize rem = n - pos;
+        if (rem > want) {
+            assert want >= 1;
+            assert blen + want <= 64;
+            assert pos + want <= data.len;
+            copy_secret_small(h.buf, blen, data, pos, want);
+            h.buf_len = 64u8;
+            pos += want;
+        } else {
+            assert rem >= 1;
+            assert blen + rem <= 64;
+            assert pos + rem <= data.len;
+            copy_secret_small(h.buf, blen, data, pos, rem);
+            h.buf_len = u8(blen + rem);
+            pos = n;
+            break;
+        }
+    }
+
+    // Step 2: Aligned multi-chunk SIMD fast paths.
+    // Strictly require `n - pos > K * 1024` AND remaining chunk capacity >= K so narrower
+    // paths process the tail cleanly near 2^64 - 1 without premature overflow.
+    if (h.buf_len == 0u8 && h.blocks_compressed == 0u8) {
+        if (n - pos > 16384 && h.chunk_counter <= BLAKE3_MAX_CHUNK_COUNTER - 16u64 && cpu_has("avx512f,avx512vl")) {
+            secret u32[128] cvs16;
+            while (n - pos > 16384 && h.chunk_counter <= BLAKE3_MAX_CHUNK_COUNTER - 16u64)
+            invariant pos <= n
+            invariant h.buf_len == 0u8
+            invariant h.blocks_compressed == 0u8
+            invariant h.cv_stack_len <= 54u8
+            invariant h.state_status >= 1u32 && h.state_status <= 2u32
+            decreases n - pos {
+                assert pos + 16384 <= data.len;
+                blake3_hash_16chunks_avx512(h.key_words, data, pos, h.chunk_counter, u32(h.flags), cvs16);
+                for (usize k = 0; k < 16; k++)
+                invariant k <= 16
+                invariant h.buf_len == 0u8
+                invariant h.blocks_compressed == 0u8
+                invariant h.cv_stack_len <= 54u8
+                invariant h.state_status >= 1u32 && h.state_status <= 2u32
+                decreases 16 - k {
+                    const usize cb = k * 8;
+                    assert cb + 8 <= 128;
+                    if (!add_chunk_cv(h, cvs16[cb..cb + 8])) {
+                        return false;
+                    }
+                }
+                pos += 16384;
+            }
+            const secret u32 z32 = ct_opaque_zero_u32();
+            for (usize i = 0; i < 128; i++)
+            invariant i <= 128
+            decreases 128 - i {
+                cvs16[i] = z32;
+            }
+        }
+        if (n - pos > 8192 && h.chunk_counter <= BLAKE3_MAX_CHUNK_COUNTER - 8u64 && cpu_has("avx2")) {
+            secret u32[64] cvs8;
+            while (n - pos > 8192 && h.chunk_counter <= BLAKE3_MAX_CHUNK_COUNTER - 8u64)
+            invariant pos <= n
+            invariant h.buf_len == 0u8
+            invariant h.blocks_compressed == 0u8
+            invariant h.cv_stack_len <= 54u8
+            invariant h.state_status >= 1u32 && h.state_status <= 2u32
+            decreases n - pos {
+                assert pos + 8192 <= data.len;
+                blake3_hash_8chunks_avx2(h.key_words, data, pos, h.chunk_counter, u32(h.flags), cvs8);
+                for (usize k = 0; k < 8; k++)
+                invariant k <= 8
+                invariant h.buf_len == 0u8
+                invariant h.blocks_compressed == 0u8
+                invariant h.cv_stack_len <= 54u8
+                invariant h.state_status >= 1u32 && h.state_status <= 2u32
+                decreases 8 - k {
+                    const usize cb = k * 8;
+                    assert cb + 8 <= 64;
+                    if (!add_chunk_cv(h, cvs8[cb..cb + 8])) {
+                        return false;
+                    }
+                }
+                pos += 8192;
+            }
+            const secret u32 z32 = ct_opaque_zero_u32();
+            for (usize i = 0; i < 64; i++)
+            invariant i <= 64
+            decreases 64 - i {
+                cvs8[i] = z32;
+            }
+        }
+        if (n - pos > 4096 && h.chunk_counter <= BLAKE3_MAX_CHUNK_COUNTER - 4u64) {
+            secret u32[32] cvs4;
+            while (n - pos > 4096 && h.chunk_counter <= BLAKE3_MAX_CHUNK_COUNTER - 4u64)
+            invariant pos <= n
+            invariant h.buf_len == 0u8
+            invariant h.blocks_compressed == 0u8
+            invariant h.cv_stack_len <= 54u8
+            invariant h.state_status >= 1u32 && h.state_status <= 2u32
+            decreases n - pos {
+                assert pos + 4096 <= data.len;
+                blake3_hash_4chunks_portable(h.key_words, data, pos, h.chunk_counter, u32(h.flags), cvs4);
+                for (usize k = 0; k < 4; k++)
+                invariant k <= 4
+                invariant h.buf_len == 0u8
+                invariant h.blocks_compressed == 0u8
+                invariant h.cv_stack_len <= 54u8
+                invariant h.state_status >= 1u32 && h.state_status <= 2u32
+                decreases 4 - k {
+                    const usize cb = k * 8;
+                    assert cb + 8 <= 32;
+                    if (!add_chunk_cv(h, cvs4[cb..cb + 8])) {
+                        return false;
+                    }
+                }
+                pos += 4096;
+            }
+            const secret u32 z32 = ct_opaque_zero_u32();
+            for (usize i = 0; i < 32; i++)
+            invariant i <= 32
+            decreases 32 - i {
+                cvs4[i] = z32;
+            }
+        }
+        while (n - pos > 1024)
+        invariant pos <= n
+        invariant h.buf_len == 0u8
+        invariant h.blocks_compressed == 0u8
+        invariant h.cv_stack_len <= 54u8
+        invariant h.state_status >= 1u32 && h.state_status <= 2u32
+        decreases n - pos {
+            assert pos + 1024 <= data.len;
+            secret u32[8] chunk_cv;
+            compress_one_full_chunk(h.key_words, data, pos, h.chunk_counter, u32(h.flags), chunk_cv);
+            if (!add_chunk_cv(h, chunk_cv)) {
+                return false;
+            }
+            pos += 1024;
+        }
+    }
+
+    // Step 3: Remaining 1..1024 bytes into the current chunk (lazily keeping last 1..64 bytes in h.buf).
+    while (pos < n)
+    invariant pos <= n
+    invariant h.buf_len <= 64u8
+    invariant h.blocks_compressed <= 15u8
+    invariant h.cv_stack_len <= 54u8
+    invariant h.state_status >= 1u32 && h.state_status <= 2u32
+    decreases n - pos {
+        if (h.buf_len == 64u8) {
+            if (!flush_full_buf_nonfinal(h)) {
+                return false;
+            }
+        }
+        // Direct full-block compression when buf is empty and strictly > 64 bytes remain.
+        if (h.buf_len == 0u8 && n - pos > 64) {
+            u32 bflags = u32(h.flags);
+            if (h.blocks_compressed == 0u8) {
+                bflags |= FLAG_CHUNK_START;
+            }
+            assert pos + 64 <= data.len;
+            if (h.blocks_compressed == 15u8) {
+                bflags |= FLAG_CHUNK_END;
+                secret u32[8] chunk_cv;
+                blake3_compress_cv_bytes(h.cv, data, pos, h.chunk_counter, 64u32, bflags, chunk_cv);
+                if (!add_chunk_cv(h, chunk_cv)) {
+                    return false;
+                }
+                reset_current_chunk(h);
+            } else {
+                secret u32[8] next_cv;
+                blake3_compress_cv_bytes(h.cv, data, pos, h.chunk_counter, 64u32, bflags, next_cv);
+                for (usize i = 0; i < 8; i++)
+                invariant i <= 8
+                decreases 8 - i {
+                    h.cv[i] = next_cv[i];
+                }
+                h.blocks_compressed += 1u8;
+            }
+            pos += 64;
+            continue;
+        }
+        assert h.buf_len < 64u8;
+        const usize blen = usize(h.buf_len);
+        const usize want = 64 - blen;
+        const usize rem = n - pos;
+        if (rem > want) {
+            assert want >= 1;
+            assert blen + want <= 64;
+            assert pos + want <= data.len;
+            copy_secret_small(h.buf, blen, data, pos, want);
+            h.buf_len = 64u8;
+            pos += want;
+        } else {
+            assert rem >= 1;
+            assert blen + rem <= 64;
+            assert pos + rem <= data.len;
+            copy_secret_small(h.buf, blen, data, pos, rem);
+            h.buf_len = u8(blen + rem);
+            pos = n;
+            break;
+        }
+    }
+    return true;
+}
+
+// Compute the root output node `(root_cv, root_words, root_blen, root_flags)` ONCE
+// from `h` without mutating `h`.
+void blake3_compute_root_node(
+    out Blake3Hasher h,
+    secret u32[] root_cv,
+    secret u32[] root_words,
+    out u32 root_blen,
+    out u32 root_flags
+)
+requires h.buf_len <= 64u8
+requires h.blocks_compressed <= 15u8
+requires h.cv_stack_len <= 54u8
+requires root_cv.len == 8
+requires root_words.len == 16
+ensures h.buf_len == old(h.buf_len)
+ensures h.blocks_compressed == old(h.blocks_compressed)
+ensures h.cv_stack_len == old(h.cv_stack_len)
+ensures h.state_status == old(h.state_status)
+modifies root_cv, root_words, root_blen, root_flags
+{
+    secret u8[64] padded;
+    wipe_secret_slice(padded);
+    const usize blen = usize(h.buf_len);
+    copy_secret_small(padded, 0, h.buf, 0, blen);
+    secret u32[16] cur_words;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        assert i * 4 + 4 <= 64;
+        cur_words[i] = load_le32(padded, i * 4);
+    }
+    wipe_secret_slice(padded);
+
+    u32 chunk_flags = u32(h.flags) | FLAG_CHUNK_END;
+    if (h.blocks_compressed == 0u8) {
+        chunk_flags |= FLAG_CHUNK_START;
+    }
+
+    if (h.cv_stack_len == 0u8) {
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            root_cv[i] = h.cv[i];
+        }
+        for (usize i = 0; i < 16; i++)
+        invariant i <= 16
+        decreases 16 - i {
+            root_words[i] = cur_words[i];
+        }
+        root_blen = u32(h.buf_len);
+        root_flags = chunk_flags | FLAG_ROOT;
+    } else {
+        secret u32[16] tmp16;
+        blake3_compress_xof_1x(h.cv, cur_words, h.chunk_counter, u32(h.buf_len), chunk_flags, tmp16);
+        secret u32[8] right_cv;
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            right_cv[i] = tmp16[i];
+        }
+        usize idx = usize(h.cv_stack_len);
+        assert idx >= 1 && idx <= 54;
+        while (idx > 1)
+        invariant idx >= 1 && idx <= 54
+        decreases idx {
+            idx -= 1;
+            const usize sb = idx * 8;
+            assert sb + 8 <= 432;
+            secret u32[8] left_cv;
+            for (usize i = 0; i < 8; i++)
+            invariant i <= 8
+            decreases 8 - i {
+                left_cv[i] = h.cv_stack[sb + i];
+            }
+            secret u32[8] merged;
+            blake3_parent_cv(h.key_words, left_cv, right_cv, u32(h.flags), merged);
+            for (usize i = 0; i < 8; i++)
+            invariant i <= 8
+            decreases 8 - i {
+                right_cv[i] = merged[i];
+            }
+        }
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            root_cv[i] = h.key_words[i];
+            root_words[i] = h.cv_stack[i];
+            root_words[8 + i] = right_cv[i];
+        }
+        root_blen = 64u32;
+        root_flags = u32(h.flags) | FLAG_PARENT | FLAG_ROOT;
+    }
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        cur_words[i] = z32;
+    }
+}
+
+/// Finalize `h` without mutating it, writing arbitrary-length XOF `secret` bytes into `out_buf`
+/// starting at byte offset `seek_offset`.
+pub bool blake3_finalize_seek_secret(
+    out Blake3Hasher h,
+    u64 seek_offset,
+    noalias secret u8[] out_buf
+)
+requires h.buf_len <= 64u8
+requires h.blocks_compressed <= 15u8
+requires h.cv_stack_len <= 54u8
+requires h.state_status >= 1u32 && h.state_status <= 2u32
+requires out_buf.len <= MAX_MSG_SIZE
+ensures h.buf_len == old(h.buf_len)
+ensures h.blocks_compressed == old(h.blocks_compressed)
+ensures h.cv_stack_len == old(h.cv_stack_len)
+ensures h.state_status == old(h.state_status)
+modifies out_buf
+{
+    if (h.state_status != STATE_ACTIVE) {
+        wipe_secret_slice(out_buf);
+        return false;
+    }
+    if (u64(out_buf.len) > BLAKE3_MAX_INPUT_BYTES - seek_offset) {
+        wipe_secret_slice(out_buf);
+        return false;
+    }
+
+    secret u32[8] root_cv;
+    secret u32[16] root_words;
+    u32 root_blen = 0u32;
+    u32 root_flags = 0u32;
+    blake3_compute_root_node(h, root_cv, root_words, root_blen, root_flags);
+
+    const usize out_len = out_buf.len;
+    usize written = 0;
+    secret u32[16] out_words;
+    secret u8[64] out_blk;
+    while (written < out_len)
+    invariant written <= out_len
+    decreases out_len - written {
+        const u64 out_pos = seek_offset + u64(written);
+        const u64 block_ctr = out_pos / 64u64;
+        const usize byte_in_blk = usize(out_pos % 64u64);
+        assert byte_in_blk < 64;
+        blake3_compress_xof_1x(root_cv, root_words, block_ctr, root_blen, root_flags, out_words);
+        for (usize i = 0; i < 16; i++)
+        invariant i <= 16
+        decreases 16 - i {
+            assert i * 4 + 4 <= 64;
+            store_le32(out_blk, i * 4, out_words[i]);
+        }
+        const usize avail = 64 - byte_in_blk;
+        const usize rem = out_len - written;
+        assert avail >= 1;
+        assert avail <= 64;
+        assert rem >= 1;
+        if (rem > avail) {
+            assert written + avail <= out_buf.len;
+            assert byte_in_blk + avail <= 64;
+            copy_secret_small(out_buf, written, out_blk, byte_in_blk, avail);
+            written += avail;
+        } else {
+            assert written + rem <= out_buf.len;
+            assert byte_in_blk + rem <= 64;
+            copy_secret_small(out_buf, written, out_blk, byte_in_blk, rem);
+            written = out_len;
+            break;
+        }
+    }
+
+    wipe_secret_slice(out_blk);
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        root_words[i] = z32;
+        out_words[i] = z32;
+    }
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        root_cv[i] = z32;
+    }
+    return true;
+}
+
+// Helper: declassify `secret u8[]` into `u8[]` of matching length without `memcpy`.
+void declassify_slice(const secret u8[] src, noalias u8[] dst)
+requires src.len == dst.len
+modifies dst
+{
+    const secret u8x16 z16 = ct_opaque_zero_u8x16();
+    const secret u8 z1 = ct_opaque_zero_u8();
+    usize i = 0;
+    while (src.len - i >= 16)
+    invariant i <= src.len
+    decreases src.len - i {
+        assert i + 16 <= src.len && i + 16 <= dst.len;
+        vstore_bytes(dst, i, declassify(vload_bytes(u8x16, src, i) ^ z16));
+        i += 16;
+    }
+    while (i < src.len)
+    invariant i <= src.len
+    decreases src.len - i {
+        assert i < dst.len;
+        dst[i] = declassify(src[i] ^ z1);
+        i++;
+    }
+}
+
+/// Finalize `h` into public `out_buf` starting at `seek_offset` without mutating `h`.
+/// Computes the Merkle root node once and streams arbitrary-length XOF output.
+pub bool blake3_finalize_seek(out Blake3Hasher h, u64 seek_offset, noalias u8[] out_buf)
+requires h.buf_len <= 64u8
+requires h.blocks_compressed <= 15u8
+requires h.cv_stack_len <= 54u8
+requires h.state_status >= 1u32 && h.state_status <= 2u32
+requires out_buf.len <= MAX_MSG_SIZE
+ensures h.buf_len == old(h.buf_len)
+ensures h.blocks_compressed == old(h.blocks_compressed)
+ensures h.cv_stack_len == old(h.cv_stack_len)
+ensures h.state_status == old(h.state_status)
+modifies out_buf
+{
+    if (h.state_status != STATE_ACTIVE) {
+        return false;
+    }
+    if (u64(out_buf.len) > BLAKE3_MAX_INPUT_BYTES - seek_offset) {
+        return false;
+    }
+
+    secret u32[8] root_cv;
+    secret u32[16] root_words;
+    u32 root_blen = 0u32;
+    u32 root_flags = 0u32;
+    blake3_compute_root_node(h, root_cv, root_words, root_blen, root_flags);
+
+    const usize out_len = out_buf.len;
+    usize written = 0;
+    secret u32[16] out_words;
+    secret u8[64] out_blk;
+    while (written < out_len)
+    invariant written <= out_len
+    decreases out_len - written {
+        const u64 out_pos = seek_offset + u64(written);
+        const u64 block_ctr = out_pos / 64u64;
+        const usize byte_in_blk = usize(out_pos % 64u64);
+        assert byte_in_blk < 64;
+        blake3_compress_xof_1x(root_cv, root_words, block_ctr, root_blen, root_flags, out_words);
+        for (usize i = 0; i < 16; i++)
+        invariant i <= 16
+        decreases 16 - i {
+            assert i * 4 + 4 <= 64;
+            store_le32(out_blk, i * 4, out_words[i]);
+        }
+        const usize avail = 64 - byte_in_blk;
+        const usize rem = out_len - written;
+        assert avail >= 1;
+        assert avail <= 64;
+        assert rem >= 1;
+        if (rem > avail) {
+            assert written + avail <= out_buf.len;
+            assert byte_in_blk + avail <= 64;
+            declassify_slice(out_blk[byte_in_blk..byte_in_blk + avail], out_buf[written..written + avail]);
+            written += avail;
+        } else {
+            assert written + rem <= out_buf.len;
+            assert byte_in_blk + rem <= 64;
+            declassify_slice(out_blk[byte_in_blk..byte_in_blk + rem], out_buf[written..written + rem]);
+            written = out_len;
+            break;
+        }
+    }
+
+    wipe_secret_slice(out_blk);
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        root_words[i] = z32;
+        out_words[i] = z32;
+    }
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        root_cv[i] = z32;
+    }
+    return true;
+}
+
+// Single-chunk (<= 1024 B) one-shot fast path: avoids Blake3Hasher init/update/zeroize
+// overhead on <= 1024 B inputs (note LLVM -O3 may still inline the multi-chunk caller's
+// stack frame reservation in the prologue, while skipping memset/init on the fast path).
+void blake3_single_chunk_xof_secret(
+    const secret u32[] key_words,
+    u32 base_flags,
+    const secret u8[] input,
+    noalias secret u8[] out_buf
+)
+requires key_words.len == 8
+requires input.len <= 1024
+requires out_buf.len <= MAX_MSG_SIZE
+modifies out_buf
+{
+    secret u32[8] cv;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        cv[i] = key_words[i];
+    }
+    const usize n = input.len;
+    usize pos = 0;
+    usize blk = 0;
+    while (n - pos > 64)
+    invariant pos <= n
+    invariant blk <= 15
+    decreases n - pos {
+        u32 bflags = base_flags;
+        if (blk == 0) {
+            bflags |= FLAG_CHUNK_START;
+        }
+        assert pos + 64 <= input.len;
+        secret u32[8] next_cv;
+        blake3_compress_cv_bytes(cv, input, pos, 0u64, 64u32, bflags, next_cv);
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            cv[i] = next_cv[i];
+        }
+        pos += 64;
+        if (blk < 15) {
+            blk += 1;
+        }
+    }
+    const usize tail_len = n - pos;
+    assert tail_len <= 64;
+    secret u8[64] padded;
+    wipe_secret_slice(padded);
+    if (tail_len > 0) {
+        copy_secret_small(padded, 0, input, pos, tail_len);
+    }
+    secret u32[16] words;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        assert i * 4 + 4 <= 64;
+        words[i] = load_le32(padded, i * 4);
+    }
+    wipe_secret_slice(padded);
+    u32 root_flags = base_flags | FLAG_CHUNK_END | FLAG_ROOT;
+    if (blk == 0) {
+        root_flags |= FLAG_CHUNK_START;
+    }
+    const usize out_len = out_buf.len;
+    usize written = 0;
+    u64 block_ctr = 0u64;
+    secret u32[16] out_words;
+    secret u8[64] out_blk;
+    while (written < out_len)
+    invariant written <= out_len
+    decreases out_len - written {
+        blake3_compress_xof_1x(cv, words, block_ctr, u32(tail_len), root_flags, out_words);
+        for (usize i = 0; i < 16; i++)
+        invariant i <= 16
+        decreases 16 - i {
+            assert i * 4 + 4 <= 64;
+            store_le32(out_blk, i * 4, out_words[i]);
+        }
+        const usize rem = out_len - written;
+        if (rem > 64) {
+            assert written + 64 <= out_buf.len;
+            copy_secret_small(out_buf, written, out_blk, 0, 64);
+            written += 64;
+            wrapping {
+                block_ctr += 1u64;
+            }
+        } else {
+            assert written + rem <= out_buf.len;
+            copy_secret_small(out_buf, written, out_blk, 0, rem);
+            written = out_len;
+            break;
+        }
+    }
+    wipe_secret_slice(out_blk);
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        cv[i] = z32;
+    }
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        words[i] = z32;
+        out_words[i] = z32;
+    }
+}
+
+void blake3_single_chunk_xof_public(
+    const secret u32[] key_words,
+    u32 base_flags,
+    const secret u8[] input,
+    noalias u8[] out_buf
+)
+requires key_words.len == 8
+requires input.len <= 1024
+requires out_buf.len <= MAX_MSG_SIZE
+modifies out_buf
+{
+    secret u32[8] cv;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        cv[i] = key_words[i];
+    }
+    const usize n = input.len;
+    usize pos = 0;
+    usize blk = 0;
+    while (n - pos > 64)
+    invariant pos <= n
+    invariant blk <= 15
+    decreases n - pos {
+        u32 bflags = base_flags;
+        if (blk == 0) {
+            bflags |= FLAG_CHUNK_START;
+        }
+        assert pos + 64 <= input.len;
+        secret u32[8] next_cv;
+        blake3_compress_cv_bytes(cv, input, pos, 0u64, 64u32, bflags, next_cv);
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            cv[i] = next_cv[i];
+        }
+        pos += 64;
+        if (blk < 15) {
+            blk += 1;
+        }
+    }
+    const usize tail_len = n - pos;
+    assert tail_len <= 64;
+    secret u8[64] padded;
+    wipe_secret_slice(padded);
+    if (tail_len > 0) {
+        copy_secret_small(padded, 0, input, pos, tail_len);
+    }
+    secret u32[16] words;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        assert i * 4 + 4 <= 64;
+        words[i] = load_le32(padded, i * 4);
+    }
+    wipe_secret_slice(padded);
+    u32 root_flags = base_flags | FLAG_CHUNK_END | FLAG_ROOT;
+    if (blk == 0) {
+        root_flags |= FLAG_CHUNK_START;
+    }
+    const usize out_len = out_buf.len;
+    usize written = 0;
+    u64 block_ctr = 0u64;
+    secret u32[16] out_words;
+    secret u8[64] out_blk;
+    while (written < out_len)
+    invariant written <= out_len
+    decreases out_len - written {
+        blake3_compress_xof_1x(cv, words, block_ctr, u32(tail_len), root_flags, out_words);
+        for (usize i = 0; i < 16; i++)
+        invariant i <= 16
+        decreases 16 - i {
+            assert i * 4 + 4 <= 64;
+            store_le32(out_blk, i * 4, out_words[i]);
+        }
+        const usize rem = out_len - written;
+        if (rem > 64) {
+            assert written + 64 <= out_buf.len;
+            declassify_slice(out_blk[0..64], out_buf[written..written + 64]);
+            written += 64;
+            wrapping {
+                block_ctr += 1u64;
+            }
+        } else {
+            assert written + rem <= out_buf.len;
+            declassify_slice(out_blk[0..rem], out_buf[written..written + rem]);
+            written = out_len;
+            break;
+        }
+    }
+    wipe_secret_slice(out_blk);
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        cv[i] = z32;
+    }
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        words[i] = z32;
+        out_words[i] = z32;
+    }
+}
+
+void blake3_derive_context_key_multichunk(const u8[] context, noalias secret u8[] ctx_key_bytes)
+requires context.len <= MAX_MSG_SIZE
+requires ctx_key_bytes.len == 32
+modifies ctx_key_bytes
+{
+    const secret u32[8] iv = { IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7 };
+    Blake3Hasher ctx_hasher;
+    blake3_init_internal(ctx_hasher, iv, u8(FLAG_DERIVE_KEY_CONTEXT));
+    _ = blake3_update(ctx_hasher, context);
+    _ = blake3_finalize_seek_secret(ctx_hasher, 0u64, ctx_key_bytes);
+    blake3_zeroize(ctx_hasher);
+}
+
+void blake3_derive_context_key_words(const u8[] context, secret u32[] ctx_key_words)
+requires context.len <= MAX_MSG_SIZE
+requires ctx_key_words.len == 8
+modifies ctx_key_words
+{
+    secret u8[32] ctx_key_bytes;
+    if (context.len <= 1024) {
+        const secret u32[8] iv = { IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7 };
+        blake3_single_chunk_xof_secret(iv, FLAG_DERIVE_KEY_CONTEXT, context, ctx_key_bytes);
+    } else {
+        blake3_derive_context_key_multichunk(context, ctx_key_bytes);
+    }
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        assert i * 4 + 4 <= 32;
+        ctx_key_words[i] = load_le32(ctx_key_bytes, i * 4);
+    }
+    wipe_secret_slice(ctx_key_bytes);
+}
+
+/// Initialize a BLAKE3 derive-key hasher from a public domain-separation `context` string.
+pub void blake3_init_derive_key(out Blake3Hasher h, const u8[] context)
+requires context.len <= MAX_MSG_SIZE
+ensures h.buf_len == 0u8
+ensures h.blocks_compressed == 0u8
+ensures h.cv_stack_len == 0u8
+ensures h.state_status == 1u32
+modifies h
+{
+    secret u32[8] ctx_key_words;
+    blake3_derive_context_key_words(context, ctx_key_words);
+    blake3_init_internal(h, ctx_key_words, u8(FLAG_DERIVE_KEY_MATERIAL));
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        ctx_key_words[i] = z32;
+    }
+}
+
+// ============================================================================
+// Multi-chunk One-Shot Helpers
+// (Separated from <= 1024 B fast paths in source; LLVM -O3 may still inline
+// the stack frame reservation in the caller's prologue while skipping memset/init
+// on the <= 1024 B branch.)
+// ============================================================================
+
+i32 blake3_hash_multichunk(noalias const u8[] input, noalias u8[] out_buf)
+requires input.len <= MAX_MSG_SIZE
+requires out_buf.len <= MAX_MSG_SIZE
+modifies out_buf
+{
+    Blake3Hasher h;
+    blake3_init(h);
+    _ = blake3_update(h, input);
+    const bool ok = blake3_finalize_seek(h, 0u64, out_buf);
+    blake3_zeroize(h);
+    return ok ? ERR_OK : ERR_MSG_TOO_LONG;
+}
+
+i32 blake3_keyed_hash_multichunk(
+    noalias const secret u8[] key,
+    noalias const secret u8[] input,
+    noalias u8[] out_buf
+)
+requires key.len == 32
+requires input.len <= MAX_MSG_SIZE
+requires out_buf.len <= MAX_MSG_SIZE
+modifies out_buf
+{
+    Blake3Hasher h;
+    blake3_init_keyed(h, key);
+    _ = blake3_update(h, input);
+    const bool ok = blake3_finalize_seek(h, 0u64, out_buf);
+    blake3_zeroize(h);
+    return ok ? ERR_OK : ERR_MSG_TOO_LONG;
+}
+
+void blake3_keyed_compute_multichunk(
+    noalias const secret u8[] key,
+    noalias const secret u8[] input,
+    noalias secret u8[] out_tag
+)
+requires key.len == 32
+requires input.len <= MAX_MSG_SIZE
+requires out_tag.len == 32
+modifies out_tag
+{
+    Blake3Hasher h;
+    blake3_init_keyed(h, key);
+    _ = blake3_update(h, input);
+    _ = blake3_finalize_seek_secret(h, 0u64, out_tag);
+    blake3_zeroize(h);
+}
+
+i32 blake3_derive_key_multichunk(
+    const secret u32[] ctx_key_words,
+    noalias const secret u8[] key_material,
+    noalias secret u8[] out_key
+)
+requires ctx_key_words.len == 8
+requires key_material.len <= MAX_MSG_SIZE
+requires out_key.len <= MAX_MSG_SIZE
+modifies out_key
+{
+    Blake3Hasher h;
+    blake3_init_internal(h, ctx_key_words, u8(FLAG_DERIVE_KEY_MATERIAL));
+    _ = blake3_update(h, key_material);
+    const bool ok = blake3_finalize_seek_secret(h, 0u64, out_key);
+    blake3_zeroize(h);
+    return ok ? ERR_OK : ERR_MSG_TOO_LONG;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+/// C ABI: Initialize a standard BLAKE3 hasher.
+export c void rhn_blake3_init(out Blake3Hasher h) {
+    blake3_init(h);
+}
+
+/// C ABI: Initialize a keyed BLAKE3 hasher with a 32-byte `secret` key.
+export c i32 rhn_blake3_init_keyed(out Blake3Hasher h, noalias const secret u8[] key) {
+    if (key.len != 32) {
+        return ERR_INVALID_ARG;
+    }
+    blake3_init_keyed(h, key);
+    return ERR_OK;
+}
+
+/// C ABI: Initialize a BLAKE3 derive-key hasher with a context string.
+export c i32 rhn_blake3_init_derive_key(out Blake3Hasher h, noalias const u8[] context) {
+    if (context.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    blake3_init_derive_key(h, context);
+    return ERR_OK;
+}
+
+/// C ABI: Stream data into a `Blake3Hasher`.
+export c i32 rhn_blake3_update(out Blake3Hasher h, noalias const secret u8[] data) {
+    const i32 st = blake3_validate_c_state(h);
+    if (st != ERR_OK) {
+        return st;
+    }
+    if (data.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    if (h.state_status != STATE_ACTIVE || h.buf_len > 64u8 || h.blocks_compressed > 15u8 || h.cv_stack_len > 54u8) {
+        return ERR_INVALID_ARG;
+    }
+    return blake3_update(h, data) ? ERR_OK : ERR_MSG_TOO_LONG;
+}
+
+/// C ABI: Finalize a `Blake3Hasher` into arbitrary-length XOF `out_buf` (does not mutate `h`).
+export c i32 rhn_blake3_finalize(out Blake3Hasher h, noalias u8[] out_buf) {
+    const i32 st = blake3_validate_c_state(h);
+    if (st != ERR_OK) {
+        return st;
+    }
+    if (out_buf.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    if (h.state_status != STATE_ACTIVE || h.buf_len > 64u8 || h.blocks_compressed > 15u8 || h.cv_stack_len > 54u8) {
+        return ERR_INVALID_ARG;
+    }
+    return blake3_finalize_seek(h, 0u64, out_buf) ? ERR_OK : ERR_MSG_TOO_LONG;
+}
+
+/// C ABI: Finalize a `Blake3Hasher` into arbitrary-length XOF `out_buf` starting at `seek_offset`.
+export c i32 rhn_blake3_finalize_seek(out Blake3Hasher h, u64 seek_offset, noalias u8[] out_buf) {
+    const i32 st = blake3_validate_c_state(h);
+    if (st != ERR_OK) {
+        return st;
+    }
+    if (out_buf.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    if (h.state_status != STATE_ACTIVE || h.buf_len > 64u8 || h.blocks_compressed > 15u8 || h.cv_stack_len > 54u8) {
+        return ERR_INVALID_ARG;
+    }
+    return blake3_finalize_seek(h, seek_offset, out_buf) ? ERR_OK : ERR_MSG_TOO_LONG;
+}
+
+/// C ABI: Explicitly zeroize a `Blake3Hasher`.
+export c void rhn_blake3_zeroize(out Blake3Hasher h) {
+    blake3_zeroize(h);
+}
+
+/// C ABI: One-shot BLAKE3 hash (arbitrary XOF output length; pass 32 bytes for standard digest).
+export c i32 rhn_blake3_hash(noalias const u8[] input, noalias u8[] out_buf) {
+    if (input.len > MAX_MSG_SIZE || out_buf.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    if (input.len <= 1024) {
+        const secret u32[8] iv = { IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7 };
+        blake3_single_chunk_xof_public(iv, 0u32, input, out_buf);
+        return ERR_OK;
+    }
+    return blake3_hash_multichunk(input, out_buf);
+}
+
+/// C ABI: One-shot keyed BLAKE3 MAC/XOF with a 32-byte `secret` key.
+export c i32 rhn_blake3_keyed_hash(
+    noalias const secret u8[] key,
+    noalias const secret u8[] input,
+    noalias u8[] out_buf
+)
+{
+    if (key.len != 32 || input.len > MAX_MSG_SIZE || out_buf.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    if (input.len <= 1024) {
+        secret u32[8] kw;
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            assert i * 4 + 4 <= 32;
+            kw[i] = load_le32(key, i * 4);
+        }
+        blake3_single_chunk_xof_public(kw, FLAG_KEYED_HASH, input, out_buf);
+        const secret u32 z32 = ct_opaque_zero_u32();
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            kw[i] = z32;
+        }
+        return ERR_OK;
+    }
+    return blake3_keyed_hash_multichunk(key, input, out_buf);
+}
+
+/// C ABI: Constant-time one-shot 32-byte keyed BLAKE3 verification.
+/// Returns `0` on valid MAC, `-1` on invalid lengths, or `-2` on MAC mismatch.
+export c i32 rhn_blake3_keyed_verify(
+    noalias const secret u8[] key,
+    noalias const secret u8[] input,
+    noalias const u8[] expected_tag
+)
+{
+    if (key.len != 32 || input.len > MAX_MSG_SIZE || expected_tag.len != 32) {
+        return ERR_INVALID_ARG;
+    }
+    secret u8[32] computed;
+    if (input.len <= 1024) {
+        secret u32[8] kw;
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            assert i * 4 + 4 <= 32;
+            kw[i] = load_le32(key, i * 4);
+        }
+        blake3_single_chunk_xof_secret(kw, FLAG_KEYED_HASH, input, computed);
+        const secret u32 z32 = ct_opaque_zero_u32();
+        for (usize i = 0; i < 8; i++)
+        invariant i <= 8
+        decreases 8 - i {
+            kw[i] = z32;
+        }
+    } else {
+        blake3_keyed_compute_multichunk(key, input, computed);
+    }
+    const bool valid = ct_declassify_eq(ct_eq_32(computed, expected_tag));
+    wipe_secret_slice(computed);
+    return valid ? ERR_OK : ERR_AUTH_FAILED;
+}
+
+/// C ABI: One-shot BLAKE3 key derivation from `context` string and `secret` key material.
+export c i32 rhn_blake3_derive_key(
+    noalias const u8[] context,
+    noalias const secret u8[] key_material,
+    noalias secret u8[] out_key
+)
+{
+    if (context.len > MAX_MSG_SIZE || key_material.len > MAX_MSG_SIZE || out_key.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    secret u32[8] ctx_key_words;
+    blake3_derive_context_key_words(context, ctx_key_words);
+    i32 rc = ERR_OK;
+    if (key_material.len <= 1024) {
+        blake3_single_chunk_xof_secret(ctx_key_words, FLAG_DERIVE_KEY_MATERIAL, key_material, out_key);
+    } else {
+        rc = blake3_derive_key_multichunk(ctx_key_words, key_material, out_key);
+    }
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        ctx_key_words[i] = z32;
+    }
+    return rc;
+}

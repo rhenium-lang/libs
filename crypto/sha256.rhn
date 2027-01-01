@@ -1,0 +1,876 @@
+//! Clean-room FIPS 180-4 SHA-256 and RFC 2104 / RFC 4231 HMAC-SHA256 in Rhenium.
+//!
+//! All hash state words, block buffers, HMAC key material, and MAC accumulators carry
+//! the `secret` qualifier so Rhenium's constant-time type system statically forbids
+//! secret-dependent branches, memory indices, divisions, and shift counts across both
+//! SHA-256 compression and HMAC key/tag handling. Explicit `declassify(...)` appears
+//! only at final public digest/MAC output serialization and the single `ct_select`-
+//! barriered HMAC verification boolean.
+//!
+//! Features:
+//!   - Full FIPS 180-4 SHA-256 (one-shot `rhn_sha256` and streaming `Sha256State`
+//!     `init` / `update` / `final` / `zeroize`).
+//!   - Strict FIPS 180-4 message-length guard: rejects streams reaching `2^61` bytes
+//!     (`2^64` bits) with sticky `ERR_MSG_TOO_LONG` so `total_bytes * 8` never overflows.
+//!   - Pre-added 64-word `W[64]` / `WK[64]` message schedule with unrolled 8-round
+//!     register-rotated core using native `load_be32` and `rotr32`.
+//!   - Full RFC 2104 / RFC 4231 HMAC-SHA256 (one-shot, streaming `HmacSha256State`,
+//!     and constant-time `rhn_hmac_sha256_verify`).
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime
+//!     or `memset`/`memcpy` symbols (`nm -u` empty).
+// Copyright (c) 2026 Stanislav Pidhorskyi
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module crypto.sha256;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_AUTH_FAILED = -2;
+pub const i32 ERR_MSG_TOO_LONG = -3;
+
+pub const usize SHA256_BLOCK_LEN = 64;
+pub const usize SHA256_DIGEST_LEN = 32;
+pub const usize MAX_MSG_SIZE = 268_435_456; // 256 MiB per call
+
+// FIPS 180-4 Section 5.1.1: message length strictly less than 2^64 bits (< 2^61 bytes).
+pub const u64 SHA256_MAX_BYTES = 2_305_843_009_213_693_951u64;
+
+// FIPS 180-4 Section 5.3.3 initial hash values.
+const u32 IV0 = 0x6a09e667u32;
+const u32 IV1 = 0xbb67ae85u32;
+const u32 IV2 = 0x3c6ef372u32;
+const u32 IV3 = 0xa54ff53au32;
+const u32 IV4 = 0x510e527fu32;
+const u32 IV5 = 0x9b05688cu32;
+const u32 IV6 = 0x1f83d9abu32;
+const u32 IV7 = 0x5be0cd19u32;
+
+// FIPS 180-4 Section 4.2.2 round constants.
+const u32[64] K_SHA256 = {
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+};
+
+// ============================================================================
+// Constant-Time Opaque-Zero, Copy, & Tag Comparison Helpers (zero libc calls)
+// ============================================================================
+
+inline secret u8 ct_opaque_zero_u8() {
+    const secret bool f = false;
+    return ct_select(f, 1u8, 0u8);
+}
+
+inline secret u32 ct_opaque_zero_u32() {
+    const secret bool f = false;
+    return ct_select(f, 1u32, 0u32);
+}
+
+inline secret u8x16 ct_opaque_zero_u8x16() {
+    const secret bool f = false;
+    return ct_select(f, u8x16(1), u8x16(0));
+}
+
+inline void wipe_secret_slice(secret u8[] buf)
+modifies buf
+{
+    const secret u8x16 z16 = ct_opaque_zero_u8x16();
+    const secret u8 z1 = ct_opaque_zero_u8();
+    usize i = 0;
+    while (buf.len - i >= 16)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        assert i + 16 <= buf.len;
+        vstore_bytes(buf, i, vload_bytes(u8x16, buf, i) & z16);
+        i += 16;
+    }
+    while (i < buf.len)
+    invariant i <= buf.len
+    decreases buf.len - i {
+        buf[i] = buf[i] & z1;
+        i++;
+    }
+}
+
+inline void copy_secret_small(
+    secret u8[] dst,
+    usize dst_off,
+    const secret u8[] src,
+    usize src_off,
+    usize count
+)
+requires dst_off <= dst.len && count <= dst.len - dst_off
+requires src_off <= src.len && count <= src.len - src_off
+modifies dst
+{
+    // XOR with opaque zero prevents LLVM LoopIdiomRecognize from emitting `memcpy`.
+    const secret u8 z1 = ct_opaque_zero_u8();
+    for (usize i = 0; i < count; i++)
+    invariant i <= count
+    decreases count - i {
+        assert dst_off + i < dst.len && src_off + i < src.len;
+        dst[dst_off + i] = src[src_off + i] ^ z1;
+    }
+}
+
+/// Constant-time 32-byte digest/MAC equality returning `secret bool`.
+pub secret bool ct_eq_32(const secret u8[] a, const secret u8[] b)
+requires a.len == 32
+requires b.len == 32
+{
+    secret u8 diff = 0;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+}
+
+inline bool ct_declassify_eq(secret bool eq) {
+    return declassify(ct_select(eq, 1u8, 0u8)) != 0u8;
+}
+
+// ============================================================================
+// FIPS 180-4 SHA-256 Compression Core
+// ============================================================================
+
+inline secret u32 ch(secret u32 x, secret u32 y, secret u32 z) {
+    return ((y ^ z) & x) ^ z;
+}
+
+inline secret u32 maj(secret u32 x, secret u32 y, secret u32 z) {
+    return (x & y) | (z & (x | y));
+}
+
+inline secret u32 big_sigma0(secret u32 x) {
+    return rotr32(x, 2u32) ^ rotr32(x, 13u32) ^ rotr32(x, 22u32);
+}
+
+inline secret u32 big_sigma1(secret u32 x) {
+    return rotr32(x, 6u32) ^ rotr32(x, 11u32) ^ rotr32(x, 25u32);
+}
+
+inline secret u32 small_sigma0(secret u32 x) {
+    return rotr32(x, 7u32) ^ rotr32(x, 18u32) ^ (x >> 3u32);
+}
+
+inline secret u32 small_sigma1(secret u32 x) {
+    return rotr32(x, 17u32) ^ rotr32(x, 19u32) ^ (x >> 10u32);
+}
+
+inline void sha256_round(
+    secret u32 a,
+    secret u32 b,
+    secret u32 c,
+    out secret u32 d,
+    secret u32 e,
+    secret u32 f,
+    secret u32 g,
+    out secret u32 h,
+    secret u32 kw
+)
+{
+    const secret u32 s1 = big_sigma1(e);
+    const secret u32 cval = ch(e, f, g);
+    const secret u32 s0 = big_sigma0(a);
+    const secret u32 mval = maj(a, b, c);
+    wrapping {
+        const secret u32 t1 = h + s1 + cval + kw;
+        const secret u32 t2 = s0 + mval;
+        d += t1;
+        h = t1 + t2;
+    }
+}
+
+inline secret u32 sched_step(secret u32 w0, secret u32 w1, secret u32 w9, secret u32 w14) {
+    const secret u32 s1 = small_sigma1(w14);
+    const secret u32 s0 = small_sigma0(w1);
+    wrapping {
+        return s1 + w9 + s0 + w0;
+    }
+}
+
+void sha256_compress_blocks(secret u32[] state, const secret u8[] data, usize start_off, usize num_blocks)
+requires state.len == 8
+requires data.len <= MAX_MSG_SIZE
+requires start_off <= data.len
+requires num_blocks <= MAX_MSG_SIZE / 64
+requires start_off + num_blocks * 64 <= data.len
+modifies state
+{
+    secret u32 s0 = state[0];
+    secret u32 s1 = state[1];
+    secret u32 s2 = state[2];
+    secret u32 s3 = state[3];
+    secret u32 s4 = state[4];
+    secret u32 s5 = state[5];
+    secret u32 s6 = state[6];
+    secret u32 s7 = state[7];
+
+    secret u32[64] w;
+    secret u32[64] wk;
+
+    for (usize blk = 0; blk < num_blocks; blk++)
+    invariant blk <= num_blocks
+    decreases num_blocks - blk {
+        const usize off = start_off + blk * 64;
+        assert off + 64 <= data.len;
+
+        for (usize i = 0; i < 16; i++)
+        invariant i <= 16
+        decreases 16 - i {
+            assert off + i * 4 + 4 <= data.len;
+            const secret u32 wi = load_be32(data, off + i * 4);
+            w[i] = wi;
+            wrapping {
+                wk[i] = wi + K_SHA256[i];
+            }
+        }
+        for (usize i = 16; i < 64; i++)
+        invariant i >= 16 && i <= 64
+        decreases 64 - i {
+            const secret u32 wi = sched_step(w[i - 16], w[i - 15], w[i - 7], w[i - 2]);
+            w[i] = wi;
+            wrapping {
+                wk[i] = wi + K_SHA256[i];
+            }
+        }
+
+        secret u32 a = s0;
+        secret u32 b = s1;
+        secret u32 c = s2;
+        secret u32 d = s3;
+        secret u32 e = s4;
+        secret u32 f = s5;
+        secret u32 g = s6;
+        secret u32 h = s7;
+
+        // 8 iterations of 8 register-rotated rounds with pre-added `W[t] + K[t]`.
+        for (usize grp = 0; grp < 8; grp++)
+        invariant grp <= 8
+        decreases 8 - grp {
+            const usize t = grp * 8;
+            assert t + 8 <= 64;
+            sha256_round(a, b, c, d, e, f, g, h, wk[t + 0]);
+            sha256_round(h, a, b, c, d, e, f, g, wk[t + 1]);
+            sha256_round(g, h, a, b, c, d, e, f, wk[t + 2]);
+            sha256_round(f, g, h, a, b, c, d, e, wk[t + 3]);
+            sha256_round(e, f, g, h, a, b, c, d, wk[t + 4]);
+            sha256_round(d, e, f, g, h, a, b, c, wk[t + 5]);
+            sha256_round(c, d, e, f, g, h, a, b, wk[t + 6]);
+            sha256_round(b, c, d, e, f, g, h, a, wk[t + 7]);
+        }
+
+        wrapping {
+            s0 += a;
+            s1 += b;
+            s2 += c;
+            s3 += d;
+            s4 += e;
+            s5 += f;
+            s6 += g;
+            s7 += h;
+        }
+    }
+
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        w[i] = w[i] & z32;
+        wk[i] = wk[i] & z32;
+    }
+
+    state[0] = s0;
+    state[1] = s1;
+    state[2] = s2;
+    state[3] = s3;
+    state[4] = s4;
+    state[5] = s5;
+    state[6] = s6;
+    state[7] = s7;
+}
+
+// ============================================================================
+// Streaming SHA-256 API
+// ============================================================================
+
+// State lifecycle values for `Sha256State.state_status`:
+//   0 = uninitialized / finalized / zeroized (rejected with ERR_INVALID_ARG)
+//   1 = active streaming state
+//   2 = sticky overflow (message length >= 2^61 bytes; rejected with ERR_MSG_TOO_LONG)
+const u32 STATE_INACTIVE = 0u32;
+const u32 STATE_ACTIVE = 1u32;
+const u32 STATE_OVERFLOW = 2u32;
+
+/// Caller-owned streaming SHA-256 state (zero heap allocation, zero struct padding).
+/// Initialize only with `sha256_init` / `rhn_sha256_init`.
+/// Finalization consumes and zeroizes the state (`state_status = 0`).
+pub struct Sha256State {
+    secret u32[8] h;
+    secret u8[64] buf;
+    u64 total_bytes;
+    u32 buf_len;
+    u32 state_status;
+}
+
+/// Zeroize all hash state and buffered bytes in `st` and mark inactive.
+pub void sha256_zeroize(out Sha256State st)
+ensures st.buf_len == 0u32
+ensures st.state_status == 0u32
+modifies st
+{
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        st.h[i] = z32;
+    }
+    wipe_secret_slice(st.buf);
+    st.total_bytes = 0u64;
+    st.buf_len = 0u32;
+    st.state_status = STATE_INACTIVE;
+}
+
+/// Initialize a `Sha256State` to the FIPS 180-4 SHA-256 IV.
+pub void sha256_init(out Sha256State st)
+ensures st.buf_len == 0u32
+ensures st.total_bytes == 0u64
+ensures st.state_status == 1u32
+modifies st
+{
+    st.h[0] = IV0;
+    st.h[1] = IV1;
+    st.h[2] = IV2;
+    st.h[3] = IV3;
+    st.h[4] = IV4;
+    st.h[5] = IV5;
+    st.h[6] = IV6;
+    st.h[7] = IV7;
+    wipe_secret_slice(st.buf);
+    st.total_bytes = 0u64;
+    st.buf_len = 0u32;
+    st.state_status = STATE_ACTIVE;
+}
+
+// Validate structural consistency of a caller-supplied `Sha256State` by reference:
+//   - Returns ERR_MSG_TOO_LONG if sticky overflowed (`state_status == 2`)
+//   - Returns ERR_INVALID_ARG if inactive/corrupted (`state_status != 1`, `buf_len >= 64`,
+//     `total_bytes > SHA256_MAX_BYTES`, or `buf_len != total_bytes % 64`)
+//   - Returns ERR_OK if healthy and active.
+inline i32 sha256_validate_state(out Sha256State st)
+ensures st.buf_len == old(st.buf_len)
+ensures st.total_bytes == old(st.total_bytes)
+ensures st.state_status == old(st.state_status)
+{
+    if (st.state_status == STATE_OVERFLOW) {
+        return ERR_MSG_TOO_LONG;
+    }
+    if (st.state_status != STATE_ACTIVE || st.buf_len >= 64u32 || st.total_bytes > SHA256_MAX_BYTES) {
+        return ERR_INVALID_ARG;
+    }
+    if (u64(st.buf_len) != st.total_bytes % 64u64) {
+        return ERR_INVALID_ARG;
+    }
+    return ERR_OK;
+}
+
+void sha256_update_from_empty_buf(out Sha256State st, const secret u8[] data)
+requires data.len <= MAX_MSG_SIZE
+ensures st.buf_len < 64u32
+ensures st.state_status == old(st.state_status)
+ensures st.total_bytes == old(st.total_bytes)
+modifies st
+{
+    const usize n = data.len;
+    const usize full_blocks = n / 64;
+    const usize consumed = full_blocks * 64;
+    if (full_blocks > 0) {
+        assert full_blocks <= MAX_MSG_SIZE / 64;
+        assert consumed <= data.len;
+        sha256_compress_blocks(st.h, data, 0, full_blocks);
+    }
+    const usize tail = n - consumed;
+    assert tail < 64;
+    if (tail > 0) {
+        copy_secret_small(st.buf, 0, data, consumed, tail);
+    }
+    st.buf_len = u32(tail);
+}
+
+/// Stream `data` into an active (or sticky-overflowed) `Sha256State`.
+/// Returns `false` (sticky `STATE_OVERFLOW`) if total length would reach >= 2^61 bytes.
+pub bool sha256_update(out Sha256State st, const secret u8[] data)
+requires data.len <= MAX_MSG_SIZE
+requires st.buf_len < 64u32
+requires st.state_status == 1u32 || st.state_status == 2u32
+ensures st.buf_len < 64u32
+ensures st.state_status == 1u32 || st.state_status == 2u32
+modifies st
+{
+    if (st.state_status != STATE_ACTIVE || st.total_bytes > SHA256_MAX_BYTES) {
+        st.state_status = STATE_OVERFLOW;
+        return false;
+    }
+    if (u64(data.len) > SHA256_MAX_BYTES - st.total_bytes) {
+        st.state_status = STATE_OVERFLOW;
+        return false;
+    }
+    st.total_bytes += u64(data.len);
+
+    const usize n = data.len;
+    const usize blen = usize(st.buf_len);
+    assert blen < 64;
+
+    if (blen > 0) {
+        const usize need = 64 - blen;
+        if (n < need) {
+            copy_secret_small(st.buf, blen, data, 0, n);
+            assert blen + n < 64;
+            st.buf_len = u32(blen + n);
+            return true;
+        }
+        assert need <= n;
+        copy_secret_small(st.buf, blen, data, 0, need);
+        sha256_compress_blocks(st.h, st.buf, 0, 1);
+        st.buf_len = 0u32;
+        sha256_update_from_empty_buf(st, data[need..n]);
+        return true;
+    }
+
+    sha256_update_from_empty_buf(st, data);
+    return true;
+}
+
+/// Finalize `st` into 32-byte `secret` digest `out_digest` and zeroize `st`.
+/// Returns `false` if the stream previously hit the FIPS 180-4 2^64-bit limit.
+pub bool sha256_final_secret(out Sha256State st, noalias secret u8[] out_digest)
+requires st.buf_len < 64u32
+requires st.state_status == 1u32 || st.state_status == 2u32
+requires out_digest.len == 32
+ensures st.state_status == 0u32
+ensures st.buf_len == 0u32
+modifies st, out_digest
+{
+    if (st.state_status != STATE_ACTIVE || st.total_bytes > SHA256_MAX_BYTES) {
+        sha256_zeroize(st);
+        wipe_secret_slice(out_digest);
+        return false;
+    }
+    const u64 total_bits = st.total_bytes * 8u64;
+    usize blen = usize(st.buf_len);
+    assert blen < 64;
+
+    st.buf[blen] = 0x80u8;
+    blen += 1;
+
+    const secret u8 z1 = ct_opaque_zero_u8();
+    if (blen > 56) {
+        for (usize i = blen; i < 64; i++)
+        invariant i >= blen && i <= 64
+        decreases 64 - i {
+            st.buf[i] = st.buf[i] & z1;
+        }
+        sha256_compress_blocks(st.h, st.buf, 0, 1);
+        blen = 0;
+    }
+    assert blen <= 56;
+    for (usize i = blen; i < 56; i++)
+    invariant i >= blen && i <= 56
+    decreases 56 - i {
+        st.buf[i] = st.buf[i] & z1;
+    }
+    store_be64(st.buf, 56, total_bits);
+    sha256_compress_blocks(st.h, st.buf, 0, 1);
+
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        assert i * 4 + 4 <= 32;
+        store_be32(out_digest, i * 4, st.h[i]);
+    }
+    sha256_zeroize(st);
+    return true;
+}
+
+/// One-shot SHA-256 producing a 32-byte `secret` digest.
+pub void sha256_secret(const secret u8[] data, noalias secret u8[] out_digest)
+requires data.len <= MAX_MSG_SIZE
+requires out_digest.len == 32
+modifies out_digest
+{
+    Sha256State st;
+    sha256_init(st);
+    _ = sha256_update(st, data);
+    _ = sha256_final_secret(st, out_digest);
+}
+
+/// One-shot SHA-256 producing a 32-byte public digest.
+pub void sha256(const u8[] data, noalias u8[] out_digest)
+requires data.len <= MAX_MSG_SIZE
+requires out_digest.len == 32
+modifies out_digest
+{
+    secret u8[32] sd;
+    sha256_secret(data, sd);
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        out_digest[i] = declassify(sd[i]);
+    }
+    wipe_secret_slice(sd);
+}
+
+// ============================================================================
+// Constant-Time RFC 2104 / RFC 4231 HMAC-SHA256
+// ============================================================================
+
+/// Caller-owned streaming HMAC-SHA256 state holding pre-keyed inner and outer states.
+pub struct HmacSha256State {
+    Sha256State inner;
+    Sha256State outer;
+}
+
+/// Zeroize all key material and intermediate hash states inside `st`.
+pub void hmac_sha256_zeroize(out HmacSha256State st)
+modifies st
+{
+    sha256_zeroize(st.inner);
+    sha256_zeroize(st.outer);
+}
+
+/// Initialize streaming HMAC-SHA256 with `secret` key material.
+/// Keys longer than 64 bytes are hashed with SHA-256 per RFC 2104 Section 2.
+pub void hmac_sha256_init(out HmacSha256State st, const secret u8[] key)
+requires key.len <= MAX_MSG_SIZE
+ensures st.inner.buf_len < 64u32
+ensures st.outer.buf_len < 64u32
+ensures st.inner.state_status == 1u32
+ensures st.outer.state_status == 1u32
+ensures st.inner.total_bytes == 64u64
+ensures st.outer.total_bytes == 64u64
+modifies st
+{
+    secret u8[64] k_block;
+    wipe_secret_slice(k_block);
+    if (key.len > 64) {
+        sha256_secret(key, k_block[0..32]);
+    } else {
+        copy_secret_small(k_block, 0, key, 0, key.len);
+    }
+
+    secret u8[64] ipad;
+    secret u8[64] opad;
+    const u8x16 ipad_mask = u8x16(0x36u8);
+    const u8x16 opad_mask = u8x16(0x5cu8);
+    for (usize j = 0; j < 4; j++)
+    invariant j <= 4
+    decreases 4 - j {
+        const usize off = j * 16;
+        assert off + 16 <= 64;
+        const secret u8x16 kv = vload_bytes(u8x16, k_block, off);
+        vstore_bytes(ipad, off, kv ^ ipad_mask);
+        vstore_bytes(opad, off, kv ^ opad_mask);
+    }
+
+    sha256_init(st.inner);
+    sha256_compress_blocks(st.inner.h, ipad, 0, 1);
+    st.inner.total_bytes = 64u64;
+    st.inner.buf_len = 0u32;
+
+    sha256_init(st.outer);
+    sha256_compress_blocks(st.outer.h, opad, 0, 1);
+    st.outer.total_bytes = 64u64;
+    st.outer.buf_len = 0u32;
+
+    wipe_secret_slice(k_block);
+    wipe_secret_slice(ipad);
+    wipe_secret_slice(opad);
+}
+
+// Validate structural consistency of a caller-supplied `HmacSha256State` by reference.
+inline i32 hmac_sha256_validate_state(out HmacSha256State st)
+ensures st.inner.buf_len == old(st.inner.buf_len)
+ensures st.inner.total_bytes == old(st.inner.total_bytes)
+ensures st.inner.state_status == old(st.inner.state_status)
+ensures st.outer.buf_len == old(st.outer.buf_len)
+ensures st.outer.total_bytes == old(st.outer.total_bytes)
+ensures st.outer.state_status == old(st.outer.state_status)
+{
+    if (st.outer.state_status != STATE_ACTIVE || st.outer.total_bytes != 64u64 || st.outer.buf_len != 0u32) {
+        return ERR_INVALID_ARG;
+    }
+    if (st.inner.state_status == STATE_OVERFLOW) {
+        return ERR_MSG_TOO_LONG;
+    }
+    if (st.inner.state_status != STATE_ACTIVE || st.inner.buf_len >= 64u32 ||
+        st.inner.total_bytes < 64u64 || st.inner.total_bytes > SHA256_MAX_BYTES) {
+        return ERR_INVALID_ARG;
+    }
+    if (u64(st.inner.buf_len) != st.inner.total_bytes % 64u64) {
+        return ERR_INVALID_ARG;
+    }
+    return ERR_OK;
+}
+
+/// Stream message bytes into `st`. Returns `false` if the inner hash hits 2^61 bytes.
+pub bool hmac_sha256_update(out HmacSha256State st, const secret u8[] data)
+requires data.len <= MAX_MSG_SIZE
+requires st.inner.buf_len < 64u32
+requires st.inner.state_status == 1u32 || st.inner.state_status == 2u32
+ensures st.inner.buf_len < 64u32
+ensures st.inner.state_status == 1u32 || st.inner.state_status == 2u32
+ensures st.outer.buf_len == old(st.outer.buf_len)
+ensures st.outer.state_status == old(st.outer.state_status)
+ensures st.outer.total_bytes == old(st.outer.total_bytes)
+modifies st
+{
+    return sha256_update(st.inner, data);
+}
+
+/// Finalize HMAC-SHA256 into 32-byte `secret` tag `out_mac` and zeroize `st`.
+pub bool hmac_sha256_final_secret(out HmacSha256State st, noalias secret u8[] out_mac)
+requires st.inner.buf_len < 64u32
+requires st.inner.state_status == 1u32 || st.inner.state_status == 2u32
+requires st.outer.buf_len < 64u32
+requires st.outer.state_status == 1u32
+requires st.outer.total_bytes <= SHA256_MAX_BYTES
+requires out_mac.len == 32
+ensures st.inner.state_status == 0u32
+ensures st.outer.state_status == 0u32
+modifies st, out_mac
+{
+    secret u8[32] inner_digest;
+    const bool ok1 = sha256_final_secret(st.inner, inner_digest);
+    if (!ok1) {
+        sha256_zeroize(st.outer);
+        wipe_secret_slice(inner_digest);
+        wipe_secret_slice(out_mac);
+        return false;
+    }
+    const bool ok2 = sha256_update(st.outer, inner_digest);
+    wipe_secret_slice(inner_digest);
+    if (!ok2) {
+        sha256_zeroize(st.outer);
+        wipe_secret_slice(out_mac);
+        return false;
+    }
+    return sha256_final_secret(st.outer, out_mac);
+}
+
+/// One-shot HMAC-SHA256 producing a 32-byte `secret` tag.
+pub void hmac_sha256_secret(
+    const secret u8[] key,
+    const secret u8[] msg,
+    noalias secret u8[] out_mac
+)
+requires key.len <= MAX_MSG_SIZE
+requires msg.len <= MAX_MSG_SIZE
+requires out_mac.len == 32
+modifies out_mac
+{
+    HmacSha256State st;
+    hmac_sha256_init(st, key);
+    _ = hmac_sha256_update(st, msg);
+    _ = hmac_sha256_final_secret(st, out_mac);
+}
+
+/// Constant-time one-shot HMAC-SHA256 verification.
+pub bool hmac_sha256_verify(
+    const secret u8[] key,
+    const secret u8[] msg,
+    const u8[] expected_mac
+)
+requires key.len <= MAX_MSG_SIZE
+requires msg.len <= MAX_MSG_SIZE
+requires expected_mac.len == 32
+{
+    secret u8[32] computed;
+    hmac_sha256_secret(key, msg, computed);
+    const bool valid = ct_declassify_eq(ct_eq_32(computed, expected_mac));
+    wipe_secret_slice(computed);
+    return valid;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+
+/// C ABI: Initialize a streaming `Sha256State`.
+export c void rhn_sha256_init(out Sha256State st) {
+    sha256_init(st);
+}
+
+/// C ABI: Stream data into an active `Sha256State`.
+/// Returns `0` on success, `-1` on invalid arguments/state, or `-3` on >= 2^61-byte overflow.
+export c i32 rhn_sha256_update(out Sha256State st, noalias const secret u8[] data) {
+    if (data.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    const i32 st_err = sha256_validate_state(st);
+    if (st_err != ERR_OK) {
+        return st_err;
+    }
+    if (st.state_status != STATE_ACTIVE || st.buf_len >= 64u32 || st.total_bytes > SHA256_MAX_BYTES) {
+        return ERR_INVALID_ARG;
+    }
+    return sha256_update(st, data) ? ERR_OK : ERR_MSG_TOO_LONG;
+}
+
+/// C ABI: Finalize a `Sha256State`, write 32-byte digest, and zeroize `st`.
+/// Consumes `st` (`state_status = 0`); calling `update` or `final` again returns `-1`.
+export c i32 rhn_sha256_final(out Sha256State st, noalias u8[] out_digest) {
+    if (out_digest.len != 32) {
+        return ERR_INVALID_ARG;
+    }
+    if (st.state_status == STATE_OVERFLOW) {
+        sha256_zeroize(st);
+        return ERR_MSG_TOO_LONG;
+    }
+    const i32 st_err = sha256_validate_state(st);
+    if (st_err != ERR_OK) {
+        return st_err;
+    }
+    if (st.state_status != STATE_ACTIVE || st.buf_len >= 64u32 || st.total_bytes > SHA256_MAX_BYTES) {
+        return ERR_INVALID_ARG;
+    }
+    secret u8[32] sd;
+    const bool ok = sha256_final_secret(st, sd);
+    if (!ok) {
+        wipe_secret_slice(sd);
+        return ERR_MSG_TOO_LONG;
+    }
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        out_digest[i] = declassify(sd[i]);
+    }
+    wipe_secret_slice(sd);
+    return ERR_OK;
+}
+
+/// C ABI: Explicitly zeroize a `Sha256State`.
+export c void rhn_sha256_zeroize(out Sha256State st) {
+    sha256_zeroize(st);
+}
+
+/// C ABI: One-shot FIPS 180-4 SHA-256.
+export c i32 rhn_sha256(noalias const u8[] data, noalias u8[] out_digest) {
+    if (data.len > MAX_MSG_SIZE || out_digest.len != 32) {
+        return ERR_INVALID_ARG;
+    }
+    sha256(data, out_digest);
+    return ERR_OK;
+}
+
+/// C ABI: Initialize a streaming `HmacSha256State` with `secret` key material.
+export c i32 rhn_hmac_sha256_init(out HmacSha256State st, noalias const secret u8[] key) {
+    if (key.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    hmac_sha256_init(st, key);
+    return ERR_OK;
+}
+
+/// C ABI: Stream message bytes into an active `HmacSha256State`.
+export c i32 rhn_hmac_sha256_update(out HmacSha256State st, noalias const secret u8[] data) {
+    if (data.len > MAX_MSG_SIZE) {
+        return ERR_INVALID_ARG;
+    }
+    const i32 st_err = hmac_sha256_validate_state(st);
+    if (st_err != ERR_OK) {
+        return st_err;
+    }
+    if (st.inner.state_status != STATE_ACTIVE || st.inner.buf_len >= 64u32 || st.inner.total_bytes > SHA256_MAX_BYTES) {
+        return ERR_INVALID_ARG;
+    }
+    return hmac_sha256_update(st, data) ? ERR_OK : ERR_MSG_TOO_LONG;
+}
+
+/// C ABI: Finalize an `HmacSha256State`, write 32-byte MAC, and zeroize `st`.
+/// Consumes `st`; calling `update` or `final` again returns `-1`.
+export c i32 rhn_hmac_sha256_final(out HmacSha256State st, noalias u8[] out_mac) {
+    if (out_mac.len != 32) {
+        return ERR_INVALID_ARG;
+    }
+    if (st.outer.state_status == STATE_ACTIVE && st.outer.total_bytes == 64u64 && st.outer.buf_len == 0u32 &&
+        st.inner.state_status == STATE_OVERFLOW) {
+        hmac_sha256_zeroize(st);
+        return ERR_MSG_TOO_LONG;
+    }
+    const i32 st_err = hmac_sha256_validate_state(st);
+    if (st_err != ERR_OK) {
+        return st_err;
+    }
+    if (st.inner.state_status != STATE_ACTIVE || st.inner.buf_len >= 64u32 ||
+        st.outer.state_status != STATE_ACTIVE || st.outer.buf_len >= 64u32 ||
+        st.outer.total_bytes > SHA256_MAX_BYTES) {
+        return ERR_INVALID_ARG;
+    }
+    secret u8[32] smac;
+    const bool ok = hmac_sha256_final_secret(st, smac);
+    if (!ok) {
+        wipe_secret_slice(smac);
+        return ERR_MSG_TOO_LONG;
+    }
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        out_mac[i] = declassify(smac[i]);
+    }
+    wipe_secret_slice(smac);
+    return ERR_OK;
+}
+
+/// C ABI: Explicitly zeroize an `HmacSha256State`.
+export c void rhn_hmac_sha256_zeroize(out HmacSha256State st) {
+    hmac_sha256_zeroize(st);
+}
+
+/// C ABI: One-shot RFC 2104 / RFC 4231 HMAC-SHA256.
+export c i32 rhn_hmac_sha256(
+    noalias const secret u8[] key,
+    noalias const secret u8[] msg,
+    noalias u8[] out_mac
+)
+{
+    if (key.len > MAX_MSG_SIZE || msg.len > MAX_MSG_SIZE || out_mac.len != 32) {
+        return ERR_INVALID_ARG;
+    }
+    secret u8[32] smac;
+    hmac_sha256_secret(key, msg, smac);
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        out_mac[i] = declassify(smac[i]);
+    }
+    wipe_secret_slice(smac);
+    return ERR_OK;
+}
+
+/// C ABI: Constant-time one-shot HMAC-SHA256 verification.
+/// Returns `0` on match, `-1` on invalid lengths, or `-2` on MAC mismatch.
+export c i32 rhn_hmac_sha256_verify(
+    noalias const secret u8[] key,
+    noalias const secret u8[] msg,
+    noalias const u8[] expected_mac
+)
+{
+    if (key.len > MAX_MSG_SIZE || msg.len > MAX_MSG_SIZE || expected_mac.len != 32) {
+        return ERR_INVALID_ARG;
+    }
+    return hmac_sha256_verify(key, msg, expected_mac) ? ERR_OK : ERR_AUTH_FAILED;
+}

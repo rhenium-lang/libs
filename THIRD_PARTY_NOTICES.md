@@ -38,7 +38,17 @@ Jean-loup Gailly        Mark Adler
 jloup@gzip.org          madler@alumni.caltech.edu
 ```
 
-*(Note: `zlib/zlib_checksum.rhn`, `zlib/zlib_inflate.rhn`, `png/png_filters.rhn`, and `png/png_codec.rhn` are clean-room Rhenium implementations of the public ISO 3309, RFC 1950, RFC 1951, and ISO 15948 / RFC 2083 specifications.)*
+*(Note: `zlib/zlib_checksum.rhn`, `zlib/zlib_inflate.rhn`, `png/png_filters.rhn`, `png/png_codec.rhn`, and `crypto/*.rhn` are clean-room Rhenium implementations of the public ISO 3309, RFC 1950, RFC 1951, ISO 15948 / RFC 2083, RFC 8439, FIPS 180-4, RFC 2104 / RFC 4231, and BLAKE3 specifications.)*
+
+---
+
+## Test Vector Data Attributions
+
+### Official BLAKE3 Test Vectors (`crypto/test/blake3_official_vectors.h`)
+
+- **Upstream project:** [https://github.com/BLAKE3-team/BLAKE3](https://github.com/BLAKE3-team/BLAKE3) (`test_vectors/test_vectors.json`)
+- **Usage:** Static test-vector header compiled only into the `crypto/test/test_crypto.c` verification suite (not linked into `librhenium_crypto.a`).
+- **License:** Dual-licensed under CC0-1.0 OR Apache-2.0 (`SPDX-License-Identifier: CC0-1.0 OR Apache-2.0`).
 
 ---
 
@@ -50,3 +60,4 @@ The library modules themselves have **zero external third-party C/C++ codec depe
 | --- | --- | --- |
 | **zlib** (`-lz`, `<zlib.h>`) | zlib License | Differential cross-verification and benchmarking in `zlib/test/test_zlib.c`, `png/test/test_png_vs_libpng.c`, and `png/bench/bench_png.c` |
 | **libpng** (`-lpng`, `<png.h>`) | libpng License (libpng-2.0) | Differential cross-verification and benchmarking in `png/test/test_png_vs_libpng.c` and `png/bench/bench_png.c` |
+| **OpenSSL (`libcrypto`)** (`-lcrypto`, `<openssl/evp.h>`, `<openssl/hmac.h>`) | Apache-2.0 | Optional differential cross-verification and benchmarking in `crypto/test/test_crypto.c` and `crypto/bench/bench_crypto.c` |
