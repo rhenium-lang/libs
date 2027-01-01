@@ -1,0 +1,1605 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Clean-room, zero-allocation BIP-173 Bech32, BIP-350 Bech32m (+ SegWit
+//! v0..v16), RFC 4648 Base32 / Base32hex / Crockford Base32, and Bitcoin
+//! Base58 / Base58Check (via certified `crypto.sha256`) codecs (`bech32.codec`).
+//!
+//! Features:
+//!   - BIP-173 Bech32 & BIP-350 Bech32m:
+//!     * Exact polymod checksum distinguishing Bech32 (`1`) vs Bech32m
+//!       (`0x2bc830a3`), strict HRP validation (`1..=83` ASCII `33..=126`),
+//!       mixed-case rejection across the entire string, last-`'1'` separator
+//!       parsing, configurable `max_len` (`90` BIP-173/350 default up to `4096`
+//!       for BOLT11/Nostr/Age; note BIP-173's 4-error guarantee holds up to 90
+//!       chars and the BCH code has period 1,023).
+//!     * General `convert_bits` (`1..=8` <-> `1..=8` bits) with strict BIP-173
+//!       padding & non-zero trailing pad bit rejection (`ERR_INVALID_PADDING`).
+//!     * SegWit `bech32_encode_segwit` / `bech32_decode_segwit` enforcing
+//!       BIP-173 for witness v0 (exact 20 or 32 bytes) and BIP-350 for witness
+//!       v1..v16 (`2..=40` bytes).
+//!   - RFC 4648 Base32 (`STD`, `HEX`) & Crockford Base32:
+//!     * Padded/unpadded encode and strict canonical decode rejecting invalid
+//!       lengths, misplaced/non-canonical `'='` padding, non-alphabet bytes,
+//!       and non-zero trailing pad bits (`ERR_INVALID_PADDING`). Crockford uses
+//!       RFC 4648 left-aligned byte packing, rejects hyphens/check symbols and
+//!       `U`/`u`, is case-sensitive by default, and maps `I`/`L`->`1`, `O`->`0`
+//!       under `BASE32_FLAG_FORGIVING` (plus lowercase with `IGNORE_CASE`).
+//!   - Bitcoin Base58 & Base58Check:
+//!     * Zero-heap fixed-scratch base-256 <-> base-58 conversion preserving
+//!       leading `0x00` / `'1'` bytes accurately (`<= 1,024` B raw encodes
+//!       within `<= 1,400` B and decodes back cleanly; arbitrary `1,400`-char
+//!       inputs decode up to `1,400` B when `dst` is sized accordingly).
+//!     * Base58Check double-SHA256 4-byte checksum delegating to the certified
+//!       constant-time `crypto.sha256` module (`<= 1,020` B payload).
+//!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), no libc
+//!     runtime calls beyond compiler-emitted freestanding `memcpy`/`memset`
+//!     and certified `crypto.sha256`, with memory/bounds/overflow/termination
+//!     safety certified under `--minimal-tcb` (`domain_step=0`), built with
+//!     `--verify-translation` and `--checked-exports`.
+//!   - Side-channel note: only `crypto.sha256` is constant-time; these codecs
+//!     use data-dependent branches/table lookups and do not zeroize stack
+//!     scratch buffers (do not assume constant-time secrecy for private keys).
+module bech32.codec;
+import crypto.sha256 as sha256;
+// ============================================================================
+// Status Codes & Constants
+// ============================================================================
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID_ARG = -1;
+pub const i32 ERR_INVALID_SYNTAX = -2;
+pub const i32 ERR_INVALID_CHECKSUM = -3;
+pub const i32 ERR_INVALID_PADDING = -4;
+pub const i32 ERR_BUFFER_TOO_SMALL = -5;
+// Bech32 / Bech32m variants & limits (BIP-173 & BIP-350)
+pub const u8 BECH32_VARIANT_BECH32 = 1u8;
+pub const u8 BECH32_VARIANT_BECH32M = 2u8;
+pub const usize BECH32_MIN_HRP_LEN = 1;
+pub const usize BECH32_MAX_HRP_LEN = 83;
+pub const usize BECH32_CHECKSUM_LEN = 6;
+pub const usize BECH32_DEFAULT_MAX_LEN = 90;
+pub const usize BECH32_EXTENDED_MAX_LEN = 4_096;
+// SegWit witness version & program limits (BIP-173 & BIP-350)
+pub const u8 SEGWIT_MAX_VERSION = 16u8;
+pub const usize SEGWIT_MIN_PROG_LEN = 2;
+pub const usize SEGWIT_MAX_PROG_LEN = 40;
+// Base32 variants, flags & round-trip closed limits
+pub const u8 BASE32_STD = 0u8;
+pub const u8 BASE32_HEX = 1u8;
+pub const u8 BASE32_CROCKFORD = 2u8;
+pub const u8 BASE32_FLAG_PADDED = 1u8;
+pub const u8 BASE32_FLAG_IGNORE_CASE = 2u8;
+pub const u8 BASE32_FLAG_FORGIVING = 4u8;
+pub const usize MAX_BASE32_RAW_LEN = 1_048_576; // 1 MiB
+pub const usize MAX_BASE32_ENC_LEN = 1_677_728; // ceil(1 MiB / 5) * 8 (exact closure)
+pub const usize MAX_CONVERT_LEN = 1_048_576; // 1 MiB
+// Base58 / Base58Check DoS-resistant round-trip closed limits (no heap!)
+pub const usize MAX_BASE58_RAW_LEN = 1_024;
+pub const usize MAX_BASE58_ENC_LEN = 1_400; // ceil(1024 * log(256)/log(58)) = 1399 <= 1400
+pub const usize MAX_BASE58CHECK_PAYLOAD_LEN = 1_020; // + 4 checksum bytes == 1024
+// Alphabets
+const u8[32] BECH32_ALPH = {
+    b'q', b'p', b'z', b'r', b'y', b'9', b'x', b'8', b'g', b'f', b'2', b't', b'v', b'd', b'w', b'0', b's', b'3', b'j',
+    b'n', b'5', b'4', b'k', b'h', b'c', b'e', b'6', b'm', b'u', b'a', b'7', b'l',
+};
+const u8[32] BASE32_STD_ALPH = {
+    b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H', b'I', b'J', b'K', b'L', b'M', b'N', b'O', b'P', b'Q', b'R', b'S',
+    b'T', b'U', b'V', b'W', b'X', b'Y', b'Z', b'2', b'3', b'4', b'5', b'6', b'7',
+};
+const u8[32] BASE32_HEX_ALPH = {
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H', b'I',
+    b'J', b'K', b'L', b'M', b'N', b'O', b'P', b'Q', b'R', b'S', b'T', b'U', b'V',
+};
+const u8[32] BASE32_CROCKFORD_ALPH = {
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H', b'J',
+    b'K', b'M', b'N', b'P', b'Q', b'R', b'S', b'T', b'V', b'W', b'X', b'Y', b'Z',
+};
+const u8[58] BASE58_ALPH = {
+    b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H', b'J', b'K',
+    b'L', b'M', b'N', b'P', b'Q', b'R', b'S', b'T', b'U', b'V', b'W', b'X', b'Y', b'Z', b'a', b'b', b'c', b'd', b'e',
+    b'f', b'g', b'h', b'i', b'j', b'k', b'm', b'n', b'o', b'p', b'q', b'r', b's', b't', b'u', b'v', b'w', b'x', b'y',
+    b'z',
+};
+// ============================================================================
+// Low-Level Slice Helpers
+// ============================================================================
+inline void copy_bytes(const u8[] src, usize src_off, noalias u8[] dst, usize dst_off, usize count)
+requires src_off <= src.len && count <= src.len - src_off
+requires dst_off <= dst.len && count <= dst.len - dst_off
+modifies dst
+{
+    for (usize i = 0; i < count; i++)
+    invariant i <= count
+    decreases count - i {
+        dst[dst_off + i] = src[src_off + i];
+    }
+}
+
+inline void fill_bytes(noalias u8[] dst, usize dst_off, usize count, u8 val)
+requires dst_off <= dst.len && count <= dst.len - dst_off
+modifies dst
+{
+    for (usize i = 0; i < count; i++)
+    invariant i <= count
+    decreases count - i {
+        dst[dst_off + i] = val;
+    }
+}
+
+inline u8 ascii_to_lower(u8 c) {
+    if (c >= b'A' && c <= b'Z') {
+        return (c - b'A') + b'a';
+    }
+    return c;
+}
+
+// ============================================================================
+// 1. BIP-173 Bech32 & BIP-350 Bech32m Codec + convert_bits + SegWit
+// ============================================================================
+inline u32 bech32_polymod_step(u32 chk, u8 val5)
+requires val5 <= 31u8
+{
+    const u32 b = chk >> 25u32;
+    u32 c = ((chk & 0x01ffffffu32) << 5u32) ^ u32(val5);
+    if ((b & 1u32) != 0u32) {
+        c = c ^ 0x3b6a57b2u32;
+    }
+    if ((b & 2u32) != 0u32) {
+        c = c ^ 0x26508e6du32;
+    }
+    if ((b & 4u32) != 0u32) {
+        c = c ^ 0x1ea119fau32;
+    }
+    if ((b & 8u32) != 0u32) {
+        c = c ^ 0x3d4233ddu32;
+    }
+    if ((b & 16u32) != 0u32) {
+        c = c ^ 0x2a1462b3u32;
+    }
+    return c;
+}
+
+/// Decode a lowercased Bech32 character to `0..=31`, or `32` if invalid.
+u8 bech32_decode_lower_char(u8 c)
+ensures result <= 32u8
+{
+    if (c == b'q') {
+        return 0u8;
+    }
+    if (c == b'p') {
+        return 1u8;
+    }
+    if (c == b'z') {
+        return 2u8;
+    }
+    if (c == b'r') {
+        return 3u8;
+    }
+    if (c == b'y') {
+        return 4u8;
+    }
+    if (c == b'9') {
+        return 5u8;
+    }
+    if (c == b'x') {
+        return 6u8;
+    }
+    if (c == b'8') {
+        return 7u8;
+    }
+    if (c == b'g') {
+        return 8u8;
+    }
+    if (c == b'f') {
+        return 9u8;
+    }
+    if (c == b'2') {
+        return 10u8;
+    }
+    if (c == b't') {
+        return 11u8;
+    }
+    if (c == b'v') {
+        return 12u8;
+    }
+    if (c == b'd') {
+        return 13u8;
+    }
+    if (c == b'w') {
+        return 14u8;
+    }
+    if (c == b'0') {
+        return 15u8;
+    }
+    if (c == b's') {
+        return 16u8;
+    }
+    if (c == b'3') {
+        return 17u8;
+    }
+    if (c == b'j') {
+        return 18u8;
+    }
+    if (c == b'n') {
+        return 19u8;
+    }
+    if (c == b'5') {
+        return 20u8;
+    }
+    if (c == b'4') {
+        return 21u8;
+    }
+    if (c == b'k') {
+        return 22u8;
+    }
+    if (c == b'h') {
+        return 23u8;
+    }
+    if (c == b'c') {
+        return 24u8;
+    }
+    if (c == b'e') {
+        return 25u8;
+    }
+    if (c == b'6') {
+        return 26u8;
+    }
+    if (c == b'm') {
+        return 27u8;
+    }
+    if (c == b'u') {
+        return 28u8;
+    }
+    if (c == b'a') {
+        return 29u8;
+    }
+    if (c == b'7') {
+        return 30u8;
+    }
+    if (c == b'l') {
+        return 31u8;
+    }
+    return 32u8;
+}
+
+/// Validate a Bech32 HRP slice (`1..=83` bytes, ASCII `33..=126`, no mixed case).
+bool validate_bech32_hrp(const u8[] hrp) {
+    if (hrp.len < BECH32_MIN_HRP_LEN || hrp.len > BECH32_MAX_HRP_LEN) {
+        return false;
+    }
+    bool has_lower = false;
+    bool has_upper = false;
+    for (usize i = 0; i < hrp.len; i++)
+    invariant i <= hrp.len
+    decreases hrp.len - i {
+        const u8 c = hrp[i];
+        if (c < 33u8 || c > 126u8) {
+            return false;
+        }
+        if (c >= b'a' && c <= b'z') {
+            has_lower = true;
+        }
+        if (c >= b'A' && c <= b'Z') {
+            has_upper = true;
+        }
+    }
+    return !(has_lower && has_upper);
+}
+
+/// Feed lowercased HRP expansion (`high 3 bits...`, `0`, `low 5 bits...`) into polymod.
+u32 polymod_hrp_slice(const u8[] src, usize hrp_len)
+requires hrp_len >= 1 && hrp_len <= BECH32_MAX_HRP_LEN && hrp_len <= src.len
+{
+    u32 chk = 1u32;
+    for (usize i = 0; i < hrp_len; i++)
+    invariant i <= hrp_len
+    decreases hrp_len - i {
+        const u8 lc = ascii_to_lower(src[i]);
+        chk = bech32_polymod_step(chk, (lc >> 5u8) & 0x07u8);
+    }
+    chk = bech32_polymod_step(chk, 0u8);
+    for (usize i = 0; i < hrp_len; i++)
+    invariant i <= hrp_len
+    decreases hrp_len - i {
+        const u8 lc = ascii_to_lower(src[i]);
+        chk = bech32_polymod_step(chk, lc & 0x1fu8);
+    }
+    return chk;
+}
+
+/// Encode a BIP-173 Bech32 (`BECH32_VARIANT_BECH32 = 1`) or BIP-350 Bech32m
+/// (`BECH32_VARIANT_BECH32M = 2`) string into `dst` (canonical lowercase).
+/// `max_len` must be in `8..=BECH32_EXTENDED_MAX_LEN` (use `90` for BIP-173/350).
+/// Atomic: leaves `dst` untouched and sets `out_len = 0` on any error.
+pub i32 bech32_encode(
+    const u8[] hrp,
+    const u8[] data5,
+    u8 variant,
+    usize max_len,
+    noalias u8[] dst,
+    out usize out_len
+)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (variant != BECH32_VARIANT_BECH32 && variant != BECH32_VARIANT_BECH32M) {
+        return ERR_INVALID_ARG;
+    }
+    if (max_len < 8 || max_len > BECH32_EXTENDED_MAX_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (hrp.len < BECH32_MIN_HRP_LEN || hrp.len > BECH32_MAX_HRP_LEN || !validate_bech32_hrp(hrp)) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (data5.len > BECH32_EXTENDED_MAX_LEN) {
+        return ERR_INVALID_SYNTAX;
+    }
+    const usize off_sep = hrp.len;
+    const usize off_data = off_sep + 1;
+    const usize off_chk = off_data + data5.len;
+    const usize total_len = off_chk + BECH32_CHECKSUM_LEN;
+    if (total_len > max_len) {
+        return ERR_INVALID_SYNTAX;
+    }
+    for (usize i = 0; i < data5.len; i++)
+    invariant i <= data5.len
+    decreases data5.len - i {
+        if (data5[i] > 31u8) {
+            return ERR_INVALID_ARG;
+        }
+    }
+    if (dst.len < total_len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    u32 chk = polymod_hrp_slice(hrp, hrp.len);
+    for (usize i = 0; i < data5.len; i++)
+    invariant i <= data5.len
+    decreases data5.len - i {
+        const u8 v = data5[i];
+        if (v > 31u8) {
+            return ERR_INVALID_ARG;
+        }
+        chk = bech32_polymod_step(chk, v);
+    }
+    for (usize k = 0; k < 6; k++)
+    invariant k <= 6
+    decreases 6 - k {
+        chk = bech32_polymod_step(chk, 0u8);
+    }
+    const u32 target = (variant == BECH32_VARIANT_BECH32) ? 1u32 : 0x2bc830a3u32;
+    const u32 pmod = chk ^ target;
+    for (usize i = 0; i < hrp.len; i++)
+    invariant i <= hrp.len
+    decreases hrp.len - i {
+        dst[i] = ascii_to_lower(hrp[i]);
+    }
+    dst[off_sep] = b'1';
+    for (usize i = 0; i < data5.len; i++)
+    invariant i <= data5.len
+    decreases data5.len - i {
+        const u8 v = data5[i] & 0x1fu8;
+        dst[off_data + i] = BECH32_ALPH[usize(v)];
+    }
+    dst[off_chk + 0] = BECH32_ALPH[usize((pmod >> 25u32) & 0x1fu32)];
+    dst[off_chk + 1] = BECH32_ALPH[usize((pmod >> 20u32) & 0x1fu32)];
+    dst[off_chk + 2] = BECH32_ALPH[usize((pmod >> 15u32) & 0x1fu32)];
+    dst[off_chk + 3] = BECH32_ALPH[usize((pmod >> 10u32) & 0x1fu32)];
+    dst[off_chk + 4] = BECH32_ALPH[usize((pmod >> 5u32) & 0x1fu32)];
+    dst[off_chk + 5] = BECH32_ALPH[usize(pmod & 0x1fu32)];
+    out_len = total_len;
+    return ERR_OK;
+}
+
+/// Decode a BIP-173 Bech32 or BIP-350 Bech32m string, returning the lowercased
+/// HRP in `hrp_dst`, 5-bit payload values (`0..=31`) in `data_dst`, and detected
+/// checksum variant (`BECH32_VARIANT_BECH32 = 1` or `BECH32_VARIANT_BECH32M = 2`).
+/// Atomic: leaves `hrp_dst` and `data_dst` untouched and zeroes all `out_*` on error.
+pub i32 bech32_decode(
+    const u8[] src,
+    usize max_len,
+    noalias u8[] hrp_dst,
+    out usize out_hrp_len,
+    noalias u8[] data_dst,
+    out usize out_data_len,
+    out u8 out_variant
+)
+ensures out_hrp_len <= hrp_dst.len
+ensures out_data_len <= data_dst.len
+ensures out_variant <= 2u8
+modifies hrp_dst, out_hrp_len, data_dst, out_data_len, out_variant
+{
+    out_hrp_len = 0;
+    out_data_len = 0;
+    out_variant = 0u8;
+    if (max_len < 8 || max_len > BECH32_EXTENDED_MAX_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (src.len < 8 || src.len > max_len) {
+        return ERR_INVALID_SYNTAX;
+    }
+    bool has_lower = false;
+    bool has_upper = false;
+    bool found_sep = false;
+    usize sep_pos = 0;
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len && sep_pos < src.len
+    decreases src.len - i {
+        const u8 c = src[i];
+        if (c < 33u8 || c > 126u8) {
+            return ERR_INVALID_SYNTAX;
+        }
+        if (c >= b'a' && c <= b'z') {
+            has_lower = true;
+        }
+        if (c >= b'A' && c <= b'Z') {
+            has_upper = true;
+        }
+        if (c == b'1') {
+            found_sep = true;
+            sep_pos = i;
+        }
+    }
+    if (has_lower && has_upper) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (!found_sep || sep_pos < BECH32_MIN_HRP_LEN || sep_pos > BECH32_MAX_HRP_LEN) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (src.len - sep_pos < 7) {
+        return ERR_INVALID_SYNTAX;
+    }
+    const usize data_start = sep_pos + 1;
+    const usize data_total = src.len - data_start;
+    assert data_total >= 6;
+    const usize payload_len = data_total - 6;
+    // Validate ALL data+checksum characters BEFORE verifying checksum (syntax > checksum).
+    u32 chk = polymod_hrp_slice(src, sep_pos);
+    for (usize i = 0; i < data_total; i++)
+    invariant i <= data_total
+    decreases data_total - i {
+        const u8 d = bech32_decode_lower_char(ascii_to_lower(src[data_start + i]));
+        if (d > 31u8) {
+            return ERR_INVALID_SYNTAX;
+        }
+        chk = bech32_polymod_step(chk, d);
+    }
+    u8 variant = 0u8;
+    if (chk == 1u32) {
+        variant = BECH32_VARIANT_BECH32;
+    } else if (chk == 0x2bc830a3u32) {
+        variant = BECH32_VARIANT_BECH32M;
+    } else {
+        return ERR_INVALID_CHECKSUM;
+    }
+    if (hrp_dst.len < sep_pos || data_dst.len < payload_len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    for (usize i = 0; i < sep_pos; i++)
+    invariant i <= sep_pos
+    decreases sep_pos - i {
+        hrp_dst[i] = ascii_to_lower(src[i]);
+    }
+    for (usize i = 0; i < payload_len; i++)
+    invariant i <= payload_len
+    decreases payload_len - i {
+        const u8 d = bech32_decode_lower_char(ascii_to_lower(src[data_start + i]));
+        data_dst[i] = d & 0x1fu8;
+    }
+    out_hrp_len = sep_pos;
+    out_data_len = payload_len;
+    out_variant = variant;
+    return ERR_OK;
+}
+
+/// Left-shift a 16-bit value by `0..=8` bits using pure checked linear arithmetic.
+u32 shl_u16_le8(u32 x, u32 k)
+requires x <= 0x0000ffffu32 && k <= 8u32
+ensures result <= 0x00ffffffu32
+{
+    if (k == 0u32) {
+        return x;
+    }
+    if (k == 1u32) {
+        return x * 2u32;
+    }
+    if (k == 2u32) {
+        return x * 4u32;
+    }
+    if (k == 3u32) {
+        return x * 8u32;
+    }
+    if (k == 4u32) {
+        return x * 16u32;
+    }
+    if (k == 5u32) {
+        return x * 32u32;
+    }
+    if (k == 6u32) {
+        return x * 64u32;
+    }
+    if (k == 7u32) {
+        return x * 128u32;
+    }
+    return x * 256u32;
+}
+
+/// Convert groups of `from_bits`-bit values (`1..=8`) into `to_bits`-bit values (`1..=8`).
+/// When `pad == false`, strictly enforces BIP-173 padding rules (rejects excess
+/// `>= from_bits` trailing zero bits and any non-zero trailing pad bits with
+/// `ERR_INVALID_PADDING`).
+/// Atomic: validates input symbols, padding, and output capacity before writing `dst`.
+pub i32 convert_bits(const u8[] src, u8 from_bits, u8 to_bits, bool pad, noalias u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (from_bits < 1u8 || from_bits > 8u8 || to_bits < 1u8 || to_bits > 8u8) {
+        return ERR_INVALID_ARG;
+    }
+    if (src.len > MAX_CONVERT_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    const u32 fbits = u32(from_bits);
+    const u32 tbits = u32(to_bits);
+    const u32 maxv = (1u32 << tbits) - 1u32;
+    // Pass 1: validate input symbols, padding, and compute exact output length without touching `dst`.
+    u32 acc = 0u32;
+    u32 bits = 0u32;
+    usize needed = 0;
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len && bits < tbits && acc <= 0x0000ffffu32 && needed <= i * 8
+    decreases src.len - i {
+        const u8 v = src[i];
+        if (from_bits < 8u8) {
+            if ((v >> from_bits) != 0u8) {
+                return ERR_INVALID_ARG;
+            }
+        }
+        const u32 next_acc = (shl_u16_le8(acc, fbits) | u32(v)) & 0x0000ffffu32;
+        if (next_acc <= 0x0000ffffu32) {
+            acc = next_acc;
+        }
+        bits += fbits;
+        while (bits >= tbits)
+        invariant bits <= 16u32 && needed <= i * 8 + 8
+        decreases bits {
+            bits -= tbits;
+            if (needed < i * 8 + 8) {
+                needed += 1;
+            }
+        }
+    }
+    if (pad) {
+        if (bits > 0u32) {
+            needed += 1;
+        }
+    } else {
+        if (bits >= fbits) {
+            return ERR_INVALID_PADDING;
+        }
+        if (bits > 0u32) {
+            const u32 rem = shl_u16_le8(acc, tbits - bits) & maxv;
+            if (rem != 0u32) {
+                return ERR_INVALID_PADDING;
+            }
+        }
+    }
+    if (dst.len < needed) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    // Pass 2: emit exact output groups into `dst`.
+    acc = 0u32;
+    bits = 0u32;
+    usize pos = 0;
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len && bits < tbits && acc <= 0x0000ffffu32 && pos <= dst.len
+    decreases src.len - i {
+        const u8 v = src[i];
+        const u32 next_acc = (shl_u16_le8(acc, fbits) | u32(v)) & 0x0000ffffu32;
+        if (next_acc <= 0x0000ffffu32) {
+            acc = next_acc;
+        }
+        bits += fbits;
+        while (bits >= tbits)
+        invariant bits <= 16u32 && pos <= dst.len
+        decreases bits {
+            bits -= tbits;
+            if (pos < dst.len) {
+                dst[pos] = u8((acc >> bits) & maxv);
+                pos += 1;
+            }
+        }
+    }
+    if (pad && bits > 0u32) {
+        if (pos < dst.len) {
+            dst[pos] = u8(shl_u16_le8(acc, tbits - bits) & maxv);
+            pos += 1;
+        }
+    }
+    out_len = pos;
+    return ERR_OK;
+}
+
+/// Encode a BIP-173 / BIP-350 SegWit address (`witver` in `0..=16`, `witprog`
+/// `2..=40` bytes; exact `20` or `32` bytes when `witver == 0`). Automatically
+/// selects Bech32 for v0 and Bech32m for v1..v16, enforcing the 90-char limit.
+/// Atomic: leaves `dst` untouched and sets `out_len = 0` on error.
+pub i32 bech32_encode_segwit(
+    const u8[] hrp,
+    u8 witver,
+    const u8[] witprog,
+    noalias u8[] dst,
+    out usize out_len
+)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (witver > SEGWIT_MAX_VERSION) {
+        return ERR_INVALID_ARG;
+    }
+    if (witprog.len < SEGWIT_MIN_PROG_LEN || witprog.len > SEGWIT_MAX_PROG_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (witver == 0u8 && witprog.len != 20 && witprog.len != 32) {
+        return ERR_INVALID_ARG;
+    }
+    u8[65] data5;
+    data5[0] = witver;
+    u8[64] conv;
+    usize conv_len = 0;
+    const i32 rc = convert_bits(witprog, 8u8, 5u8, true, conv, conv_len);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    for (usize i = 0; i < conv_len; i++)
+    invariant i <= conv_len && conv_len <= 64
+    decreases conv_len - i {
+        data5[1 + i] = conv[i];
+    }
+    const u8 variant = (witver == 0u8) ? BECH32_VARIANT_BECH32 : BECH32_VARIANT_BECH32M;
+    return bech32_encode(hrp, data5[0..1 + conv_len], variant, BECH32_DEFAULT_MAX_LEN, dst, out_len);
+}
+
+/// Decode a BIP-173 / BIP-350 SegWit address matching `expected_hrp`
+/// (case-insensitive HRP match after strict validation, 90-char limit, v0 uses
+/// Bech32 with 20/32-byte program, v1..v16 uses Bech32m with 2..=40-byte program).
+/// Atomic: leaves `out_prog` untouched and zeroes `out_witver`/`out_prog_len` on error.
+pub i32 bech32_decode_segwit(
+    const u8[] expected_hrp,
+    const u8[] addr,
+    out u8 out_witver,
+    noalias u8[] out_prog,
+    out usize out_len
+)
+ensures out_witver <= SEGWIT_MAX_VERSION
+ensures out_len <= out_prog.len
+modifies out_witver, out_prog, out_len
+{
+    out_witver = 0u8;
+    out_len = 0;
+    if (!validate_bech32_hrp(expected_hrp)) {
+        return ERR_INVALID_ARG;
+    }
+    u8[83] hrp_buf;
+    u8[83] data_buf;
+    usize hrp_len = 0;
+    usize data_len = 0;
+    u8 variant = 0u8;
+    const i32 rc = bech32_decode(addr, BECH32_DEFAULT_MAX_LEN, hrp_buf, hrp_len, data_buf, data_len, variant);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (hrp_len != expected_hrp.len) {
+        return ERR_INVALID_SYNTAX;
+    }
+    for (usize i = 0; i < hrp_len; i++)
+    invariant i <= hrp_len
+    decreases hrp_len - i {
+        if (hrp_buf[i] != ascii_to_lower(expected_hrp[i])) {
+            return ERR_INVALID_SYNTAX;
+        }
+    }
+    if (data_len < 1) {
+        return ERR_INVALID_SYNTAX;
+    }
+    const u8 witver = data_buf[0];
+    if (witver > SEGWIT_MAX_VERSION) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (witver == 0u8 && variant != BECH32_VARIANT_BECH32) {
+        return ERR_INVALID_CHECKSUM;
+    }
+    if (witver > 0u8 && variant != BECH32_VARIANT_BECH32M) {
+        return ERR_INVALID_CHECKSUM;
+    }
+    u8[64] prog_buf;
+    usize prog_len = 0;
+    const i32 rc_conv = convert_bits(data_buf[1..data_len], 5u8, 8u8, false, prog_buf, prog_len);
+    if (rc_conv != ERR_OK) {
+        return rc_conv;
+    }
+    if (prog_len < SEGWIT_MIN_PROG_LEN || prog_len > SEGWIT_MAX_PROG_LEN) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (witver == 0u8 && prog_len != 20 && prog_len != 32) {
+        return ERR_INVALID_SYNTAX;
+    }
+    if (out_prog.len < prog_len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    copy_bytes(prog_buf, 0, out_prog, 0, prog_len);
+    out_witver = witver;
+    out_len = prog_len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 2. RFC 4648 Base32 / Base32hex & Crockford Base32 Codec
+// ============================================================================
+inline u8 base32_encode_sym(u8 variant, u8 val5)
+requires variant <= 2u8 && val5 <= 31u8
+{
+    if (variant == BASE32_STD) {
+        return BASE32_STD_ALPH[usize(val5)];
+    }
+    if (variant == BASE32_HEX) {
+        return BASE32_HEX_ALPH[usize(val5)];
+    }
+    return BASE32_CROCKFORD_ALPH[usize(val5)];
+}
+
+/// Decode a single Base32 symbol for `STD`, `HEX`, or `CROCKFORD`, returning `0..=31` or `32` if invalid.
+u8 base32_decode_char(u8 c, u8 variant, bool ignore_case, bool forgiving)
+requires variant <= 2u8
+ensures result <= 32u8
+{
+    u8 ch = c;
+    if (ignore_case && ch >= b'a' && ch <= b'z') {
+        ch = (ch - b'a') + b'A';
+    }
+    if (variant == BASE32_STD) {
+        if (ch >= b'A' && ch <= b'Z') {
+            return ch - b'A';
+        }
+        if (ch >= b'2' && ch <= b'7') {
+            return (ch - b'2') + 26u8;
+        }
+        return 32u8;
+    }
+    if (variant == BASE32_HEX) {
+        if (ch >= b'0' && ch <= b'9') {
+            return ch - b'0';
+        }
+        if (ch >= b'A' && ch <= b'V') {
+            return (ch - b'A') + 10u8;
+        }
+        return 32u8;
+    }
+    // BASE32_CROCKFORD
+    if (ch >= b'0' && ch <= b'9') {
+        return ch - b'0';
+    }
+    if (ch >= b'A' && ch <= b'H') {
+        return (ch - b'A') + 10u8;
+    }
+    if (ch == b'J' || ch == b'K') {
+        return (ch - b'J') + 18u8;
+    }
+    if (ch == b'M' || ch == b'N') {
+        return (ch - b'M') + 20u8;
+    }
+    if (ch >= b'P' && ch <= b'T') {
+        return (ch - b'P') + 22u8;
+    }
+    if (ch >= b'V' && ch <= b'Z') {
+        return (ch - b'V') + 27u8;
+    }
+    if (forgiving) {
+        if (ch == b'O') {
+            return 0u8;
+        }
+        if (ch == b'I' || ch == b'L') {
+            return 1u8;
+        }
+    }
+    return 32u8;
+}
+
+/// Compute exact encoded length for RFC 4648 Base32 / Base32hex / Crockford Base32.
+/// Rejects `raw_len > MAX_BASE32_RAW_LEN`, `variant > 2`, unknown encode flags (`> 1`),
+/// and `BASE32_CROCKFORD` combined with `BASE32_FLAG_PADDED`.
+pub i32 base32_encoded_len(usize raw_len, u8 variant, u8 flags, out usize out_len)
+ensures out_len <= MAX_BASE32_ENC_LEN
+modifies out_len
+{
+    out_len = 0;
+    if (variant > BASE32_CROCKFORD || flags > BASE32_FLAG_PADDED) {
+        return ERR_INVALID_ARG;
+    }
+    if (variant == BASE32_CROCKFORD && (flags & BASE32_FLAG_PADDED) != 0u8) {
+        return ERR_INVALID_ARG;
+    }
+    if (raw_len > MAX_BASE32_RAW_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    const usize full_groups = raw_len / 5;
+    const usize rem = raw_len % 5;
+    if (rem == 0) {
+        out_len = full_groups * 8;
+        return ERR_OK;
+    }
+    if ((flags & BASE32_FLAG_PADDED) != 0u8) {
+        out_len = (full_groups + 1) * 8;
+        return ERR_OK;
+    }
+    usize tail = 0;
+    if (rem == 1) {
+        tail = 2;
+    } else if (rem == 2) {
+        tail = 4;
+    } else if (rem == 3) {
+        tail = 5;
+    } else {
+        tail = 7;
+    }
+    out_len = full_groups * 8 + tail;
+    return ERR_OK;
+}
+
+void base32_encode_full_groups(const u8[] src, usize full_groups, u8 variant, noalias u8[] dst)
+requires variant <= 2u8 && src.len <= MAX_BASE32_RAW_LEN
+requires full_groups <= MAX_BASE32_RAW_LEN / 5
+requires full_groups * 5 <= src.len
+requires dst.len >= full_groups * 8
+modifies dst
+{
+    for (usize g = 0; g < full_groups; g++)
+    invariant g <= full_groups
+    decreases full_groups - g {
+        const usize si = g * 5;
+        const usize di = g * 8;
+        assert si + 5 <= src.len;
+        assert di + 8 <= dst.len;
+        const u8 b0 = src[si + 0];
+        const u8 b1 = src[si + 1];
+        const u8 b2 = src[si + 2];
+        const u8 b3 = src[si + 3];
+        const u8 b4 = src[si + 4];
+        dst[di + 0] = base32_encode_sym(variant, (b0 >> 3u8) & 0x1fu8);
+        dst[di + 1] = base32_encode_sym(variant, ((b0 & 0x07u8) << 2u8) | ((b1 >> 6u8) & 0x03u8));
+        dst[di + 2] = base32_encode_sym(variant, (b1 >> 1u8) & 0x1fu8);
+        dst[di + 3] = base32_encode_sym(variant, ((b1 & 0x01u8) << 4u8) | ((b2 >> 4u8) & 0x0fu8));
+        dst[di + 4] = base32_encode_sym(variant, ((b2 & 0x0fu8) << 1u8) | ((b3 >> 7u8) & 0x01u8));
+        dst[di + 5] = base32_encode_sym(variant, (b3 >> 2u8) & 0x1fu8);
+        dst[di + 6] = base32_encode_sym(variant, ((b3 & 0x03u8) << 3u8) | ((b4 >> 5u8) & 0x07u8));
+        dst[di + 7] = base32_encode_sym(variant, b4 & 0x1fu8);
+    }
+}
+
+/// Encode `src` into RFC 4648 Base32, Base32hex, or Crockford Base32.
+/// Atomic: leaves `dst` untouched and sets `out_len = 0` on any error.
+pub i32 base32_encode(const u8[] src, u8 variant, u8 flags, noalias u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (variant > BASE32_CROCKFORD || flags > BASE32_FLAG_PADDED) {
+        return ERR_INVALID_ARG;
+    }
+    const bool padded = (flags & BASE32_FLAG_PADDED) != 0u8;
+    if (variant == BASE32_CROCKFORD && padded) {
+        return ERR_INVALID_ARG;
+    }
+    if (src.len > MAX_BASE32_RAW_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    const usize full_groups = src.len / 5;
+    const usize si = full_groups * 5;
+    const usize rem = src.len - si;
+    const usize di = full_groups * 8;
+    if (rem == 0) {
+        if (dst.len < di) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        base32_encode_full_groups(src, full_groups, variant, dst);
+        out_len = di;
+        return ERR_OK;
+    }
+    if (rem == 1) {
+        if (padded) {
+            if (dst.len < di + 8) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            base32_encode_full_groups(src, full_groups, variant, dst);
+            const u8 b0 = src[si + 0];
+            dst[di + 0] = base32_encode_sym(variant, (b0 >> 3u8) & 0x1fu8);
+            dst[di + 1] = base32_encode_sym(variant, (b0 & 0x07u8) << 2u8);
+            dst[di + 2] = b'=';
+            dst[di + 3] = b'=';
+            dst[di + 4] = b'=';
+            dst[di + 5] = b'=';
+            dst[di + 6] = b'=';
+            dst[di + 7] = b'=';
+            out_len = di + 8;
+            return ERR_OK;
+        }
+        if (dst.len < di + 2) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        base32_encode_full_groups(src, full_groups, variant, dst);
+        const u8 b0 = src[si + 0];
+        dst[di + 0] = base32_encode_sym(variant, (b0 >> 3u8) & 0x1fu8);
+        dst[di + 1] = base32_encode_sym(variant, (b0 & 0x07u8) << 2u8);
+        out_len = di + 2;
+        return ERR_OK;
+    }
+    if (rem == 2) {
+        if (padded) {
+            if (dst.len < di + 8) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            base32_encode_full_groups(src, full_groups, variant, dst);
+            const u8 b0 = src[si + 0];
+            const u8 b1 = src[si + 1];
+            dst[di + 0] = base32_encode_sym(variant, (b0 >> 3u8) & 0x1fu8);
+            dst[di + 1] = base32_encode_sym(variant, ((b0 & 0x07u8) << 2u8) | ((b1 >> 6u8) & 0x03u8));
+            dst[di + 2] = base32_encode_sym(variant, (b1 >> 1u8) & 0x1fu8);
+            dst[di + 3] = base32_encode_sym(variant, (b1 & 0x01u8) << 4u8);
+            dst[di + 4] = b'=';
+            dst[di + 5] = b'=';
+            dst[di + 6] = b'=';
+            dst[di + 7] = b'=';
+            out_len = di + 8;
+            return ERR_OK;
+        }
+        if (dst.len < di + 4) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        base32_encode_full_groups(src, full_groups, variant, dst);
+        const u8 b0 = src[si + 0];
+        const u8 b1 = src[si + 1];
+        dst[di + 0] = base32_encode_sym(variant, (b0 >> 3u8) & 0x1fu8);
+        dst[di + 1] = base32_encode_sym(variant, ((b0 & 0x07u8) << 2u8) | ((b1 >> 6u8) & 0x03u8));
+        dst[di + 2] = base32_encode_sym(variant, (b1 >> 1u8) & 0x1fu8);
+        dst[di + 3] = base32_encode_sym(variant, (b1 & 0x01u8) << 4u8);
+        out_len = di + 4;
+        return ERR_OK;
+    }
+    if (rem == 3) {
+        if (padded) {
+            if (dst.len < di + 8) {
+                return ERR_BUFFER_TOO_SMALL;
+            }
+            base32_encode_full_groups(src, full_groups, variant, dst);
+            const u8 b0 = src[si + 0];
+            const u8 b1 = src[si + 1];
+            const u8 b2 = src[si + 2];
+            dst[di + 0] = base32_encode_sym(variant, (b0 >> 3u8) & 0x1fu8);
+            dst[di + 1] = base32_encode_sym(variant, ((b0 & 0x07u8) << 2u8) | ((b1 >> 6u8) & 0x03u8));
+            dst[di + 2] = base32_encode_sym(variant, (b1 >> 1u8) & 0x1fu8);
+            dst[di + 3] = base32_encode_sym(variant, ((b1 & 0x01u8) << 4u8) | ((b2 >> 4u8) & 0x0fu8));
+            dst[di + 4] = base32_encode_sym(variant, (b2 & 0x0fu8) << 1u8);
+            dst[di + 5] = b'=';
+            dst[di + 6] = b'=';
+            dst[di + 7] = b'=';
+            out_len = di + 8;
+            return ERR_OK;
+        }
+        if (dst.len < di + 5) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        base32_encode_full_groups(src, full_groups, variant, dst);
+        const u8 b0 = src[si + 0];
+        const u8 b1 = src[si + 1];
+        const u8 b2 = src[si + 2];
+        dst[di + 0] = base32_encode_sym(variant, (b0 >> 3u8) & 0x1fu8);
+        dst[di + 1] = base32_encode_sym(variant, ((b0 & 0x07u8) << 2u8) | ((b1 >> 6u8) & 0x03u8));
+        dst[di + 2] = base32_encode_sym(variant, (b1 >> 1u8) & 0x1fu8);
+        dst[di + 3] = base32_encode_sym(variant, ((b1 & 0x01u8) << 4u8) | ((b2 >> 4u8) & 0x0fu8));
+        dst[di + 4] = base32_encode_sym(variant, (b2 & 0x0fu8) << 1u8);
+        out_len = di + 5;
+        return ERR_OK;
+    }
+    // rem == 4
+    if (padded) {
+        if (dst.len < di + 8) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        base32_encode_full_groups(src, full_groups, variant, dst);
+        const u8 b0 = src[si + 0];
+        const u8 b1 = src[si + 1];
+        const u8 b2 = src[si + 2];
+        const u8 b3 = src[si + 3];
+        dst[di + 0] = base32_encode_sym(variant, (b0 >> 3u8) & 0x1fu8);
+        dst[di + 1] = base32_encode_sym(variant, ((b0 & 0x07u8) << 2u8) | ((b1 >> 6u8) & 0x03u8));
+        dst[di + 2] = base32_encode_sym(variant, (b1 >> 1u8) & 0x1fu8);
+        dst[di + 3] = base32_encode_sym(variant, ((b1 & 0x01u8) << 4u8) | ((b2 >> 4u8) & 0x0fu8));
+        dst[di + 4] = base32_encode_sym(variant, ((b2 & 0x0fu8) << 1u8) | ((b3 >> 7u8) & 0x01u8));
+        dst[di + 5] = base32_encode_sym(variant, (b3 >> 2u8) & 0x1fu8);
+        dst[di + 6] = base32_encode_sym(variant, (b3 & 0x03u8) << 3u8);
+        dst[di + 7] = b'=';
+        out_len = di + 8;
+        return ERR_OK;
+    }
+    if (dst.len < di + 7) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    base32_encode_full_groups(src, full_groups, variant, dst);
+    const u8 b0 = src[si + 0];
+    const u8 b1 = src[si + 1];
+    const u8 b2 = src[si + 2];
+    const u8 b3 = src[si + 3];
+    dst[di + 0] = base32_encode_sym(variant, (b0 >> 3u8) & 0x1fu8);
+    dst[di + 1] = base32_encode_sym(variant, ((b0 & 0x07u8) << 2u8) | ((b1 >> 6u8) & 0x03u8));
+    dst[di + 2] = base32_encode_sym(variant, (b1 >> 1u8) & 0x1fu8);
+    dst[di + 3] = base32_encode_sym(variant, ((b1 & 0x01u8) << 4u8) | ((b2 >> 4u8) & 0x0fu8));
+    dst[di + 4] = base32_encode_sym(variant, ((b2 & 0x0fu8) << 1u8) | ((b3 >> 7u8) & 0x01u8));
+    dst[di + 5] = base32_encode_sym(variant, (b3 >> 2u8) & 0x1fu8);
+    dst[di + 6] = base32_encode_sym(variant, (b3 & 0x03u8) << 3u8);
+    out_len = di + 7;
+    return ERR_OK;
+}
+
+void base32_decode_full_groups(
+    const u8[] src,
+    usize full_groups,
+    u8 variant,
+    bool ignore_case,
+    bool forgiving,
+    noalias u8[] dst
+)
+requires variant <= 2u8 && src.len <= MAX_BASE32_ENC_LEN
+requires full_groups <= MAX_BASE32_ENC_LEN / 8
+requires full_groups * 8 <= src.len
+requires dst.len >= full_groups * 5
+modifies dst
+{
+    for (usize g = 0; g < full_groups; g++)
+    invariant g <= full_groups
+    decreases full_groups - g {
+        const usize si = g * 8;
+        const usize di = g * 5;
+        assert si + 8 <= src.len;
+        assert di + 5 <= dst.len;
+        const u8 v0 = base32_decode_char(src[si + 0], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v1 = base32_decode_char(src[si + 1], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v2 = base32_decode_char(src[si + 2], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v3 = base32_decode_char(src[si + 3], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v4 = base32_decode_char(src[si + 4], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v5 = base32_decode_char(src[si + 5], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v6 = base32_decode_char(src[si + 6], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v7 = base32_decode_char(src[si + 7], variant, ignore_case, forgiving) & 0x1fu8;
+        dst[di + 0] = (v0 << 3u8) | (v1 >> 2u8);
+        dst[di + 1] = ((v1 & 0x03u8) << 6u8) | (v2 << 1u8) | (v3 >> 4u8);
+        dst[di + 2] = ((v3 & 0x0fu8) << 4u8) | (v4 >> 1u8);
+        dst[di + 3] = ((v4 & 0x01u8) << 7u8) | (v5 << 2u8) | (v6 >> 3u8);
+        dst[di + 4] = ((v6 & 0x07u8) << 5u8) | v7;
+    }
+}
+
+/// Strictly decode RFC 4648 Base32, Base32hex, or Crockford Base32 into `dst`.
+/// Rejects invalid lengths, non-canonical `'='` padding, non-alphabet chars
+/// (`ERR_INVALID_SYNTAX`), and non-zero trailing pad bits (`ERR_INVALID_PADDING`).
+/// Atomic: leaves `dst` untouched and sets `out_len = 0` on any error.
+pub i32 base32_decode(const u8[] src, u8 variant, u8 flags, noalias u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (variant > BASE32_CROCKFORD || flags > 7u8) {
+        return ERR_INVALID_ARG;
+    }
+    const bool padded = (flags & BASE32_FLAG_PADDED) != 0u8;
+    const bool ignore_case = (flags & BASE32_FLAG_IGNORE_CASE) != 0u8;
+    const bool forgiving = (flags & BASE32_FLAG_FORGIVING) != 0u8;
+    if (variant == BASE32_CROCKFORD && padded) {
+        return ERR_INVALID_ARG;
+    }
+    if (variant != BASE32_CROCKFORD && forgiving) {
+        return ERR_INVALID_ARG;
+    }
+    if (src.len > MAX_BASE32_ENC_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (src.len == 0) {
+        return ERR_OK;
+    }
+    usize data_len = src.len;
+    if (padded) {
+        if ((src.len % 8) != 0) {
+            return ERR_INVALID_SYNTAX;
+        }
+        usize pad_count = 0;
+        while (pad_count < 6 && pad_count < src.len && src[src.len - 1 - pad_count] == b'=')
+        invariant pad_count <= 6 && pad_count <= src.len
+        decreases 6 - pad_count {
+            pad_count += 1;
+        }
+        if (pad_count == 2 || pad_count == 5) {
+            return ERR_INVALID_SYNTAX;
+        }
+        data_len = src.len - pad_count;
+    }
+    const usize full_groups = data_len / 8;
+    const usize tail_off = full_groups * 8;
+    const usize rem = data_len - tail_off;
+    if (rem == 1 || rem == 3 || rem == 6) {
+        return ERR_INVALID_SYNTAX;
+    }
+    // Validate ALL data characters first (also catches misplaced '=' earlier in string).
+    for (usize i = 0; i < data_len; i++)
+    invariant i <= data_len
+    decreases data_len - i {
+        if (base32_decode_char(src[i], variant, ignore_case, forgiving) > 31u8) {
+            return ERR_INVALID_SYNTAX;
+        }
+    }
+    const usize out_tail = full_groups * 5;
+    if (rem == 0) {
+        if (dst.len < out_tail) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        base32_decode_full_groups(src, full_groups, variant, ignore_case, forgiving, dst);
+        out_len = out_tail;
+        return ERR_OK;
+    }
+    if (rem == 2) {
+        const u8 v0 = base32_decode_char(src[tail_off + 0], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v1 = base32_decode_char(src[tail_off + 1], variant, ignore_case, forgiving) & 0x1fu8;
+        if ((v1 & 0x03u8) != 0u8) {
+            return ERR_INVALID_PADDING;
+        }
+        if (dst.len < out_tail + 1) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        base32_decode_full_groups(src, full_groups, variant, ignore_case, forgiving, dst);
+        dst[out_tail + 0] = (v0 << 3u8) | (v1 >> 2u8);
+        out_len = out_tail + 1;
+        return ERR_OK;
+    }
+    if (rem == 4) {
+        const u8 v0 = base32_decode_char(src[tail_off + 0], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v1 = base32_decode_char(src[tail_off + 1], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v2 = base32_decode_char(src[tail_off + 2], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v3 = base32_decode_char(src[tail_off + 3], variant, ignore_case, forgiving) & 0x1fu8;
+        if ((v3 & 0x0fu8) != 0u8) {
+            return ERR_INVALID_PADDING;
+        }
+        if (dst.len < out_tail + 2) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        base32_decode_full_groups(src, full_groups, variant, ignore_case, forgiving, dst);
+        dst[out_tail + 0] = (v0 << 3u8) | (v1 >> 2u8);
+        dst[out_tail + 1] = ((v1 & 0x03u8) << 6u8) | (v2 << 1u8) | (v3 >> 4u8);
+        out_len = out_tail + 2;
+        return ERR_OK;
+    }
+    if (rem == 5) {
+        const u8 v0 = base32_decode_char(src[tail_off + 0], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v1 = base32_decode_char(src[tail_off + 1], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v2 = base32_decode_char(src[tail_off + 2], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v3 = base32_decode_char(src[tail_off + 3], variant, ignore_case, forgiving) & 0x1fu8;
+        const u8 v4 = base32_decode_char(src[tail_off + 4], variant, ignore_case, forgiving) & 0x1fu8;
+        if ((v4 & 0x01u8) != 0u8) {
+            return ERR_INVALID_PADDING;
+        }
+        if (dst.len < out_tail + 3) {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+        base32_decode_full_groups(src, full_groups, variant, ignore_case, forgiving, dst);
+        dst[out_tail + 0] = (v0 << 3u8) | (v1 >> 2u8);
+        dst[out_tail + 1] = ((v1 & 0x03u8) << 6u8) | (v2 << 1u8) | (v3 >> 4u8);
+        dst[out_tail + 2] = ((v3 & 0x0fu8) << 4u8) | (v4 >> 1u8);
+        out_len = out_tail + 3;
+        return ERR_OK;
+    }
+    // rem == 7
+    const u8 v0 = base32_decode_char(src[tail_off + 0], variant, ignore_case, forgiving) & 0x1fu8;
+    const u8 v1 = base32_decode_char(src[tail_off + 1], variant, ignore_case, forgiving) & 0x1fu8;
+    const u8 v2 = base32_decode_char(src[tail_off + 2], variant, ignore_case, forgiving) & 0x1fu8;
+    const u8 v3 = base32_decode_char(src[tail_off + 3], variant, ignore_case, forgiving) & 0x1fu8;
+    const u8 v4 = base32_decode_char(src[tail_off + 4], variant, ignore_case, forgiving) & 0x1fu8;
+    const u8 v5 = base32_decode_char(src[tail_off + 5], variant, ignore_case, forgiving) & 0x1fu8;
+    const u8 v6 = base32_decode_char(src[tail_off + 6], variant, ignore_case, forgiving) & 0x1fu8;
+    if ((v6 & 0x07u8) != 0u8) {
+        return ERR_INVALID_PADDING;
+    }
+    if (dst.len < out_tail + 4) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    base32_decode_full_groups(src, full_groups, variant, ignore_case, forgiving, dst);
+    dst[out_tail + 0] = (v0 << 3u8) | (v1 >> 2u8);
+    dst[out_tail + 1] = ((v1 & 0x03u8) << 6u8) | (v2 << 1u8) | (v3 >> 4u8);
+    dst[out_tail + 2] = ((v3 & 0x0fu8) << 4u8) | (v4 >> 1u8);
+    dst[out_tail + 3] = ((v4 & 0x01u8) << 7u8) | (v5 << 2u8) | (v6 >> 3u8);
+    out_len = out_tail + 4;
+    return ERR_OK;
+}
+
+// ============================================================================
+// 3. Bitcoin Base58 & Base58Check (via certified `crypto.sha256`)
+// ============================================================================
+/// Decode a Bitcoin Base58 character (`1..9 A..H J..N P..Z a..k m..z`) to `0..=57`, or `58` if invalid.
+u8 base58_decode_char(u8 c)
+ensures result <= 58u8
+{
+    if (c >= b'1' && c <= b'9') {
+        return c - b'1';
+    }
+    if (c >= b'A' && c <= b'H') {
+        return (c - b'A') + 9u8;
+    }
+    if (c >= b'J' && c <= b'N') {
+        return (c - b'J') + 17u8;
+    }
+    if (c >= b'P' && c <= b'Z') {
+        return (c - b'P') + 22u8;
+    }
+    if (c >= b'a' && c <= b'k') {
+        return (c - b'a') + 33u8;
+    }
+    if (c >= b'm' && c <= b'z') {
+        return (c - b'm') + 44u8;
+    }
+    return 58u8;
+}
+
+/// Multiply base-58 digit array `digits[0..cur_len]` by 256 and add `byte_val`.
+i32 base58_mul256_add(u8[] digits, usize cur_len, u8 byte_val, out usize out_new_len)
+requires digits.len == 1408 && cur_len <= 1408
+ensures out_new_len <= 1408
+modifies digits, out_new_len
+{
+    out_new_len = cur_len;
+    u32 carry = u32(byte_val);
+    for (usize j = 0; j < cur_len; j++)
+    invariant j <= cur_len && carry <= 255u32
+    decreases cur_len - j {
+        const u32 dj = u32(digits[j]);
+        if (dj > 57u32) {
+            return ERR_INVALID_ARG;
+        }
+        const u32 acc = dj * 256u32 + carry;
+        digits[j] = u8(acc % 58u32);
+        carry = acc / 58u32;
+    }
+    usize dlen = cur_len;
+    while (carry > 0u32 && dlen < 1408)
+    invariant dlen <= 1408 && carry <= 255u32
+    decreases 1408 - dlen {
+        digits[dlen] = u8(carry % 58u32);
+        carry = carry / 58u32;
+        dlen += 1;
+    }
+    if (carry > 0u32) {
+        return ERR_INVALID_ARG;
+    }
+    out_new_len = dlen;
+    return ERR_OK;
+}
+
+/// Multiply base-256 byte array `bytes[0..cur_len]` by 58 and add `digit_val` (`0..=57`).
+i32 base58_mul58_add(u8[] bytes, usize cur_len, u8 digit_val, out usize out_new_len)
+requires bytes.len == 1408 && cur_len <= 1408 && digit_val <= 57u8
+ensures out_new_len <= 1408
+modifies bytes, out_new_len
+{
+    out_new_len = cur_len;
+    u32 carry = u32(digit_val);
+    for (usize j = 0; j < cur_len; j++)
+    invariant j <= cur_len && carry <= 57u32
+    decreases cur_len - j {
+        const u32 acc = u32(bytes[j]) * 58u32 + carry;
+        bytes[j] = u8(acc & 0xffu32);
+        carry = acc >> 8u32;
+    }
+    usize blen = cur_len;
+    while (carry > 0u32 && blen < 1408)
+    invariant blen <= 1408 && carry <= 57u32
+    decreases 1408 - blen {
+        bytes[blen] = u8(carry & 0xffu32);
+        carry = carry >> 8u32;
+        blen += 1;
+    }
+    if (carry > 0u32) {
+        return ERR_INVALID_ARG;
+    }
+    out_new_len = blen;
+    return ERR_OK;
+}
+
+/// Encode `src` (`<= 1,024` bytes) in Bitcoin Base58, accurately preserving
+/// leading `0x00` bytes as `'1'`. Uses a fixed 1,408-byte stack scratch buffer
+/// (zero heap allocation). Atomic: leaves `dst` untouched on error.
+pub i32 base58_encode(const u8[] src, noalias u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (src.len > MAX_BASE58_RAW_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (src.len == 0) {
+        return ERR_OK;
+    }
+    usize zeros = 0;
+    while (zeros < src.len && src[zeros] == 0u8)
+    invariant zeros <= src.len
+    decreases src.len - zeros {
+        zeros += 1;
+    }
+    // Fixed stack scratch storing base-58 digits least-significant first (max 1,399 for 1,024 bytes of 0xff).
+    u8[1408] digits;
+    usize dlen = 0;
+    for (usize i = zeros; i < src.len; i++)
+    invariant i >= zeros && i <= src.len && dlen <= 1408
+    decreases src.len - i {
+        usize next_len = dlen;
+        const i32 rc = base58_mul256_add(digits, dlen, src[i], next_len);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        dlen = next_len;
+    }
+    const usize total_len = zeros + dlen;
+    if (dst.len < total_len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    fill_bytes(dst, 0, zeros, b'1');
+    for (usize k = 0; k < dlen; k++)
+    invariant k <= dlen
+    decreases dlen - k {
+        const u8 d = digits[dlen - 1 - k];
+        if (d > 57u8) {
+            return ERR_INVALID_ARG;
+        }
+        dst[zeros + k] = BASE58_ALPH[usize(d)];
+    }
+    out_len = total_len;
+    return ERR_OK;
+}
+
+/// Strictly decode Bitcoin Base58 (`<= 1,400` chars), accurately preserving
+/// leading `'1'` characters as `0x00` bytes. Rejects any non-alphabet char
+/// (including whitespace) with `ERR_INVALID_SYNTAX`. Atomic on error.
+pub i32 base58_decode(const u8[] src, noalias u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (src.len > MAX_BASE58_ENC_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    if (src.len == 0) {
+        return ERR_OK;
+    }
+    // Validate ALL characters first before converting.
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len
+    decreases src.len - i {
+        if (base58_decode_char(src[i]) > 57u8) {
+            return ERR_INVALID_SYNTAX;
+        }
+    }
+    usize zeros = 0;
+    while (zeros < src.len && src[zeros] == b'1')
+    invariant zeros <= src.len
+    decreases src.len - zeros {
+        zeros += 1;
+    }
+    // Fixed stack scratch storing base-256 bytes least-significant first (max 1,026 for 1,400 chars).
+    u8[1408] bytes;
+    usize blen = 0;
+    for (usize i = zeros; i < src.len; i++)
+    invariant i >= zeros && i <= src.len && blen <= 1408
+    decreases src.len - i {
+        const u8 dv = base58_decode_char(src[i]);
+        if (dv > 57u8) {
+            return ERR_INVALID_SYNTAX;
+        }
+        usize next_len = blen;
+        const i32 rc = base58_mul58_add(bytes, blen, dv, next_len);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        blen = next_len;
+    }
+    const usize total_len = zeros + blen;
+    if (dst.len < total_len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    fill_bytes(dst, 0, zeros, 0u8);
+    for (usize k = 0; k < blen; k++)
+    invariant k <= blen
+    decreases blen - k {
+        dst[zeros + k] = bytes[blen - 1 - k];
+    }
+    out_len = total_len;
+    return ERR_OK;
+}
+
+/// Encode `payload` (`<= 1,020` bytes) with Bitcoin Base58Check: appends the
+/// first 4 bytes of `SHA-256(SHA-256(payload))` via certified `crypto.sha256`
+/// and Base58-encodes the result. Atomic on error.
+pub i32 base58check_encode(const u8[] payload, noalias u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (payload.len > MAX_BASE58CHECK_PAYLOAD_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    u8[32] h1;
+    u8[32] h2;
+    sha256.sha256(payload, h1);
+    sha256.sha256(h1, h2);
+    u8[1024] raw;
+    copy_bytes(payload, 0, raw, 0, payload.len);
+    raw[payload.len + 0] = h2[0];
+    raw[payload.len + 1] = h2[1];
+    raw[payload.len + 2] = h2[2];
+    raw[payload.len + 3] = h2[3];
+    return base58_encode(raw[0..payload.len + 4], dst, out_len);
+}
+
+/// Strictly decode Bitcoin Base58Check (`<= 1,400` chars), verifying the 4-byte
+/// `SHA-256(SHA-256(payload))` checksum via certified `crypto.sha256`.
+/// Returns `ERR_INVALID_SYNTAX` on malformed Base58 or `< 4` decoded bytes,
+/// `ERR_INVALID_CHECKSUM` on checksum mismatch, or `ERR_BUFFER_TOO_SMALL`
+/// without touching `dst`.
+pub i32 base58check_decode(const u8[] src, noalias u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (src.len > MAX_BASE58_ENC_LEN) {
+        return ERR_INVALID_ARG;
+    }
+    u8[1408] raw;
+    usize raw_len = 0;
+    const i32 rc = base58_decode(src, raw, raw_len);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    if (raw_len < 4) {
+        return ERR_INVALID_SYNTAX;
+    }
+    const usize payload_len = raw_len - 4;
+    u8[32] h1;
+    u8[32] h2;
+    sha256.sha256(raw[0..payload_len], h1);
+    sha256.sha256(h1, h2);
+    if (
+        raw[payload_len + 0] != h2[0] || raw[payload_len + 1] != h2[1] || raw[payload_len + 2] != h2[2] || raw[payload_len + 3] != h2[3]
+    ) {
+        return ERR_INVALID_CHECKSUM;
+    }
+    if (dst.len < payload_len) {
+        return ERR_BUFFER_TOO_SMALL;
+    }
+    copy_bytes(raw, 0, dst, 0, payload_len);
+    out_len = payload_len;
+    return ERR_OK;
+}
+
+// ============================================================================
+// C ABI Exports (`export c` + `--checked-exports` compatible)
+// ============================================================================
+/// C ABI: Encode BIP-173 Bech32 (`variant=1`) or BIP-350 Bech32m (`variant=2`).
+export c i32 rhn_bech32_encode(
+    const u8[] hrp,
+    const u8[] data5,
+    u8 variant,
+    usize max_len,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return bech32_encode(hrp, data5, variant, max_len, dst, out_len);
+}
+
+/// C ABI: Decode BIP-173 Bech32 or BIP-350 Bech32m into lowercased HRP + 5-bit payload + variant.
+export c i32 rhn_bech32_decode(
+    const u8[] src,
+    usize max_len,
+    noalias u8[] hrp_dst,
+    out usize out_hrp_len,
+    noalias u8[] data_dst,
+    out usize out_data_len,
+    out u8 out_variant
+)
+modifies hrp_dst, out_hrp_len, data_dst, out_data_len, out_variant
+{
+    return bech32_decode(src, max_len, hrp_dst, out_hrp_len, data_dst, out_data_len, out_variant);
+}
+
+/// C ABI: General BIP-173 bit-group converter (`from_bits`/`to_bits` in `1..=8`, `pad` `0`/`!=0`).
+export c i32 rhn_bech32_convert_bits(
+    const u8[] src,
+    u8 from_bits,
+    u8 to_bits,
+    u8 pad,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return convert_bits(src, from_bits, to_bits, pad != 0u8, dst, out_len);
+}
+
+/// C ABI: Encode BIP-173/BIP-350 SegWit address (`witver` `0..=16`, `witprog` `2..=40` B).
+export c i32 rhn_bech32_encode_segwit(
+    const u8[] hrp,
+    u8 witver,
+    const u8[] witprog,
+    noalias u8[] dst,
+    out usize out_len
+)
+modifies dst, out_len
+{
+    return bech32_encode_segwit(hrp, witver, witprog, dst, out_len);
+}
+
+/// C ABI: Decode BIP-173/BIP-350 SegWit address matching `expected_hrp`.
+export c i32 rhn_bech32_decode_segwit(
+    const u8[] expected_hrp,
+    const u8[] addr,
+    out u8 out_witver,
+    noalias u8[] out_prog,
+    out usize out_len
+)
+modifies out_witver, out_prog, out_len
+{
+    return bech32_decode_segwit(expected_hrp, addr, out_witver, out_prog, out_len);
+}
+
+/// C ABI: Exact encoded length for RFC 4648 Base32 / Base32hex / Crockford Base32.
+export c i32 rhn_base32_encoded_len(usize raw_len, u8 variant, u8 flags, out usize out_len)
+modifies out_len
+{
+    return base32_encoded_len(raw_len, variant, flags, out_len);
+}
+
+/// C ABI: Encode RFC 4648 Base32 (`0`), Base32hex (`1`), or Crockford Base32 (`2`).
+export c i32 rhn_base32_encode(const u8[] src, u8 variant, u8 flags, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    return base32_encode(src, variant, flags, dst, out_len);
+}
+
+/// C ABI: Strictly decode RFC 4648 Base32 (`0`), Base32hex (`1`), or Crockford Base32 (`2`).
+export c i32 rhn_base32_decode(const u8[] src, u8 variant, u8 flags, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    return base32_decode(src, variant, flags, dst, out_len);
+}
+
+/// C ABI: Encode Bitcoin Base58 (`<= 1,024` bytes raw).
+export c i32 rhn_base58_encode(const u8[] src, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    return base58_encode(src, dst, out_len);
+}
+
+/// C ABI: Strictly decode Bitcoin Base58 (`<= 1,400` chars encoded).
+export c i32 rhn_base58_decode(const u8[] src, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    return base58_decode(src, dst, out_len);
+}
+
+/// C ABI: Encode Bitcoin Base58Check (double-SHA256 4-byte checksum, `<= 1,020` B payload).
+export c i32 rhn_base58check_encode(const u8[] payload, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    return base58check_encode(payload, dst, out_len);
+}
+
+/// C ABI: Strictly decode Bitcoin Base58Check (`<= 1,400` chars encoded).
+export c i32 rhn_base58check_decode(const u8[] src, noalias u8[] dst, out usize out_len)
+modifies dst, out_len
+{
+    return base58check_decode(src, dst, out_len);
+}

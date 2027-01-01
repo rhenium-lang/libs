@@ -38,6 +38,9 @@ Statically verified, zero-`unsafe`, `--no-abort-alloc` codec and parsing librari
 | [`semver/`](semver/README.md) | `semver.v2` | Zero-allocation, freestanding (`nm -u` empty) strict SemVer 2.0.0 BNF parser, exact §11 precedence comparator, atomic formatter, and overflow-free streaming npm-style version-requirement matcher with `--checked-exports` | 764 |
 | [`hpack/`](hpack/README.md) | `hpack.codec` | Zero-allocation RFC 7541 HTTP/2 HPACK header decoder & encoder with caller-owned dynamic table arena, 61-entry static table, canonical 256-state Huffman codec, HPACK-bomb budgets, and `--checked-exports` | 1,049 |
 | [`ini/`](ini/README.md) | `ini.parser` | Zero-allocation, freestanding (`nm -u` empty) streaming INI / `.env` / gitconfig-style pull parser, validator, value unescaper, and atomic escaping writer with `--checked-exports` | 1,429 |
+| [`audio/`](audio/README.md) | `audio.wav`, `audio.flac_meta` | Zero-allocation, freestanding (`nm -u` empty) RIFF/WAVE PCM/IEEE-float/Extensible reader, sample codec & atomic writer, plus RFC 9639 FLAC metadata & frame-header inspector with CRC-8/CRC-16 and `--checked-exports` | 870 (469 + 401) |
+| [`zip/`](zip/README.md) | `zip.reader` | Hardened zero-allocation PKWARE ZIP archive validator & authenticated Stored/Deflate extractor over `zlib.inflate_v2`/`zlib.checksum` with unambiguous EOCD, CD↔LFH parity, Zip-Slip/symlink, duplicate-name, and overlapping-LFH zip-bomb defenses plus `--checked-exports` | 1,392 |
+| [`bech32/`](bech32/README.md) | `bech32.codec` | Zero-allocation BIP-173 Bech32, BIP-350 Bech32m (SegWit v0..v16), RFC 4648 Base32/Base32hex/Crockford Base32, and Bitcoin Base58/Base58Check (delegating double-SHA256 to `crypto.sha256`) codecs with `--checked-exports` | 1,298 |
 
 Looking for DOM-style JSON? The verified RFC 8259 DOM JSON library (`json.string`, `json.number`, `json.codec`, plus `Rhenium::JsonValue`) ships in [`rhenium-lang/rhenium/libs/json`](https://github.com/rhenium-lang/rhenium/tree/main/libs/json).
 
@@ -97,6 +100,9 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 - **SemVer (`semver/`):** Zero external symbols (`nm -u` empty); caps version strings at **4 KiB** (`4,096` B) and requirement expressions at **16 KiB** (`16,384` B) to bound worst-case matching without allocation; implements strict SemVer 2.0.0 BNF parsing, overflow-free §11 precedence and `u64::MAX` range matching (`^`, `~`, `*`/`x`, comparators, hyphen ranges, `||`, per-clause pre-release opt-in), atomic formatting, and `--checked-exports` boundary wrappers.
 - **HPACK (`hpack/`):** Caller-owned dynamic table arena up to **1 MiB** (`32,768` entries), single-header cap of **16 MiB** (`64 MiB` wire/Huffman cap), default 64 KiB HPACK-bomb decoded budget, max 32 leading size updates per block, strict canonical prefix integers and RFC 7541 Appendix B Huffman padding, fatal table poisoning on protocol errors (RFC 9113 §10.5.1), atomic encoder capacity checks, and `--checked-exports` boundary wrappers.
 - **INI / `.env` (`ini/`):** Zero external symbols (`nm -u` empty), caller-owned 24-byte `IniCursor` / 16-byte `IniWriter` (on x86-64 C ABI), single-buffer cap of **256 MiB** (`268,435,456` B), strict NUL and bare-CR rejection, configurable inline comments / subsections / `.env` `export` / multiline quotes / UTF-8 BOM, atomic escaping writer, and `--checked-exports` boundary wrappers.
+- **Audio (`audio/`):** Zero external symbols (`nm -u` empty), zero trap instructions, and `<= 4 KiB` call-graph stack budgets; encoded container buffers capped at **256 MiB** (`268,435,456` B). Enforces strict RIFF/WAVE `block_align`/`byte_rate` invariants (`<= 4,096` chunks, `1..64` ch, `1..15,360,000` Hz), pure-integer zero-`libm` PCM↔float32 codecs, RFC 9639 FLAC metadata & frame-header CRC-8/CRC-16 validation, and `--checked-exports` boundary wrappers.
+- **ZIP (`zip/`):** Single-disk 32-bit PKWARE ZIP reader over `zlib.inflate_v2` & `zlib.checksum` (`512 MiB` hard cap; default `ZipLimits` of `64 MiB`/entry, `256 MiB` total, `100:1` ratio, `4,096` entries, and `ZIP_FLAG_REQUIRE_SAFE_PATHS`). Enforces unique exact-closing EOCD, CD↔LFH cross-validation, Zip-Slip/symlink/duplicate-name/gap/overlap rejection, authenticated CRC-32 extraction (24 KiB caller workspace for Deflate), and `--checked-exports` boundary wrappers.
+- **Bech32 / Base32 / Base58Check (`bech32/`):** BIP-173/350 Bech32/Bech32m (`90`-char default, up to `4,096`-char extended), RFC 4648 Base32/Base32hex/Crockford (`1 MiB` raw / `1,677,728` B encoded closure), and Bitcoin Base58/Base58Check (`1,024` B raw / `1,400` B encoded DoS-resistant cap, delegating double-SHA256 to `crypto.sha256`). Full-buffer error atomicity and `--checked-exports` boundary wrappers.
 
 ---
 
@@ -105,10 +111,10 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 Prerequisites: `rheniumc`, `rhenium-verify-cert`, GNU Make, a C compiler (`cc`/`clang`/`gcc`), `ar`, and system `zlib-devel` + `libpng-devel` + OpenSSL (`libssl-dev`/`openssl`) for differential C test suites.
 
 ```bash
-# Build static archives, .rhi interfaces, C headers, and verify all 56 --minimal-tcb .rhcert v5 certificates
+# Build static archives, .rhi interfaces, C headers, and verify all 60 --minimal-tcb .rhcert v5 certificates
 make lib
 
-# Run full differential, round-trip, and adversarial test suites across all 32 libraries
+# Run full differential, round-trip, and adversarial test suites across all 35 libraries
 make check
 ```
 
@@ -129,4 +135,4 @@ Original Rhenium code in this repository is dual-licensed under:
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `image`, `snappy`, `msgpack`, `elf`, `time`, `net`, `toml`, `collections`, `websocket`, `uuid`, `wasm_bin`, `semver`, `hpack`, `ini`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.
+at your option. `zlib/zlib_deflate.rhn` (v1) is an altered Rhenium port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) and retains the upstream zlib copyright and altered-source notice. All other modules (`decimal`, `lz4`, `zlib_inflate_v2`, `zlib_deflate_v2`, `json_pull`, `png`, `crypto`, `base`, `cbor`, `protobuf`, `asn1`, `http1`, `dns`, `utf8`, `uri`, `regex`, `csv`, `hash`, `archive`, `image`, `snappy`, `msgpack`, `elf`, `time`, `net`, `toml`, `collections`, `websocket`, `uuid`, `wasm_bin`, `semver`, `hpack`, `ini`, `audio`, `zip`, `bech32`) are clean-room `Apache-2.0 OR MIT` implementations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.

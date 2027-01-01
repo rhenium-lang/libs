@@ -1,0 +1,53 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Native Rhenium composition check importing `bech32.codec` via `.rhi`.
+module bech32.pos_bech32_client;
+import bech32.codec as bc;
+pub i32 segwit_roundtrip_and_base58check(
+    const u8[] hrp,
+    u8 witver,
+    const u8[] witprog,
+    noalias u8[] addr_out,
+    out usize addr_len,
+    noalias u8[] b58_out,
+    out usize b58_len
+)
+ensures addr_len <= addr_out.len
+ensures b58_len <= b58_out.len
+modifies addr_out, addr_len, b58_out, b58_len
+{
+    addr_len = 0;
+    b58_len = 0;
+    const i32 rc1 = bc.bech32_encode_segwit(hrp, witver, witprog, addr_out, addr_len);
+    if (rc1 != bc.ERR_OK) {
+        return rc1;
+    }
+    u8 dec_ver = 0u8;
+    u8[40] dec_prog;
+    usize dec_len = 0;
+    const i32 rc2 = bc.bech32_decode_segwit(hrp, addr_out[0..addr_len], dec_ver, dec_prog, dec_len);
+    if (rc2 != bc.ERR_OK) {
+        addr_len = 0;
+        return rc2;
+    }
+    const i32 rc3 = bc.base58check_encode(dec_prog[0..dec_len], b58_out, b58_len);
+    if (rc3 != bc.ERR_OK) {
+        addr_len = 0;
+        return rc3;
+    }
+    return bc.ERR_OK;
+}
+
+pub i32 base32_transcode_std_to_crockford(const u8[] std_b32, noalias u8[] out_crock, out usize out_len)
+ensures out_len <= out_crock.len
+modifies out_crock, out_len
+{
+    out_len = 0;
+    u8[256] raw;
+    usize raw_len = 0;
+    const i32 rc1 = bc.base32_decode(std_b32, bc.BASE32_STD, bc.BASE32_FLAG_PADDED, raw, raw_len);
+    if (rc1 != bc.ERR_OK) {
+        return rc1;
+    }
+    return bc.base32_encode(raw[0..raw_len], bc.BASE32_CROCKFORD, 0u8, out_crock, out_len);
+}
