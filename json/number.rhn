@@ -1,0 +1,606 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//
+// Attribution: SWAR 8-byte decimal digit parsing follows techniques from simdjson
+// (https://github.com/simdjson/simdjson, Copyright (c) Daniel Lemire, Geoff Langdale,
+// and contributors, Apache-2.0 OR MIT). See ../THIRD_PARTY_NOTICES.md.
+
+//! Verified SWAR/SIMD RFC 8259 JSON number grammar scanner, exact i64/u64/float
+//! classifier, and fast 2-digit-table decimal integer formatter.
+//! Zero `unsafe`, zero OS dependencies, and zero heap allocation.
+module json.number;
+
+import json.string as jstr;
+
+const u32 TOK_INT = 2;
+const u32 TOK_UINT = 3;
+const u32 TOK_FLOAT = 4;
+
+const u32 ERR_OK = 0;
+const u32 ERR_INVALID_NUMBER = 10;
+const u32 ERR_LIMIT_EXCEEDED = 11;
+
+const u64 I64_MAX_U64 = 9_223_372_036_854_775_807u64;
+const u64 I64_MIN_MAG = 9_223_372_036_854_775_808u64;
+const u64 U64_MAX_DIV10 = 1_844_674_407_370_955_161u64;
+const u64 U64_MAX_MOD10 = 5u64;
+
+// 2-digit decimal pair table for fast integer formatting (2 digits per div-100 step).
+const u8[200] kDigits100 = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+// ============================================================================
+// SWAR 8-Byte Decimal Digit Helpers
+// ============================================================================
+
+/// Returns 0 iff all 8 bytes of `w` are ASCII `'0'..'9'`.
+/// If non-zero, `ctz64(result) >> 3` is the exact byte index (0..7) of the first non-digit.
+pub inline u64 swar_non_8digits(u64 w) {
+    u64 err = 0u64;
+    wrapping {
+        const u64 a = (w & 0xf0f0_f0f0_f0f0_f0f0u64) ^ 0x3030_3030_3030_3030u64;
+        const u64 b = ((w + 0x0606_0606_0606_0606u64) & 0xf0f0_f0f0_f0f0_f0f0u64) ^ 0x3030_3030_3030_3030u64;
+        err = a | b;
+    }
+    return err;
+}
+
+/// Converts 8 validated ASCII decimal digits packed in `w` into `0..99_999_999`.
+pub inline u64 swar_parse_8digits(u64 w) {
+    u64 v = 0u64;
+    wrapping {
+        v = w & 0x0f0f_0f0f_0f0f_0f0fu64;
+        v = ((v & 0x0f00_0f00_0f00_0f00u64) >> 8u64) + ((v & 0x000f_000f_000f_000fu64) * 10u64);
+        v = ((v & 0x00ff_0000_00ff_0000u64) >> 16u64) + ((v & 0x0000_00ff_0000_00ffu64) * 100u64);
+        v = ((v & 0x0000_ffff_0000_0000u64) >> 32u64) + ((v & 0x0000_0000_0000_ffffu64) * 10000u64);
+    }
+    return v;
+}
+
+inline usize scan_digits_fast(const u8[] src, usize pos)
+requires pos <= src.len
+ensures result >= pos
+ensures result <= src.len
+{
+    usize p = pos;
+    while (src.len - p >= 8)
+    invariant p >= pos
+    invariant p <= src.len
+    decreases src.len - p {
+        const u64 w = load_le64(src, p);
+        const u64 err = swar_non_8digits(w);
+        if (err == 0u64) {
+            p += 8;
+            continue;
+        }
+        const usize idx = usize((ctz64(err) >> 3u32) & 7u32);
+        return p + idx;
+    }
+    while (p < src.len && src[p] >= b'0' && src[p] <= b'9')
+    invariant p >= pos
+    invariant p <= src.len
+    decreases src.len - p {
+        p += 1;
+    }
+    return p;
+}
+
+inline u32 scan_frac_part(const u8[] src, usize pos, out usize out_end, out bool out_found)
+requires pos <= src.len
+ensures out_end >= pos
+ensures out_end <= src.len
+modifies out_end, out_found
+{
+    out_end = pos;
+    out_found = false;
+    if (pos >= src.len || src[pos] != b'.') {
+        return ERR_OK;
+    }
+    const usize f0 = pos + 1;
+    if (f0 >= src.len || src[f0] < b'0' || src[f0] > b'9') {
+        return ERR_INVALID_NUMBER;
+    }
+    out_end = scan_digits_fast(src, f0 + 1);
+    out_found = true;
+    return ERR_OK;
+}
+
+inline u32 scan_exp_part(const u8[] src, usize pos, out usize out_end, out bool out_found)
+requires pos <= src.len
+ensures out_end >= pos
+ensures out_end <= src.len
+modifies out_end, out_found
+{
+    out_end = pos;
+    out_found = false;
+    if (pos >= src.len || (src[pos] != b'e' && src[pos] != b'E')) {
+        return ERR_OK;
+    }
+    const usize e0 = pos + 1;
+    if (e0 >= src.len) {
+        return ERR_INVALID_NUMBER;
+    }
+    if (src[e0] == b'+' || src[e0] == b'-') {
+        const usize e1 = e0 + 1;
+        if (e1 >= src.len || src[e1] < b'0' || src[e1] > b'9') {
+            return ERR_INVALID_NUMBER;
+        }
+        out_end = scan_digits_fast(src, e1 + 1);
+        out_found = true;
+        return ERR_OK;
+    }
+    if (src[e0] < b'0' || src[e0] > b'9') {
+        return ERR_INVALID_NUMBER;
+    }
+    out_end = scan_digits_fast(src, e0 + 1);
+    out_found = true;
+    return ERR_OK;
+}
+
+inline u32 scan_frac_and_exp(const u8[] src, usize pos, out usize out_end, out bool out_found)
+requires pos <= src.len
+ensures out_end >= pos
+ensures out_end <= src.len
+modifies out_end, out_found
+{
+    usize p1 = pos;
+    bool has_f = false;
+    const u32 rc1 = scan_frac_part(src, pos, p1, has_f);
+    if (rc1 != ERR_OK) {
+        out_end = pos;
+        out_found = false;
+        return rc1;
+    }
+    usize p2 = p1;
+    bool has_e = false;
+    const u32 rc2 = scan_exp_part(src, p1, p2, has_e);
+    if (rc2 != ERR_OK) {
+        out_end = pos;
+        out_found = false;
+        return rc2;
+    }
+    out_end = p2;
+    out_found = has_f || has_e;
+    return ERR_OK;
+}
+
+inline usize scan_swar_int_prefix(
+    const u8[] src,
+    usize dstart,
+    u8 d0,
+    u8 d1,
+    out u64 out_acc,
+    out usize out_nd
+)
+requires dstart <= src.len
+requires src.len - dstart >= 2
+requires d0 >= b'1' && d0 <= b'9'
+requires d1 >= b'0' && d1 <= b'9'
+ensures result >= dstart + 2
+ensures result <= src.len
+ensures out_nd >= 2
+ensures out_nd <= 16
+modifies out_acc, out_nd
+{
+    if (src.len - dstart >= 8) {
+        const u64 w0 = load_le64(src, dstart);
+        if (swar_non_8digits(w0) == 0u64) {
+            const u64 a0 = swar_parse_8digits(w0);
+            const usize p8 = dstart + 8;
+            if (src.len - p8 >= 8) {
+                const u64 w1 = load_le64(src, p8);
+                if (swar_non_8digits(w1) == 0u64) {
+                    const u64 a1 = swar_parse_8digits(w1);
+                    u64 comb = 0u64;
+                    wrapping {
+                        comb = a0 * 100_000_000u64 + a1;
+                    }
+                    out_acc = comb;
+                    out_nd = 16;
+                    return p8 + 8;
+                }
+            }
+            out_acc = a0;
+            out_nd = 8;
+            return p8;
+        }
+    }
+    out_acc = u64(d0 - b'0') * 10u64 + u64(d1 - b'0');
+    out_nd = 2;
+    return dstart + 2;
+}
+
+// ============================================================================
+// Single-Pass Fused SWAR Number Scanner & Exact i64/u64/float Classifier
+// ============================================================================
+
+inline u32 scan_unsigned_body(
+    const u8[] src,
+    usize dstart,
+    bool is_neg,
+    out usize out_end,
+    out u32 out_tag,
+    out u64 out_payload
+)
+requires dstart < src.len
+ensures out_end > dstart
+ensures out_end <= src.len
+modifies out_end, out_tag, out_payload
+{
+    out_end = dstart + 1;
+    out_tag = TOK_FLOAT;
+    out_payload = 0u64;
+
+    const u8 d0 = src[dstart];
+    if (d0 == b'0') {
+        const usize p1 = dstart + 1;
+        if (p1 < src.len) {
+            const u8 c1 = src[p1];
+            if (c1 >= b'0' && c1 <= b'9') {
+                return ERR_INVALID_NUMBER;
+            }
+            if (c1 == b'.' || c1 == b'e' || c1 == b'E') {
+                usize fe_end = p1;
+                bool fe_found = false;
+                const u32 rc = scan_frac_and_exp(src, p1, fe_end, fe_found);
+                if (rc != ERR_OK) {
+                    return rc;
+                }
+                out_end = fe_end;
+                out_tag = TOK_FLOAT;
+                out_payload = 0u64;
+                return ERR_OK;
+            }
+        }
+        out_end = p1;
+        out_tag = TOK_INT;
+        out_payload = 0u64;
+        return ERR_OK;
+    }
+
+    if (d0 < b'1' || d0 > b'9') {
+        return ERR_INVALID_NUMBER;
+    }
+
+    // Fast 1-digit exit when not followed by digit, '.', 'e', 'E'.
+    const usize rem_d = src.len - dstart;
+    if (rem_d == 1) {
+        const u64 v = u64(d0 - b'0');
+        out_end = dstart + 1;
+        out_tag = TOK_INT;
+        if (is_neg) {
+            wrapping {
+                out_payload = 0u64 - v;
+            }
+        } else {
+            out_payload = v;
+        }
+        return ERR_OK;
+    }
+
+    const u8 d1 = src[dstart + 1];
+    if (d1 < b'0' || d1 > b'9') {
+        if (d1 != b'.' && d1 != b'e' && d1 != b'E') {
+            const u64 v = u64(d0 - b'0');
+            out_end = dstart + 1;
+            out_tag = TOK_INT;
+            if (is_neg) {
+                wrapping {
+                    out_payload = 0u64 - v;
+                }
+            } else {
+                out_payload = v;
+            }
+            return ERR_OK;
+        }
+        usize fe_end = dstart + 1;
+        bool fe_found = false;
+        const u32 rc = scan_frac_and_exp(src, dstart + 1, fe_end, fe_found);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        out_end = fe_end;
+        out_tag = TOK_FLOAT;
+        out_payload = 0u64;
+        return ERR_OK;
+    }
+
+    // Fast float bypass: if '.' appears at dstart+2 or dstart+3 (e.g. GeoJSON `-65.613...`, `-123.456...`).
+    if (rem_d >= 4 && src[dstart + 2] == b'.') {
+        usize fe_end = dstart + 2;
+        bool fe_found = false;
+        const u32 rc = scan_frac_and_exp(src, dstart + 2, fe_end, fe_found);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        out_end = fe_end;
+        out_tag = TOK_FLOAT;
+        out_payload = 0u64;
+        return ERR_OK;
+    }
+    if (rem_d >= 4 && src[dstart + 2] >= b'0' && src[dstart + 2] <= b'9' && src[dstart + 3] == b'.') {
+        usize fe_end = dstart + 3;
+        bool fe_found = false;
+        const u32 rc = scan_frac_and_exp(src, dstart + 3, fe_end, fe_found);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        out_end = fe_end;
+        out_tag = TOK_FLOAT;
+        out_payload = 0u64;
+        return ERR_OK;
+    }
+
+    // General integer accumulation with SWAR 8-digit & 16-digit acceleration.
+    u64 acc = 0u64;
+    usize nd = 2;
+    usize p = scan_swar_int_prefix(src, dstart, d0, d1, acc, nd);
+
+    bool overflow = false;
+    while (p < src.len)
+    invariant p >= dstart + 2
+    invariant p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c < b'0' || c > b'9') {
+            break;
+        }
+        if (nd < 18) {
+            wrapping {
+                acc = acc * 10u64 + u64(c - b'0');
+            }
+            nd += 1;
+            p += 1;
+        } else if (!overflow && nd < 20) {
+            const u64 dig = u64(c - b'0');
+            if (acc > U64_MAX_DIV10) {
+                overflow = true;
+            } else {
+                const u64 scaled = acc * 10u64;
+                if (dig > u64.max - scaled) {
+                    overflow = true;
+                } else {
+                    acc = scaled + dig;
+                }
+            }
+            nd += 1;
+            p += 1;
+        } else {
+            overflow = true;
+            const usize next_p = scan_digits_fast(src, p + 1);
+            assert next_p > p && next_p >= dstart + 2;
+            p = next_p;
+            break;
+        }
+    }
+    assert p >= dstart + 2 && p <= src.len;
+
+    if (p < src.len && (src[p] == b'.' || src[p] == b'e' || src[p] == b'E')) {
+        usize fe_end = p;
+        bool fe_found = false;
+        const u32 rc = scan_frac_and_exp(src, p, fe_end, fe_found);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        out_end = fe_end;
+        out_tag = TOK_FLOAT;
+        out_payload = 0u64;
+        return ERR_OK;
+    }
+
+    out_end = p;
+    if (overflow) {
+        out_tag = TOK_FLOAT;
+        out_payload = 0u64;
+        return ERR_OK;
+    }
+
+    if (!is_neg) {
+        if (acc <= I64_MAX_U64) {
+            out_tag = TOK_INT;
+            out_payload = acc;
+            return ERR_OK;
+        }
+        out_tag = TOK_UINT;
+        out_payload = acc;
+        return ERR_OK;
+    }
+
+    // Negative integer: fits in i64 iff acc <= I64_MIN_MAG (2^63).
+    if (acc <= I64_MIN_MAG) {
+        out_tag = TOK_INT;
+        wrapping {
+            out_payload = 0u64 - acc;
+        }
+        return ERR_OK;
+    }
+
+    out_tag = TOK_FLOAT;
+    out_payload = 0u64;
+    return ERR_OK;
+}
+
+/// Scans an RFC 8259 number at `src[start..]` and classifies it into `TOK_INT`
+/// (`[i64.min, i64.max]`), `TOK_UINT` (`> i64.max && <= u64.max`), or `TOK_FLOAT`.
+pub inline u32 scan_and_classify_number(
+    const u8[] src,
+    usize start,
+    out usize out_end,
+    out u32 out_tag,
+    out u64 out_payload
+)
+requires start < src.len
+ensures out_end > start
+ensures out_end <= src.len
+modifies out_end, out_tag, out_payload
+{
+    if (src[start] == b'-') {
+        const usize p0 = start + 1;
+        if (p0 >= src.len) {
+            out_end = start + 1;
+            out_tag = TOK_FLOAT;
+            out_payload = 0u64;
+            return ERR_INVALID_NUMBER;
+        }
+        return scan_unsigned_body(src, p0, true, out_end, out_tag, out_payload);
+    }
+    return scan_unsigned_body(src, start, false, out_end, out_tag, out_payload);
+}
+
+/// Returns `true` iff `s` is non-empty and matches RFC 8259 number grammar over all bytes.
+pub bool validate_number_exact(const u8[] s) {
+    if (s.len == 0) {
+        return false;
+    }
+    usize p = 0;
+    if (s[0] == b'-') {
+        p = 1;
+        if (p >= s.len) {
+            return false;
+        }
+    }
+    const u8 first = s[p];
+    if (first == b'0') {
+        p += 1;
+        if (p < s.len && s[p] >= b'0' && s[p] <= b'9') {
+            return false;
+        }
+    } else if (first >= b'1' && first <= b'9') {
+        p = scan_digits_fast(s, p + 1);
+    } else {
+        return false;
+    }
+    if (p == s.len) {
+        return true;
+    }
+    usize fe_end = p;
+    bool fe_found = false;
+    const u32 rc = scan_frac_and_exp(s, p, fe_end, fe_found);
+    return rc == ERR_OK && fe_end == s.len;
+}
+
+// ============================================================================
+// Fast 2-Digit-Table Decimal Integer Formatters
+// ============================================================================
+
+inline u32 write_u64_core(
+    u64 uv,
+    bool neg,
+    usize remaining_budget,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_delta
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_delta <= remaining_budget
+modifies dst, w, out_delta
+{
+    out_delta = 0;
+
+    // Fast path for single-digit non-negative integers (0..9).
+    if (!neg && uv < 10u64) {
+        if (remaining_budget < 1) {
+            return ERR_LIMIT_EXCEEDED;
+        }
+        jstr.put_u8(dst, w, u8(b'0' + u8(uv)));
+        out_delta = 1;
+        return ERR_OK;
+    }
+
+    // Fast path for 2-digit non-negative integers (10..99).
+    if (!neg && uv < 100u64) {
+        if (remaining_budget < 2) {
+            return ERR_LIMIT_EXCEEDED;
+        }
+        const usize idx = usize(uv) * 2;
+        if (!w.overflow) {
+            if (w.cap - w.pos < 2) {
+                w.overflow = true;
+            } else {
+                const usize wp = w.pos;
+                dst[wp] = kDigits100[idx];
+                dst[wp + 1] = kDigits100[idx + 1];
+                w.pos = wp + 2;
+            }
+        }
+        out_delta = 2;
+        return ERR_OK;
+    }
+
+    // General path: fill from back of 24-byte buffer using 2-digit kDigits100 table.
+    u8[24] tmp = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    usize pos = 24;
+    u64 v = uv;
+    while (v >= 100u64 && pos >= 4)
+    invariant pos >= 2 && pos <= 24
+    decreases pos {
+        const usize rem2 = usize(v % 100u64) * 2;
+        v /= 100u64;
+        pos -= 2;
+        tmp[pos] = kDigits100[rem2];
+        tmp[pos + 1] = kDigits100[rem2 + 1];
+    }
+    if (v >= 10u64 && v < 100u64 && pos >= 2) {
+        const usize rem2 = usize(v) * 2;
+        pos -= 2;
+        tmp[pos] = kDigits100[rem2];
+        tmp[pos + 1] = kDigits100[rem2 + 1];
+    } else if (pos >= 1) {
+        pos -= 1;
+        tmp[pos] = u8(b'0' + u8(v % 10u64));
+    }
+    if (neg && pos >= 1) {
+        pos -= 1;
+        tmp[pos] = b'-';
+    }
+
+    const usize n = 24 - pos;
+    if (n > remaining_budget) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    jstr.put_slice(dst, w, tmp[pos..24]);
+    out_delta = n;
+    return ERR_OK;
+}
+
+/// Formats signed 64-bit integer `iv` into `dst` with checked output budget accounting.
+pub u32 write_i64_checked(
+    i64 iv,
+    usize remaining_budget,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_delta
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_delta <= remaining_budget
+modifies dst, w, out_delta
+{
+    if (iv >= 0i64) {
+        return write_u64_core(u64(iv), false, remaining_budget, dst, w, out_delta);
+    }
+    u64 mag = 0u64;
+    wrapping {
+        mag = 0u64 - u64(iv);
+    }
+    return write_u64_core(mag, true, remaining_budget, dst, w, out_delta);
+}
+
+/// Formats unsigned 64-bit integer `uv` into `dst` with checked output budget accounting.
+pub u32 write_u64_checked(
+    u64 uv,
+    usize remaining_budget,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_delta
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_delta <= remaining_budget
+modifies dst, w, out_delta
+{
+    return write_u64_core(uv, false, remaining_budget, dst, w, out_delta);
+}

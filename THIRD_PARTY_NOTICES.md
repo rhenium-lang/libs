@@ -483,11 +483,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 10. Daniel Lemire, Geoff Langdale & Contributors `simdjson` (`json_pull/json_pull.rhn`)
+### 10. Daniel Lemire, Geoff Langdale & Contributors `simdjson` (`json/codec.rhn`, `json/string.rhn`, `json/number.rhn`, `json_pull/json_pull.rhn`)
 
 - **Upstream project & papers:** [https://github.com/simdjson/simdjson](https://github.com/simdjson/simdjson); Geoff Langdale & Daniel Lemire, *"Parsing Gigabytes of JSON per Second"*, VLDB Journal 2019; John Keiser & Daniel Lemire, *"Validating UTF-8 In Less Than One Instruction Per Byte"*, 2020.
 - **Effective SPDX:** `Apache-2.0 OR MIT`
-- **Attribution notice:** Two-stage 64-byte AVX2+PCLMUL structural-tape indexing and 3-table `vpshufb` UTF-8 validation in `json_pull/json_pull.rhn` draw from `simdjson`.
+- **Attribution notice:** Two-stage 64-byte AVX2+PCLMUL structural-tape indexing and 3-table `vpshufb` UTF-8 validation in `json/codec.rhn` and `json_pull/json_pull.rhn`, speculative 32-byte SIMD string scanning and unescaping in `json/codec.rhn` and `json/string.rhn`, and SWAR 8-byte decimal digit parsing in `json/codec.rhn` and `json/number.rhn` follow algorithms from `simdjson`.
 - **License:** Dual-licensed under Apache-2.0 (see [LICENSE-APACHE](LICENSE-APACHE)) or MIT:
 
 ```text

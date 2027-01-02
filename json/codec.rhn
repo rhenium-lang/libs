@@ -1,0 +1,5411 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//
+// Attribution: Two-stage 64-byte AVX2+PCLMUL structural indexing, 3-table vpshufb
+// UTF-8 validation, SWAR 8-byte decimal digit parsing, and speculative 32-byte SIMD
+// string unescaping follow algorithms from simdjson (https://github.com/simdjson/simdjson,
+// Copyright (c) Daniel Lemire, Geoff Langdale, and contributors, Apache-2.0 OR MIT).
+// See ../THIRD_PARTY_NOTICES.md.
+
+//! Verified SIMD iterative flat-tape RFC 8259 JSON parser and validating serializer.
+//! Zero `unsafe`, zero OS dependencies, zero recursion, and zero heap allocation.
+module json.codec;
+
+import json.number as jnum;
+import json.string as jstr;
+
+/// Canonical 24-byte flat-tape JSON token (`sizeof == 24`, zero padding).
+pub struct JsonToken {
+    u32 tag;
+    u32 flags;
+    u64 a;
+    u64 b;
+}
+
+/// Output metadata returned by `rhn_json_parse` (`sizeof == 32`).
+pub struct JsonParseInfo {
+    usize token_count;
+    usize string_bytes;
+    usize error_offset;
+    u32 max_depth_seen;
+    u32 reserved;
+}
+
+/// Output metadata returned by `rhn_json_serialize` (`sizeof == 32`).
+pub struct JsonWriteInfo {
+    usize bytes_needed;
+    usize bytes_written;
+    usize error_index;
+    u32 error_byte;
+    u32 reserved;
+}
+
+pub const usize MAX_DEPTH = 64;
+pub const usize MAX_INPUT_BYTES = 67_108_864;
+pub const usize MAX_TOKENS = 16_777_216;
+pub const usize MAX_OUTPUT_BYTES = 268_435_456;
+
+pub const u32 SRC_INPUT = 0;
+pub const u32 SRC_POOL = 1;
+
+pub const u32 TOK_NULL = 0;
+pub const u32 TOK_BOOL = 1;
+pub const u32 TOK_INT = 2;
+pub const u32 TOK_UINT = 3;
+pub const u32 TOK_FLOAT = 4;
+pub const u32 TOK_STRING = 5;
+pub const u32 TOK_KEY = 6;
+pub const u32 TOK_ARRAY_BEGIN = 7;
+pub const u32 TOK_ARRAY_END = 8;
+pub const u32 TOK_OBJECT_BEGIN = 9;
+pub const u32 TOK_OBJECT_END = 10;
+
+pub const u32 ERR_OK = 0;
+pub const u32 ERR_BUF_TOO_SMALL = 1;
+pub const u32 ERR_UNEXPECTED_EOF = 2;
+pub const u32 ERR_UNEXPECTED_TOKEN = 3;
+pub const u32 ERR_TRAILING_DATA = 4;
+pub const u32 ERR_DEPTH_LIMIT = 5;
+pub const u32 ERR_INVALID_ESCAPE = 6;
+pub const u32 ERR_INVALID_SURROGATE = 7;
+pub const u32 ERR_UNESCAPED_CONTROL = 8;
+pub const u32 ERR_INVALID_UTF8 = 9;
+pub const u32 ERR_INVALID_NUMBER = 10;
+pub const u32 ERR_LIMIT_EXCEEDED = 11;
+pub const u32 ERR_MALFORMED_TAPE = 12;
+
+const u8 KIND_ARRAY = 1;
+const u8 KIND_OBJECT = 2;
+
+const u8 ST_VALUE = 0;
+const u8 ST_ARRAY_FIRST = 1;
+const u8 ST_ARRAY_AFTER = 2;
+const u8 ST_OBJ_FIRST = 3;
+const u8 ST_OBJ_KEY = 4;
+const u8 ST_OBJ_COLON = 5;
+const u8 ST_OBJ_AFTER = 6;
+const u8 ST_DONE = 7;
+
+// Stage 2 grammar modes for direct structural-tape traversal.
+const u32 TMODE_WANT_VAL        = 0u32;
+const u32 TMODE_WANT_KEY_OR_END = 1u32;
+const u32 TMODE_WANT_KEY        = 2u32;
+const u32 TMODE_WANT_COLON      = 3u32;
+const u32 TMODE_AFTER_VAL       = 4u32;
+const u32 TMODE_WANT_ARR_OR_END = 5u32;
+
+// ============================================================================
+// Constant Tables (Read-Only `.rodata`, Zero Mutable Globals)
+// ============================================================================
+
+// 2-nibble 3-property classifier LUTs (all 256 byte values):
+//   bit 7 (0x80): ctrl (0x00..0x1F)
+//   bits 0..1:    ws (0x09,0x0A,0x0D -> 0x01; 0x20 -> 0x02)
+//   bits 2..4:    op (',' -> 0x04; ':' -> 0x08; '['|']'|'{'|'}' -> 0x10)
+const u8x32 kClassLo32 = u8x32{
+    0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x81, 0x89, 0x90, 0x84, 0x91, 0x80, 0x80,
+    0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x81, 0x89, 0x90, 0x84, 0x91, 0x80, 0x80,
+};
+
+const u8x32 kClassHi32 = u8x32{
+    0x81, 0x80, 0x06, 0x08, 0x00, 0x10, 0x00, 0x10,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x81, 0x80, 0x06, 0x08, 0x00, 0x10, 0x00, 0x10,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+// Simple JSON escape characters: " \ / b f n r t
+const u8x32 kEscLo32 = u8x32{
+    0x00, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x04, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x01,
+    0x00, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x04, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x01,
+};
+
+const u8x32 kEscHi32 = u8x32{
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x02, 0x04, 0x08,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x02, 0x04, 0x08,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+// 3-table RFC 3629 UTF-8 lookup tables (Keiser & Lemire vpshufb approach).
+const u8x32 kUtf8B1Hi32 = u8x32{
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x03, 0x01, 0x0d, 0x71,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x03, 0x01, 0x0d, 0x71,
+};
+
+const u8x32 kUtf8B1Lo32 = u8x32{
+    0x97, 0x83, 0x81, 0x81, 0xa1, 0xc1, 0xc1, 0xc1,
+    0xc1, 0xc1, 0xc1, 0xc1, 0xc1, 0xc9, 0xc1, 0xc1,
+    0x97, 0x83, 0x81, 0x81, 0xa1, 0xc1, 0xc1, 0xc1,
+    0xc1, 0xc1, 0xc1, 0xc1, 0xc1, 0xc9, 0xc1, 0xc1,
+};
+
+const u8x32 kUtf8B2Hi32 = u8x32{
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0xd6, 0xe6, 0xea, 0xea, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0xd6, 0xe6, 0xea, 0xea, 0x01, 0x01, 0x01, 0x01,
+};
+
+// RFC 8259 scalar delimiter table (whitespace, ',', ']', '}').
+const u8[256] kJsonDelim = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+// Simple JSON escape map: index = byte after `\`, value = unescaped byte, 0xFF = invalid/special.
+const u8[256] kSimpleEscMap = {
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0x22, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x2f,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x5c, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0x08, 0xff, 0xff, 0xff, 0x0c, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0a, 0xff,
+    0xff, 0xff, 0x0d, 0xff, 0x09, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+};
+
+// Hex nibble decode table: 0..15 for [0-9a-fA-F], 0xFF otherwise.
+const u8[256] kHexTable = {
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+};
+
+// Serializer escape map: 0 = pass-through ASCII, b'"'/b'\\'/b'n'/b'r'/b't'/b'b'/b'f' = 2-byte escape,
+// 1 = \u00xx control, 2 = non-ASCII UTF-8 (>= 0x80).
+const u8[256] kSerEscLut = {
+    1,    1,    1,    1,    1,    1,    1,    1,    b'b', b't', b'n', 1,    b'f', b'r', 1,    1,
+    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,
+    0,    0,    b'"', 0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    b'\\',0,    0,    0,
+    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,
+    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,
+    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,
+    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,
+    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,
+    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,
+    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,
+    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,    2,
+};
+
+// 2-digit decimal table for inlined zero-call integer serialization.
+const u8[200] kDigits100 = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+// ============================================================================
+// Inlined Zero-Call Primitives (SWAR Digits, Copy, Writer, Hex, UTF-8)
+// ============================================================================
+
+inline bool is_json_ws(u8 c) {
+    return c == 0x20u8 || c == 0x09u8 || c == 0x0au8 || c == 0x0du8;
+}
+
+inline usize min_usize(usize a, usize b)
+ensures result <= a
+ensures result <= b
+{
+    if (a <= b) {
+        return a;
+    }
+    return b;
+}
+
+inline u32 clamp_u32(usize v) {
+    if (v > usize(u32.max)) {
+        return u32.max;
+    }
+    return u32(v);
+}
+
+inline u64 swar_non_8digits(u64 w) {
+    u64 err = 0u64;
+    wrapping {
+        const u64 a = (w & 0xf0f0_f0f0_f0f0_f0f0u64) ^ 0x3030_3030_3030_3030u64;
+        const u64 b = ((w + 0x0606_0606_0606_0606u64) & 0xf0f0_f0f0_f0f0_f0f0u64) ^ 0x3030_3030_3030_3030u64;
+        err = a | b;
+    }
+    return err;
+}
+
+inline u64 swar_parse_8digits(u64 w) {
+    u64 v = 0u64;
+    wrapping {
+        v = w & 0x0f0f_0f0f_0f0f_0f0fu64;
+        v = ((v & 0x0f00_0f00_0f00_0f00u64) >> 8u64) + ((v & 0x000f_000f_000f_000fu64) * 10u64);
+        v = ((v & 0x00ff_0000_00ff_0000u64) >> 16u64) + ((v & 0x0000_00ff_0000_00ffu64) * 100u64);
+        v = ((v & 0x0000_ffff_0000_0000u64) >> 32u64) + ((v & 0x0000_0000_0000_ffffu64) * 10000u64);
+    }
+    return v;
+}
+
+inline usize scan_digits_swar(const u8[] src, usize pos)
+requires pos <= src.len
+ensures result >= pos
+ensures result <= src.len
+{
+    usize p = pos;
+    while (src.len - p >= 8)
+    invariant p >= pos
+    invariant p <= src.len
+    decreases src.len - p {
+        const u64 w = load_le64(src, p);
+        const u64 err = swar_non_8digits(w);
+        if (err == 0u64) {
+            p += 8;
+            continue;
+        }
+        const usize idx = usize((ctz64(err) >> 3u32) & 7u32);
+        return p + idx;
+    }
+    while (p < src.len && src[p] >= b'0' && src[p] <= b'9')
+    invariant p >= pos
+    invariant p <= src.len
+    decreases src.len - p {
+        p += 1;
+    }
+    return p;
+}
+
+// Fast 1..18-digit positive integer parser (avoids cross-module calls on common JSON integers).
+inline bool scan_int18_pos_inline(
+    const u8[] src,
+    usize dstart,
+    out u64 out_acc,
+    out usize out_end
+)
+requires dstart < src.len
+ensures out_end >= dstart
+ensures out_end <= src.len
+modifies out_acc, out_end
+{
+    out_acc = 0u64;
+    out_end = dstart;
+    const u8 d0 = src[dstart];
+    if (d0 < b'1' || d0 > b'9') {
+        return false;
+    }
+    const usize rem = src.len - dstart;
+    if (rem == 1) {
+        out_acc = u64(d0 - b'0');
+        out_end = dstart + 1;
+        return true;
+    }
+    const u8 d1 = src[dstart + 1];
+    if (d1 < b'0' || d1 > b'9') {
+        if (kJsonDelim[usize(d1)] == 0u8) {
+            return false;
+        }
+        out_acc = u64(d0 - b'0');
+        out_end = dstart + 1;
+        return true;
+    }
+    if (rem >= 8) {
+        const u8 d4 = src[dstart + 4];
+        if (d4 >= b'0' && d4 <= b'9') {
+            const u64 w0 = load_le64(src, dstart);
+            if (swar_non_8digits(w0) == 0u64) {
+                u64 acc8 = swar_parse_8digits(w0);
+                usize p8 = dstart + 8;
+                if (p8 < src.len) {
+                    const u8 c8 = src[p8];
+                    if (c8 >= b'0' && c8 <= b'9') {
+                        if (src.len - p8 <= 1 || kJsonDelim[usize(src[p8 + 1])] != 0u8) {
+                            wrapping {
+                                acc8 = acc8 * 10u64 + u64(c8 - b'0');
+                            }
+                            out_acc = acc8;
+                            out_end = p8 + 1;
+                            return true;
+                        }
+                        usize nd18 = 8;
+                        if (src.len - p8 >= 8) {
+                            const u64 w1 = load_le64(src, p8);
+                            if (swar_non_8digits(w1) == 0u64) {
+                                const u64 v1 = swar_parse_8digits(w1);
+                                wrapping {
+                                    acc8 = acc8 * 100_000_000u64 + v1;
+                                }
+                                p8 += 8;
+                                nd18 = 16;
+                            }
+                        }
+                        while (p8 < src.len && nd18 < 18)
+                        invariant p8 >= dstart + 8
+                        invariant p8 <= src.len
+                        invariant nd18 >= 8
+                        invariant nd18 <= 18
+                        decreases 18 - nd18 {
+                            const u8 cx = src[p8];
+                            if (cx < b'0' || cx > b'9') {
+                                break;
+                            }
+                            wrapping {
+                                acc8 = acc8 * 10u64 + u64(cx - b'0');
+                            }
+                            p8 += 1;
+                            nd18 += 1;
+                        }
+                    }
+                }
+                if (p8 < src.len && kJsonDelim[usize(src[p8])] == 0u8) {
+                    return false;
+                }
+                out_acc = acc8;
+                out_end = p8;
+                return true;
+            }
+        }
+    }
+    u64 acc = u64(d0 - b'0') * 10u64 + u64(d1 - b'0');
+    usize p = dstart + 2;
+    usize nd = 2;
+    while (p < src.len && nd < 9)
+    invariant p >= dstart + 2
+    invariant p <= src.len
+    invariant nd >= 2
+    invariant nd <= 9
+    decreases 9 - nd {
+        const u8 c = src[p];
+        if (c < b'0' || c > b'9') {
+            break;
+        }
+        wrapping {
+            acc = acc * 10u64 + u64(c - b'0');
+        }
+        p += 1;
+        nd += 1;
+    }
+    if (p < src.len && kJsonDelim[usize(src[p])] == 0u8) {
+        return false;
+    }
+    out_acc = acc;
+    out_end = p;
+    return true;
+}
+
+// Fast inline SWAR validator for finite RFC 8259 decimal numbers (used in coord rings & serializer).
+inline bool validate_number_exact_inline(const u8[] s) {
+    if (s.len == 0) {
+        return false;
+    }
+    usize p = 0;
+    if (s[0] == b'-') {
+        p = 1;
+        if (p >= s.len) {
+            return false;
+        }
+    }
+    const u8 first = s[p];
+    if (first == b'0') {
+        p += 1;
+        if (p < s.len && s[p] >= b'0' && s[p] <= b'9') {
+            return false;
+        }
+    } else if (first >= b'1' && first <= b'9') {
+        p = scan_digits_swar(s, p + 1);
+    } else {
+        return false;
+    }
+    if (p == s.len) {
+        return true;
+    }
+    if (s[p] == b'.') {
+        const usize f0 = p + 1;
+        if (f0 >= s.len || s[f0] < b'0' || s[f0] > b'9') {
+            return false;
+        }
+        p = scan_digits_swar(s, f0 + 1);
+        if (p == s.len) {
+            return true;
+        }
+    }
+    if (s[p] == b'e' || s[p] == b'E') {
+        usize e0 = p + 1;
+        if (e0 >= s.len) {
+            return false;
+        }
+        if (s[e0] == b'+' || s[e0] == b'-') {
+            e0 += 1;
+        }
+        if (e0 >= s.len || s[e0] < b'0' || s[e0] > b'9') {
+            return false;
+        }
+        p = scan_digits_swar(s, e0 + 1);
+        return p == s.len;
+    }
+    return false;
+}
+
+// Fast inline SWAR unsigned float scanner helper (no sign join).
+inline bool scan_unsigned_float_ring_inline(
+    const u8[] src,
+    usize dstart,
+    out usize out_end
+)
+requires dstart < src.len
+ensures out_end > dstart
+ensures out_end <= src.len
+modifies out_end
+{
+    out_end = dstart + 1;
+    const u8 d0 = src[dstart];
+    usize dot_pos = dstart + 1;
+    if (d0 == b'0') {
+        if (dot_pos >= src.len || src[dot_pos] != b'.') {
+            return false;
+        }
+    } else if (d0 >= b'1' && d0 <= b'9') {
+        usize p = dstart + 1;
+        while (p < src.len && src[p] >= b'0' && src[p] <= b'9')
+        invariant p >= dstart + 1
+        invariant p <= src.len
+        decreases src.len - p {
+            p += 1;
+        }
+        if (p >= src.len || src[p] != b'.') {
+            return false;
+        }
+        dot_pos = p;
+    } else {
+        return false;
+    }
+    const usize f0 = dot_pos + 1;
+    if (f0 >= src.len || src[f0] < b'0' || src[f0] > b'9') {
+        return false;
+    }
+    const usize fend = scan_digits_swar(src, f0 + 1);
+    if (fend < src.len && (src[fend] == b'e' || src[fend] == b'E')) {
+        return false;
+    }
+    out_end = fend;
+    return true;
+}
+
+// Fast inline SWAR float scanner for `[float, float]` coordinate rings (zero cross-module calls).
+inline bool scan_float_ring_inline(
+    const u8[] src,
+    usize start,
+    out usize out_end
+)
+requires start < src.len
+ensures out_end > start
+ensures out_end <= src.len
+modifies out_end
+{
+    out_end = start + 1;
+    if (src[start] == b'-') {
+        if (start + 1 >= src.len) {
+            return false;
+        }
+        return scan_unsigned_float_ring_inline(src, start + 1, out_end);
+    }
+    return scan_unsigned_float_ring_inline(src, start, out_end);
+}
+
+inline target_feature("avx2") void copy_chunk_avx2(
+    noalias u8[] dst,
+    usize dst_off,
+    noalias const u8[] src,
+    usize src_off,
+    usize n
+)
+requires dst_off <= dst.len && n <= dst.len - dst_off
+requires src_off <= src.len && n <= src.len - src_off
+modifies dst
+{
+    usize i = 0;
+    while (n - i >= 32)
+    invariant i <= n
+    decreases n - i {
+        vstore(dst, dst_off + i, vload(u8x32, src, src_off + i));
+        i += 32;
+    }
+    if (n - i >= 16) {
+        vstore(dst, dst_off + i, vload(u8x16, src, src_off + i));
+        i += 16;
+    }
+    if (n - i >= 8) {
+        store_le64(dst, dst_off + i, load_le64(src, src_off + i));
+        i += 8;
+    }
+    if (n - i >= 4) {
+        store_le32(dst, dst_off + i, load_le32(src, src_off + i));
+        i += 4;
+    }
+    if (n - i >= 2) {
+        dst[dst_off + i] = src[src_off + i];
+        dst[dst_off + i + 1] = src[src_off + i + 1];
+        i += 2;
+    }
+    if (n - i >= 1) {
+        dst[dst_off + i] = src[src_off + i];
+    }
+}
+
+inline void copy_fast_inline(
+    noalias u8[] dst,
+    usize dst_off,
+    noalias const u8[] src,
+    usize src_off,
+    usize n
+)
+requires dst_off <= dst.len && n <= dst.len - dst_off
+requires src_off <= src.len && n <= src.len - src_off
+modifies dst
+{
+    usize i = 0;
+    while (n - i >= 16)
+    invariant i <= n
+    decreases n - i {
+        vstore(dst, dst_off + i, vload(u8x16, src, src_off + i));
+        i += 16;
+    }
+    if (n - i >= 8) {
+        store_le64(dst, dst_off + i, load_le64(src, src_off + i));
+        i += 8;
+    }
+    if (n - i >= 4) {
+        store_le32(dst, dst_off + i, load_le32(src, src_off + i));
+        i += 4;
+    }
+    if (n - i >= 2) {
+        dst[dst_off + i] = src[src_off + i];
+        dst[dst_off + i + 1] = src[src_off + i + 1];
+        i += 2;
+    }
+    if (n - i >= 1) {
+        dst[dst_off + i] = src[src_off + i];
+    }
+}
+
+inline void put_u8_local(u8[] dst, out jstr.Writer w, u8 b)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (w.pos >= w.cap) {
+        w.overflow = true;
+        return;
+    }
+    dst[w.pos] = b;
+    w.pos += 1;
+}
+
+inline void put_slice_local(noalias u8[] dst, out jstr.Writer w, noalias const u8[] src)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (src.len > w.cap - w.pos) {
+        w.overflow = true;
+        return;
+    }
+    const usize p = w.pos;
+    copy_fast_inline(dst, p, src, 0, src.len);
+    w.pos = p + src.len;
+}
+
+inline bool parse_hex4_local(const u8[] src, usize pos, out u32 val)
+requires pos <= src.len
+ensures val <= 0xffffu32
+modifies val
+{
+    val = 0u32;
+    if (src.len - pos < 4) {
+        return false;
+    }
+    const u8 d0 = kHexTable[usize(src[pos])];
+    const u8 d1 = kHexTable[usize(src[pos + 1])];
+    const u8 d2 = kHexTable[usize(src[pos + 2])];
+    const u8 d3 = kHexTable[usize(src[pos + 3])];
+    if (d0 > 15u8 || d1 > 15u8 || d2 > 15u8 || d3 > 15u8) {
+        return false;
+    }
+    val = u32(d0) * 4096u32 + u32(d1) * 256u32 + u32(d2) * 16u32 + u32(d3);
+    return true;
+}
+
+inline usize encode_utf8_local(u32 cp, noalias u8[] dst, out jstr.Writer w)
+requires cp <= 0x10_FFFFu32
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures result >= 1
+ensures result <= 4
+modifies dst, w
+{
+    if (cp <= 0x7fu32) {
+        put_u8_local(dst, w, u8(cp));
+        return 1;
+    }
+    if (cp <= 0x7ffu32) {
+        if (!w.overflow) {
+            if (w.cap - w.pos < 2) {
+                w.overflow = true;
+            } else {
+                const usize p = w.pos;
+                dst[p] = u8(0xc0u32 | ((cp >> 6u32) & 0x1fu32));
+                dst[p + 1] = u8(0x80u32 | (cp & 0x3fu32));
+                w.pos = p + 2;
+            }
+        }
+        return 2;
+    }
+    if (cp <= 0xffffu32) {
+        if (!w.overflow) {
+            if (w.cap - w.pos < 3) {
+                w.overflow = true;
+            } else {
+                const usize p = w.pos;
+                dst[p] = u8(0xe0u32 | ((cp >> 12u32) & 0x0fu32));
+                dst[p + 1] = u8(0x80u32 | ((cp >> 6u32) & 0x3fu32));
+                dst[p + 2] = u8(0x80u32 | (cp & 0x3fu32));
+                w.pos = p + 3;
+            }
+        }
+        return 3;
+    }
+    if (!w.overflow) {
+        if (w.cap - w.pos < 4) {
+            w.overflow = true;
+        } else {
+            const usize p = w.pos;
+            dst[p] = u8(0xf0u32 | ((cp >> 18u32) & 0x07u32));
+            dst[p + 1] = u8(0x80u32 | ((cp >> 12u32) & 0x3fu32));
+            dst[p + 2] = u8(0x80u32 | ((cp >> 6u32) & 0x3fu32));
+            dst[p + 3] = u8(0x80u32 | (cp & 0x3fu32));
+            w.pos = p + 4;
+        }
+    }
+    return 4;
+}
+
+inline usize skip_ws_simd16(const u8[] input, usize pos)
+requires pos <= input.len
+ensures result >= pos
+ensures result <= input.len
+{
+    if (pos >= input.len || input[pos] > 0x20u8) {
+        return pos;
+    }
+    usize p = pos;
+    if (is_json_ws(input[p])) {
+        p += 1;
+        if (p >= input.len || input[p] > 0x20u8) {
+            return p;
+        }
+    } else {
+        return p;
+    }
+    while (input.len - p >= 16)
+    invariant p >= pos
+    invariant p <= input.len
+    decreases input.len - p {
+        const u8x16 v = vload(u8x16, input, p);
+        const mask16 ws = (v == u8x16(0x20u8)) | (v == u8x16(0x0au8))
+            | (v == u8x16(0x0du8)) | (v == u8x16(0x09u8));
+        const u32 ws_bits = u32(vmovemask(ws));
+        if (ws_bits != 0xffffu32) {
+            const u32 non_ws = (~ws_bits) & 0xffffu32;
+            const usize run = usize(ctz32(non_ws | 0x10000u32));
+            if (run <= 16) {
+                return p + run;
+            }
+            return p;
+        }
+        p += 16;
+    }
+    while (p < input.len && is_json_ws(input[p]))
+    invariant p >= pos
+    invariant p <= input.len
+    decreases input.len - p {
+        p += 1;
+    }
+    return p;
+}
+
+u32 match_literal(
+    const u8[] input,
+    usize pos,
+    const u8[] lit,
+    out usize out_end,
+    out usize out_err_off
+)
+requires pos < input.len
+requires input.len <= MAX_INPUT_BYTES
+requires lit.len >= 1
+requires lit.len <= 16
+ensures out_end > pos
+ensures out_end <= input.len
+modifies out_end, out_err_off
+{
+    out_end = pos + 1;
+    out_err_off = pos;
+    for (usize i = 0; i < lit.len; i++)
+    invariant i <= lit.len
+    decreases lit.len - i {
+        if (i >= input.len - pos) {
+            out_err_off = input.len;
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (input[pos + i] != lit[i]) {
+            out_err_off = pos + i;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+    }
+    const usize end = pos + lit.len;
+    if (end > input.len) {
+        out_err_off = input.len;
+        return ERR_UNEXPECTED_EOF;
+    }
+    out_end = end;
+    out_err_off = 0;
+    return ERR_OK;
+}
+
+inline u32 finish_parsed_value(
+    const u8[] frame_kind,
+    u64[] frame_count,
+    usize depth,
+    out u8 out_state
+)
+requires frame_kind.len == MAX_DEPTH
+requires frame_count.len == MAX_DEPTH
+requires depth <= MAX_DEPTH
+modifies frame_count, out_state
+{
+    if (depth == 0) {
+        out_state = ST_DONE;
+        return ERR_OK;
+    }
+    const usize parent = depth - 1;
+    if (frame_count[parent] >= u64(MAX_TOKENS)) {
+        out_state = ST_DONE;
+        return ERR_LIMIT_EXCEEDED;
+    }
+    frame_count[parent] += 1u64;
+    out_state = frame_kind[parent] == KIND_ARRAY ? ST_ARRAY_AFTER : ST_OBJ_AFTER;
+    return ERR_OK;
+}
+
+// ============================================================================
+// Two-Stage 64-Byte AVX2(+PCLMUL) Structural-Tape Parser Engine
+// Compile-time gated via `target_has("avx2")` (zero CPUID; omitted on baseline targets)
+// ============================================================================
+
+inline target_feature("avx2") u64 prefix_xor_u64(u64 x) {
+    if (target_has("pclmul")) {
+        u64 hi = 0u64;
+        return clmul_u64(x, 0xffff_ffff_ffff_ffffu64, hi);
+    }
+    u64 p = x;
+    wrapping {
+        p = p ^ (p << 1u64);
+        p = p ^ (p << 2u64);
+        p = p ^ (p << 4u64);
+        p = p ^ (p << 8u64);
+        p = p ^ (p << 16u64);
+        p = p ^ (p << 32u64);
+    }
+    return p;
+}
+
+inline target_feature("avx2") u8x32 utf8_err_vec32_loads(const u8[] buf, usize off)
+requires off >= 3 && off <= buf.len && buf.len - off >= 32
+{
+    const u8x32 cur = vload(u8x32, buf, off);
+    const u8x32 p1 = vload(u8x32, buf, off - 1);
+    const u8x32 p2 = vload(u8x32, buf, off - 2);
+    const u8x32 p3 = vload(u8x32, buf, off - 3);
+    const u8x32 t1 = vpshufb(kUtf8B1Hi32, p1 >> u8x32(4u8));
+    const u8x32 t2 = vpshufb(kUtf8B1Lo32, p1 & u8x32(0x0fu8));
+    const u8x32 t3 = vpshufb(kUtf8B2Hi32, cur >> u8x32(4u8));
+    const u8x32 e = t1 & t2 & t3;
+    const u8x32 s34 = vsub_sat(p2, u8x32(0xdfu8)) | vsub_sat(p3, u8x32(0xefu8));
+    const u8x32 expect_cont = vselect(vbitcast(i8x32, s34) > i8x32(0i8), u8x32(0x80u8), u8x32(0u8));
+    return e ^ expect_cont;
+}
+
+cold target_feature("avx2") bool utf8_check_block64_from_src(const u8[] src, usize blk)
+requires blk <= src.len
+{
+    if (blk >= 3 && src.len - blk >= 64) {
+        const u8x32 e0 = utf8_err_vec32_loads(src, blk);
+        const u8x32 e1 = utf8_err_vec32_loads(src, blk + 32);
+        return !vany((e0 | e1) != u8x32(0u8));
+    }
+    u8[67] pad;
+    for (usize i = 0; i < 67; i++)
+    invariant i <= 67
+    decreases 67 - i {
+        pad[i] = 0x20u8;
+    }
+    if (blk >= 1) {
+        pad[2] = src[blk - 1];
+    }
+    if (blk >= 2) {
+        pad[1] = src[blk - 2];
+    }
+    if (blk >= 3) {
+        pad[0] = src[blk - 3];
+    }
+    const usize rem = src.len - blk;
+    usize n = rem;
+    if (n > 64) {
+        n = 64;
+    }
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    invariant n <= 64
+    decreases n - i {
+        pad[3 + i] = src[blk + i];
+    }
+    const u8x32 e0 = utf8_err_vec32_loads(pad, 3);
+    const u8x32 e1 = utf8_err_vec32_loads(pad, 35);
+    return !vany((e0 | e1) != u8x32(0u8));
+}
+
+cold target_feature("avx2") bool validate_u_escapes_avx2(
+    const u8[] src,
+    usize blk,
+    u64 non_simple,
+    out usize paired_low_u_pos
+)
+requires blk <= src.len
+modifies paired_low_u_pos
+{
+    u64 rem = non_simple;
+    while (rem != 0u64)
+    decreases rem {
+        const u32 bit = u32(ctz64(rem)) & 63u32;
+        const u64 nrem = rem & (rem - 1u64);
+        if (nrem >= rem) {
+            return false;
+        }
+        rem = nrem;
+        if (usize(bit) >= src.len - blk) {
+            return false;
+        }
+        const usize q = blk + usize(bit);
+        if (src[q] != b'u') {
+            return false;
+        }
+        if (paired_low_u_pos != 0 && q == paired_low_u_pos) {
+            paired_low_u_pos = 0;
+            continue;
+        }
+        if (paired_low_u_pos != 0) {
+            return false;
+        }
+        if (src.len - q < 5) {
+            return false;
+        }
+        u32 u1 = 0u32;
+        if (!parse_hex4_local(src, q + 1, u1)) {
+            return false;
+        }
+        if (u1 >= 0xdc00u32 && u1 <= 0xdfffu32) {
+            return false;
+        }
+        if (u1 >= 0xd800u32 && u1 <= 0xdbffu32) {
+            if (src.len - q < 11) {
+                return false;
+            }
+            if (src[q + 5] != b'\\' || src[q + 6] != b'u') {
+                return false;
+            }
+            u32 u2 = 0u32;
+            if (!parse_hex4_local(src, q + 7, u2)) {
+                return false;
+            }
+            if (u2 < 0xdc00u32 || u2 > 0xdfffu32) {
+                return false;
+            }
+            paired_low_u_pos = q + 6;
+        }
+    }
+    if (paired_low_u_pos != 0 && src.len - blk >= 64 && paired_low_u_pos < blk + 64) {
+        return false;
+    }
+    return true;
+}
+
+noinline target_feature("avx2") bool utf8_check_batch_avx2(
+    const u8[] src,
+    usize base,
+    const u32[] utf8_rel,
+    u32 n_utf8
+)
+requires base <= src.len
+requires utf8_rel.len == 64
+requires n_utf8 <= 64u32
+{
+    const usize rem_base = src.len - base;
+    u8x32 acc = u8x32(0u8);
+    for (u32 ui = 0u32; ui < n_utf8; ui++)
+    invariant ui <= n_utf8
+    decreases n_utf8 - ui {
+        const usize rel = usize(utf8_rel[usize(ui)]);
+        if (rel > rem_base) {
+            return false;
+        }
+        const usize ub = base + rel;
+        if (ub >= 3 && src.len - ub >= 64) {
+            acc = acc | utf8_err_vec32_loads(src, ub) | utf8_err_vec32_loads(src, ub + 32);
+        } else {
+            if (!utf8_check_block64_from_src(src, ub)) {
+                return false;
+            }
+        }
+        if (src.len - ub >= 64) {
+            if (src[ub + 61] >= 0xf0u8 || src[ub + 62] >= 0xe0u8 || src[ub + 63] >= 0xc0u8) {
+                if (src.len - ub <= 64 || src[ub + 64] < 0x80u8) {
+                    return false;
+                }
+            }
+        }
+    }
+    return !vany(acc != u8x32(0u8));
+}
+
+noinline target_feature("avx2") bool validate_escapes_batch_avx2(
+    const u8[] src,
+    usize base,
+    const u32[] uesc_rel,
+    const u64[] uesc_masks,
+    u32 n_uesc,
+    out usize io_paired_low_u_pos
+)
+requires base <= src.len
+requires uesc_rel.len == 64
+requires uesc_masks.len == 64
+requires n_uesc <= 64u32
+modifies io_paired_low_u_pos
+{
+    const usize rem_base = src.len - base;
+    usize p_low_u = io_paired_low_u_pos;
+    for (u32 ei = 0u32; ei < n_uesc; ei++)
+    invariant ei <= n_uesc
+    decreases n_uesc - ei {
+        const usize rel = usize(uesc_rel[usize(ei)]);
+        const u64 active_esc = uesc_masks[usize(ei)];
+        if (rel > rem_base) {
+            return false;
+        }
+        const usize eb = base + rel;
+        u64 non_simple = active_esc;
+        if (active_esc != 0u64 && src.len - eb >= 64) {
+            const u8x32 v0 = vload(u8x32, src, eb);
+            const u8x32 v1 = vload(u8x32, src, eb + 32);
+            const u8x32 se0 = vpshufb(kEscLo32, v0) & vpshufb(kEscHi32, v0 >> u8x32(4u8));
+            const u8x32 se1 = vpshufb(kEscLo32, v1) & vpshufb(kEscHi32, v1 >> u8x32(4u8));
+            const u64 simple_esc = vmovemask(se0 != u8x32(0u8)) | (vmovemask(se1 != u8x32(0u8)) << 32u64);
+            non_simple = active_esc & ~simple_esc;
+        }
+        if (non_simple != 0u64 || p_low_u != 0) {
+            if (!validate_u_escapes_avx2(src, eb, non_simple, p_low_u)) {
+                return false;
+            }
+        }
+    }
+    io_paired_low_u_pos = p_low_u;
+    return true;
+}
+
+// Private Stage-2 speculative 32-byte AVX2 string unescaper (omitted on baseline targets).
+inline target_feature("avx2") usize find_first_bs_avx2(const u8[] src, usize s_start, usize s_end)
+requires s_start <= s_end && s_end <= src.len
+ensures result >= s_start
+ensures result <= s_end
+{
+    usize p = s_start;
+    while (s_end - p >= 32)
+    invariant p >= s_start
+    invariant p <= s_end
+    decreases s_end - p {
+        const u8x32 v = vload(u8x32, src, p);
+        const u32 m = u32(vmovemask(v == u8x32(b'\\')));
+        if (m == 0u32) {
+            p += 32;
+            continue;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 32) {
+            return p + off;
+        }
+        return p;
+    }
+    if (s_end - p >= 16) {
+        const u8x16 v = vload(u8x16, src, p);
+        const u32 m = u32(vmovemask(v == u8x16(b'\\')));
+        if (m == 0u32) {
+            p += 16;
+        } else {
+            const usize off = usize(ctz32(m));
+            if (off < 16) {
+                return p + off;
+            }
+            return p;
+        }
+    }
+    while (p < s_end && src[p] != b'\\')
+    invariant p >= s_start
+    invariant p <= s_end
+    decreases s_end - p {
+        p += 1;
+    }
+    return p;
+}
+
+inline target_feature("avx2") usize copy_unesc_run_avx2(
+    noalias const u8[] src,
+    usize start,
+    usize s_end,
+    noalias u8[] pool,
+    out jstr.Writer w,
+    out usize out_copied
+)
+requires start <= s_end && s_end <= src.len
+requires w.cap == pool.len
+ensures result >= start
+ensures result <= s_end
+ensures out_copied == result - start
+ensures w.cap == pool.len
+modifies pool, w, out_copied
+{
+    usize p = start;
+    if (!w.overflow) {
+        usize wp = w.pos;
+        while (s_end - p >= 32 && pool.len - wp >= 32)
+        invariant p >= start
+        invariant p <= s_end
+        invariant wp <= pool.len
+        invariant wp <= w.cap
+        decreases s_end - p {
+            const u8x32 v = vload(u8x32, src, p);
+            vstore(pool, wp, v);
+            const u32 m = u32(vmovemask(v == u8x32(b'\\')));
+            if (m == 0u32) {
+                p += 32;
+                wp += 32;
+                continue;
+            }
+            const usize off = usize(ctz32(m));
+            if (off < 32) {
+                const usize np = p + off;
+                const usize nwp = wp + off;
+                w.pos = nwp;
+                out_copied = np - start;
+                return np;
+            }
+            w.pos = wp;
+            out_copied = p - start;
+            return p;
+        }
+        w.pos = wp;
+        out_copied = p - start;
+        return p;
+    }
+    while (s_end - p >= 32)
+    invariant p >= start
+    invariant p <= s_end
+    decreases s_end - p {
+        const u8x32 v = vload(u8x32, src, p);
+        const u32 m = u32(vmovemask(v == u8x32(b'\\')));
+        if (m == 0u32) {
+            p += 32;
+            continue;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 32) {
+            const usize np = p + off;
+            out_copied = np - start;
+            return np;
+        }
+        out_copied = p - start;
+        return p;
+    }
+    out_copied = p - start;
+    return p;
+}
+
+inline target_feature("avx2") usize copy_unesc_run_16(
+    noalias const u8[] src,
+    usize start,
+    usize s_end,
+    noalias u8[] pool,
+    out jstr.Writer w,
+    out usize out_copied
+)
+requires start <= s_end && s_end <= src.len
+requires w.cap == pool.len
+ensures result >= start
+ensures result <= s_end
+ensures out_copied == result - start
+ensures w.cap == pool.len
+modifies pool, w, out_copied
+{
+    usize p = start;
+    if (!w.overflow) {
+        usize wp = w.pos;
+        if (s_end - p >= 16 && pool.len - wp >= 16) {
+            const u8x16 v = vload(u8x16, src, p);
+            vstore(pool, wp, v);
+            const u32 m = u32(vmovemask(v == u8x16(b'\\')));
+            if (m == 0u32) {
+                w.pos = wp + 16;
+                out_copied = 16;
+                return p + 16;
+            }
+            const usize off = usize(ctz32(m));
+            if (off < 16) {
+                w.pos = wp + off;
+                out_copied = off;
+                return p + off;
+            }
+        }
+        out_copied = 0;
+        return p;
+    }
+    if (s_end - p >= 16) {
+        const u8x16 v = vload(u8x16, src, p);
+        const u32 m = u32(vmovemask(v == u8x16(b'\\')));
+        if (m == 0u32) {
+            out_copied = 16;
+            return p + 16;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 16) {
+            out_copied = off;
+            return p + off;
+        }
+    }
+    out_copied = 0;
+    return p;
+}
+
+inline target_feature("avx2") usize copy_spec_prefix_avx2(
+    noalias const u8[] src,
+    usize s_start,
+    usize s_end,
+    noalias u8[] pool,
+    out jstr.Writer w
+)
+requires s_start <= s_end && s_end <= src.len
+requires w.cap == pool.len
+ensures result >= s_start
+ensures result <= s_end
+ensures w.cap == pool.len
+modifies pool, w
+{
+    usize c32 = 0;
+    const usize p1 = copy_unesc_run_avx2(src, s_start, s_end, pool, w, c32);
+    usize c16 = 0;
+    const usize p2 = copy_unesc_run_16(src, p1, s_end, pool, w, c16);
+    usize wp = w.pos;
+    usize q = p2;
+    while (q < s_end && wp < pool.len)
+    invariant q >= s_start
+    invariant q <= s_end
+    invariant wp <= pool.len
+    invariant wp <= w.cap
+    decreases s_end - q {
+        const u8 ch = src[q];
+        if (ch == b'\\') {
+            break;
+        }
+        pool[wp] = ch;
+        wp += 1;
+        q += 1;
+    }
+    w.pos = wp;
+    return q;
+}
+
+inline target_feature("avx2") bool unescape_loop_avx2(
+    noalias const u8[] src,
+    usize s_start,
+    usize p_init,
+    usize s_end,
+    usize delta_init,
+    noalias u8[] pool,
+    out jstr.Writer w,
+    out usize out_pool_delta
+)
+requires s_start <= p_init
+requires p_init <= s_end
+requires s_end <= src.len
+requires delta_init <= p_init - s_start
+requires w.cap == pool.len
+ensures w.cap == pool.len
+ensures out_pool_delta <= s_end - s_start
+modifies pool, w, out_pool_delta
+{
+    out_pool_delta = 0;
+    usize p = p_init;
+    usize delta = delta_init;
+    while (p < s_end)
+    invariant p >= s_start
+    invariant p <= s_end
+    invariant delta <= p - s_start
+    invariant w.cap == pool.len
+    decreases s_end - p {
+        if (s_end - p >= 32) {
+            usize copied = 0;
+            const usize np = copy_unesc_run_avx2(src, p, s_end, pool, w, copied);
+            if (copied > 0) {
+                const usize old_delta = delta;
+                delta = old_delta + copied;
+                p = np;
+                continue;
+            }
+        } else if (s_end - p >= 16) {
+            usize copied16 = 0;
+            const usize np16 = copy_unesc_run_16(src, p, s_end, pool, w, copied16);
+            if (copied16 > 0) {
+                const usize old_delta = delta;
+                delta = old_delta + copied16;
+                p = np16;
+                continue;
+            }
+        }
+        const u8 c = src[p];
+        if (c != b'\\') {
+            put_u8_local(pool, w, c);
+            delta += 1;
+            p += 1;
+            continue;
+        }
+        if (s_end - p < 2) {
+            return false;
+        }
+        const u8 esc = src[p + 1];
+        const u8 mapped = kSimpleEscMap[usize(esc)];
+        if (mapped != 0xffu8) {
+            put_u8_local(pool, w, mapped);
+            delta += 1;
+            p += 2;
+            continue;
+        }
+        if (esc != b'u' || s_end - p < 6) {
+            return false;
+        }
+        u32 u1 = 0u32;
+        if (!parse_hex4_local(src, p + 2, u1)) {
+            return false;
+        }
+        if (u1 >= 0xdc00u32 && u1 <= 0xdfffu32) {
+            return false;
+        }
+        const usize old_p = p;
+        const usize old_delta = delta;
+        assert old_delta <= old_p - s_start;
+        if (u1 >= 0xd800u32 && u1 <= 0xdbffu32) {
+            const usize p2 = old_p + 6;
+            if (s_end - p2 < 6 || src[p2] != b'\\' || src[p2 + 1] != b'u') {
+                return false;
+            }
+            u32 u2 = 0u32;
+            if (!parse_hex4_local(src, p2 + 2, u2)) {
+                return false;
+            }
+            if (u2 < 0xdc00u32 || u2 > 0xdfffu32) {
+                return false;
+            }
+            const u32 cp = 0x10000u32 + (u1 - 0xd800u32) * 1024u32 + (u2 - 0xdc00u32);
+            const usize enc = encode_utf8_local(cp, pool, w);
+            delta = old_delta + enc;
+            p = old_p + 12;
+            continue;
+        }
+        const usize enc = encode_utf8_local(u1, pool, w);
+        delta = old_delta + enc;
+        p = old_p + 6;
+    }
+    out_pool_delta = delta;
+    return true;
+}
+
+noinline target_feature("avx2") bool unescape_span_if_escaped_avx2(
+    noalias const u8[] src,
+    usize s_start,
+    usize s_end,
+    noalias u8[] pool,
+    out jstr.Writer w,
+    out usize out_pool_delta,
+    out bool out_used_pool
+)
+requires s_start <= s_end && s_end <= src.len
+requires w.cap == pool.len
+ensures w.cap == pool.len
+ensures out_pool_delta <= s_end - s_start
+modifies pool, w, out_pool_delta, out_used_pool
+{
+    out_pool_delta = 0;
+    out_used_pool = false;
+
+    const usize span_len = s_end - s_start;
+    // Single-pass speculative copy-and-scan when pool has room for the full span:
+    // eliminates double read + prefix copy on escaped strings (rolls back `w.pos` if no `\`).
+    if (!w.overflow && pool.len - w.pos >= span_len) {
+        const usize saved_wp = w.pos;
+        const usize p_hit = copy_spec_prefix_avx2(src, s_start, s_end, pool, w);
+        if (p_hit >= s_end) {
+            w.pos = saved_wp;
+            return true;
+        }
+        if (!unescape_loop_avx2(src, s_start, p_hit, s_end, p_hit - s_start, pool, w, out_pool_delta)) {
+            return false;
+        }
+        out_used_pool = true;
+        return true;
+    }
+
+    const usize p_bs = find_first_bs_avx2(src, s_start, s_end);
+    if (p_bs >= s_end) {
+        return true;
+    }
+    const usize prefix_len = p_bs - s_start;
+    if (prefix_len > 0) {
+        if (!w.overflow) {
+            if (prefix_len > w.cap - w.pos) {
+                w.overflow = true;
+            } else {
+                const usize wp0 = w.pos;
+                copy_chunk_avx2(pool, wp0, src, s_start, prefix_len);
+                w.pos = wp0 + prefix_len;
+            }
+        }
+    }
+    if (!unescape_loop_avx2(src, s_start, p_bs, s_end, prefix_len, pool, w, out_pool_delta)) {
+        return false;
+    }
+    out_used_pool = true;
+    return true;
+}
+
+struct LexState {
+    usize blk;
+    u64 prev_in;
+    u64 prev_esc;
+    u64 prev_scalar;
+    usize paired_low_u_pos;
+}
+
+struct TapeParseState {
+    u64 st;
+    usize[64] frame_open_tok;
+    u64[64] frame_count;
+    usize tok_count;
+    usize str_needed;
+    u32 depth;
+    u32 max_depth_seen;
+    u32 mode;
+    bool buf_too_small;
+}
+
+// Inline 64B ASCII + `\n`/`\r` long-string skipper with branchless backslash detection.
+inline target_feature("avx2") usize skip_ascii_string_avx2(
+    const u8[] win,
+    usize start_blk,
+    out bool out_saw_bs
+)
+requires start_blk <= win.len
+ensures result >= start_blk
+ensures result <= win.len
+modifies out_saw_bs
+{
+    usize p = start_blk;
+    mask32 any_bs = (u8x32(0u8) != u8x32(0u8));
+    while (win.len - p >= 65)
+    invariant p >= start_blk
+    invariant p <= win.len
+    decreases win.len - p {
+        const u8x32 v0 = vload(u8x32, win, p);
+        const u8x32 v1 = vload(u8x32, win, p + 32);
+        const u8x32 v0n = vload(u8x32, win, p + 1);
+        const u8x32 v1n = vload(u8x32, win, p + 33);
+        const mask32 bs0 = (v0 == u8x32(b'\\'));
+        const mask32 bs1 = (v1 == u8x32(b'\\'));
+        const mask32 bad_bs0 = bs0 & (v0n != u8x32(b'n')) & (v0n != u8x32(b'r'));
+        const mask32 bad_bs1 = bs1 & (v1n != u8x32(b'n')) & (v1n != u8x32(b'r'));
+        const mask32 bad0 = (v0 == u8x32(b'"')) | (vbitcast(i8x32, v0) < i8x32(32i8)) | bad_bs0;
+        const mask32 bad1 = (v1 == u8x32(b'"')) | (vbitcast(i8x32, v1) < i8x32(32i8)) | bad_bs1;
+        if (vmovemask(bad0 | bad1) != 0u64) {
+            break;
+        }
+        any_bs = any_bs | bs0 | bs1;
+        p += 64;
+    }
+    out_saw_bs = (vmovemask(any_bs) != 0u64);
+    return p;
+}
+
+// Stage 1: Dedicated `noinline` 64-byte AVX2 structural-tape indexer (packed `esc_rng`, 8+4+loop offset extraction).
+noinline target_feature("avx2") bool index_chunk_avx2(
+    const u8[] src,
+    usize base,
+    const u8[] win,
+    out LexState lex,
+    u32[] off,
+    u32[] utf8_rel,
+    u32[] uesc_rel,
+    u64[] uesc_masks,
+    u64[] esc_rng,
+    out u32 out_count,
+    out u32 out_n_esc,
+    out u32 out_last_blk_rel
+)
+requires src.len <= MAX_INPUT_BYTES
+requires base <= src.len
+requires win.len <= src.len - base
+requires win.len >= 64
+requires off.len == 512
+requires utf8_rel.len == 64
+requires uesc_rel.len == 64
+requires uesc_masks.len == 64
+requires esc_rng.len == 64
+ensures out_count <= 512u32
+ensures out_n_esc <= 64u32
+modifies lex, off, utf8_rel, uesc_rel, uesc_masks, esc_rng, out_count, out_n_esc, out_last_blk_rel
+{
+    out_last_blk_rel = 0xffff_ffffu32;
+    out_count = 0u32;
+    out_n_esc = 0u32;
+
+    usize blk = 0;
+    u64 prev_in = lex.prev_in;
+    u64 prev_esc = lex.prev_esc;
+    u64 prev_scalar = lex.prev_scalar;
+
+    u32 n_tok = 0u32;
+    u32 n_utf8 = 0u32;
+    u32 n_uesc = 0u32;
+    u32 n_esc = 0u32;
+
+    while (win.len - blk >= 64 && n_tok <= 440u32 && n_utf8 < 64u32 && n_uesc < 64u32 && n_esc < 63u32)
+    invariant blk <= win.len
+    invariant n_tok <= 512u32
+    invariant n_utf8 <= 64u32
+    invariant n_uesc <= 64u32
+    invariant n_esc <= 64u32
+    decreases win.len - blk {
+        const u8x32 v0 = vload(u8x32, win, blk);
+        const u8x32 v1 = vload(u8x32, win, blk + 32);
+
+        // 1. Backslash escape parity carry + real quote mask.
+        const u64 bs_any = vmovemask((v0 == u8x32(b'\\')) | (v1 == u8x32(b'\\')));
+        u64 bs_mask = 0u64;
+        u64 escaped = 0u64;
+        u64 next_esc = 0u64;
+        if ((bs_any | prev_esc) != 0u64) {
+            if (bs_any != 0u64) {
+                bs_mask = vmovemask(v0 == u8x32(b'\\')) | (vmovemask(v1 == u8x32(b'\\')) << 32u64);
+                const u64 odd_bits = 0xaaaa_aaaa_aaaa_aaaau64;
+                wrapping {
+                    const u64 a = bs_mask & ~prev_esc;
+                    const u64 diff = ((a << 1u64) | odd_bits) - a;
+                    const u64 u = a & (diff ^ odd_bits);
+                    escaped = (u << 1u64) | prev_esc;
+                    next_esc = u >> 63u64;
+                }
+            } else {
+                escaped = prev_esc;
+            }
+        }
+
+        const u64 q_mask = vmovemask(v0 == u8x32(b'"')) | (vmovemask(v1 == u8x32(b'"')) << 32u64);
+        const u64 real_quotes = q_mask & ~escaped;
+        const u64 in_str = prefix_xor_u64(real_quotes) ^ prev_in;
+        u64 next_in = 0u64;
+        wrapping {
+            next_in = 0u64 - (in_str >> 63u64);
+        }
+
+        if ((bs_mask & ~in_str) != 0u64) {
+            return false;
+        }
+
+        const u64 content = in_str & ~real_quotes;
+        const u64 active_esc = escaped & content;
+        uesc_rel[usize(n_uesc)] = u32(blk);
+        uesc_masks[usize(n_uesc)] = active_esc;
+        n_uesc += (active_esc != 0u64) ? 1u32 : 0u32;
+
+        // Branchless packed escape-interval queue for Stage 2 string fast path.
+        const bool has_bs_in_blk = (bs_mask | active_esc) != 0u64;
+        esc_rng[usize(n_esc)] = u64(u32(blk)) | (u64(u32(blk + 64)) << 32u64);
+        n_esc += has_bs_in_blk ? 1u32 : 0u32;
+
+        // 2. Branchless non-ASCII UTF-8 block queue.
+        const u64 hi_any = vmovemask(vbitcast(i8x32, v0 | v1) < i8x32(0i8));
+        utf8_rel[usize(n_utf8)] = u32(blk);
+        n_utf8 += (hi_any != 0u64) ? 1u32 : 0u32;
+
+        // 3. Single-branch pure-ASCII long-string continuation fast skip (with `\n`/`\r`).
+        if (((~prev_in) | real_quotes | hi_any | next_esc) == 0u64) {
+            if (vmovemask((vbitcast(i8x32, v0) < i8x32(32i8)) | (vbitcast(i8x32, v1) < i8x32(32i8))) != 0u64) {
+                return false;
+            }
+            const usize next_blk = blk + 64;
+            bool saw_bs = false;
+            const usize skipped_blk = skip_ascii_string_avx2(win, next_blk, saw_bs);
+            if (saw_bs) {
+                if (has_bs_in_blk && n_esc > 0u32) {
+                    const u64 lo_part = esc_rng[usize(n_esc - 1u32)] & 0xffff_ffffu64;
+                    esc_rng[usize(n_esc - 1u32)] = lo_part | (u64(u32(skipped_blk)) << 32u64);
+                } else {
+                    esc_rng[usize(n_esc)] = u64(u32(next_blk)) | (u64(u32(skipped_blk)) << 32u64);
+                    n_esc += 1u32;
+                }
+            }
+            prev_in = next_in;
+            prev_esc = 0u64;
+            prev_scalar = 0u64;
+            blk = skipped_blk;
+            continue;
+        }
+
+        // 4. 2-nibble vpshufb 3-property classifier (ctrl, ws|op, op).
+        const u8x32 cls0 = vpshufb(kClassLo32, v0) & vpshufb(kClassHi32, v0 >> u8x32(4u8));
+        const u8x32 cls1 = vpshufb(kClassLo32, v1) & vpshufb(kClassHi32, v1 >> u8x32(4u8));
+
+        const u64 ctrl_mask = vmovemask(vbitcast(i8x32, cls0) < i8x32(0i8))
+            | (vmovemask(vbitcast(i8x32, cls1) < i8x32(0i8)) << 32u64);
+        if ((ctrl_mask & content) != 0u64) {
+            return false;
+        }
+
+        u8x32 sh0 = u8x32(0u8);
+        u8x32 sh1 = u8x32(0u8);
+        wrapping {
+            sh0 = cls0 + cls0;
+            sh1 = cls1 + cls1;
+        }
+        const u64 ws_or_op = vmovemask(vbitcast(i8x32, sh0) > i8x32(0i8))
+            | (vmovemask(vbitcast(i8x32, sh1) > i8x32(0i8)) << 32u64);
+        const u64 op_raw = vmovemask(vbitcast(i8x32, cls0) > i8x32(2i8))
+            | (vmovemask(vbitcast(i8x32, cls1) > i8x32(2i8)) << 32u64);
+        const u64 op_out = op_raw & ~in_str;
+
+        const u64 str_all = in_str | real_quotes;
+        const u64 scalar = ~(ws_or_op | str_all);
+        u64 S = 0u64;
+        wrapping {
+            S = scalar & ~((scalar << 1u64) | prev_scalar);
+        }
+        const u64 next_scalar = scalar >> 63u64;
+        const u64 open_q = real_quotes & in_str;
+        const u64 struct_bits = op_out | open_q | S;
+
+        // 5. Unrolled ctz64+blsr structural-offset extraction (8 unconditional + 4 guarded + loop; lowers to BMI1 tzcnt+blsr on BMI1 targets).
+        const u32 rel_base = u32(blk);
+        const u32 cnt = u32(popcnt64(struct_bits));
+        const u32 o = n_tok;
+        u64 m = struct_bits;
+        wrapping {
+            off[usize(o)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            off[usize(o + 1u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            off[usize(o + 2u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            off[usize(o + 3u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            off[usize(o + 4u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            off[usize(o + 5u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            off[usize(o + 6u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+            off[usize(o + 7u32)] = rel_base + u32(ctz64(m));
+            m = m & (m - 1u64);
+        }
+        if (m != 0u64) {
+            wrapping {
+                off[usize(o + 8u32)] = rel_base + u32(ctz64(m));
+                m = m & (m - 1u64);
+                off[usize(o + 9u32)] = rel_base + u32(ctz64(m));
+                m = m & (m - 1u64);
+                off[usize(o + 10u32)] = rel_base + u32(ctz64(m));
+                m = m & (m - 1u64);
+                off[usize(o + 11u32)] = rel_base + u32(ctz64(m));
+                m = m & (m - 1u64);
+            }
+            if (m != 0u64) {
+                u32 oi = o + 12u32;
+                while (m != 0u64 && oi < 512u32)
+                invariant oi <= 512u32
+                decreases m {
+                    const u32 b = u32(ctz64(m)) & 63u32;
+                    const u64 nm = m & (m - 1u64);
+                    if (nm >= m) {
+                        return false;
+                    }
+                    wrapping {
+                        off[usize(oi)] = rel_base + b;
+                    }
+                    oi += 1u32;
+                    m = nm;
+                }
+            }
+        }
+        n_tok = o + cnt;
+
+        prev_in = next_in;
+        prev_esc = next_esc;
+        prev_scalar = next_scalar;
+        blk += 64;
+
+        // 3-op adjacent break (`[[[` / `,[[` in GeoJSON coordinate rings).
+        if ((op_out & (op_out >> 1u64) & (op_out >> 2u64)) != 0u64) {
+            out_last_blk_rel = rel_base;
+            break;
+        }
+    }
+
+    if (n_utf8 != 0u32) {
+        if (!utf8_check_batch_avx2(src, base, utf8_rel, n_utf8)) {
+            return false;
+        }
+    }
+
+    usize p_low_u = lex.paired_low_u_pos;
+    if (n_uesc != 0u32) {
+        if (!validate_escapes_batch_avx2(src, base, uesc_rel, uesc_masks, n_uesc, p_low_u)) {
+            return false;
+        }
+    }
+
+    lex.blk = base + blk;
+    lex.prev_in = prev_in;
+    lex.prev_esc = prev_esc;
+    lex.prev_scalar = prev_scalar;
+    lex.paired_low_u_pos = p_low_u;
+    out_count = n_tok;
+    out_n_esc = n_esc;
+    return true;
+}
+
+cold target_feature("avx2") bool index_tail_avx2(
+    const u8[] src,
+    out LexState lex,
+    u32[] off,
+    u64[] esc_rng,
+    out u32 out_count,
+    out u32 out_n_esc,
+    out u32 out_last_blk_rel
+)
+requires lex.blk < src.len && src.len - lex.blk < 64
+requires off.len == 512
+requires esc_rng.len == 64
+ensures lex.blk == src.len
+ensures out_count <= 64u32
+ensures out_n_esc <= 1u32
+modifies lex, off, esc_rng, out_count, out_n_esc, out_last_blk_rel
+{
+    const usize blk = lex.blk;
+    const usize rem_bytes = src.len - blk;
+    out_last_blk_rel = 0xffff_ffffu32;
+    out_count = 0u32;
+    out_n_esc = 0u32;
+
+    u8[64] tail_buf;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        if (i < rem_bytes) {
+            tail_buf[i] = src[blk + i];
+        } else {
+            tail_buf[i] = 0x20u8;
+        }
+    }
+    const u8x32 v0 = vload(u8x32, tail_buf, 0);
+    const u8x32 v1 = vload(u8x32, tail_buf, 32);
+
+    const u64 q_mask = vmovemask(v0 == u8x32(b'"')) | (vmovemask(v1 == u8x32(b'"')) << 32u64);
+    const u64 bs_mask = vmovemask(v0 == u8x32(b'\\')) | (vmovemask(v1 == u8x32(b'\\')) << 32u64);
+    const u64 hi_any = vmovemask(vbitcast(i8x32, v0 | v1) < i8x32(0i8));
+
+    const u64 odd_bits = 0xaaaa_aaaa_aaaa_aaaau64;
+    u64 escaped = 0u64;
+    u64 next_esc = 0u64;
+    wrapping {
+        const u64 a = bs_mask & ~lex.prev_esc;
+        const u64 diff = ((a << 1u64) | odd_bits) - a;
+        const u64 u = a & (diff ^ odd_bits);
+        escaped = (u << 1u64) | lex.prev_esc;
+        next_esc = u >> 63u64;
+    }
+
+    const u64 real_quotes = q_mask & ~escaped;
+    const u64 in_str = prefix_xor_u64(real_quotes) ^ lex.prev_in;
+    u64 next_in = 0u64;
+    wrapping {
+        next_in = 0u64 - (in_str >> 63u64);
+    }
+
+    if ((bs_mask & ~in_str) != 0u64) {
+        lex.blk = src.len;
+        return false;
+    }
+
+    const u64 content = in_str & ~real_quotes;
+    if (hi_any != 0u64) {
+        if (!utf8_check_block64_from_src(src, blk)) {
+            lex.blk = src.len;
+            return false;
+        }
+    }
+
+    const u64 active_esc = escaped & content;
+    if (bs_mask != 0u64 || active_esc != 0u64) {
+        esc_rng[0] = u64(u32(rem_bytes)) << 32u64;
+        out_n_esc = 1u32;
+    }
+
+    u64 non_simple = 0u64;
+    if (active_esc != 0u64) {
+        const u8x32 se0 = vpshufb(kEscLo32, v0) & vpshufb(kEscHi32, v0 >> u8x32(4u8));
+        const u8x32 se1 = vpshufb(kEscLo32, v1) & vpshufb(kEscHi32, v1 >> u8x32(4u8));
+        const u64 simple_esc = vmovemask(se0 != u8x32(0u8)) | (vmovemask(se1 != u8x32(0u8)) << 32u64);
+        non_simple = active_esc & ~simple_esc;
+    }
+    usize p_low_u = lex.paired_low_u_pos;
+    if (non_simple != 0u64 || p_low_u != 0) {
+        if (!validate_u_escapes_avx2(src, blk, non_simple, p_low_u)) {
+            lex.blk = src.len;
+            return false;
+        }
+    }
+
+    const u8x32 cls0 = vpshufb(kClassLo32, v0) & vpshufb(kClassHi32, v0 >> u8x32(4u8));
+    const u8x32 cls1 = vpshufb(kClassLo32, v1) & vpshufb(kClassHi32, v1 >> u8x32(4u8));
+    const u64 ctrl_mask = vmovemask(vbitcast(i8x32, cls0) < i8x32(0i8))
+        | (vmovemask(vbitcast(i8x32, cls1) < i8x32(0i8)) << 32u64);
+    if ((ctrl_mask & content) != 0u64) {
+        lex.blk = src.len;
+        return false;
+    }
+
+    u8x32 sh0 = u8x32(0u8);
+    u8x32 sh1 = u8x32(0u8);
+    wrapping {
+        sh0 = cls0 + cls0;
+        sh1 = cls1 + cls1;
+    }
+    const u64 ws_or_op = vmovemask(vbitcast(i8x32, sh0) > i8x32(0i8))
+        | (vmovemask(vbitcast(i8x32, sh1) > i8x32(0i8)) << 32u64);
+    const u64 op_raw = vmovemask(vbitcast(i8x32, cls0) > i8x32(2i8))
+        | (vmovemask(vbitcast(i8x32, cls1) > i8x32(2i8)) << 32u64);
+    const u64 op_out = op_raw & ~in_str;
+
+    const u64 str_all = in_str | real_quotes;
+    const u64 scalar = ~(ws_or_op | str_all);
+    u64 S = 0u64;
+    wrapping {
+        S = scalar & ~((scalar << 1u64) | lex.prev_scalar);
+    }
+    const u64 next_scalar = scalar >> 63u64;
+    const u64 open_q = real_quotes & in_str;
+    u64 m = op_out | open_q | S;
+    u32 n_tok = 0u32;
+    while (m != 0u64 && n_tok < 64u32)
+    invariant n_tok <= 64u32
+    decreases m {
+        const u32 b = u32(ctz64(m)) & 63u32;
+        const u64 nm = m & (m - 1u64);
+        if (nm >= m) {
+            lex.blk = src.len;
+            return false;
+        }
+        off[usize(n_tok)] = b;
+        n_tok += 1u32;
+        m = nm;
+    }
+
+    lex.blk = src.len;
+    lex.prev_in = next_in;
+    lex.prev_esc = next_esc;
+    lex.prev_scalar = next_scalar;
+    lex.paired_low_u_pos = p_low_u;
+    out_count = n_tok;
+    return true;
+}
+
+// ============================================================================
+// Stage 2: Zero-copy flat-tape walker (slice-passed scratch, YMM-free hot loop).
+// ============================================================================
+
+// Non-inline 16-byte SIMD backwards whitespace skip.
+noinline usize skip_ws_back_16(const u8[] win, usize s_start, usize last)
+requires s_start <= last
+requires last < win.len
+ensures result >= s_start
+ensures result <= last
+{
+    usize c = last;
+    while (c - s_start >= 16)
+    invariant c >= s_start
+    invariant c <= last
+    decreases c - s_start {
+        const usize base16 = c - 15;
+        const u8x16 v = vload(u8x16, win, base16);
+        const mask16 ws = (v == u8x16(0x20u8)) | (v == u8x16(0x0au8))
+            | (v == u8x16(0x0du8)) | (v == u8x16(0x09u8));
+        const u32 ws_bits = u32(vmovemask(ws));
+        if (ws_bits == 0xffffu32) {
+            c -= 16;
+            continue;
+        }
+        const u32 non_ws = (~ws_bits) & 0xffffu32;
+        const u32 lz = clz32(non_ws);
+        if (lz >= 16u32 && lz <= 31u32) {
+            const usize idx = usize(31u32 - lz);
+            return base16 + idx;
+        }
+        return c;
+    }
+    while (c > s_start && is_json_ws(win[c]))
+    invariant c >= s_start
+    invariant c <= last
+    decreases c - s_start {
+        c -= 1;
+    }
+    return c;
+}
+
+noinline bool emit_string_escaped_tape(
+    noalias const u8[] win,
+    usize base,
+    usize s_start,
+    usize s_end,
+    u32 tok_tag,
+    noalias JsonToken[] tokens,
+    noalias u8[] str_pool,
+    out jstr.Writer w,
+    out TapeParseState ps
+)
+requires base <= MAX_INPUT_BYTES
+requires win.len <= MAX_INPUT_BYTES
+requires s_start <= s_end
+requires s_end <= win.len
+requires w.cap == str_pool.len
+requires ps.tok_count < MAX_TOKENS
+requires ps.str_needed <= MAX_INPUT_BYTES
+ensures w.cap == str_pool.len
+ensures ps.tok_count <= MAX_TOKENS
+ensures ps.str_needed <= MAX_INPUT_BYTES
+ensures ps.depth == old(ps.depth)
+modifies tokens, str_pool, w, ps
+{
+    if (target_has("avx2")) {
+        const usize pool_off = ps.str_needed;
+        usize pool_delta = 0;
+        bool used_pool = false;
+        if (!unescape_span_if_escaped_avx2(win, s_start, s_end, str_pool, w, pool_delta, used_pool)) {
+            return false;
+        }
+        if (used_pool) {
+            if (pool_delta > MAX_INPUT_BYTES - pool_off) {
+                return false;
+            }
+            if (ps.tok_count < tokens.len) {
+                tokens[ps.tok_count] = { .tag = tok_tag, .flags = SRC_POOL, .a = u64(pool_off), .b = u64(pool_delta) };
+            } else {
+                ps.buf_too_small = true;
+            }
+            ps.str_needed = pool_off + pool_delta;
+            ps.tok_count += 1;
+            return true;
+        }
+        if (ps.tok_count < tokens.len) {
+            tokens[ps.tok_count] = { .tag = tok_tag, .flags = SRC_INPUT, .a = u64(base + s_start), .b = u64(s_end - s_start) };
+        } else {
+            ps.buf_too_small = true;
+        }
+        ps.tok_count += 1;
+        return true;
+    }
+    return false;
+}
+
+inline bool emit_string_token_in_chunk(
+    noalias const u8[] win,
+    usize base,
+    usize p,
+    usize q,
+    u32 tok_tag,
+    const u64[] esc_rng,
+    u32 n_esc,
+    out u32 esc_cur,
+    noalias JsonToken[] tokens,
+    noalias u8[] str_pool,
+    out jstr.Writer w,
+    out TapeParseState ps
+)
+requires base <= MAX_INPUT_BYTES
+requires win.len <= MAX_INPUT_BYTES
+requires p < win.len
+requires q <= win.len
+requires esc_rng.len == 64
+requires n_esc <= 64u32
+requires esc_cur <= n_esc
+requires w.cap == str_pool.len
+requires ps.tok_count <= MAX_TOKENS
+requires ps.str_needed <= MAX_INPUT_BYTES
+ensures esc_cur <= n_esc
+ensures w.cap == str_pool.len
+ensures ps.tok_count <= MAX_TOKENS
+ensures ps.str_needed <= MAX_INPUT_BYTES
+ensures ps.depth == old(ps.depth)
+modifies esc_cur, tokens, str_pool, w, ps
+{
+    if (q < p + 2 || ps.tok_count >= MAX_TOKENS) {
+        return false;
+    }
+    const usize s_start = p + 1;
+    usize c = q - 1;
+    if (win[c] != b'"') {
+        c = skip_ws_back_16(win, s_start, c);
+        if (win[c] != b'"') {
+            return false;
+        }
+    }
+    if (c < s_start) {
+        return false;
+    }
+    const usize s_end = c;
+    if (n_esc != 0u32) {
+        while (esc_cur < n_esc && usize(esc_rng[usize(esc_cur)] >> 32u64) <= s_start)
+        invariant esc_cur <= n_esc
+        decreases n_esc - esc_cur {
+            esc_cur += 1u32;
+        }
+        if (esc_cur < n_esc && s_end > usize(esc_rng[usize(esc_cur)] & 0xffff_ffffu64)) {
+            return emit_string_escaped_tape(win, base, s_start, s_end, tok_tag, tokens, str_pool, w, ps);
+        }
+    }
+    if (ps.tok_count < tokens.len) {
+        tokens[ps.tok_count] = { .tag = tok_tag, .flags = SRC_INPUT, .a = u64(base + s_start), .b = u64(s_end - s_start) };
+    } else {
+        ps.buf_too_small = true;
+    }
+    ps.tok_count += 1;
+    return true;
+}
+
+cold bool emit_string_token_boundary(
+    noalias const u8[] win,
+    usize base,
+    usize p,
+    u32 tok_tag,
+    noalias JsonToken[] tokens,
+    noalias u8[] str_pool,
+    out jstr.Writer w,
+    out TapeParseState ps
+)
+requires base <= MAX_INPUT_BYTES
+requires win.len <= MAX_INPUT_BYTES
+requires p < win.len
+requires w.cap == str_pool.len
+requires ps.tok_count <= MAX_TOKENS
+requires ps.str_needed <= MAX_INPUT_BYTES
+ensures w.cap == str_pool.len
+ensures ps.tok_count <= MAX_TOKENS
+ensures ps.str_needed <= MAX_INPUT_BYTES
+ensures ps.depth == old(ps.depth)
+modifies tokens, str_pool, w, ps
+{
+    if (ps.tok_count >= MAX_TOKENS) {
+        return false;
+    }
+    const usize pool_off = ps.str_needed;
+    usize pool_delta = 0;
+    usize str_end = p + 1;
+    bool used_pool = false;
+    usize err_off = p;
+    const u32 rc = jstr.scan_and_unescape_string(win, p, str_pool, w, pool_delta, str_end, used_pool, err_off);
+    if (rc != ERR_OK) {
+        return false;
+    }
+    if (used_pool) {
+        if (pool_delta > MAX_INPUT_BYTES - pool_off) {
+            return false;
+        }
+        if (ps.tok_count < tokens.len) {
+            tokens[ps.tok_count] = { .tag = tok_tag, .flags = SRC_POOL, .a = u64(pool_off), .b = u64(pool_delta) };
+        } else {
+            ps.buf_too_small = true;
+        }
+        ps.str_needed = pool_off + pool_delta;
+        ps.tok_count += 1;
+        return true;
+    }
+    if (str_end - p < 2) {
+        return false;
+    }
+    if (ps.tok_count < tokens.len) {
+        tokens[ps.tok_count] = { .tag = tok_tag, .flags = SRC_INPUT, .a = u64(base + p + 1), .b = u64(str_end - p - 2) };
+    } else {
+        ps.buf_too_small = true;
+    }
+    ps.tok_count += 1;
+    return true;
+}
+
+cold bool emit_number_slow(
+    const u8[] win,
+    usize base,
+    usize pos,
+    noalias JsonToken[] tokens,
+    out TapeParseState ps
+)
+requires base <= MAX_INPUT_BYTES
+requires win.len <= MAX_INPUT_BYTES
+requires pos < win.len
+requires ps.tok_count <= MAX_TOKENS
+requires ps.str_needed <= MAX_INPUT_BYTES
+ensures ps.tok_count <= MAX_TOKENS
+ensures ps.str_needed == old(ps.str_needed)
+ensures ps.depth == old(ps.depth)
+modifies tokens, ps
+{
+    if (ps.tok_count >= MAX_TOKENS) {
+        return false;
+    }
+    usize num_end = pos + 1;
+    u32 num_tag = TOK_FLOAT;
+    u64 num_payload = 0u64;
+    const u32 rc = jnum.scan_and_classify_number(win, pos, num_end, num_tag, num_payload);
+    if (rc != ERR_OK) {
+        return false;
+    }
+    if (num_end < win.len && kJsonDelim[usize(win[num_end])] == 0u8) {
+        return false;
+    }
+    if (ps.tok_count < tokens.len) {
+        if (num_tag == TOK_FLOAT) {
+            tokens[ps.tok_count] = { .tag = TOK_FLOAT, .flags = SRC_INPUT, .a = u64(base + pos), .b = u64(num_end - pos) };
+        } else {
+            tokens[ps.tok_count] = { .tag = num_tag, .flags = 0u32, .a = num_payload, .b = 0u64 };
+        }
+    } else {
+        ps.buf_too_small = true;
+    }
+    ps.tok_count += 1;
+    return true;
+}
+
+inline bool emit_number_fast(
+    const u8[] win,
+    usize base,
+    usize pos,
+    noalias JsonToken[] tokens,
+    out TapeParseState ps
+)
+requires base <= MAX_INPUT_BYTES
+requires win.len <= MAX_INPUT_BYTES
+requires pos < win.len
+requires ps.tok_count <= MAX_TOKENS
+requires ps.str_needed <= MAX_INPUT_BYTES
+ensures ps.tok_count <= MAX_TOKENS
+ensures ps.str_needed == old(ps.str_needed)
+ensures ps.depth == old(ps.depth)
+modifies tokens, ps
+{
+    const u8 ch = win[pos];
+    if (ch >= b'1' && ch <= b'9') {
+        u64 acc = 0u64;
+        usize end_p = pos;
+        if (scan_int18_pos_inline(win, pos, acc, end_p)) {
+            if (ps.tok_count >= MAX_TOKENS) {
+                return false;
+            }
+            if (ps.tok_count < tokens.len) {
+                tokens[ps.tok_count] = { .tag = TOK_INT, .flags = 0u32, .a = acc, .b = 0u64 };
+            } else {
+                ps.buf_too_small = true;
+            }
+            ps.tok_count += 1;
+            return true;
+        }
+    } else if (ch == b'0') {
+        if (win.len - pos == 1 || kJsonDelim[usize(win[pos + 1])] != 0u8) {
+            if (ps.tok_count >= MAX_TOKENS) {
+                return false;
+            }
+            if (ps.tok_count < tokens.len) {
+                tokens[ps.tok_count] = { .tag = TOK_INT, .flags = 0u32, .a = 0u64, .b = 0u64 };
+            } else {
+                ps.buf_too_small = true;
+            }
+            ps.tok_count += 1;
+            return true;
+        }
+    }
+    return emit_number_slow(win, base, pos, tokens, ps);
+}
+
+// Fast 40-byte SWAR GeoJSON coordinate pair validator (`[-dd.ddddddddddddddd,dd.ddddddddddddddd]` or `[-ddd.dddddddddddddd,dd.ddddddddddddddd]`).
+inline bool check_pair40_swar(const u8[] src, usize bp)
+requires bp <= src.len
+requires src.len - bp >= 40
+{
+    if (src[bp] != b'[' || src[bp + 1] != b'-' || src[bp + 20] != b','
+        || src[bp + 23] != b'.' || src[bp + 39] != b']') {
+        return false;
+    }
+    const u8 ld0 = src[bp + 2];
+    const u8 ld1 = src[bp + 3];
+    const u8 yd0 = src[bp + 21];
+    const u8 yd1 = src[bp + 22];
+    if (ld0 < b'1' || ld0 > b'9' || ld1 < b'0' || ld1 > b'9'
+        || yd0 < b'1' || yd0 > b'9' || yd1 < b'0' || yd1 > b'9') {
+        return false;
+    }
+    const u64 yw0 = load_le64(src, bp + 24);
+    const u64 yw1 = load_le64(src, bp + 31);
+    const u64 yerr = swar_non_8digits(yw0) | swar_non_8digits(yw1);
+    if (src[bp + 4] == b'.') {
+        const u64 lw0 = load_le64(src, bp + 5);
+        const u64 lw1 = load_le64(src, bp + 12);
+        return (yerr | swar_non_8digits(lw0) | swar_non_8digits(lw1)) == 0u64;
+    }
+    if (src[bp + 5] == b'.') {
+        const u8 ld2 = src[bp + 4];
+        if (ld2 < b'0' || ld2 > b'9') {
+            return false;
+        }
+        const u64 lw0 = load_le64(src, bp + 6);
+        const u64 lw1 = load_le64(src, bp + 12);
+        return (yerr | swar_non_8digits(lw0) | swar_non_8digits(lw1)) == 0u64;
+    }
+    return false;
+}
+
+// Fast numeric-pair `[num0, num1]` ring emitter using 40-byte SWAR and inlined float scanning.
+noinline bool scan_num_pair_ring_fast(
+    const u8[] win,
+    usize base,
+    usize start_p,
+    u32 eff_max_depth,
+    noalias JsonToken[] tokens,
+    out TapeParseState ps,
+    out usize out_p
+)
+requires base <= MAX_INPUT_BYTES
+requires win.len <= MAX_INPUT_BYTES
+requires start_p <= win.len
+requires ps.depth > 0u32
+requires ps.depth < eff_max_depth
+requires eff_max_depth <= 64u32
+requires ps.tok_count <= MAX_TOKENS
+requires ps.str_needed <= MAX_INPUT_BYTES
+ensures out_p >= start_p
+ensures out_p <= win.len
+ensures ps.tok_count <= MAX_TOKENS
+ensures ps.str_needed == old(ps.str_needed)
+ensures ps.depth == old(ps.depth)
+modifies tokens, ps, out_p
+{
+    usize rp = start_p;
+    bool committed = false;
+    usize tc = ps.tok_count;
+    const usize parent = usize(ps.depth - 1u32);
+    u64 pcount = ps.frame_count[parent];
+    bool bts = ps.buf_too_small;
+
+    while (rp < win.len)
+    invariant rp >= start_p
+    invariant rp <= win.len
+    invariant tc <= MAX_TOKENS
+    decreases win.len - rp {
+        usize bp = rp;
+        if (committed) {
+            if (win[bp] != b',') {
+                bp = skip_ws_simd16(win, bp);
+                if (bp >= win.len || win[bp] != b',') {
+                    break;
+                }
+            }
+            bp += 1;
+            if (bp >= win.len) {
+                break;
+            }
+            if (win[bp] != b'[') {
+                bp = skip_ws_simd16(win, bp);
+                if (bp >= win.len || win[bp] != b'[') {
+                    break;
+                }
+            }
+        } else {
+            if (win[bp] != b'[') {
+                bp = skip_ws_simd16(win, bp);
+                if (bp >= win.len || win[bp] != b'[') {
+                    break;
+                }
+            }
+        }
+
+        if (MAX_TOKENS - tc < 4 || pcount >= u64(MAX_TOKENS)) {
+            break;
+        }
+
+        // 40-byte SWAR coordinate-pair fast path.
+        if (win.len - bp >= 40 && check_pair40_swar(win, bp)) {
+            const usize next_rp40 = bp + 40;
+            if (next_rp40 <= rp) {
+                break;
+            }
+            if (!bts && tokens.len >= 4 && tc <= tokens.len - 4) {
+                tokens[tc]     = { .tag = TOK_ARRAY_BEGIN, .flags = 0u32,      .a = 2u64,              .b = u64(tc + 3) };
+                tokens[tc + 1] = { .tag = TOK_FLOAT,       .flags = SRC_INPUT, .a = u64(base + bp + 1), .b = 19u64 };
+                tokens[tc + 2] = { .tag = TOK_FLOAT,       .flags = SRC_INPUT, .a = u64(base + bp + 21),.b = 18u64 };
+                tokens[tc + 3] = { .tag = TOK_ARRAY_END,   .flags = 0u32,      .a = u64(tc),            .b = 0u64 };
+            } else {
+                if (tc < tokens.len) {
+                    tokens[tc] = { .tag = TOK_ARRAY_BEGIN, .flags = 0u32, .a = 2u64, .b = u64(tc + 3) };
+                } else {
+                    bts = true;
+                }
+                if (tc + 1 < tokens.len) {
+                    tokens[tc + 1] = { .tag = TOK_FLOAT, .flags = SRC_INPUT, .a = u64(base + bp + 1), .b = 19u64 };
+                } else {
+                    bts = true;
+                }
+                if (tc + 2 < tokens.len) {
+                    tokens[tc + 2] = { .tag = TOK_FLOAT, .flags = SRC_INPUT, .a = u64(base + bp + 21), .b = 18u64 };
+                } else {
+                    bts = true;
+                }
+                if (tc + 3 < tokens.len) {
+                    tokens[tc + 3] = { .tag = TOK_ARRAY_END, .flags = 0u32, .a = u64(tc), .b = 0u64 };
+                } else {
+                    bts = true;
+                }
+            }
+            tc += 4;
+            pcount += 1u64;
+            committed = true;
+            rp = next_rp40;
+            continue;
+        }
+
+        usize p0 = bp + 1;
+        if (p0 >= win.len) {
+            break;
+        }
+        u8 c0 = win[p0];
+        if (c0 <= 0x20u8) {
+            p0 = skip_ws_simd16(win, p0);
+            if (p0 >= win.len) {
+                break;
+            }
+            c0 = win[p0];
+        }
+        if (c0 != b'-' && (c0 < b'0' || c0 > b'9')) {
+            break;
+        }
+        usize e0 = p0 + 1;
+        u32 tag0 = TOK_FLOAT;
+        u64 pay0 = 0u64;
+        if (!scan_float_ring_inline(win, p0, e0)) {
+            if (jnum.scan_and_classify_number(win, p0, e0, tag0, pay0) != ERR_OK) {
+                break;
+            }
+        }
+
+        usize cm = e0;
+        if (cm >= win.len) {
+            break;
+        }
+        if (win[cm] != b',') {
+            cm = skip_ws_simd16(win, cm);
+            if (cm >= win.len || win[cm] != b',') {
+                break;
+            }
+        }
+
+        usize p1 = cm + 1;
+        if (p1 >= win.len) {
+            break;
+        }
+        u8 c1 = win[p1];
+        if (c1 <= 0x20u8) {
+            p1 = skip_ws_simd16(win, p1);
+            if (p1 >= win.len) {
+                break;
+            }
+            c1 = win[p1];
+        }
+        if (c1 != b'-' && (c1 < b'0' || c1 > b'9')) {
+            break;
+        }
+        usize e1 = p1 + 1;
+        u32 tag1 = TOK_FLOAT;
+        u64 pay1 = 0u64;
+        if (!scan_float_ring_inline(win, p1, e1)) {
+            if (jnum.scan_and_classify_number(win, p1, e1, tag1, pay1) != ERR_OK) {
+                break;
+            }
+        }
+
+        usize cl = e1;
+        if (cl >= win.len) {
+            break;
+        }
+        if (win[cl] != b']') {
+            cl = skip_ws_simd16(win, cl);
+            if (cl >= win.len || win[cl] != b']') {
+                break;
+            }
+        }
+
+        const usize next_rp = cl + 1;
+        if (next_rp <= rp) {
+            break;
+        }
+
+        if (!bts && tokens.len >= 4 && tc <= tokens.len - 4) {
+            tokens[tc] = { .tag = TOK_ARRAY_BEGIN, .flags = 0u32, .a = 2u64, .b = u64(tc + 3) };
+            if (tag0 == TOK_FLOAT) {
+                tokens[tc + 1] = { .tag = TOK_FLOAT, .flags = SRC_INPUT, .a = u64(base + p0), .b = u64(e0 - p0) };
+            } else {
+                tokens[tc + 1] = { .tag = tag0, .flags = 0u32, .a = pay0, .b = 0u64 };
+            }
+            if (tag1 == TOK_FLOAT) {
+                tokens[tc + 2] = { .tag = TOK_FLOAT, .flags = SRC_INPUT, .a = u64(base + p1), .b = u64(e1 - p1) };
+            } else {
+                tokens[tc + 2] = { .tag = tag1, .flags = 0u32, .a = pay1, .b = 0u64 };
+            }
+            tokens[tc + 3] = { .tag = TOK_ARRAY_END, .flags = 0u32, .a = u64(tc), .b = 0u64 };
+        } else {
+            if (tc < tokens.len) {
+                tokens[tc] = { .tag = TOK_ARRAY_BEGIN, .flags = 0u32, .a = 2u64, .b = u64(tc + 3) };
+            } else {
+                bts = true;
+            }
+            if (tc + 1 < tokens.len) {
+                if (tag0 == TOK_FLOAT) {
+                    tokens[tc + 1] = { .tag = TOK_FLOAT, .flags = SRC_INPUT, .a = u64(base + p0), .b = u64(e0 - p0) };
+                } else {
+                    tokens[tc + 1] = { .tag = tag0, .flags = 0u32, .a = pay0, .b = 0u64 };
+                }
+            } else {
+                bts = true;
+            }
+            if (tc + 2 < tokens.len) {
+                if (tag1 == TOK_FLOAT) {
+                    tokens[tc + 2] = { .tag = TOK_FLOAT, .flags = SRC_INPUT, .a = u64(base + p1), .b = u64(e1 - p1) };
+                } else {
+                    tokens[tc + 2] = { .tag = tag1, .flags = 0u32, .a = pay1, .b = 0u64 };
+                }
+            } else {
+                bts = true;
+            }
+            if (tc + 3 < tokens.len) {
+                tokens[tc + 3] = { .tag = TOK_ARRAY_END, .flags = 0u32, .a = u64(tc), .b = 0u64 };
+            } else {
+                bts = true;
+            }
+        }
+        tc += 4;
+        pcount += 1u64;
+        committed = true;
+        rp = next_rp;
+    }
+
+    if (committed) {
+        const u32 nested_d = ps.depth + 1u32;
+        if (nested_d > ps.max_depth_seen) {
+            ps.max_depth_seen = nested_d;
+        }
+        ps.tok_count = tc;
+        ps.frame_count[parent] = pcount;
+        ps.buf_too_small = bts;
+    }
+    out_p = rp;
+    return committed;
+}
+
+inline bool close_container_tape(
+    u32 end_tag,
+    u32 max_d,
+    noalias JsonToken[] tokens,
+    out TapeParseState ps
+)
+requires ps.depth > 0u32
+requires ps.depth <= max_d
+requires max_d <= 64u32
+requires ps.tok_count <= MAX_TOKENS
+requires ps.str_needed <= MAX_INPUT_BYTES
+ensures ps.depth <= max_d
+ensures ps.tok_count <= MAX_TOKENS
+ensures ps.str_needed == old(ps.str_needed)
+modifies tokens, ps
+{
+    if (ps.tok_count >= MAX_TOKENS) {
+        return false;
+    }
+    const usize d = usize(ps.depth - 1u32);
+    const usize open_idx = ps.frame_open_tok[d];
+    const u64 elem_count = ps.frame_count[d];
+    if (open_idx >= ps.tok_count) {
+        return false;
+    }
+    const usize close_idx = ps.tok_count;
+    if (open_idx < tokens.len) {
+        tokens[open_idx].a = elem_count;
+        tokens[open_idx].b = u64(close_idx);
+    }
+    if (close_idx < tokens.len) {
+        tokens[close_idx] = { .tag = end_tag, .flags = 0u32, .a = u64(open_idx), .b = 0u64 };
+    } else {
+        ps.buf_too_small = true;
+    }
+    ps.tok_count = close_idx + 1;
+    ps.st = ps.st >> 1u64;
+    ps.depth = u32(d);
+    if (d > 0) {
+        const usize parent = d - 1;
+        if (ps.frame_count[parent] >= u64(MAX_TOKENS)) {
+            return false;
+        }
+        ps.frame_count[parent] += 1u64;
+    }
+    return true;
+}
+
+inline bool push_container_tape(
+    u32 begin_tag,
+    u64 is_obj_bit,
+    u32 max_d,
+    noalias JsonToken[] tokens,
+    out TapeParseState ps
+)
+requires ps.depth < max_d
+requires max_d <= 64u32
+requires ps.tok_count <= MAX_TOKENS
+requires ps.str_needed <= MAX_INPUT_BYTES
+ensures ps.depth <= max_d
+ensures ps.tok_count <= MAX_TOKENS
+ensures ps.str_needed == old(ps.str_needed)
+modifies tokens, ps
+{
+    if (ps.tok_count >= MAX_TOKENS) {
+        return false;
+    }
+    const usize open_idx = ps.tok_count;
+    if (open_idx < tokens.len) {
+        tokens[open_idx] = { .tag = begin_tag, .flags = 0u32, .a = 0u64, .b = 0u64 };
+    } else {
+        ps.buf_too_small = true;
+    }
+    const usize d = usize(ps.depth);
+    ps.frame_open_tok[d] = open_idx;
+    ps.frame_count[d] = 0u64;
+    ps.tok_count = open_idx + 1;
+    wrapping {
+        ps.st = (ps.st << 1u64) | (is_obj_bit & 1u64);
+    }
+    ps.depth = ps.depth + 1u32;
+    if (ps.depth > ps.max_depth_seen) {
+        ps.max_depth_seen = ps.depth;
+    }
+    return true;
+}
+
+inline bool inc_parent_count_tape(out TapeParseState ps)
+requires ps.depth <= u32(MAX_DEPTH)
+requires ps.tok_count <= MAX_TOKENS
+requires ps.str_needed <= MAX_INPUT_BYTES
+ensures ps.depth == old(ps.depth)
+ensures ps.tok_count == old(ps.tok_count)
+ensures ps.str_needed == old(ps.str_needed)
+modifies ps
+{
+    if (ps.depth == 0u32) {
+        return true;
+    }
+    const usize parent = usize(ps.depth - 1u32);
+    if (ps.frame_count[parent] >= u64(MAX_TOKENS)) {
+        return false;
+    }
+    ps.frame_count[parent] += 1u64;
+    return true;
+}
+
+// Stage 2: Dedicated `noinline` structural-tape walker.
+noinline bool walk_tape_avx2(
+    noalias const u8[] win,
+    usize base,
+    const u32[] off,
+    u32 n_tok,
+    const u64[] esc_rng,
+    u32 n_esc,
+    u32 last_blk_rel,
+    u32 eff_max_depth,
+    noalias JsonToken[] tokens,
+    noalias u8[] str_pool,
+    out jstr.Writer w,
+    out TapeParseState ps,
+    out bool out_did_ring,
+    out usize out_ring_rel
+)
+requires base <= MAX_INPUT_BYTES
+requires win.len <= MAX_INPUT_BYTES
+requires off.len == 512
+requires n_tok <= 512u32
+requires esc_rng.len == 64
+requires n_esc <= 64u32
+requires eff_max_depth >= 1u32
+requires eff_max_depth <= 64u32
+requires ps.depth <= eff_max_depth
+requires ps.tok_count <= MAX_TOKENS
+requires ps.str_needed <= MAX_INPUT_BYTES
+requires w.cap == str_pool.len
+ensures ps.depth <= eff_max_depth
+ensures ps.tok_count <= MAX_TOKENS
+ensures ps.str_needed <= MAX_INPUT_BYTES
+ensures w.cap == str_pool.len
+ensures out_ring_rel <= win.len
+modifies tokens, str_pool, w, ps, out_did_ring, out_ring_rel
+{
+    out_did_ring = false;
+    out_ring_rel = 0;
+
+    if (n_tok == 0u32) {
+        return true;
+    }
+
+    const usize last_rel = usize(last_blk_rel);
+    u32 ti = 0u32;
+    u32 esc_cur = 0u32;
+    u32 phase = 0u32; // 0 = WANT_VAL, 1 = WANT_KEY, 2 = AFTER_VAL
+
+    const u32 init_mode = ps.mode;
+    if (init_mode == TMODE_WANT_VAL) {
+        phase = 0u32;
+    } else if (init_mode == TMODE_WANT_KEY) {
+        if (ps.depth == 0u32 || (ps.st & 1u64) == 0u64) {
+            return false;
+        }
+        phase = 1u32;
+    } else if (init_mode == TMODE_AFTER_VAL) {
+        phase = 2u32;
+    } else if (init_mode == TMODE_WANT_COLON) {
+        const usize cp = usize(off[0]);
+        if (cp >= win.len || win[cp] != b':') {
+            return false;
+        }
+        ti = 1u32;
+        phase = 0u32;
+    } else if (init_mode == TMODE_WANT_KEY_OR_END) {
+        const usize kp = usize(off[0]);
+        if (kp >= win.len) {
+            return false;
+        }
+        if (win[kp] == b'}') {
+            if (ps.depth == 0u32 || (ps.st & 1u64) == 0u64) {
+                return false;
+            }
+            if (!close_container_tape(TOK_OBJECT_END, eff_max_depth, tokens, ps)) {
+                return false;
+            }
+            ti = 1u32;
+            phase = 2u32;
+        } else {
+            if (ps.depth == 0u32 || (ps.st & 1u64) == 0u64) {
+                return false;
+            }
+            phase = 1u32;
+        }
+    } else if (init_mode == TMODE_WANT_ARR_OR_END) {
+        const usize ap = usize(off[0]);
+        if (ap >= win.len) {
+            return false;
+        }
+        if (win[ap] == b']') {
+            if (ps.depth == 0u32 || (ps.st & 1u64) != 0u64) {
+                return false;
+            }
+            if (!close_container_tape(TOK_ARRAY_END, eff_max_depth, tokens, ps)) {
+                return false;
+            }
+            ti = 1u32;
+            phase = 2u32;
+        } else {
+            phase = 0u32;
+        }
+    } else {
+        return false;
+    }
+
+    while (ti < n_tok)
+    invariant ti <= n_tok
+    invariant ti <= 512u32
+    invariant esc_cur <= n_esc
+    invariant ps.depth <= eff_max_depth
+    invariant ps.tok_count <= MAX_TOKENS
+    invariant ps.str_needed <= MAX_INPUT_BYTES
+    invariant w.cap == str_pool.len
+    decreases 520u32 - ti {
+        // Hot 4-token object-field fast path (`"key": val,`).
+        if (phase == 1u32 && n_tok - ti >= 4u32 && ps.depth > 0u32) {
+            const usize kp = usize(off[usize(ti)]);
+            const usize cp = usize(off[usize(ti + 1u32)]);
+            const usize pos = usize(off[usize(ti + 2u32)]);
+            if (kp >= win.len || win[kp] != b'"' || cp >= win.len || win[cp] != b':' || pos >= win.len) {
+                return false;
+            }
+            if (!emit_string_token_in_chunk(win, base, kp, cp, TOK_KEY, esc_rng, n_esc, esc_cur, tokens, str_pool, w, ps)) {
+                return false;
+            }
+            const u8 ch = win[pos];
+            const usize sp = usize(off[usize(ti + 3u32)]);
+            if (ch == b'"') {
+                if (sp > win.len) {
+                    return false;
+                }
+                if (!emit_string_token_in_chunk(win, base, pos, sp, TOK_STRING, esc_rng, n_esc, esc_cur, tokens, str_pool, w, ps)) {
+                    return false;
+                }
+                if (!inc_parent_count_tape(ps)) {
+                    return false;
+                }
+                if (sp < win.len && win[sp] == b',') {
+                    ti += 4u32;
+                    continue;
+                }
+                ti += 3u32;
+                phase = 2u32;
+                continue;
+            }
+            if (ch == b'-' || (ch >= b'0' && ch <= b'9')) {
+                if (!emit_number_fast(win, base, pos, tokens, ps)) {
+                    return false;
+                }
+                if (!inc_parent_count_tape(ps)) {
+                    return false;
+                }
+                if (sp < win.len && win[sp] == b',') {
+                    ti += 4u32;
+                    continue;
+                }
+                ti += 3u32;
+                phase = 2u32;
+                continue;
+            }
+            if (ch == b'f') {
+                if (win.len - pos < 5 || load_le32(win, pos) != 0x736c_6166u32 || win[pos + 4] != b'e') {
+                    return false;
+                }
+                if (win.len - pos > 5 && kJsonDelim[usize(win[pos + 5])] == 0u8) {
+                    return false;
+                }
+                if (ps.tok_count >= MAX_TOKENS) {
+                    return false;
+                }
+                if (ps.tok_count < tokens.len) {
+                    tokens[ps.tok_count] = { .tag = TOK_BOOL, .flags = 0u32, .a = 0u64, .b = 0u64 };
+                } else {
+                    ps.buf_too_small = true;
+                }
+                ps.tok_count += 1;
+                if (!inc_parent_count_tape(ps)) {
+                    return false;
+                }
+                if (sp < win.len && win[sp] == b',') {
+                    ti += 4u32;
+                    continue;
+                }
+                ti += 3u32;
+                phase = 2u32;
+                continue;
+            }
+            if (ch == b'n') {
+                if (win.len - pos < 4 || load_le32(win, pos) != 0x6c6c_756eu32) {
+                    return false;
+                }
+                if (win.len - pos > 4 && kJsonDelim[usize(win[pos + 4])] == 0u8) {
+                    return false;
+                }
+                if (ps.tok_count >= MAX_TOKENS) {
+                    return false;
+                }
+                if (ps.tok_count < tokens.len) {
+                    tokens[ps.tok_count] = { .tag = TOK_NULL, .flags = 0u32, .a = 0u64, .b = 0u64 };
+                } else {
+                    ps.buf_too_small = true;
+                }
+                ps.tok_count += 1;
+                if (!inc_parent_count_tape(ps)) {
+                    return false;
+                }
+                if (sp < win.len && win[sp] == b',') {
+                    ti += 4u32;
+                    continue;
+                }
+                ti += 3u32;
+                phase = 2u32;
+                continue;
+            }
+            if (ch == b't') {
+                if (win.len - pos < 4 || load_le32(win, pos) != 0x6575_7274u32) {
+                    return false;
+                }
+                if (win.len - pos > 4 && kJsonDelim[usize(win[pos + 4])] == 0u8) {
+                    return false;
+                }
+                if (ps.tok_count >= MAX_TOKENS) {
+                    return false;
+                }
+                if (ps.tok_count < tokens.len) {
+                    tokens[ps.tok_count] = { .tag = TOK_BOOL, .flags = 0u32, .a = 1u64, .b = 0u64 };
+                } else {
+                    ps.buf_too_small = true;
+                }
+                ps.tok_count += 1;
+                if (!inc_parent_count_tape(ps)) {
+                    return false;
+                }
+                if (sp < win.len && win[sp] == b',') {
+                    ti += 4u32;
+                    continue;
+                }
+                ti += 3u32;
+                phase = 2u32;
+                continue;
+            }
+            if (ch == b'[') {
+                if (ps.depth >= eff_max_depth) {
+                    return false;
+                }
+                if (sp < win.len && win[sp] == b']') {
+                    if (MAX_TOKENS - ps.tok_count < 2) {
+                        return false;
+                    }
+                    const usize open_idx = ps.tok_count;
+                    if (open_idx < tokens.len) {
+                        tokens[open_idx] = { .tag = TOK_ARRAY_BEGIN, .flags = 0u32, .a = 0u64, .b = u64(open_idx + 1) };
+                    } else {
+                        ps.buf_too_small = true;
+                    }
+                    if (open_idx + 1 < tokens.len) {
+                        tokens[open_idx + 1] = { .tag = TOK_ARRAY_END, .flags = 0u32, .a = u64(open_idx), .b = 0u64 };
+                    } else {
+                        ps.buf_too_small = true;
+                    }
+                    ps.tok_count = open_idx + 2;
+                    const u32 d_seen = ps.depth + 1u32;
+                    if (d_seen > ps.max_depth_seen) {
+                        ps.max_depth_seen = d_seen;
+                    }
+                    if (!inc_parent_count_tape(ps)) {
+                        return false;
+                    }
+                    if (n_tok - ti >= 5u32) {
+                        const usize sp2 = usize(off[usize(ti + 4u32)]);
+                        if (sp2 < win.len && win[sp2] == b',') {
+                            ti += 5u32;
+                            continue;
+                        }
+                    }
+                    ti += 4u32;
+                    phase = 2u32;
+                    continue;
+                }
+            }
+            if (ch == b'{') {
+                if (ps.depth >= eff_max_depth) {
+                    return false;
+                }
+                if (sp < win.len && win[sp] == b'}') {
+                    if (MAX_TOKENS - ps.tok_count < 2) {
+                        return false;
+                    }
+                    const usize open_idx = ps.tok_count;
+                    if (open_idx < tokens.len) {
+                        tokens[open_idx] = { .tag = TOK_OBJECT_BEGIN, .flags = 0u32, .a = 0u64, .b = u64(open_idx + 1) };
+                    } else {
+                        ps.buf_too_small = true;
+                    }
+                    if (open_idx + 1 < tokens.len) {
+                        tokens[open_idx + 1] = { .tag = TOK_OBJECT_END, .flags = 0u32, .a = u64(open_idx), .b = 0u64 };
+                    } else {
+                        ps.buf_too_small = true;
+                    }
+                    ps.tok_count = open_idx + 2;
+                    const u32 d_seen = ps.depth + 1u32;
+                    if (d_seen > ps.max_depth_seen) {
+                        ps.max_depth_seen = d_seen;
+                    }
+                    if (!inc_parent_count_tape(ps)) {
+                        return false;
+                    }
+                    if (n_tok - ti >= 5u32) {
+                        const usize sp2 = usize(off[usize(ti + 4u32)]);
+                        if (sp2 < win.len && win[sp2] == b',') {
+                            ti += 5u32;
+                            continue;
+                        }
+                    }
+                    ti += 4u32;
+                    phase = 2u32;
+                    continue;
+                }
+                if (ps.tok_count >= MAX_TOKENS) {
+                    return false;
+                }
+                if (ps.tok_count < tokens.len) {
+                    tokens[ps.tok_count] = { .tag = TOK_OBJECT_BEGIN, .flags = 0u32, .a = 0u64, .b = 0u64 };
+                } else {
+                    ps.buf_too_small = true;
+                }
+                const usize d = usize(ps.depth);
+                ps.frame_open_tok[d] = ps.tok_count;
+                ps.frame_count[d] = 0u64;
+                ps.tok_count += 1;
+                wrapping {
+                    ps.st = (ps.st << 1u64) | 1u64;
+                }
+                ps.depth += 1u32;
+                if (ps.depth > ps.max_depth_seen) {
+                    ps.max_depth_seen = ps.depth;
+                }
+                ti += 3u32;
+                continue;
+            }
+            ti += 2u32;
+            phase = 0u32;
+            continue;
+        }
+
+        if (phase != 2u32) {
+            u32 cur = ti;
+            if (phase != 0u32) {
+                const usize kp = usize(off[usize(cur)]);
+                if (kp >= win.len || win[kp] != b'"') {
+                    return false;
+                }
+                if (cur + 1u32 >= n_tok) {
+                    if (!emit_string_token_boundary(win, base, kp, TOK_KEY, tokens, str_pool, w, ps)) {
+                        return false;
+                    }
+                    ps.mode = TMODE_WANT_COLON;
+                    return true;
+                }
+                const usize cp = usize(off[usize(cur + 1u32)]);
+                if (cp >= win.len || win[cp] != b':') {
+                    return false;
+                }
+                if (!emit_string_token_in_chunk(win, base, kp, cp, TOK_KEY, esc_rng, n_esc, esc_cur, tokens, str_pool, w, ps)) {
+                    return false;
+                }
+                cur += 2u32;
+                if (cur >= n_tok) {
+                    ps.mode = TMODE_WANT_VAL;
+                    return true;
+                }
+            }
+
+            const usize pos = usize(off[usize(cur)]);
+            if (pos >= win.len) {
+                return false;
+            }
+            const u8 ch = win[pos];
+            u32 nti = cur + 1u32;
+
+            if (ch == b'"') {
+                if (nti < n_tok) {
+                    const usize sp = usize(off[usize(nti)]);
+                    if (sp > win.len) {
+                        return false;
+                    }
+                    if (!emit_string_token_in_chunk(win, base, pos, sp, TOK_STRING, esc_rng, n_esc, esc_cur, tokens, str_pool, w, ps)) {
+                        return false;
+                    }
+                    if (!inc_parent_count_tape(ps)) {
+                        return false;
+                    }
+                    if (ps.depth > 0u32 && sp < win.len && win[sp] == b',') {
+                        nti += 1u32;
+                        phase = u32(ps.st & 1u64);
+                    } else {
+                        phase = 2u32;
+                    }
+                } else {
+                    if (!emit_string_token_boundary(win, base, pos, TOK_STRING, tokens, str_pool, w, ps)) {
+                        return false;
+                    }
+                    if (!inc_parent_count_tape(ps)) {
+                        return false;
+                    }
+                    phase = 2u32;
+                }
+            } else if (ch == b'-' || (ch >= b'0' && ch <= b'9')) {
+                if (!emit_number_fast(win, base, pos, tokens, ps)) {
+                    return false;
+                }
+                if (!inc_parent_count_tape(ps)) {
+                    return false;
+                }
+                if (ps.depth > 0u32 && nti < n_tok) {
+                    const usize sp = usize(off[usize(nti)]);
+                    if (sp < win.len && win[sp] == b',') {
+                        nti += 1u32;
+                        phase = u32(ps.st & 1u64);
+                    } else {
+                        phase = 2u32;
+                    }
+                } else {
+                    phase = 2u32;
+                }
+            } else if ((ch | 0x20u8) == b'{') {
+                if (ps.depth >= eff_max_depth || ps.tok_count >= MAX_TOKENS) {
+                    return false;
+                }
+                const bool is_obj = (ch == b'{');
+                const usize d = usize(ps.depth);
+                if (ps.tok_count < tokens.len) {
+                    tokens[ps.tok_count] = {
+                        .tag = is_obj ? TOK_OBJECT_BEGIN : TOK_ARRAY_BEGIN,
+                        .flags = 0u32,
+                        .a = 0u64,
+                        .b = 0u64,
+                    };
+                } else {
+                    ps.buf_too_small = true;
+                }
+                ps.frame_open_tok[d] = ps.tok_count;
+                ps.frame_count[d] = 0u64;
+                ps.tok_count += 1;
+                ps.depth += 1u32;
+                if (ps.depth > ps.max_depth_seen) {
+                    ps.max_depth_seen = ps.depth;
+                }
+                if (is_obj) {
+                    wrapping {
+                        ps.st = (ps.st << 1u64) | 1u64;
+                    }
+                    if (nti >= n_tok) {
+                        ps.mode = TMODE_WANT_KEY_OR_END;
+                        return true;
+                    }
+                    const usize np = usize(off[usize(nti)]);
+                    if (np >= win.len) {
+                        return false;
+                    }
+                    if (win[np] == b'}') {
+                        if (!close_container_tape(TOK_OBJECT_END, eff_max_depth, tokens, ps)) {
+                            return false;
+                        }
+                        nti += 1u32;
+                        if (ps.depth > 0u32 && nti < n_tok) {
+                            const usize sp = usize(off[usize(nti)]);
+                            if (sp < win.len && win[sp] == b',') {
+                                nti += 1u32;
+                                phase = u32(ps.st & 1u64);
+                            } else {
+                                phase = 2u32;
+                            }
+                        } else {
+                            phase = 2u32;
+                        }
+                    } else {
+                        phase = 1u32;
+                    }
+                } else {
+                    wrapping {
+                        ps.st = ps.st << 1u64;
+                    }
+                    if (ps.depth < eff_max_depth && pos >= last_rel && pos - last_rel < 64
+                        && win.len - pos >= 3 && win[pos + 1] == b'[') {
+                        const u8 c2 = win[pos + 2];
+                        if (c2 == b'-' || (c2 >= b'0' && c2 <= b'9')) {
+                            usize rp = pos + 1;
+                            if (scan_num_pair_ring_fast(win, base, pos + 1, eff_max_depth, tokens, ps, rp)) {
+                                if (rp <= pos || rp > win.len) {
+                                    return false;
+                                }
+                                ps.mode = TMODE_AFTER_VAL;
+                                out_did_ring = true;
+                                out_ring_rel = rp;
+                                return true;
+                            }
+                        }
+                    }
+                    if (nti >= n_tok) {
+                        ps.mode = TMODE_WANT_ARR_OR_END;
+                        return true;
+                    }
+                    const usize np = usize(off[usize(nti)]);
+                    if (np >= win.len) {
+                        return false;
+                    }
+                    if (win[np] == b']') {
+                        if (!close_container_tape(TOK_ARRAY_END, eff_max_depth, tokens, ps)) {
+                            return false;
+                        }
+                        nti += 1u32;
+                        if (ps.depth > 0u32 && nti < n_tok) {
+                            const usize sp = usize(off[usize(nti)]);
+                            if (sp < win.len && win[sp] == b',') {
+                                nti += 1u32;
+                                phase = u32(ps.st & 1u64);
+                            } else {
+                                phase = 2u32;
+                            }
+                        } else {
+                            phase = 2u32;
+                        }
+                    } else {
+                        phase = 0u32;
+                    }
+                }
+            } else if (ch == b'f') {
+                if (win.len - pos < 5 || load_le32(win, pos) != 0x736c_6166u32 || win[pos + 4] != b'e') {
+                    return false;
+                }
+                if (win.len - pos > 5 && kJsonDelim[usize(win[pos + 5])] == 0u8) {
+                    return false;
+                }
+                if (ps.tok_count >= MAX_TOKENS) {
+                    return false;
+                }
+                if (ps.tok_count < tokens.len) {
+                    tokens[ps.tok_count] = { .tag = TOK_BOOL, .flags = 0u32, .a = 0u64, .b = 0u64 };
+                } else {
+                    ps.buf_too_small = true;
+                }
+                ps.tok_count += 1;
+                if (!inc_parent_count_tape(ps)) {
+                    return false;
+                }
+                phase = 2u32;
+            } else if (ch == b'n') {
+                if (win.len - pos < 4 || load_le32(win, pos) != 0x6c6c_756eu32) {
+                    return false;
+                }
+                if (win.len - pos > 4 && kJsonDelim[usize(win[pos + 4])] == 0u8) {
+                    return false;
+                }
+                if (ps.tok_count >= MAX_TOKENS) {
+                    return false;
+                }
+                if (ps.tok_count < tokens.len) {
+                    tokens[ps.tok_count] = { .tag = TOK_NULL, .flags = 0u32, .a = 0u64, .b = 0u64 };
+                } else {
+                    ps.buf_too_small = true;
+                }
+                ps.tok_count += 1;
+                if (!inc_parent_count_tape(ps)) {
+                    return false;
+                }
+                phase = 2u32;
+            } else if (ch == b't') {
+                if (win.len - pos < 4 || load_le32(win, pos) != 0x6575_7274u32) {
+                    return false;
+                }
+                if (win.len - pos > 4 && kJsonDelim[usize(win[pos + 4])] == 0u8) {
+                    return false;
+                }
+                if (ps.tok_count >= MAX_TOKENS) {
+                    return false;
+                }
+                if (ps.tok_count < tokens.len) {
+                    tokens[ps.tok_count] = { .tag = TOK_BOOL, .flags = 0u32, .a = 1u64, .b = 0u64 };
+                } else {
+                    ps.buf_too_small = true;
+                }
+                ps.tok_count += 1;
+                if (!inc_parent_count_tape(ps)) {
+                    return false;
+                }
+                phase = 2u32;
+            } else {
+                return false;
+            }
+
+            if (nti <= ti || nti > n_tok) {
+                return false;
+            }
+            ti = nti;
+        } else {
+            if (ps.depth == 0u32) {
+                return false;
+            }
+            const usize sp = usize(off[usize(ti)]);
+            if (sp >= win.len) {
+                return false;
+            }
+            const u8 sep = win[sp];
+            u32 nti = ti + 1u32;
+            if (sep == b',') {
+                phase = u32(ps.st & 1u64);
+            } else if ((sep | 0x20u8) == b'}') {
+                // Fused `}, { "..."` array-of-objects transition.
+                if (sep == b'}' && (ps.st & 1u64) == 1u64 && ps.depth >= 2u32
+                    && ((ps.st >> 1u64) & 1u64) == 0u64 && n_tok - ti >= 4u32) {
+                    const usize p_com = usize(off[usize(ti + 1u32)]);
+                    const usize p_ob  = usize(off[usize(ti + 2u32)]);
+                    const usize p_k   = usize(off[usize(ti + 3u32)]);
+                    if (p_com < win.len && win[p_com] == b',' && p_ob < win.len && win[p_ob] == b'{'
+                        && p_k < win.len && win[p_k] == b'"') {
+                        if (!close_container_tape(TOK_OBJECT_END, eff_max_depth, tokens, ps)) {
+                            return false;
+                        }
+                        if (ps.depth >= eff_max_depth) {
+                            return false;
+                        }
+                        if (!push_container_tape(TOK_OBJECT_BEGIN, 1u64, eff_max_depth, tokens, ps)) {
+                            return false;
+                        }
+                        ti += 3u32;
+                        phase = 1u32;
+                        continue;
+                    }
+                }
+                const u64 is_rb = (sep == b'}') ? 1u64 : 0u64;
+                if ((ps.st & 1u64) != is_rb) {
+                    return false;
+                }
+                const u32 end_tag = (sep == b'}') ? TOK_OBJECT_END : TOK_ARRAY_END;
+                if (!close_container_tape(end_tag, eff_max_depth, tokens, ps)) {
+                    return false;
+                }
+                if (ps.depth > 0u32 && nti < n_tok) {
+                    const usize sp2 = usize(off[usize(nti)]);
+                    if (sp2 < win.len && win[sp2] == b',') {
+                        nti += 1u32;
+                        phase = u32(ps.st & 1u64);
+                    }
+                }
+            } else {
+                return false;
+            }
+            if (nti <= ti || nti > n_tok) {
+                return false;
+            }
+            ti = nti;
+        }
+    }
+
+    if (phase == 2u32) {
+        ps.mode = TMODE_AFTER_VAL;
+    } else if (phase == 1u32) {
+        ps.mode = TMODE_WANT_KEY;
+    } else {
+        ps.mode = TMODE_WANT_VAL;
+    }
+    return true;
+}
+
+noinline target_feature("avx2") bool parse_document_avx2(
+    noalias const u8[] input,
+    noalias JsonToken[] tokens,
+    noalias u8[] str_pool,
+    u32 eff_max_depth,
+    out JsonParseInfo out_info,
+    out u32 out_rc
+)
+requires input.len >= 64
+requires input.len <= MAX_INPUT_BYTES
+requires eff_max_depth >= 1u32
+requires eff_max_depth <= 64u32
+modifies tokens, str_pool, out_info, out_rc
+{
+    out_info = {
+        .token_count = 0,
+        .string_bytes = 0,
+        .error_offset = 0,
+        .max_depth_seen = 0,
+        .reserved = 0,
+    };
+    out_rc = ERR_OK;
+
+    LexState lex = {
+        .blk = 0,
+        .prev_in = 0u64,
+        .prev_esc = 0u64,
+        .prev_scalar = 0u64,
+        .paired_low_u_pos = 0,
+    };
+    TapeParseState ps;
+    ps.st = 0u64;
+    ps.tok_count = 0;
+    ps.str_needed = 0;
+    ps.depth = 0u32;
+    ps.max_depth_seen = 0u32;
+    ps.mode = TMODE_WANT_VAL;
+    ps.buf_too_small = false;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        ps.frame_open_tok[i] = 0;
+        ps.frame_count[i] = 0u64;
+    }
+    jstr.Writer w = { .pos = 0, .cap = str_pool.len, .overflow = false };
+
+    // Scratch arrays allocated once per document and passed as slices.
+    u32[512] off;
+    u32[64] utf8_rel;
+    u32[64] uesc_rel;
+    u64[64] uesc_masks;
+    u64[64] esc_rng;
+
+    usize cur_blk = 0;
+
+    while (cur_blk < input.len)
+    invariant cur_blk <= input.len
+    invariant ps.depth <= eff_max_depth
+    invariant ps.tok_count <= MAX_TOKENS
+    invariant ps.str_needed <= MAX_INPUT_BYTES
+    invariant w.cap == str_pool.len
+    decreases input.len - cur_blk {
+        lex.blk = cur_blk;
+        u32 n_tok = 0u32;
+        u32 n_esc = 0u32;
+        u32 last_blk_rel = 0xffff_ffffu32;
+        if (input.len - cur_blk >= 64) {
+            if (!index_chunk_avx2(
+                input, cur_blk, input[cur_blk..input.len], lex,
+                off, utf8_rel, uesc_rel, uesc_masks, esc_rng,
+                n_tok, n_esc, last_blk_rel
+            )) {
+                return false;
+            }
+        } else {
+            if (!index_tail_avx2(
+                input, lex, off, esc_rng,
+                n_tok, n_esc, last_blk_rel
+            )) {
+                return false;
+            }
+        }
+        bool did_ring = false;
+        usize ring_rel = 0;
+        if (!walk_tape_avx2(
+            input[cur_blk..input.len], cur_blk, off, n_tok, esc_rng, n_esc, last_blk_rel,
+            eff_max_depth, tokens, str_pool, w, ps, did_ring, ring_rel
+        )) {
+            return false;
+        }
+        if (did_ring) {
+            const usize ring_blk = cur_blk + ring_rel;
+            if (ring_blk <= cur_blk || ring_blk > input.len) {
+                return false;
+            }
+            cur_blk = ring_blk;
+            lex.blk = cur_blk;
+            lex.prev_in = 0u64;
+            lex.prev_esc = 0u64;
+            lex.prev_scalar = 0u64;
+            lex.paired_low_u_pos = 0;
+        } else {
+            const usize nb = lex.blk;
+            if (nb <= cur_blk || nb > input.len) {
+                return false;
+            }
+            cur_blk = nb;
+        }
+    }
+
+    if (lex.prev_in != 0u64 || lex.prev_esc != 0u64 || lex.paired_low_u_pos != 0
+        || ps.depth != 0u32 || ps.mode != TMODE_AFTER_VAL) {
+        return false;
+    }
+
+    out_info = {
+        .token_count = ps.tok_count,
+        .string_bytes = ps.str_needed,
+        .error_offset = 0,
+        .max_depth_seen = ps.max_depth_seen,
+        .reserved = 0,
+    };
+
+    if (ps.buf_too_small || w.overflow) {
+        out_rc = ERR_BUF_TOO_SMALL;
+        return true;
+    }
+    if (w.pos != ps.str_needed) {
+        return false;
+    }
+    out_rc = ERR_OK;
+    return true;
+}
+
+// ============================================================================
+// Portable 16-Byte SIMD Parser (Baseline x86-64 / AArch64 + Exact Error Oracle)
+// ============================================================================
+
+// Fast inline 16B unescaped ASCII string scan for portable parser (zero cross-module call on clean strings).
+inline bool scan_clean_ascii_str_16(
+    const u8[] src,
+    usize start,
+    out usize out_end
+)
+requires start < src.len
+ensures out_end > start
+ensures out_end <= src.len
+modifies out_end
+{
+    out_end = start + 1;
+    usize p = start + 1;
+    while (src.len - p >= 16)
+    invariant p >= start + 1
+    invariant p <= src.len
+    decreases src.len - p {
+        const u8x16 v = vload(u8x16, src, p);
+        const mask16 special = (v == u8x16(b'"')) | (v == u8x16(b'\\'))
+            | (vbitcast(i8x16, v) < i8x16(32i8));
+        const u32 m = u32(vmovemask(special));
+        if (m == 0u32) {
+            p += 16;
+            continue;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 16) {
+            const usize hit = p + off;
+            if (src[hit] == b'"') {
+                out_end = hit + 1;
+                return true;
+            }
+        }
+        return false;
+    }
+    while (p < src.len)
+    invariant p >= start + 1
+    invariant p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == b'"') {
+            out_end = p + 1;
+            return true;
+        }
+        if (c == b'\\' || c < 0x20u8 || c >= 0x80u8) {
+            return false;
+        }
+        p += 1;
+    }
+    return false;
+}
+
+noinline u32 parse_document_portable(
+    noalias const u8[] input,
+    noalias JsonToken[] tokens,
+    noalias u8[] str_pool,
+    usize eff_max_depth,
+    out JsonParseInfo out_info
+)
+requires input.len <= MAX_INPUT_BYTES
+requires eff_max_depth >= 1 && eff_max_depth <= MAX_DEPTH
+modifies tokens, str_pool, out_info
+{
+    out_info = {
+        .token_count = 0,
+        .string_bytes = 0,
+        .error_offset = 0,
+        .max_depth_seen = 0,
+        .reserved = 0,
+    };
+
+    u8[64] frame_kind;
+    usize[64] frame_open_tok;
+    u64[64] frame_count;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        frame_kind[i] = 0;
+        frame_open_tok[i] = 0;
+        frame_count[i] = 0;
+    }
+
+    jstr.Writer w = { .pos = 0, .cap = str_pool.len, .overflow = false };
+    usize pos = 0;
+    usize tok_count = 0;
+    usize str_needed = 0;
+    usize depth = 0;
+    u32 max_depth_seen = 0;
+    u8 state = ST_VALUE;
+    bool buf_too_small = false;
+
+    while (pos < input.len)
+    invariant pos <= input.len
+    invariant tok_count <= pos
+    invariant tok_count <= MAX_TOKENS
+    invariant str_needed <= pos
+    invariant depth <= eff_max_depth
+    invariant eff_max_depth <= MAX_DEPTH
+    invariant w.cap == str_pool.len
+    decreases input.len - pos {
+        const usize iter_pos = pos;
+        const usize tok_start = skip_ws_simd16(input, iter_pos);
+        if (tok_start >= input.len) {
+            pos = tok_start;
+            break;
+        }
+
+        const u8 ch = input[tok_start];
+
+        if (state == ST_DONE) {
+            out_info.error_offset = tok_start;
+            return ERR_TRAILING_DATA;
+        }
+
+        if (state == ST_ARRAY_AFTER) {
+            if (ch == b',') {
+                pos = tok_start + 1;
+                state = ST_VALUE;
+                continue;
+            }
+            if (ch == b']') {
+                if (depth == 0 || frame_kind[depth - 1] != KIND_ARRAY) {
+                    out_info.error_offset = tok_start;
+                    return ERR_UNEXPECTED_TOKEN;
+                }
+                if (tok_count >= MAX_TOKENS) {
+                    out_info.error_offset = tok_start;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                const usize d = depth - 1;
+                const usize open_idx = frame_open_tok[d];
+                const u64 elem_count = frame_count[d];
+                if (open_idx >= tok_count) {
+                    out_info.error_offset = tok_start;
+                    return ERR_MALFORMED_TAPE;
+                }
+                const usize close_idx = tok_count;
+                if (open_idx < tokens.len) {
+                    tokens[open_idx].a = elem_count;
+                    tokens[open_idx].b = u64(close_idx);
+                }
+                if (close_idx < tokens.len) {
+                    tokens[close_idx] = { .tag = TOK_ARRAY_END, .flags = 0, .a = u64(open_idx), .b = 0 };
+                } else {
+                    buf_too_small = true;
+                }
+                tok_count += 1;
+                depth = d;
+                pos = tok_start + 1;
+                u8 next_st = ST_DONE;
+                const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+                if (frc != ERR_OK) {
+                    out_info.error_offset = tok_start;
+                    return frc;
+                }
+                state = next_st;
+                continue;
+            }
+            out_info.error_offset = tok_start;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+
+        if (state == ST_OBJ_AFTER) {
+            if (ch == b',') {
+                pos = tok_start + 1;
+                state = ST_OBJ_KEY;
+                continue;
+            }
+            if (ch == b'}') {
+                if (depth == 0 || frame_kind[depth - 1] != KIND_OBJECT) {
+                    out_info.error_offset = tok_start;
+                    return ERR_UNEXPECTED_TOKEN;
+                }
+                if (tok_count >= MAX_TOKENS) {
+                    out_info.error_offset = tok_start;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                const usize d = depth - 1;
+                const usize open_idx = frame_open_tok[d];
+                const u64 elem_count = frame_count[d];
+                if (open_idx >= tok_count) {
+                    out_info.error_offset = tok_start;
+                    return ERR_MALFORMED_TAPE;
+                }
+                const usize close_idx = tok_count;
+                if (open_idx < tokens.len) {
+                    tokens[open_idx].a = elem_count;
+                    tokens[open_idx].b = u64(close_idx);
+                }
+                if (close_idx < tokens.len) {
+                    tokens[close_idx] = { .tag = TOK_OBJECT_END, .flags = 0, .a = u64(open_idx), .b = 0 };
+                } else {
+                    buf_too_small = true;
+                }
+                tok_count += 1;
+                depth = d;
+                pos = tok_start + 1;
+                u8 next_st = ST_DONE;
+                const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+                if (frc != ERR_OK) {
+                    out_info.error_offset = tok_start;
+                    return frc;
+                }
+                state = next_st;
+                continue;
+            }
+            out_info.error_offset = tok_start;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+
+        if (state == ST_OBJ_COLON) {
+            if (ch == b':') {
+                pos = tok_start + 1;
+                state = ST_VALUE;
+                continue;
+            }
+            out_info.error_offset = tok_start;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+
+        if (state == ST_OBJ_FIRST || state == ST_OBJ_KEY) {
+            if (state == ST_OBJ_FIRST && ch == b'}') {
+                if (depth == 0 || frame_kind[depth - 1] != KIND_OBJECT) {
+                    out_info.error_offset = tok_start;
+                    return ERR_UNEXPECTED_TOKEN;
+                }
+                if (tok_count >= MAX_TOKENS) {
+                    out_info.error_offset = tok_start;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                const usize d = depth - 1;
+                const usize open_idx = frame_open_tok[d];
+                const u64 elem_count = frame_count[d];
+                if (open_idx >= tok_count) {
+                    out_info.error_offset = tok_start;
+                    return ERR_MALFORMED_TAPE;
+                }
+                const usize close_idx = tok_count;
+                if (open_idx < tokens.len) {
+                    tokens[open_idx].a = elem_count;
+                    tokens[open_idx].b = u64(close_idx);
+                }
+                if (close_idx < tokens.len) {
+                    tokens[close_idx] = { .tag = TOK_OBJECT_END, .flags = 0, .a = u64(open_idx), .b = 0 };
+                } else {
+                    buf_too_small = true;
+                }
+                tok_count += 1;
+                depth = d;
+                pos = tok_start + 1;
+                u8 next_st = ST_DONE;
+                const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+                if (frc != ERR_OK) {
+                    out_info.error_offset = tok_start;
+                    return frc;
+                }
+                state = next_st;
+                continue;
+            }
+            if (ch == b'"') {
+                usize fast_end = tok_start + 1;
+                if (scan_clean_ascii_str_16(input, tok_start, fast_end) && fast_end - tok_start >= 2) {
+                    if (tok_count >= MAX_TOKENS) {
+                        out_info.error_offset = tok_start;
+                        return ERR_LIMIT_EXCEEDED;
+                    }
+                    if (tok_count < tokens.len) {
+                        tokens[tok_count] = { .tag = TOK_KEY, .flags = SRC_INPUT, .a = u64(tok_start + 1), .b = u64(fast_end - tok_start - 2) };
+                    } else {
+                        buf_too_small = true;
+                    }
+                    tok_count += 1;
+                    const usize ak = skip_ws_simd16(input, fast_end);
+                    if (ak < input.len && input[ak] == b':') {
+                        pos = ak + 1;
+                        state = ST_VALUE;
+                        continue;
+                    }
+                    pos = fast_end;
+                    state = ST_OBJ_COLON;
+                    continue;
+                }
+                const usize pool_off = str_needed;
+                usize pool_delta = 0;
+                usize str_end = tok_start + 1;
+                bool used_pool = false;
+                usize err_off = tok_start;
+                const u32 rc = jstr.scan_and_unescape_string(
+                    input,
+                    tok_start,
+                    str_pool,
+                    w,
+                    pool_delta,
+                    str_end,
+                    used_pool,
+                    err_off
+                );
+                if (rc != ERR_OK) {
+                    out_info.error_offset = err_off;
+                    return rc;
+                }
+                if (tok_count >= MAX_TOKENS) {
+                    out_info.error_offset = tok_start;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                if (used_pool) {
+                    if (tok_count < tokens.len) {
+                        tokens[tok_count] = { .tag = TOK_KEY, .flags = SRC_POOL, .a = u64(pool_off), .b = u64(pool_delta) };
+                    } else {
+                        buf_too_small = true;
+                    }
+                    str_needed = pool_off + pool_delta;
+                    tok_count += 1;
+                    const usize after_k = skip_ws_simd16(input, str_end);
+                    if (after_k < input.len && input[after_k] == b':') {
+                        pos = after_k + 1;
+                        state = ST_VALUE;
+                        continue;
+                    }
+                    pos = str_end;
+                    state = ST_OBJ_COLON;
+                    continue;
+                }
+                if (str_end - tok_start < 2) {
+                    out_info.error_offset = tok_start;
+                    return ERR_MALFORMED_TAPE;
+                }
+                if (tok_count < tokens.len) {
+                    tokens[tok_count] = { .tag = TOK_KEY, .flags = SRC_INPUT, .a = u64(tok_start + 1), .b = u64(str_end - tok_start - 2) };
+                } else {
+                    buf_too_small = true;
+                }
+                tok_count += 1;
+                const usize after_k2 = skip_ws_simd16(input, str_end);
+                if (after_k2 < input.len && input[after_k2] == b':') {
+                    pos = after_k2 + 1;
+                    state = ST_VALUE;
+                    continue;
+                }
+                pos = str_end;
+                state = ST_OBJ_COLON;
+                continue;
+            }
+            out_info.error_offset = tok_start;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+
+        // ST_VALUE or ST_ARRAY_FIRST
+        if (state == ST_ARRAY_FIRST && ch == b']') {
+            if (depth == 0 || frame_kind[depth - 1] != KIND_ARRAY) {
+                out_info.error_offset = tok_start;
+                return ERR_UNEXPECTED_TOKEN;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            const usize d = depth - 1;
+            const usize open_idx = frame_open_tok[d];
+            const u64 elem_count = frame_count[d];
+            if (open_idx >= tok_count) {
+                out_info.error_offset = tok_start;
+                return ERR_MALFORMED_TAPE;
+            }
+            const usize close_idx = tok_count;
+            if (open_idx < tokens.len) {
+                tokens[open_idx].a = elem_count;
+                tokens[open_idx].b = u64(close_idx);
+            }
+            if (close_idx < tokens.len) {
+                tokens[close_idx] = { .tag = TOK_ARRAY_END, .flags = 0, .a = u64(open_idx), .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            depth = d;
+            pos = tok_start + 1;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        if (ch == b'[') {
+            if (depth >= eff_max_depth) {
+                out_info.error_offset = tok_start;
+                return ERR_DEPTH_LIMIT;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_ARRAY_BEGIN, .flags = 0, .a = 0, .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            frame_kind[depth] = KIND_ARRAY;
+            frame_open_tok[depth] = tok_count;
+            frame_count[depth] = 0;
+            tok_count += 1;
+            depth += 1;
+            const u32 d32 = u32(depth);
+            if (d32 > max_depth_seen) {
+                max_depth_seen = d32;
+            }
+            pos = tok_start + 1;
+            state = ST_ARRAY_FIRST;
+            continue;
+        }
+
+        if (ch == b'{') {
+            if (depth >= eff_max_depth) {
+                out_info.error_offset = tok_start;
+                return ERR_DEPTH_LIMIT;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_OBJECT_BEGIN, .flags = 0, .a = 0, .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            frame_kind[depth] = KIND_OBJECT;
+            frame_open_tok[depth] = tok_count;
+            frame_count[depth] = 0;
+            tok_count += 1;
+            depth += 1;
+            const u32 d32 = u32(depth);
+            if (d32 > max_depth_seen) {
+                max_depth_seen = d32;
+            }
+            pos = tok_start + 1;
+            state = ST_OBJ_FIRST;
+            continue;
+        }
+
+        if (ch == b'"') {
+            usize fast_end = tok_start + 1;
+            if (scan_clean_ascii_str_16(input, tok_start, fast_end) && fast_end - tok_start >= 2) {
+                if (tok_count >= MAX_TOKENS) {
+                    out_info.error_offset = tok_start;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                if (tok_count < tokens.len) {
+                    tokens[tok_count] = { .tag = TOK_STRING, .flags = SRC_INPUT, .a = u64(tok_start + 1), .b = u64(fast_end - tok_start - 2) };
+                } else {
+                    buf_too_small = true;
+                }
+                tok_count += 1;
+                pos = fast_end;
+                u8 next_st = ST_DONE;
+                const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+                if (frc != ERR_OK) {
+                    out_info.error_offset = tok_start;
+                    return frc;
+                }
+                state = next_st;
+                continue;
+            }
+            const usize pool_off = str_needed;
+            usize pool_delta = 0;
+            usize str_end = tok_start + 1;
+            bool used_pool = false;
+            usize err_off = tok_start;
+            const u32 rc = jstr.scan_and_unescape_string(
+                input,
+                tok_start,
+                str_pool,
+                w,
+                pool_delta,
+                str_end,
+                used_pool,
+                err_off
+            );
+            if (rc != ERR_OK) {
+                out_info.error_offset = err_off;
+                return rc;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (used_pool) {
+                if (tok_count < tokens.len) {
+                    tokens[tok_count] = { .tag = TOK_STRING, .flags = SRC_POOL, .a = u64(pool_off), .b = u64(pool_delta) };
+                } else {
+                    buf_too_small = true;
+                }
+                str_needed = pool_off + pool_delta;
+                tok_count += 1;
+                pos = str_end;
+                u8 next_st = ST_DONE;
+                const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+                if (frc != ERR_OK) {
+                    out_info.error_offset = tok_start;
+                    return frc;
+                }
+                state = next_st;
+                continue;
+            }
+            if (str_end - tok_start < 2) {
+                out_info.error_offset = tok_start;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_STRING, .flags = SRC_INPUT, .a = u64(tok_start + 1), .b = u64(str_end - tok_start - 2) };
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            pos = str_end;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        if (ch == b'-' || (ch >= b'0' && ch <= b'9')) {
+            if (ch >= b'1' && ch <= b'9') {
+                u64 acc = 0u64;
+                usize int_end = tok_start;
+                if (scan_int18_pos_inline(input, tok_start, acc, int_end) && int_end > tok_start) {
+                    if (tok_count >= MAX_TOKENS) {
+                        out_info.error_offset = tok_start;
+                        return ERR_LIMIT_EXCEEDED;
+                    }
+                    if (tok_count < tokens.len) {
+                        tokens[tok_count] = { .tag = TOK_INT, .flags = 0, .a = acc, .b = 0 };
+                    } else {
+                        buf_too_small = true;
+                    }
+                    tok_count += 1;
+                    pos = int_end;
+                    u8 next_st = ST_DONE;
+                    const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+                    if (frc != ERR_OK) {
+                        out_info.error_offset = tok_start;
+                        return frc;
+                    }
+                    state = next_st;
+                    continue;
+                }
+            }
+            usize f_end = tok_start + 1;
+            if (scan_float_ring_inline(input, tok_start, f_end)) {
+                if (tok_count >= MAX_TOKENS) {
+                    out_info.error_offset = tok_start;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                if (tok_count < tokens.len) {
+                    tokens[tok_count] = { .tag = TOK_FLOAT, .flags = SRC_INPUT, .a = u64(tok_start), .b = u64(f_end - tok_start) };
+                } else {
+                    buf_too_small = true;
+                }
+                tok_count += 1;
+                pos = f_end;
+                u8 next_st = ST_DONE;
+                const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+                if (frc != ERR_OK) {
+                    out_info.error_offset = tok_start;
+                    return frc;
+                }
+                state = next_st;
+                continue;
+            }
+            usize num_end = tok_start + 1;
+            u32 num_tag = TOK_FLOAT;
+            u64 num_payload = 0;
+            const u32 rc = jnum.scan_and_classify_number(
+                input,
+                tok_start,
+                num_end,
+                num_tag,
+                num_payload
+            );
+            if (rc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return rc;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                if (num_tag == TOK_FLOAT) {
+                    tokens[tok_count] = { .tag = TOK_FLOAT, .flags = SRC_INPUT, .a = u64(tok_start), .b = u64(num_end - tok_start) };
+                } else {
+                    tokens[tok_count] = { .tag = num_tag, .flags = 0, .a = num_payload, .b = 0 };
+                }
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            pos = num_end;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        if (ch == b't') {
+            usize lit_end = tok_start + 1;
+            if (input.len - tok_start >= 4 && load_le32(input, tok_start) == 0x6575_7274u32) {
+                lit_end = tok_start + 4;
+            } else {
+                usize err_off = tok_start;
+                const u32 rc = match_literal(input, tok_start, b"true", lit_end, err_off);
+                if (rc != ERR_OK) {
+                    out_info.error_offset = err_off;
+                    return rc;
+                }
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_BOOL, .flags = 0, .a = 1, .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            pos = lit_end;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        if (ch == b'f') {
+            usize lit_end = tok_start + 1;
+            if (input.len - tok_start >= 5 && load_le32(input, tok_start) == 0x736c_6166u32 && input[tok_start + 4] == b'e') {
+                lit_end = tok_start + 5;
+            } else {
+                usize err_off = tok_start;
+                const u32 rc = match_literal(input, tok_start, b"false", lit_end, err_off);
+                if (rc != ERR_OK) {
+                    out_info.error_offset = err_off;
+                    return rc;
+                }
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_BOOL, .flags = 0, .a = 0, .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            pos = lit_end;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        if (ch == b'n') {
+            usize lit_end = tok_start + 1;
+            if (input.len - tok_start >= 4 && load_le32(input, tok_start) == 0x6c6c_756eu32) {
+                lit_end = tok_start + 4;
+            } else {
+                usize err_off = tok_start;
+                const u32 rc = match_literal(input, tok_start, b"null", lit_end, err_off);
+                if (rc != ERR_OK) {
+                    out_info.error_offset = err_off;
+                    return rc;
+                }
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_NULL, .flags = 0, .a = 0, .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            pos = lit_end;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        out_info.error_offset = tok_start;
+        return ERR_UNEXPECTED_TOKEN;
+    }
+
+    if (state != ST_DONE || depth != 0) {
+        out_info.error_offset = input.len;
+        return ERR_UNEXPECTED_EOF;
+    }
+
+    out_info = {
+        .token_count = tok_count,
+        .string_bytes = str_needed,
+        .error_offset = 0,
+        .max_depth_seen = max_depth_seen,
+        .reserved = 0,
+    };
+
+    if (buf_too_small || w.overflow) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    if (w.pos != str_needed) {
+        return ERR_MALFORMED_TAPE;
+    }
+    return ERR_OK;
+}
+
+/// Parses an RFC 8259 UTF-8 JSON document into a caller-owned flat token tape (`tokens`)
+/// and unescaped string pool (`str_pool`).
+///
+/// Validates all syntax, Unicode, depth, and resource limits independently of output buffer
+/// capacities. On `RHN_JSON_ERR_BUF_TOO_SMALL`, `out_info` holds exact required sizes for retry.
+export c u32 rhn_json_parse(
+    noalias const u8[] input,
+    noalias JsonToken[] tokens,
+    noalias u8[] str_pool,
+    u32 max_depth,
+    out JsonParseInfo out_info
+)
+modifies tokens, str_pool, out_info
+{
+    out_info = {
+        .token_count = 0,
+        .string_bytes = 0,
+        .error_offset = 0,
+        .max_depth_seen = 0,
+        .reserved = 0,
+    };
+
+    if (input.len > MAX_INPUT_BYTES) {
+        out_info.error_offset = MAX_INPUT_BYTES;
+        return ERR_LIMIT_EXCEEDED;
+    }
+
+    const usize eff_max_depth =
+        (max_depth == 0 || usize(max_depth) > MAX_DEPTH) ? MAX_DEPTH : usize(max_depth);
+
+    if (target_has("avx2")) {
+        if (input.len >= 64) {
+            u32 avx_rc = ERR_OK;
+            if (parse_document_avx2(input, tokens, str_pool, u32(eff_max_depth), out_info, avx_rc)) {
+                return avx_rc;
+            }
+        }
+    }
+
+    return parse_document_portable(input, tokens, str_pool, eff_max_depth, out_info);
+}
+
+/// Native Rhenium entry point matching `rhn_json_parse`.
+pub u32 parse(
+    noalias const u8[] input,
+    noalias JsonToken[] tokens,
+    noalias u8[] str_pool,
+    u32 max_depth,
+    out JsonParseInfo out_info
+)
+modifies tokens, str_pool, out_info
+{
+    return rhn_json_parse(input, tokens, str_pool, max_depth, out_info);
+}
+
+// ============================================================================
+// Inlined Zero-Call SIMD Serializer Helpers (32B AVX2 / 16B SSE2 / 2-Digit Int)
+// ============================================================================
+
+noinline target_feature("avx2") usize ser_clean_run_avx2(
+    noalias const u8[] s,
+    usize start,
+    usize limit,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_adv
+)
+requires start <= limit
+requires limit <= s.len
+requires w.cap == dst.len
+ensures result >= start
+ensures result <= limit
+ensures out_adv == result - start
+ensures out_adv <= limit - start
+ensures w.cap == dst.len
+modifies dst, w, out_adv
+{
+    usize pos = start;
+    if (!w.overflow) {
+        usize wp = w.pos;
+        while (limit - pos >= 32 && dst.len - wp >= 32)
+        invariant pos >= start
+        invariant pos <= limit
+        invariant wp <= dst.len
+        invariant wp <= w.cap
+        decreases limit - pos {
+            const u8x32 v = vload(u8x32, s, pos);
+            const mask32 bad = (v == u8x32(b'"')) | (v == u8x32(b'\\'))
+                | (vbitcast(i8x32, v) < i8x32(32i8));
+            vstore(dst, wp, v);
+            const u32 m = u32(vmovemask(bad));
+            if (m == 0u32) {
+                pos += 32;
+                wp += 32;
+                continue;
+            }
+            const usize off = usize(ctz32(m));
+            if (off < 32) {
+                const usize np = pos + off;
+                const usize nwp = wp + off;
+                w.pos = nwp;
+                out_adv = np - start;
+                return np;
+            }
+            w.pos = wp;
+            out_adv = pos - start;
+            return pos;
+        }
+        w.pos = wp;
+        out_adv = pos - start;
+        return pos;
+    }
+    while (limit - pos >= 32)
+    invariant pos >= start
+    invariant pos <= limit
+    decreases limit - pos {
+        const u8x32 v = vload(u8x32, s, pos);
+        const mask32 bad = (v == u8x32(b'"')) | (v == u8x32(b'\\'))
+            | (vbitcast(i8x32, v) < i8x32(32i8));
+        const u32 m = u32(vmovemask(bad));
+        if (m == 0u32) {
+            pos += 32;
+            continue;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 32) {
+            const usize np = pos + off;
+            out_adv = np - start;
+            return np;
+        }
+        out_adv = pos - start;
+        return pos;
+    }
+    out_adv = pos - start;
+    return pos;
+}
+
+inline usize ser_clean_run_16(
+    noalias const u8[] s,
+    usize start,
+    usize limit,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_adv
+)
+requires start <= limit
+requires limit <= s.len
+requires w.cap == dst.len
+ensures result >= start
+ensures result <= limit
+ensures out_adv == result - start
+ensures out_adv <= limit - start
+ensures w.cap == dst.len
+modifies dst, w, out_adv
+{
+    usize pos = start;
+    if (!w.overflow) {
+        usize wp = w.pos;
+        while (limit - pos >= 16 && dst.len - wp >= 16)
+        invariant pos >= start
+        invariant pos <= limit
+        invariant wp <= dst.len
+        invariant wp <= w.cap
+        decreases limit - pos {
+            const u8x16 v = vload(u8x16, s, pos);
+            const mask16 bad = (v == u8x16(b'"')) | (v == u8x16(b'\\'))
+                | (vbitcast(i8x16, v) < i8x16(32i8));
+            vstore(dst, wp, v);
+            const u32 m = u32(vmovemask(bad));
+            if (m == 0u32) {
+                pos += 16;
+                wp += 16;
+                continue;
+            }
+            const usize off = usize(ctz32(m));
+            if (off < 16) {
+                const usize np = pos + off;
+                const usize nwp = wp + off;
+                w.pos = nwp;
+                out_adv = np - start;
+                return np;
+            }
+            w.pos = wp;
+            out_adv = pos - start;
+            return pos;
+        }
+        w.pos = wp;
+        out_adv = pos - start;
+        return pos;
+    }
+    while (limit - pos >= 16)
+    invariant pos >= start
+    invariant pos <= limit
+    decreases limit - pos {
+        const u8x16 v = vload(u8x16, s, pos);
+        const mask16 bad = (v == u8x16(b'"')) | (v == u8x16(b'\\'))
+            | (vbitcast(i8x16, v) < i8x16(32i8));
+        const u32 m = u32(vmovemask(bad));
+        if (m == 0u32) {
+            pos += 16;
+            continue;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 16) {
+            const usize np = pos + off;
+            out_adv = np - start;
+            return np;
+        }
+        out_adv = pos - start;
+        return pos;
+    }
+    out_adv = pos - start;
+    return pos;
+}
+
+inline u64 swar_ser_needs_escape(u64 x) {
+    u64 hi = 0u64;
+    u64 ctrl = 0u64;
+    u64 q = 0u64;
+    u64 bs = 0u64;
+    wrapping {
+        hi = x & 0x8080_8080_8080_8080u64;
+        ctrl = (x - 0x2020_2020_2020_2020u64) & ~x & 0x8080_8080_8080_8080u64;
+        const u64 xq = x ^ 0x2222_2222_2222_2222u64;
+        q = (xq - 0x0101_0101_0101_0101u64) & ~xq & 0x8080_8080_8080_8080u64;
+        const u64 xb = x ^ 0x5c5c_5c5c_5c5c_5c5cu64;
+        bs = (xb - 0x0101_0101_0101_0101u64) & ~xb & 0x8080_8080_8080_8080u64;
+    }
+    return hi | ctrl | q | bs;
+}
+
+inline usize ser_clean_short(
+    noalias const u8[] s,
+    usize start,
+    usize limit,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_adv
+)
+requires start <= limit
+requires limit <= s.len
+requires w.cap == dst.len
+ensures result >= start
+ensures result <= limit
+ensures out_adv == result - start
+ensures out_adv <= limit - start
+ensures w.cap == dst.len
+modifies dst, w, out_adv
+{
+    if (w.overflow) {
+        out_adv = 0;
+        return start;
+    }
+    usize pos = start;
+    usize wp = w.pos;
+    while (limit - pos >= 8 && dst.len - wp >= 8)
+    invariant pos >= start
+    invariant pos <= limit
+    invariant wp <= dst.len
+    invariant wp <= w.cap
+    decreases limit - pos {
+        const u64 word = load_le64(s, pos);
+        if (swar_ser_needs_escape(word) != 0u64) {
+            break;
+        }
+        store_le64(dst, wp, word);
+        pos += 8;
+        wp += 8;
+    }
+    while (pos < limit && wp < dst.len)
+    invariant pos >= start
+    invariant pos <= limit
+    invariant wp <= dst.len
+    invariant wp <= w.cap
+    decreases limit - pos {
+        const u8 ch = s[pos];
+        if (kSerEscLut[usize(ch)] != 0u8) {
+            break;
+        }
+        dst[wp] = ch;
+        wp += 1;
+        pos += 1;
+    }
+    w.pos = wp;
+    out_adv = pos - start;
+    return pos;
+}
+
+// Fast inline string serializer: handles clean ASCII + common 2-byte escapes (`"`, `\`, `\n`, `\r`, `\t`, `\b`, `\f`)
+// with zero cross-module calls; delegates only rare `<0x20` controls and non-ASCII UTF-8 to `jstr.put_escaped_string_contents`.
+inline u32 write_escaped_string_fast(
+    noalias const u8[] s,
+    bool replace_utf8,
+    usize remaining_budget,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_delta,
+    out usize out_err_off
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_delta <= remaining_budget
+modifies dst, w, out_delta, out_err_off
+{
+    out_delta = 0;
+    out_err_off = 0;
+    if (remaining_budget < 2) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    const usize inner_budget = remaining_budget - 2;
+    put_u8_local(dst, w, b'"');
+
+    usize pos = 0;
+    usize delta = 0;
+
+    while (pos < s.len)
+    invariant pos <= s.len
+    invariant delta <= inner_budget
+    invariant w.cap == dst.len
+    decreases s.len - pos {
+        const usize rem_s = s.len - pos;
+        const usize old_delta = delta;
+        const usize rem_b = inner_budget - old_delta;
+        const usize run_cap = min_usize(rem_s, rem_b);
+        const usize run_limit = pos + run_cap;
+        if (target_has("avx2")) {
+            if (run_cap >= 64) {
+                usize adv = 0;
+                const usize np = ser_clean_run_avx2(s, pos, run_limit, dst, w, adv);
+                if (adv > 0 && adv <= inner_budget - old_delta && np <= s.len) {
+                    delta = old_delta + adv;
+                    pos = np;
+                    continue;
+                }
+            }
+        }
+        if (run_cap >= 16) {
+            usize adv16 = 0;
+            const usize np16 = ser_clean_run_16(s, pos, run_limit, dst, w, adv16);
+            if (adv16 > 0 && adv16 <= inner_budget - old_delta && np16 <= s.len) {
+                delta = old_delta + adv16;
+                pos = np16;
+                continue;
+            }
+        }
+        if (!w.overflow && run_cap > 0) {
+            usize adv_s = 0;
+            const usize nps = ser_clean_short(s, pos, run_limit, dst, w, adv_s);
+            if (adv_s > 0 && adv_s <= inner_budget - old_delta && nps <= s.len) {
+                delta = old_delta + adv_s;
+                pos = nps;
+                continue;
+            }
+        }
+
+        const u8 c = s[pos];
+        const u8 esc_code = kSerEscLut[usize(c)];
+        if (esc_code == 0u8) {
+            if (1 > inner_budget - old_delta) {
+                out_delta = old_delta + 1;
+                out_err_off = pos;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            put_u8_local(dst, w, c);
+            delta = old_delta + 1;
+            pos += 1;
+            continue;
+        }
+        if (esc_code > 2u8) {
+            if (2 > inner_budget - old_delta) {
+                out_delta = old_delta + 1;
+                out_err_off = pos;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (!w.overflow) {
+                if (w.cap - w.pos < 2) {
+                    w.overflow = true;
+                } else {
+                    const usize wp = w.pos;
+                    dst[wp] = b'\\';
+                    dst[wp + 1] = esc_code;
+                    w.pos = wp + 2;
+                }
+            }
+            delta = old_delta + 2;
+            pos += 1;
+            continue;
+        }
+
+        // Tight inline valid RFC 3629 UTF-8 run (`esc_code == 2` -> c >= 0x80): copies consecutive valid UTF-8 codepoints without re-entering outer SIMD dispatch.
+        if (esc_code == 2u8) {
+            usize up = pos;
+            usize ud = old_delta;
+            while (up < s.len)
+            invariant up >= pos
+            invariant up <= s.len
+            invariant ud <= inner_budget
+            invariant w.cap == dst.len
+            decreases s.len - up {
+                const u8 uc = s[up];
+                const usize urem_s = s.len - up;
+                const usize urem_b = inner_budget - ud;
+                if (uc >= 0xe0u8 && uc <= 0xefu8 && urem_s >= 3 && urem_b >= 3) {
+                    const u8 b1 = s[up + 1];
+                    const u8 b2 = s[up + 2];
+                    const bool b1_ok = (uc == 0xe0u8) ? (b1 >= 0xa0u8 && b1 <= 0xbfu8)
+                        : ((uc == 0xedu8) ? (b1 >= 0x80u8 && b1 <= 0x9fu8) : ((b1 & 0xc0u8) == 0x80u8));
+                    if (!b1_ok || (b2 & 0xc0u8) != 0x80u8) {
+                        break;
+                    }
+                    if (!w.overflow) {
+                        if (w.cap - w.pos < 3) {
+                            w.overflow = true;
+                        } else {
+                            const usize wp = w.pos;
+                            dst[wp] = uc;
+                            dst[wp + 1] = b1;
+                            dst[wp + 2] = b2;
+                            w.pos = wp + 3;
+                        }
+                    }
+                    ud += 3;
+                    up += 3;
+                    continue;
+                }
+                if (uc >= 0xc2u8 && uc <= 0xdfu8 && urem_s >= 2 && urem_b >= 2) {
+                    const u8 b1 = s[up + 1];
+                    if ((b1 & 0xc0u8) != 0x80u8) {
+                        break;
+                    }
+                    if (!w.overflow) {
+                        if (w.cap - w.pos < 2) {
+                            w.overflow = true;
+                        } else {
+                            const usize wp = w.pos;
+                            dst[wp] = uc;
+                            dst[wp + 1] = b1;
+                            w.pos = wp + 2;
+                        }
+                    }
+                    ud += 2;
+                    up += 2;
+                    continue;
+                }
+                if (uc >= 0xf0u8 && uc <= 0xf4u8 && urem_s >= 4 && urem_b >= 4) {
+                    const u8 b1 = s[up + 1];
+                    const u8 b2 = s[up + 2];
+                    const u8 b3 = s[up + 3];
+                    const bool b1_ok = (uc == 0xf0u8) ? (b1 >= 0x90u8 && b1 <= 0xbfu8)
+                        : ((uc == 0xf4u8) ? (b1 >= 0x80u8 && b1 <= 0x8fu8) : ((b1 & 0xc0u8) == 0x80u8));
+                    if (!b1_ok || (b2 & 0xc0u8) != 0x80u8 || (b3 & 0xc0u8) != 0x80u8) {
+                        break;
+                    }
+                    if (!w.overflow) {
+                        if (w.cap - w.pos < 4) {
+                            w.overflow = true;
+                        } else {
+                            const usize wp = w.pos;
+                            dst[wp] = uc;
+                            dst[wp + 1] = b1;
+                            dst[wp + 2] = b2;
+                            dst[wp + 3] = b3;
+                            w.pos = wp + 4;
+                        }
+                    }
+                    ud += 4;
+                    up += 4;
+                    continue;
+                }
+                break;
+            }
+            if (up > pos) {
+                delta = ud;
+                pos = up;
+                continue;
+            }
+        }
+
+        // Delegate remaining tail starting at rare control (`esc_code == 1`), invalid UTF-8, or budget edge to `json.string`.
+        usize tail_delta = 0;
+        usize tail_err = 0;
+        const u32 rc = jstr.put_escaped_string_contents(
+            s[pos..s.len],
+            replace_utf8,
+            inner_budget - old_delta,
+            dst,
+            w,
+            tail_delta,
+            tail_err
+        );
+        if (rc != ERR_OK) {
+            out_delta = old_delta + tail_delta + 1;
+            out_err_off = pos + tail_err;
+            return rc;
+        }
+        delta = old_delta + tail_delta;
+        pos = s.len;
+        break;
+    }
+
+    put_u8_local(dst, w, b'"');
+    out_delta = delta + 2;
+    out_err_off = 0;
+    return ERR_OK;
+}
+
+inline u32 write_u64_inline(
+    u64 uv,
+    bool neg,
+    usize remaining_budget,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_delta
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_delta <= remaining_budget
+modifies dst, w, out_delta
+{
+    out_delta = 0;
+    if (!neg && uv < 10u64) {
+        if (remaining_budget < 1) {
+            return ERR_LIMIT_EXCEEDED;
+        }
+        put_u8_local(dst, w, u8(b'0' + u8(uv)));
+        out_delta = 1;
+        return ERR_OK;
+    }
+    if (!neg && uv < 100u64) {
+        if (remaining_budget < 2) {
+            return ERR_LIMIT_EXCEEDED;
+        }
+        const usize idx = usize(uv) * 2;
+        if (!w.overflow) {
+            if (w.cap - w.pos < 2) {
+                w.overflow = true;
+            } else {
+                const usize wp = w.pos;
+                dst[wp] = kDigits100[idx];
+                dst[wp + 1] = kDigits100[idx + 1];
+                w.pos = wp + 2;
+            }
+        }
+        out_delta = 2;
+        return ERR_OK;
+    }
+    u8[24] tmp = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    usize pos = 24;
+    u64 v = uv;
+    while (v >= 100u64 && pos >= 4)
+    invariant pos >= 2
+    invariant pos <= 24
+    decreases pos {
+        const usize rem2 = usize(v % 100u64) * 2;
+        v /= 100u64;
+        pos -= 2;
+        tmp[pos] = kDigits100[rem2];
+        tmp[pos + 1] = kDigits100[rem2 + 1];
+    }
+    if (v >= 10u64 && v < 100u64 && pos >= 2) {
+        const usize rem2 = usize(v) * 2;
+        pos -= 2;
+        tmp[pos] = kDigits100[rem2];
+        tmp[pos + 1] = kDigits100[rem2 + 1];
+    } else if (pos >= 1) {
+        pos -= 1;
+        tmp[pos] = u8(b'0' + u8(v % 10u64));
+    }
+    if (neg && pos >= 1) {
+        pos -= 1;
+        tmp[pos] = b'-';
+    }
+    const usize n = 24 - pos;
+    if (n > remaining_budget) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    put_slice_local(dst, w, tmp[pos..24]);
+    out_delta = n;
+    return ERR_OK;
+}
+
+inline u32 emit_byte_checked(
+    u8 b,
+    usize cur_needed,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_needed
+)
+requires cur_needed <= MAX_OUTPUT_BYTES
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_needed <= MAX_OUTPUT_BYTES
+modifies dst, w, out_needed
+{
+    out_needed = cur_needed;
+    if (1 > MAX_OUTPUT_BYTES - cur_needed) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    put_u8_local(dst, w, b);
+    out_needed = cur_needed + 1;
+    return ERR_OK;
+}
+
+inline u32 emit_comma_if_needed(
+    bool need_comma,
+    usize cur_needed,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_needed
+)
+requires cur_needed <= MAX_OUTPUT_BYTES
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_needed <= MAX_OUTPUT_BYTES
+modifies dst, w, out_needed
+{
+    if (!need_comma) {
+        out_needed = cur_needed;
+        return ERR_OK;
+    }
+    return emit_byte_checked(b',', cur_needed, dst, w, out_needed);
+}
+
+inline u32 emit_lit4_checked(
+    u32 word_le,
+    usize cur_needed,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_needed
+)
+requires cur_needed <= MAX_OUTPUT_BYTES
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_needed <= MAX_OUTPUT_BYTES
+modifies dst, w, out_needed
+{
+    out_needed = cur_needed;
+    if (4 > MAX_OUTPUT_BYTES - cur_needed) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    if (!w.overflow) {
+        if (w.cap - w.pos < 4) {
+            w.overflow = true;
+        } else {
+            store_le32(dst, w.pos, word_le);
+            w.pos += 4;
+        }
+    }
+    out_needed = cur_needed + 4;
+    return ERR_OK;
+}
+
+inline u32 emit_false_checked(
+    usize cur_needed,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_needed
+)
+requires cur_needed <= MAX_OUTPUT_BYTES
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_needed <= MAX_OUTPUT_BYTES
+modifies dst, w, out_needed
+{
+    out_needed = cur_needed;
+    if (5 > MAX_OUTPUT_BYTES - cur_needed) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    if (!w.overflow) {
+        if (w.cap - w.pos < 5) {
+            w.overflow = true;
+        } else {
+            store_le32(dst, w.pos, 0x736c_6166u32);
+            dst[w.pos + 4] = b'e';
+            w.pos += 5;
+        }
+    }
+    out_needed = cur_needed + 5;
+    return ERR_OK;
+}
+
+inline u32 emit_token_string_checked(
+    JsonToken tok,
+    noalias const u8[] input,
+    noalias const u8[] str_pool,
+    bool replace_utf8,
+    usize cur_needed,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_needed,
+    out u32 out_err_byte
+)
+requires cur_needed <= MAX_OUTPUT_BYTES
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_needed <= MAX_OUTPUT_BYTES
+modifies dst, w, out_needed, out_err_byte
+{
+    out_needed = cur_needed;
+    out_err_byte = 0;
+    if (tok.flags == SRC_INPUT) {
+        if (tok.a > u64(input.len)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize off = usize(tok.a);
+        if (tok.b > u64(input.len - off)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize slen = usize(tok.b);
+        usize delta = 0;
+        usize err_off = 0;
+        const u32 rc = write_escaped_string_fast(
+            input[off..(off + slen)],
+            replace_utf8,
+            MAX_OUTPUT_BYTES - cur_needed,
+            dst,
+            w,
+            delta,
+            err_off
+        );
+        if (rc != ERR_OK) {
+            out_err_byte = clamp_u32(err_off);
+            return rc;
+        }
+        out_needed = cur_needed + delta;
+        return ERR_OK;
+    }
+    if (tok.flags == SRC_POOL) {
+        if (tok.a > u64(str_pool.len)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize off = usize(tok.a);
+        if (tok.b > u64(str_pool.len - off)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize slen = usize(tok.b);
+        usize delta = 0;
+        usize err_off = 0;
+        const u32 rc = write_escaped_string_fast(
+            str_pool[off..(off + slen)],
+            replace_utf8,
+            MAX_OUTPUT_BYTES - cur_needed,
+            dst,
+            w,
+            delta,
+            err_off
+        );
+        if (rc != ERR_OK) {
+            out_err_byte = clamp_u32(err_off);
+            return rc;
+        }
+        out_needed = cur_needed + delta;
+        return ERR_OK;
+    }
+    return ERR_MALFORMED_TAPE;
+}
+
+inline u32 emit_token_float_checked(
+    JsonToken tok,
+    noalias const u8[] input,
+    noalias const u8[] str_pool,
+    usize cur_needed,
+    noalias u8[] dst,
+    out jstr.Writer w,
+    out usize out_needed
+)
+requires cur_needed <= MAX_OUTPUT_BYTES
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_needed <= MAX_OUTPUT_BYTES
+modifies dst, w, out_needed
+{
+    out_needed = cur_needed;
+    if (tok.b == 0) {
+        return ERR_MALFORMED_TAPE;
+    }
+    if (tok.flags == SRC_INPUT) {
+        if (tok.a > u64(input.len)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize off = usize(tok.a);
+        if (tok.b > u64(input.len - off)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize slen = usize(tok.b);
+        if (!validate_number_exact_inline(input[off..(off + slen)])) {
+            return ERR_MALFORMED_TAPE;
+        }
+        if (slen > MAX_OUTPUT_BYTES - cur_needed) {
+            return ERR_LIMIT_EXCEEDED;
+        }
+        put_slice_local(dst, w, input[off..(off + slen)]);
+        out_needed = cur_needed + slen;
+        return ERR_OK;
+    }
+    if (tok.flags == SRC_POOL) {
+        if (tok.a > u64(str_pool.len)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize off = usize(tok.a);
+        if (tok.b > u64(str_pool.len - off)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize slen = usize(tok.b);
+        if (!validate_number_exact_inline(str_pool[off..(off + slen)])) {
+            return ERR_MALFORMED_TAPE;
+        }
+        if (slen > MAX_OUTPUT_BYTES - cur_needed) {
+            return ERR_LIMIT_EXCEEDED;
+        }
+        put_slice_local(dst, w, str_pool[off..(off + slen)]);
+        out_needed = cur_needed + slen;
+        return ERR_OK;
+    }
+    return ERR_MALFORMED_TAPE;
+}
+
+/// Validates and serializes a flat token tape (`tokens`) backed by dual provenance slices
+/// (`input` for `SRC_INPUT=0`, `str_pool` for `SRC_POOL=1`) into compact RFC 8259 JSON.
+export c u32 rhn_json_serialize(
+    noalias const JsonToken[] tokens,
+    noalias const u8[] input,
+    noalias const u8[] str_pool,
+    u32 flags,
+    noalias u8[] output,
+    out JsonWriteInfo out_info
+)
+modifies output, out_info
+{
+    out_info = {
+        .bytes_needed = 0,
+        .bytes_written = 0,
+        .error_index = 0,
+        .error_byte = 0,
+        .reserved = 0,
+    };
+
+    if (flags > 1u32) {
+        return ERR_MALFORMED_TAPE;
+    }
+    if (tokens.len == 0) {
+        return ERR_MALFORMED_TAPE;
+    }
+    if (tokens.len > MAX_TOKENS) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+
+    const bool replace_utf8 = flags == 1u32;
+
+    u8[64] f_kind;
+    usize[64] f_open_idx;
+    u64[64] f_expected_end;
+    u64[64] f_decl_count;
+    u64[64] f_actual_count;
+    bool[64] f_expect_val;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        f_kind[i] = 0;
+        f_open_idx[i] = 0;
+        f_expected_end[i] = 0;
+        f_decl_count[i] = 0;
+        f_actual_count[i] = 0;
+        f_expect_val[i] = false;
+    }
+
+    jstr.Writer w = { .pos = 0, .cap = output.len, .overflow = false };
+    usize needed = 0;
+    usize depth = 0;
+    bool root_done = false;
+
+    usize idx = 0;
+    while (idx < tokens.len)
+    invariant idx <= tokens.len
+    invariant depth <= MAX_DEPTH
+    invariant needed <= MAX_OUTPUT_BYTES
+    invariant w.cap == output.len
+    decreases tokens.len - idx {
+        if (root_done) {
+            out_info.error_index = idx;
+            return ERR_MALFORMED_TAPE;
+        }
+
+        const JsonToken tok = tokens[idx];
+
+        if (tok.tag == TOK_ARRAY_END) {
+            if (tok.flags != 0 || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (depth == 0 || f_kind[depth - 1] != KIND_ARRAY) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            const usize d = depth - 1;
+            if (tok.a != u64(f_open_idx[d]) || f_expected_end[d] != u64(idx) || f_decl_count[d] != f_actual_count[d]) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            usize next_needed = needed;
+            const u32 rc = emit_byte_checked(b']', needed, output, w, next_needed);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            needed = next_needed;
+            depth = d;
+            if (depth == 0) {
+                root_done = true;
+            } else {
+                const usize parent = depth - 1;
+                if (f_actual_count[parent] >= u64(MAX_TOKENS)) {
+                    out_info.error_index = idx;
+                    return ERR_MALFORMED_TAPE;
+                }
+                f_actual_count[parent] += 1u64;
+                if (f_kind[parent] == KIND_OBJECT) {
+                    f_expect_val[parent] = false;
+                }
+            }
+            idx += 1;
+            continue;
+        }
+
+        if (tok.tag == TOK_OBJECT_END) {
+            if (tok.flags != 0 || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (depth == 0 || f_kind[depth - 1] != KIND_OBJECT || f_expect_val[depth - 1]) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            const usize d = depth - 1;
+            if (tok.a != u64(f_open_idx[d]) || f_expected_end[d] != u64(idx) || f_decl_count[d] != f_actual_count[d]) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            usize next_needed = needed;
+            const u32 rc = emit_byte_checked(b'}', needed, output, w, next_needed);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            needed = next_needed;
+            depth = d;
+            if (depth == 0) {
+                root_done = true;
+            } else {
+                const usize parent = depth - 1;
+                if (f_actual_count[parent] >= u64(MAX_TOKENS)) {
+                    out_info.error_index = idx;
+                    return ERR_MALFORMED_TAPE;
+                }
+                f_actual_count[parent] += 1u64;
+                if (f_kind[parent] == KIND_OBJECT) {
+                    f_expect_val[parent] = false;
+                }
+            }
+            idx += 1;
+            continue;
+        }
+
+        if (tok.tag == TOK_KEY) {
+            if (depth == 0 || f_kind[depth - 1] != KIND_OBJECT || f_expect_val[depth - 1]) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            const usize cur = depth - 1;
+            usize n1 = needed;
+            const u32 crc = emit_comma_if_needed(f_actual_count[cur] > 0, needed, output, w, n1);
+            if (crc != ERR_OK) {
+                out_info.error_index = idx;
+                return crc;
+            }
+            usize n2 = n1;
+            u32 err_b = 0;
+            const u32 src_rc = emit_token_string_checked(
+                tok,
+                input,
+                str_pool,
+                replace_utf8,
+                n1,
+                output,
+                w,
+                n2,
+                err_b
+            );
+            if (src_rc != ERR_OK) {
+                out_info.error_index = idx;
+                out_info.error_byte = err_b;
+                return src_rc;
+            }
+            usize n3 = n2;
+            const u32 colon_rc = emit_byte_checked(b':', n2, output, w, n3);
+            if (colon_rc != ERR_OK) {
+                out_info.error_index = idx;
+                return colon_rc;
+            }
+            needed = n3;
+            f_expect_val[cur] = true;
+            idx += 1;
+            continue;
+        }
+
+        // Value token: check parent context and optional array comma.
+        bool need_arr_comma = false;
+        if (depth > 0) {
+            const usize cur = depth - 1;
+            if (f_kind[cur] == KIND_OBJECT) {
+                if (!f_expect_val[cur]) {
+                    out_info.error_index = idx;
+                    return ERR_MALFORMED_TAPE;
+                }
+            } else {
+                need_arr_comma = f_actual_count[cur] > 0;
+            }
+        }
+        usize cur_needed = needed;
+        const u32 comma_rc = emit_comma_if_needed(need_arr_comma, needed, output, w, cur_needed);
+        if (comma_rc != ERR_OK) {
+            out_info.error_index = idx;
+            return comma_rc;
+        }
+
+        if (tok.tag == TOK_ARRAY_BEGIN) {
+            if (tok.flags != 0 || tok.a > u64(MAX_TOKENS) || tok.b <= u64(idx) || tok.b >= u64(tokens.len)) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (depth >= MAX_DEPTH) {
+                out_info.error_index = idx;
+                return ERR_DEPTH_LIMIT;
+            }
+            // 40-byte SWAR `[float, float]` coordinate-pair serializer (validates all four tokens and both numbers).
+            if (tok.a == 2u64 && tok.b == u64(idx + 3) && tokens.len - idx >= 4
+                && !w.overflow && MAX_OUTPUT_BYTES - cur_needed >= 40 && w.cap - w.pos >= 40) {
+                const JsonToken t1 = tokens[idx + 1];
+                const JsonToken t2 = tokens[idx + 2];
+                const JsonToken t3 = tokens[idx + 3];
+                if (t1.tag == TOK_FLOAT && t1.flags == SRC_INPUT && t1.b == 19u64 && t1.a >= 1u64
+                    && input.len >= 40 && t1.a - 1u64 <= u64(input.len - 40)
+                    && t2.tag == TOK_FLOAT && t2.flags == SRC_INPUT && t2.b == 18u64
+                    && t3.tag == TOK_ARRAY_END && t3.flags == 0u32 && t3.a == u64(idx) && t3.b == 0u64) {
+                    const usize bp = usize(t1.a - 1u64);
+                    if (t2.a == u64(bp + 21) && check_pair40_swar(input, bp)) {
+                        const usize wp = w.pos;
+                        vstore(output, wp, vload(u8x16, input, bp));
+                        vstore(output, wp + 16, vload(u8x16, input, bp + 16));
+                        store_le64(output, wp + 32, load_le64(input, bp + 32));
+                        w.pos = wp + 40;
+                        needed = cur_needed + 40;
+                        if (depth == 0) {
+                            root_done = true;
+                        } else {
+                            const usize parent = depth - 1;
+                            if (f_actual_count[parent] >= u64(MAX_TOKENS)) {
+                                out_info.error_index = idx + 3;
+                                return ERR_MALFORMED_TAPE;
+                            }
+                            f_actual_count[parent] += 1u64;
+                            if (f_kind[parent] == KIND_OBJECT) {
+                                f_expect_val[parent] = false;
+                            }
+                        }
+                        idx += 4;
+                        continue;
+                    }
+                }
+            }
+            usize n1 = cur_needed;
+            const u32 rc = emit_byte_checked(b'[', cur_needed, output, w, n1);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            needed = n1;
+            f_kind[depth] = KIND_ARRAY;
+            f_open_idx[depth] = idx;
+            f_expected_end[depth] = tok.b;
+            f_decl_count[depth] = tok.a;
+            f_actual_count[depth] = 0;
+            f_expect_val[depth] = false;
+            depth += 1;
+            idx += 1;
+            continue;
+        }
+
+        if (tok.tag == TOK_OBJECT_BEGIN) {
+            if (tok.flags != 0 || tok.a > u64(MAX_TOKENS) || tok.b <= u64(idx) || tok.b >= u64(tokens.len)) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (depth >= MAX_DEPTH) {
+                out_info.error_index = idx;
+                return ERR_DEPTH_LIMIT;
+            }
+            usize n1 = cur_needed;
+            const u32 rc = emit_byte_checked(b'{', cur_needed, output, w, n1);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            needed = n1;
+            f_kind[depth] = KIND_OBJECT;
+            f_open_idx[depth] = idx;
+            f_expected_end[depth] = tok.b;
+            f_decl_count[depth] = tok.a;
+            f_actual_count[depth] = 0;
+            f_expect_val[depth] = false;
+            depth += 1;
+            idx += 1;
+            continue;
+        }
+
+        // Scalar value tokens.
+        usize after_val = cur_needed;
+        if (tok.tag == TOK_STRING) {
+            u32 err_b = 0;
+            const u32 rc = emit_token_string_checked(
+                tok,
+                input,
+                str_pool,
+                replace_utf8,
+                cur_needed,
+                output,
+                w,
+                after_val,
+                err_b
+            );
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                out_info.error_byte = err_b;
+                return rc;
+            }
+        } else if (tok.tag == TOK_FLOAT) {
+            const u32 rc = emit_token_float_checked(tok, input, str_pool, cur_needed, output, w, after_val);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+        } else if (tok.tag == TOK_INT) {
+            if (tok.flags != 0 || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            i64 iv = 0;
+            wrapping {
+                iv = i64(tok.a);
+            }
+            usize delta = 0;
+            u32 rc = ERR_OK;
+            if (iv >= 0i64) {
+                rc = write_u64_inline(u64(iv), false, MAX_OUTPUT_BYTES - cur_needed, output, w, delta);
+            } else {
+                u64 mag = 0u64;
+                wrapping {
+                    mag = 0u64 - u64(iv);
+                }
+                rc = write_u64_inline(mag, true, MAX_OUTPUT_BYTES - cur_needed, output, w, delta);
+            }
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            after_val = cur_needed + delta;
+        } else if (tok.tag == TOK_NULL) {
+            if (tok.flags != 0 || tok.a != 0 || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            const u32 rc = emit_lit4_checked(0x6c6c_756eu32, cur_needed, output, w, after_val);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+        } else if (tok.tag == TOK_BOOL) {
+            if (tok.flags != 0 || tok.a > 1 || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (tok.a == 1) {
+                const u32 rc = emit_lit4_checked(0x6575_7274u32, cur_needed, output, w, after_val);
+                if (rc != ERR_OK) {
+                    out_info.error_index = idx;
+                    return rc;
+                }
+            } else {
+                const u32 rc = emit_false_checked(cur_needed, output, w, after_val);
+                if (rc != ERR_OK) {
+                    out_info.error_index = idx;
+                    return rc;
+                }
+            }
+        } else if (tok.tag == TOK_UINT) {
+            if (tok.flags != 0 || tok.a <= u64(i64.max) || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            usize delta = 0;
+            const u32 rc = write_u64_inline(tok.a, false, MAX_OUTPUT_BYTES - cur_needed, output, w, delta);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            after_val = cur_needed + delta;
+        } else {
+            out_info.error_index = idx;
+            return ERR_MALFORMED_TAPE;
+        }
+
+        if (after_val > MAX_OUTPUT_BYTES) {
+            out_info.error_index = idx;
+            return ERR_LIMIT_EXCEEDED;
+        }
+        needed = after_val;
+
+        if (depth == 0) {
+            root_done = true;
+        } else {
+            const usize parent = depth - 1;
+            if (f_actual_count[parent] >= u64(MAX_TOKENS)) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            f_actual_count[parent] += 1u64;
+            if (f_kind[parent] == KIND_OBJECT) {
+                f_expect_val[parent] = false;
+            }
+        }
+        idx += 1;
+    }
+
+    if (depth != 0 || !root_done) {
+        out_info.error_index = tokens.len;
+        return ERR_MALFORMED_TAPE;
+    }
+
+    if (w.overflow) {
+        out_info = {
+            .bytes_needed = needed,
+            .bytes_written = 0,
+            .error_index = 0,
+            .error_byte = 0,
+            .reserved = 0,
+        };
+        return ERR_BUF_TOO_SMALL;
+    }
+    if (w.pos != needed) {
+        out_info.error_index = tokens.len;
+        return ERR_MALFORMED_TAPE;
+    }
+
+    out_info = {
+        .bytes_needed = needed,
+        .bytes_written = w.pos,
+        .error_index = 0,
+        .error_byte = 0,
+        .reserved = 0,
+    };
+    return ERR_OK;
+}
+
+/// Native Rhenium entry point matching `rhn_json_serialize`.
+pub u32 serialize(
+    noalias const JsonToken[] tokens,
+    noalias const u8[] input,
+    noalias const u8[] str_pool,
+    u32 flags,
+    noalias u8[] output,
+    out JsonWriteInfo out_info
+)
+modifies output, out_info
+{
+    return rhn_json_serialize(tokens, input, str_pool, flags, output, out_info);
+}

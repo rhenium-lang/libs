@@ -32,6 +32,7 @@ lib:
 	$(MAKE) -C lz4       lib $(MAKE_VARS)
 	$(MAKE) -C zlib      lib $(MAKE_VARS)
 	$(MAKE) -C png       lib $(MAKE_VARS)
+	$(MAKE) -C json      lib $(MAKE_VARS)
 	$(MAKE) -C json_pull lib $(MAKE_VARS)
 	$(MAKE) -C crypto    lib $(MAKE_VARS)
 	$(MAKE) -C base      lib $(MAKE_VARS)
@@ -78,6 +79,7 @@ test:
 	$(MAKE) -C lz4       test $(MAKE_VARS)
 	$(MAKE) -C zlib      test $(MAKE_VARS)
 	$(MAKE) -C png       test $(MAKE_VARS)
+	$(MAKE) -C json      test $(MAKE_VARS)
 	$(MAKE) -C json_pull test $(MAKE_VARS)
 	$(MAKE) -C crypto    test $(MAKE_VARS)
 	$(MAKE) -C base      test $(MAKE_VARS)
@@ -166,6 +168,7 @@ clean:
 	$(MAKE) -C base      clean
 	$(MAKE) -C crypto    clean
 	$(MAKE) -C json_pull clean
+	$(MAKE) -C json      clean
 	$(MAKE) -C png       clean
 	$(MAKE) -C zlib      clean
 	$(MAKE) -C lz4       clean
@@ -173,7 +176,7 @@ clean:
 
 help:
 	@echo "rhenium-lang/libs targets:"
-	@echo "  make lib    - Build & certify all 44 verified libraries (71 modules)"
+	@echo "  make lib    - Build & certify all 45 verified libraries (74 modules)"
 	@echo "  make check  - Build, verify kernel-only .rhcert proofs, and run all test suites"
 	@echo "  make test   - Alias for make check"
 	@echo "  make bench  - Run SIMD-accelerated Rhenium benchmarks (png vs libpng/zlib and crypto vs OpenSSL)"

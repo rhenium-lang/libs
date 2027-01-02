@@ -1,0 +1,79 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+module test.pos_json_clients;
+
+import json.string as jstr;
+import json.number as jnum;
+import json.codec as jcod;
+
+pub u32 client_parse_and_roundtrip(
+    noalias const u8[] input,
+    noalias jcod.JsonToken[] tokens,
+    noalias u8[] pool,
+    noalias u8[] output,
+    out jcod.JsonParseInfo pinfo,
+    out jcod.JsonWriteInfo winfo
+)
+modifies tokens, pool, output, pinfo, winfo
+{
+    winfo = {
+        .bytes_needed = 0,
+        .bytes_written = 0,
+        .error_index = 0,
+        .error_byte = 0,
+        .reserved = 0,
+    };
+    const u32 prc = jcod.parse(input, tokens, pool, 64u32, pinfo);
+    if (prc != jcod.ERR_OK) {
+        return prc;
+    }
+    if (pinfo.token_count > tokens.len || pinfo.string_bytes > pool.len) {
+        return jcod.ERR_BUF_TOO_SMALL;
+    }
+    return jcod.serialize(
+        tokens[0..pinfo.token_count],
+        input,
+        pool[0..pinfo.string_bytes],
+        0u32,
+        output,
+        winfo
+    );
+}
+
+pub u32 client_string_and_number(
+    noalias const u8[] num_src,
+    noalias const u8[] str_src,
+    noalias u8[] dst,
+    out usize out_num_end,
+    out u32 out_num_tag,
+    out u64 out_num_payload,
+    out usize out_str_written
+)
+requires num_src.len >= 1
+requires num_src.len <= jcod.MAX_INPUT_BYTES
+modifies dst, out_num_end, out_num_tag, out_num_payload, out_str_written
+{
+    out_num_end = 1;
+    out_num_tag = jcod.TOK_INT;
+    out_num_payload = 0u64;
+    out_str_written = 0;
+
+    const u32 nrc = jnum.scan_and_classify_number(num_src, 0, out_num_end, out_num_tag, out_num_payload);
+    if (nrc != jcod.ERR_OK) {
+        return nrc;
+    }
+    if (!jnum.validate_number_exact(num_src[0..out_num_end])) {
+        return jcod.ERR_INVALID_NUMBER;
+    }
+
+    jstr.Writer w = { .pos = 0, .cap = dst.len, .overflow = false };
+    usize delta = 0;
+    usize err_off = 0;
+    const u32 src_rc = jstr.write_escaped_string(str_src, false, dst.len, dst, w, delta, err_off);
+    if (src_rc != jcod.ERR_OK) {
+        return src_rc;
+    }
+    out_str_written = w.pos;
+    return jcod.ERR_OK;
+}

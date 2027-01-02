@@ -1,8 +1,8 @@
 # Rhenium Libraries (`rhenium-lang/libs`)
 
-Statically verified, zero-`unsafe`, `--no-abort-alloc` codec, media, crypto, networking, and parsing libraries written in pure Rhenium. Each library compiles to a native static archive (`.a`), binary `.rhi` module interfaces, drop-in C ABI headers (`.h`), and offline-verifiable kernel-only `.rhcert` proof certificates (`domain_step=0`, 100% elementary kernel-checked witnesses) with `--verify-translation` and zero Rhenium runtime dependencies (42 of 44 libraries and `zlib` v2 / `png.filters` also have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`).
+Statically verified, zero-`unsafe`, `--no-abort-alloc` codec, media, crypto, networking, and parsing libraries written in pure Rhenium. Each library compiles to a native static archive (`.a`), binary `.rhi` module interfaces, drop-in C ABI headers (`.h`), and offline-verifiable kernel-only `.rhcert` proof certificates (`domain_step=0`, 100% elementary kernel-checked witnesses) with `--verify-translation` and zero Rhenium runtime dependencies (43 of 45 libraries and `zlib` v2 / `png.filters` also have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`).
 
-All **44 standalone libraries (71 modules, 105,698 kernel-only proof obligations, `domain_step=0`)** are continuously built, certified, and tested on both `x86_64` and `aarch64`.
+All **45 standalone libraries (74 modules, 111,482 kernel-only proof obligations, `domain_step=0`)** are continuously built, certified, and tested on both `x86_64` and `aarch64`.
 
 ---
 
@@ -48,10 +48,11 @@ All **44 standalone libraries (71 modules, 105,698 kernel-only proof obligations
 | [`asn1/`](asn1/README.md) | `asn1.der`, `asn1.x509` | Strict ITU-T X.690 DER cursor parser and RFC 5280 X.509v3 certificate inspector (zero-alloc spans, inner/outer alg-ID match, duplicate extension rejection, BasicConstraints, KeyUsage, SAN, UTC/GeneralizedTime epoch parsing) with `--checked-exports` | 1,608 (923 + 685) |
 | [`hash/`](hash/README.md) | `hash.crc32c`, `hash.xxh64`, `hash.siphash` | Slice-by-8 RFC 3720 CRC-32C (Castagnoli), streaming + one-shot xxHash64, and `secret`-typed constant-time SipHash-2-4 & SipHash-1-3 keyed PRF with `--checked-exports` | 502 (63 + 201 + 238) |
 
-### Data Formats & Serialization (7 libraries, 7 modules)
+### Data Formats & Serialization (8 libraries, 10 modules)
 
 | Library | Modules | Description | Verified Obligations |
 | --- | --- | --- | ---: |
+| [`json/`](json/README.md) | `json.string`, `json.number`, `json.codec` | Zero-allocation RFC 8259 SIMD flat-tape JSON parser (compile-time-dispatched 64-byte AVX2+PCLMUL structural indexing, 3-table `vpshufb` UTF-8 validation, speculative 32-byte unescaping, and portable 16-byte SIMD) and validating SIMD serializer with exact `i64`/`u64`/float classification, strict or Unicode D93b `U+FFFD` escaping, and `--checked-exports` | 5,784 (1,223 + 317 + 4,244) |
 | [`json_pull/`](json_pull/README.md) | `json.pull` | Zero-allocation RFC 8259 SIMD streaming JSON pull parser with integrated `decimal.f64` decoding, NDJSON scanner, RFC 7946 GeoJSON bbox extractor, and `--checked-exports` | 1,893 |
 | [`cbor/`](cbor/README.md) | `cbor.codec` | Zero-allocation RFC 8949 CBOR streaming pull decoder & encoder across all 8 major types with pure-integer binary16/binary32→binary64 decoding, strict RFC 3629 UTF-8, RFC 8949 §4.2.1 deterministic/canonical sorted-unique map keys, RFC 8742 sequences, and iterative bounded-depth skipping | 553 |
 | [`protobuf/`](protobuf/README.md) | `protobuf.wire` | Zero-allocation Protocol Buffers v2/v3 wire-format streaming reader, writer, and exact wire-size calculator with strict <=10-byte overflow/overlong varint validation, ZigZag, fixed32/64, RFC 3629 UTF-8 strings, bounded submessages, packed helpers, and non-recursive bounded-depth `skip_field` | 630 |
@@ -92,7 +93,7 @@ All **44 standalone libraries (71 modules, 105,698 kernel-only proof obligations
 | [`wasm_bin/`](wasm_bin/README.md) | `wasm_bin.parser` | Zero-allocation, freestanding (`nm -u` empty) WebAssembly Core 2.0 (+ EH `Tag`/`exnref`, extended const exprs, multi-memory) single-pass structural binary validator and streaming section/item/locals iterators with `--checked-exports` | 1,585 |
 | [`collections/`](collections/README.md) | `collections.ring`, `collections.bitset`, `collections.bloom`, `collections.heap`, `collections.lru` | Zero-allocation, freestanding (`nm -u` empty) caller-buffer ring buffers (`u8`/`u64`), `ctz64`/`popcnt64` bitset, Lemire-reduced Bloom filter, binary min/max heaps, and SipHash-2-4 intrusive LRU cache with `--checked-exports` | 1,409 (278 + 298 + 253 + 159 + 421) |
 
-Looking for DOM-style JSON? The verified RFC 8259 DOM JSON library (`json.string`, `json.number`, `json.codec`, plus `Rhenium::JsonValue`) ships in [`rhenium-lang/rhenium/libs/json`](https://github.com/rhenium-lang/rhenium/tree/main/libs/json).
+Looking for a C++ `JsonValue` DOM wrapper? `Rhenium::JsonValue` in [`rhenium-lang/rhenium`](https://github.com/rhenium-lang/rhenium/blob/main/src/Json.cpp) shares the same C ABI as [`json/`](json/README.md).
 
 ---
 
@@ -137,6 +138,7 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 - **ASN.1 / X.509 (`asn1/`):** DER input buffers are capped at **16 MiB** (`16,777,216` B); certificates support up to **64** unique extensions. `der_read_tlv` enforces X.690 universal primitive/constructed rules and rejects tag `0` EOC; typed DER readers roll back `cur.pos` atomically on failure; `x509_parse_cert` enforces exact inner/outer `AlgorithmIdentifier` equality, rejects duplicate extensions and non-canonical `DEFAULT` encodings, and zeroes outputs on error.
 - **Hash (`hash/`):** `rhn_crc32c`, `rhn_xxh64`, `rhn_xxh64_update`, and `rhn_siphash_update` process arbitrarily large buffers in 256 MiB internal chunks; one-shot `rhn_siphash*` calls are capped at **256 MiB** (`268,435,456` B). `SipHashState` keys and words carry `secret` constant-time types and are zeroized on finalization or validation failure.
 - **Decimal (`decimal/`):** Prefix parsers returning consumed byte length; exact exponent cancellation holds up to `10^11`-digit tokens. In strict JSON mode, syntactically valid overflowing literals (such as `1e400`) decode to `±inf` with `ERR_OK` per RFC 8259 §6. All `export c` entrypoints ship with `--checked-exports` boundary wrappers.
+- **JSON (`json/`):** Zero heap allocation and zero runtime `cpuid`; inputs capped at **64 MiB** (`67,108,864` B), flat tapes at **16,777,216** `JsonToken`s, serialized outputs at **256 MiB** (`268,435,456` B), and container nesting at **64 levels** (`max_depth == 0` defaults to `64`, values `> 64` clamp to `64`). Compile-time-dispatched AVX2+PCLMUL parsing replays the portable parser on any error to guarantee byte-exact error codes and `error_offset`. Validating serialization enforces canonical token fields, dual-provenance bounds (`SRC_INPUT`/`SRC_POOL`), container structure, RFC 8259 float grammar, and strict or Unicode D93b `U+FFFD` UTF-8 handling, with `--checked-exports` boundary wrappers.
 - **JSON Pull (`json_pull/`):** Caller-owned 32-byte `JsonCursor` (on x86-64 C ABI), 64-level nesting limit, strict RFC 3629 UTF-8 and paired-surrogate validation, RFC 7946 structural key whitelisting with RFC 8259 §8.3 escaped-key decoding in GeoJSON bbox extraction, sticky error states, and `--checked-exports` boundary wrappers.
 - **CBOR (`cbor/`):** Inputs are capped at **256 MiB** and container/tag nesting at **64 levels**. `CBOR_FLAG_DETERMINISTIC` / `CBOR_FLAG_CANONICAL` enforces full RFC 8949 §4.2.1 (minimal ints/lengths/tags, no indefinite items, shortest IEEE-754 floats + canonical `0xf97e00` NaN, and strictly sorted unique bytewise-lexicographic map keys).
 - **Protobuf (`protobuf/`):** Messages are capped at **256 MiB** and submessage/group nesting at **64 levels**. Rejects >10-byte and 64-bit-overflowing varints unconditionally, rejects overlong varints and legacy groups (`3`/`4`) by default (opt-in `PB_FLAG_ALLOW_OVERLONG_VARINT`, `PB_FLAG_ALLOW_GROUPS`), and follows Protobuf spec 32-bit/bool conversions by default (opt-in `PB_FLAG_STRICT_SCALARS`).
@@ -178,10 +180,10 @@ Prerequisites: `rheniumc`, `rhenium-verify-cert`, GNU Make, a C compiler (`cc`/`
 | **FFmpeg** (`ffmpeg` CLI) | `LGPL-2.1-or-later` / `GPL-2.0-or-later` | Optional reference bitstream generation and differential audio/image testing in `ogg/test/test_ogg.c`, `vorbis/test/test_vorbis.c`, `flac/test/test_flac.c`, `mp3/test/test_mp3.c`, `webp/test/test_webp.c`, and `jpeg/test/test_jpeg.c` |
 
 ```bash
-# Build static archives, .rhi interfaces, C headers, and verify all 71 kernel-only .rhcert certificates
+# Build static archives, .rhi interfaces, C headers, and verify all 74 kernel-only .rhcert certificates
 make lib
 
-# Run full differential, round-trip, and adversarial test suites across all 44 libraries
+# Run full differential, round-trip, and adversarial test suites across all 45 libraries
 make check
 ```
 
@@ -199,7 +201,7 @@ For reproducible same-LLVM head-to-head benchmarks against `fast_float`, `liblz4
 
 ### Language & Runtime Footprint
 
-All **44 libraries (71 modules, 105,698 kernel-only proof obligations, `domain_step=0`)** are written in pure Rhenium with zero `unsafe` blocks and zero external C/C++ codec runtime dependencies. **42 of 44 libraries** (plus `zlib` v2 and `png.filters`) have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`.
+All **45 libraries (74 modules, 111,482 kernel-only proof obligations, `domain_step=0`)** are written in pure Rhenium with zero `unsafe` blocks and zero external C/C++ codec runtime dependencies. **43 of 45 libraries** (plus `zlib` v2 and `png.filters`) have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`.
 
 ### Licensing & Attribution
 
@@ -214,7 +216,7 @@ Original Rhenium code in this repository is dual-licensed under **Apache-2.0 OR 
   - `hpack/hpack_codec.rhn` — RFC 7541 Appendix A static header table and Appendix B Huffman code table (IETF Trust Revised BSD License).
   - `mp3/mp3_decoder.rhn` — compact ISO/IEC 11172-3 / 13818-3 Layer III tables and transforms adapted from `minimp3` (CC0-1.0).
 - **Algorithm- & specification-reference attributions:**
-  - `zlib` inflate v1/v2 & deflate v2 (`libdeflate`, MIT + `zlib`, Zlib); `decimal` (`fast_float`, Apache-2.0 / MIT); `json_pull` (`simdjson`, Apache-2.0 / MIT); `lz4` & `hash/xxh64` (Yann Collet `lz4`/`xxHash`, BSD-2-Clause); `png` (`libpng`, `libpng-2.0`); `snappy` (Google `snappy`, BSD-3-Clause); `qoi` (Dominic Szablewski `qoi`, MIT); `regex` (Google/Russ Cox `RE2` & Thompson NFA, BSD-3-Clause); `crypto` (BLAKE3, CC0-1.0 / Apache-2.0; Daniel J. Bernstein Curve25519/Ed25519/ChaCha20/Poly1305); `hash/siphash` & `collections/lru` (SipHash by Aumasson & Bernstein); `base/base64` (Muła, Klomp & Lemire `fastbase64`, BSD-2-Clause); and `time/time_rfc3339` (Howard Hinnant civil-calendar algorithms, Public Domain / MIT).
+  - `zlib` inflate v1/v2 & deflate v2 (`libdeflate`, MIT + `zlib`, Zlib); `decimal` (`fast_float`, Apache-2.0 / MIT); `json` & `json_pull` (`simdjson`, Apache-2.0 / MIT); `lz4` & `hash/xxh64` (Yann Collet `lz4`/`xxHash`, BSD-2-Clause); `png` (`libpng`, `libpng-2.0`); `snappy` (Google `snappy`, BSD-3-Clause); `qoi` (Dominic Szablewski `qoi`, MIT); `regex` (Google/Russ Cox `RE2` & Thompson NFA, BSD-3-Clause); `crypto` (BLAKE3, CC0-1.0 / Apache-2.0; Daniel J. Bernstein Curve25519/Ed25519/ChaCha20/Poly1305); `hash/siphash` & `collections/lru` (SipHash by Aumasson & Bernstein); `base/base64` (Muła, Klomp & Lemire `fastbase64`, BSD-2-Clause); and `time/time_rfc3339` (Howard Hinnant civil-calendar algorithms, Public Domain / MIT).
 - **Test vectors:**
   - `crypto/test/blake3_official_vectors.h` (BLAKE3 official test vectors, `CC0-1.0 OR Apache-2.0`) and `bech32/test/test_bech32.c` (BIP-173 / BIP-350 `BSD-2-Clause` and Bitcoin Core Base58 `MIT` test vectors).
 - **Public-specification modules:**

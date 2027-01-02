@@ -1,0 +1,1362 @@
+// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//
+// Attribution: Speculative 32-byte SIMD string scanning and escaping follow algorithms
+// from simdjson (https://github.com/simdjson/simdjson,
+// Copyright (c) Daniel Lemire, Geoff Langdale, and contributors, Apache-2.0 OR MIT).
+// See ../THIRD_PARTY_NOTICES.md.
+
+//! Verified SIMD RFC 8259 JSON string scanning, unescaping, UTF-16 surrogate-pair
+//! decoding, and strict/U+FFFD-replacing UTF-8 JSON string escaping.
+//! Zero `unsafe`, zero OS dependencies, and zero heap allocation.
+module json.string;
+
+const u32 ERR_OK = 0;
+const u32 ERR_UNEXPECTED_EOF = 2;
+const u32 ERR_UNEXPECTED_TOKEN = 3;
+const u32 ERR_INVALID_ESCAPE = 6;
+const u32 ERR_INVALID_SURROGATE = 7;
+const u32 ERR_UNESCAPED_CONTROL = 8;
+const u32 ERR_INVALID_UTF8 = 9;
+const u32 ERR_LIMIT_EXCEEDED = 11;
+
+/// Bounded sticky-overflow output cursor over a caller-owned byte buffer.
+pub struct Writer {
+    usize pos;
+    usize cap;
+    bool overflow;
+    invariant pos <= cap;
+}
+
+// Simple JSON escape map: index = byte after `\`, value = unescaped byte, 0xFF = invalid/special.
+const u8[256] kSimpleEscMap = {
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0x22, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x2f,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x5c, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0x08, 0xff, 0xff, 0xff, 0x0c, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0a, 0xff,
+    0xff, 0xff, 0x0d, 0xff, 0x09, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+};
+
+// Hex nibble decode table: 0..15 for [0-9a-fA-F], 0xFF otherwise.
+const u8[256] kHexTable = {
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+};
+
+// Serializer escape classification: 0 = pass-through ASCII (0x20..0x7F except `"` and `\`),
+// 1 = needs escape (`< 0x20`, `"`, `\`), 2 = non-ASCII (`>= 0x80`).
+const u8[256] kSerByteClass = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+};
+
+// ============================================================================
+// Fast Disjoint Copy & Writer Primitives
+// ============================================================================
+
+inline target_feature("avx2") void copy_chunk_avx2(
+    noalias u8[] dst,
+    usize dst_off,
+    noalias const u8[] src,
+    usize src_off,
+    usize n
+)
+requires dst_off <= dst.len && n <= dst.len - dst_off
+requires src_off <= src.len && n <= src.len - src_off
+modifies dst
+{
+    usize i = 0;
+    while (n - i >= 32)
+    invariant i <= n
+    decreases n - i {
+        vstore(dst, dst_off + i, vload(u8x32, src, src_off + i));
+        i += 32;
+    }
+    if (n - i >= 16) {
+        vstore(dst, dst_off + i, vload(u8x16, src, src_off + i));
+        i += 16;
+    }
+    if (n - i >= 8) {
+        store_le64(dst, dst_off + i, load_le64(src, src_off + i));
+        i += 8;
+    }
+    if (n - i >= 4) {
+        store_le32(dst, dst_off + i, load_le32(src, src_off + i));
+        i += 4;
+    }
+    while (i < n)
+    invariant i <= n
+    decreases n - i {
+        dst[dst_off + i] = src[src_off + i];
+        i += 1;
+    }
+}
+
+/// Copies `n` bytes from `src[src_off..]` to disjoint `dst[dst_off..]` using SIMD/word chunks.
+pub inline void copy_fast(
+    noalias u8[] dst,
+    usize dst_off,
+    noalias const u8[] src,
+    usize src_off,
+    usize n
+)
+requires dst_off <= dst.len && n <= dst.len - dst_off
+requires src_off <= src.len && n <= src.len - src_off
+modifies dst
+{
+    if (target_has("avx2")) {
+        copy_chunk_avx2(dst, dst_off, src, src_off, n);
+        return;
+    }
+    usize i = 0;
+    while (n - i >= 16)
+    invariant i <= n
+    decreases n - i {
+        vstore(dst, dst_off + i, vload(u8x16, src, src_off + i));
+        i += 16;
+    }
+    if (n - i >= 8) {
+        store_le64(dst, dst_off + i, load_le64(src, src_off + i));
+        i += 8;
+    }
+    if (n - i >= 4) {
+        store_le32(dst, dst_off + i, load_le32(src, src_off + i));
+        i += 4;
+    }
+    while (i < n)
+    invariant i <= n
+    decreases n - i {
+        dst[dst_off + i] = src[src_off + i];
+        i += 1;
+    }
+}
+
+/// Atomically appends a single byte to `dst` at `w`.
+pub inline void put_u8(u8[] dst, out Writer w, u8 b)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures w.pos >= old(w.pos)
+ensures w.pos - old(w.pos) <= 1
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (w.pos >= w.cap) {
+        w.overflow = true;
+        return;
+    }
+    dst[w.pos] = b;
+    w.pos += 1;
+}
+
+/// Atomically appends `src` to disjoint `dst` at `w` using SIMD bulk copy.
+pub inline void put_slice(noalias u8[] dst, out Writer w, noalias const u8[] src)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures w.pos >= old(w.pos)
+ensures w.pos - old(w.pos) <= src.len
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (src.len > w.cap - w.pos) {
+        w.overflow = true;
+        return;
+    }
+    const usize p = w.pos;
+    copy_fast(dst, p, src, 0, src.len);
+    w.pos = p + src.len;
+}
+
+// ============================================================================
+// Strict RFC 3629 UTF-8 Scalar Decoder & Unicode D93b Maximal Subpart
+// ============================================================================
+
+/// Decodes one RFC 3629 Unicode scalar value starting at `s[pos]`.
+pub bool next_codepoint(const u8[] s, usize pos, out u32 cp, out usize next)
+requires pos <= s.len
+ensures next >= pos && next <= s.len
+ensures cp <= 0x10_FFFF
+modifies cp, next
+{
+    cp = 0u32;
+    next = pos;
+    if (pos >= s.len) {
+        return false;
+    }
+    const u8 b0 = s[pos];
+    if (b0 < 0x80u8) {
+        cp = u32(b0);
+        next = pos + 1;
+        return true;
+    }
+    if (b0 < 0xc2u8 || b0 > 0xf4u8) {
+        return false;
+    }
+    const usize rem = s.len - pos;
+    if (rem < 2) {
+        return false;
+    }
+    const u8 b1 = s[pos + 1];
+    if (b1 < 0x80u8 || b1 > 0xbfu8) {
+        return false;
+    }
+    if (b0 < 0xe0u8) {
+        cp = (u32(b0 & 0x1fu8) << 6u32) | u32(b1 & 0x3fu8);
+        next = pos + 2;
+        return true;
+    }
+    if (rem < 3) {
+        return false;
+    }
+    const u8 b2 = s[pos + 2];
+    if (b2 < 0x80u8 || b2 > 0xbfu8) {
+        return false;
+    }
+    if (b0 == 0xe0u8 && b1 < 0xa0u8) {
+        return false;
+    }
+    if (b0 == 0xedu8 && b1 >= 0xa0u8) {
+        return false;
+    }
+    if (b0 < 0xf0u8) {
+        cp = (u32(b0 & 0x0fu8) << 12u32) | (u32(b1 & 0x3fu8) << 6u32) | u32(b2 & 0x3fu8);
+        next = pos + 3;
+        return true;
+    }
+    if (rem < 4) {
+        return false;
+    }
+    const u8 b3 = s[pos + 3];
+    if (b3 < 0x80u8 || b3 > 0xbfu8) {
+        return false;
+    }
+    if (b0 == 0xf0u8 && b1 < 0x90u8) {
+        return false;
+    }
+    if (b0 == 0xf4u8 && b1 >= 0x90u8) {
+        return false;
+    }
+    const u32 decoded = (u32(b0 & 0x07u8) << 18u32) | (u32(b1 & 0x3fu8) << 12u32)
+        | (u32(b2 & 0x3fu8) << 6u32) | u32(b3 & 0x3fu8);
+    if (decoded > 0x10_FFFFu32) {
+        return false;
+    }
+    cp = decoded;
+    next = pos + 4;
+    return true;
+}
+
+/// Computes the Unicode 16.0 Chapter 3 D93b maximal subpart length of an ill-formed
+/// UTF-8 subsequence starting at `s[pos]`.
+pub usize maximal_subpart_len(const u8[] s, usize pos)
+requires pos < s.len
+ensures result >= 1
+ensures result <= s.len - pos
+{
+    const u8 b0 = s[pos];
+    const usize rem = s.len - pos;
+    if (b0 < 0xc2u8 || b0 > 0xf4u8) {
+        return 1;
+    }
+    if (b0 <= 0xdfu8) {
+        return 1;
+    }
+    if (rem < 2) {
+        return 1;
+    }
+    const u8 b1 = s[pos + 1];
+    if (b0 <= 0xefu8) {
+        bool valid_b1 = false;
+        if (b0 == 0xe0u8) {
+            valid_b1 = b1 >= 0xa0u8 && b1 <= 0xbfu8;
+        } else if (b0 == 0xedu8) {
+            valid_b1 = b1 >= 0x80u8 && b1 <= 0x9fu8;
+        } else {
+            valid_b1 = b1 >= 0x80u8 && b1 <= 0xbfu8;
+        }
+        if (valid_b1) {
+            return 2;
+        }
+        return 1;
+    }
+    bool valid_b1_4 = false;
+    if (b0 == 0xf0u8) {
+        valid_b1_4 = b1 >= 0x90u8 && b1 <= 0xbfu8;
+    } else if (b0 == 0xf4u8) {
+        valid_b1_4 = b1 >= 0x80u8 && b1 <= 0x8fu8;
+    } else {
+        valid_b1_4 = b1 >= 0x80u8 && b1 <= 0xbfu8;
+    }
+    if (!valid_b1_4) {
+        return 1;
+    }
+    if (rem >= 3) {
+        const u8 b2 = s[pos + 2];
+        if (b2 >= 0x80u8 && b2 <= 0xbfu8) {
+            return 3;
+        }
+    }
+    return 2;
+}
+
+// ============================================================================
+// Hex / Surrogate Helpers & UTF-8 Scalar Encoding
+// ============================================================================
+
+inline bool parse_hex_digit(u8 c, out u32 val)
+ensures val <= 15u32
+modifies val
+{
+    const u8 v = kHexTable[usize(c)];
+    if (v <= 15u8) {
+        val = u32(v);
+        return true;
+    }
+    val = 0u32;
+    return false;
+}
+
+/// Parses 4 hexadecimal digits at `src[pos..pos+4]`.
+pub inline bool parse_hex4(const u8[] src, usize pos, out u32 val)
+requires pos <= src.len
+ensures val <= 0xffffu32
+modifies val
+{
+    val = 0u32;
+    if (src.len - pos < 4) {
+        return false;
+    }
+    const u8 d0 = kHexTable[usize(src[pos])];
+    const u8 d1 = kHexTable[usize(src[pos + 1])];
+    const u8 d2 = kHexTable[usize(src[pos + 2])];
+    const u8 d3 = kHexTable[usize(src[pos + 3])];
+    if (d0 > 15u8 || d1 > 15u8 || d2 > 15u8 || d3 > 15u8) {
+        return false;
+    }
+    val = u32(d0) * 4096u32 + u32(d1) * 256u32 + u32(d2) * 16u32 + u32(d3);
+    return true;
+}
+
+/// Combines a validated UTF-16 high/low surrogate pair into a Unicode scalar value.
+pub inline u32 combine_surrogates(u32 hi, u32 lo)
+ensures result <= 0x10_FFFFu32
+{
+    if (hi < 0xd800u32 || hi > 0xdbffu32) {
+        return 0u32;
+    }
+    if (lo < 0xdc00u32 || lo > 0xdfffu32) {
+        return 0u32;
+    }
+    return 0x10000u32 + (hi - 0xd800u32) * 1024u32 + (lo - 0xdc00u32);
+}
+
+inline usize encode_utf8_scalar(u32 cp, noalias u8[] dst, out Writer w)
+requires cp <= 0x10_FFFFu32
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures result >= 1 && result <= 4
+modifies dst, w
+{
+    if (cp <= 0x7fu32) {
+        put_u8(dst, w, u8(cp));
+        return 1;
+    }
+    if (cp <= 0x7ffu32) {
+        if (!w.overflow) {
+            if (w.cap - w.pos < 2) {
+                w.overflow = true;
+            } else {
+                const usize p = w.pos;
+                dst[p] = u8(0xc0u32 | ((cp >> 6u32) & 0x1fu32));
+                dst[p + 1] = u8(0x80u32 | (cp & 0x3fu32));
+                w.pos = p + 2;
+            }
+        }
+        return 2;
+    }
+    if (cp <= 0xffffu32) {
+        if (!w.overflow) {
+            if (w.cap - w.pos < 3) {
+                w.overflow = true;
+            } else {
+                const usize p = w.pos;
+                dst[p] = u8(0xe0u32 | ((cp >> 12u32) & 0x0fu32));
+                dst[p + 1] = u8(0x80u32 | ((cp >> 6u32) & 0x3fu32));
+                dst[p + 2] = u8(0x80u32 | (cp & 0x3fu32));
+                w.pos = p + 3;
+            }
+        }
+        return 3;
+    }
+    if (!w.overflow) {
+        if (w.cap - w.pos < 4) {
+            w.overflow = true;
+        } else {
+            const usize p = w.pos;
+            dst[p] = u8(0xf0u32 | ((cp >> 18u32) & 0x07u32));
+            dst[p + 1] = u8(0x80u32 | ((cp >> 12u32) & 0x3fu32));
+            dst[p + 2] = u8(0x80u32 | ((cp >> 6u32) & 0x3fu32));
+            dst[p + 3] = u8(0x80u32 | (cp & 0x3fu32));
+            w.pos = p + 4;
+        }
+    }
+    return 4;
+}
+
+// ============================================================================
+// SIMD Clean-ASCII Run Scanners (AVX2 32B & Portable 16B)
+// ============================================================================
+
+inline target_feature("avx2") usize skip_clean_str_avx2(const u8[] src, usize start)
+requires start <= src.len
+ensures result >= start && result <= src.len
+{
+    usize p = start;
+    while (src.len - p >= 32)
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        const u8x32 v = vload(u8x32, src, p);
+        const mask32 special = (v == u8x32(b'"')) | (v == u8x32(b'\\'))
+            | (vbitcast(i8x32, v) < i8x32(32i8));
+        const u32 m = u32(vmovemask(special));
+        if (m == 0u32) {
+            p += 32;
+            continue;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 32) {
+            return p + off;
+        }
+        return p;
+    }
+    return p;
+}
+
+inline usize skip_clean_str_16(const u8[] src, usize start)
+requires start <= src.len
+ensures result >= start && result <= src.len
+{
+    usize p = start;
+    while (src.len - p >= 16)
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        const u8x16 v = vload(u8x16, src, p);
+        const mask16 special = (v == u8x16(b'"')) | (v == u8x16(b'\\'))
+            | (vbitcast(i8x16, v) < i8x16(32i8));
+        const u32 m = u32(vmovemask(special));
+        if (m == 0u32) {
+            p += 16;
+            continue;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 16) {
+            return p + off;
+        }
+        return p;
+    }
+    return p;
+}
+
+inline target_feature("avx2") usize copy_clean_str_run_avx2(
+    noalias const u8[] src,
+    usize start,
+    noalias u8[] pool,
+    out Writer w,
+    out usize out_copied
+)
+requires start <= src.len
+requires w.cap == pool.len
+ensures result >= start && result <= src.len
+ensures out_copied == result - start
+ensures w.cap == pool.len
+modifies pool, w, out_copied
+{
+    usize p = start;
+    if (!w.overflow) {
+        usize wp = w.pos;
+        while (src.len - p >= 32 && pool.len - wp >= 32)
+        invariant p >= start && p <= src.len
+        invariant wp <= pool.len && wp <= w.cap
+        decreases src.len - p {
+            const u8x32 v = vload(u8x32, src, p);
+            const mask32 special = (v == u8x32(b'"')) | (v == u8x32(b'\\'))
+                | (vbitcast(i8x32, v) < i8x32(32i8));
+            vstore(pool, wp, v);
+            const u32 m = u32(vmovemask(special));
+            if (m == 0u32) {
+                p += 32;
+                wp += 32;
+                continue;
+            }
+            const usize off = usize(ctz32(m));
+            if (off < 32) {
+                const usize np = p + off;
+                const usize nwp = wp + off;
+                w.pos = nwp;
+                out_copied = np - start;
+                return np;
+            }
+            w.pos = wp;
+            out_copied = p - start;
+            return p;
+        }
+        w.pos = wp;
+        out_copied = p - start;
+        return p;
+    }
+    while (src.len - p >= 32)
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        const u8x32 v = vload(u8x32, src, p);
+        const mask32 special = (v == u8x32(b'"')) | (v == u8x32(b'\\'))
+            | (vbitcast(i8x32, v) < i8x32(32i8));
+        const u32 m = u32(vmovemask(special));
+        if (m == 0u32) {
+            p += 32;
+            continue;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 32) {
+            const usize np = p + off;
+            out_copied = np - start;
+            return np;
+        }
+        out_copied = p - start;
+        return p;
+    }
+    out_copied = p - start;
+    return p;
+}
+
+inline usize copy_clean_str_run_16(
+    noalias const u8[] src,
+    usize start,
+    noalias u8[] pool,
+    out Writer w,
+    out usize out_copied
+)
+requires start <= src.len
+requires w.cap == pool.len
+ensures result >= start && result <= src.len
+ensures out_copied == result - start
+ensures w.cap == pool.len
+modifies pool, w, out_copied
+{
+    usize p = start;
+    if (!w.overflow) {
+        usize wp = w.pos;
+        while (src.len - p >= 16 && pool.len - wp >= 16)
+        invariant p >= start && p <= src.len
+        invariant wp <= pool.len && wp <= w.cap
+        decreases src.len - p {
+            const u8x16 v = vload(u8x16, src, p);
+            const mask16 special = (v == u8x16(b'"')) | (v == u8x16(b'\\'))
+                | (vbitcast(i8x16, v) < i8x16(32i8));
+            vstore(pool, wp, v);
+            const u32 m = u32(vmovemask(special));
+            if (m == 0u32) {
+                p += 16;
+                wp += 16;
+                continue;
+            }
+            const usize off = usize(ctz32(m));
+            if (off < 16) {
+                const usize np = p + off;
+                const usize nwp = wp + off;
+                w.pos = nwp;
+                out_copied = np - start;
+                return np;
+            }
+            w.pos = wp;
+            out_copied = p - start;
+            return p;
+        }
+        w.pos = wp;
+        out_copied = p - start;
+        return p;
+    }
+    while (src.len - p >= 16)
+    invariant p >= start && p <= src.len
+    decreases src.len - p {
+        const u8x16 v = vload(u8x16, src, p);
+        const mask16 special = (v == u8x16(b'"')) | (v == u8x16(b'\\'))
+            | (vbitcast(i8x16, v) < i8x16(32i8));
+        const u32 m = u32(vmovemask(special));
+        if (m == 0u32) {
+            p += 16;
+            continue;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 16) {
+            const usize np = p + off;
+            out_copied = np - start;
+            return np;
+        }
+        out_copied = p - start;
+        return p;
+    }
+    out_copied = p - start;
+    return p;
+}
+
+// ============================================================================
+// Full RFC 8259 String Scanner & Unescaper (AVX2 32B / Portable 16B)
+// ============================================================================
+
+/// Scans an RFC 8259 string starting at `src[start]` (`"`).
+///
+/// Unescaped strings take a zero-copy fast path (`out_used_pool == false`, `pool_delta == 0`).
+/// Strings containing escapes unescape into `pool` via `w` (`out_used_pool == true`),
+/// continuing full validation and exact logical `pool_delta` tracking even if `w.overflow` sets.
+pub u32 scan_and_unescape_string(
+    noalias const u8[] src,
+    usize start,
+    noalias u8[] pool,
+    out Writer w,
+    out usize pool_delta,
+    out usize out_end,
+    out bool out_used_pool,
+    out usize out_err_off
+)
+requires start < src.len
+requires w.cap == pool.len
+ensures w.cap == pool.len
+ensures out_end > start
+ensures out_end <= src.len
+ensures pool_delta <= out_end - start
+modifies pool, w, pool_delta, out_end, out_used_pool, out_err_off
+{
+    pool_delta = 0;
+    out_end = start + 1;
+    out_used_pool = false;
+    out_err_off = start;
+
+    if (src[start] != b'"') {
+        out_err_off = start;
+        return ERR_UNEXPECTED_TOKEN;
+    }
+
+    usize p = start + 1;
+
+    // Phase 1: zero-copy SIMD fast path until closing `"` or first `\`.
+    while (p < src.len)
+    invariant p >= start + 1
+    invariant p <= src.len
+    decreases src.len - p {
+        if (target_has("avx2")) {
+            if (src.len - p >= 32) {
+                const usize np = skip_clean_str_avx2(src, p);
+                if (np > p) {
+                    p = np;
+                    continue;
+                }
+            }
+        }
+        if (src.len - p >= 16) {
+            const usize np16 = skip_clean_str_16(src, p);
+            if (np16 > p) {
+                p = np16;
+                continue;
+            }
+        }
+        const u8 c = src[p];
+        if (c == b'"') {
+            pool_delta = 0;
+            out_end = p + 1;
+            out_used_pool = false;
+            out_err_off = 0;
+            return ERR_OK;
+        }
+        if (c == b'\\') {
+            break;
+        }
+        if (c < 0x20u8) {
+            out_end = start + 1;
+            out_err_off = p;
+            return ERR_UNESCAPED_CONTROL;
+        }
+        if (c < 0x80u8) {
+            p += 1;
+            continue;
+        }
+        u32 cp = 0u32;
+        usize next = p;
+        const bool ok = next_codepoint(src, p, cp, next);
+        if (!ok || next <= p) {
+            out_end = start + 1;
+            out_err_off = p;
+            return ERR_INVALID_UTF8;
+        }
+        p = next;
+    }
+
+    if (p >= src.len) {
+        out_end = start + 1;
+        out_err_off = src.len;
+        return ERR_UNEXPECTED_EOF;
+    }
+
+    // Phase 2: copy unescaped prefix once, then unescape into `pool` until closing `"`.
+    const usize prefix_len = p - (start + 1);
+    if (prefix_len > 0) {
+        put_slice(pool, w, src[(start + 1)..p]);
+    }
+    usize delta = prefix_len;
+
+    while (p < src.len)
+    invariant p >= start + 1
+    invariant p <= src.len
+    invariant delta <= p - start
+    invariant w.cap == pool.len
+    invariant w.pos <= w.cap
+    decreases src.len - p {
+        if (target_has("avx2")) {
+            if (src.len - p >= 32) {
+                usize copied = 0;
+                const usize np = copy_clean_str_run_avx2(src, p, pool, w, copied);
+                if (copied > 0) {
+                    const usize old_delta = delta;
+                    assert old_delta <= p - start;
+                    delta = old_delta + copied;
+                    p = np;
+                    continue;
+                }
+            }
+        }
+        if (src.len - p >= 16) {
+            usize copied16 = 0;
+            const usize np16 = copy_clean_str_run_16(src, p, pool, w, copied16);
+            if (copied16 > 0) {
+                const usize old_delta = delta;
+                assert old_delta <= p - start;
+                delta = old_delta + copied16;
+                p = np16;
+                continue;
+            }
+        }
+
+        const u8 c = src[p];
+        if (c == b'"') {
+            pool_delta = delta;
+            out_end = p + 1;
+            out_used_pool = true;
+            out_err_off = 0;
+            return ERR_OK;
+        }
+        if (c == b'\\') {
+            if (src.len - p < 2) {
+                out_end = p;
+                out_err_off = src.len;
+                return ERR_UNEXPECTED_EOF;
+            }
+            const u8 esc = src[p + 1];
+            const u8 mapped = kSimpleEscMap[usize(esc)];
+            if (mapped != 0xffu8) {
+                put_u8(pool, w, mapped);
+                delta += 1;
+                p += 2;
+                continue;
+            }
+            if (esc == b'u') {
+                if (src.len - p < 6) {
+                    usize k = p + 2;
+                    while (k < src.len)
+                    invariant k >= p + 2
+                    invariant k <= src.len
+                    decreases src.len - k {
+                        u32 tmp_hex = 0u32;
+                        if (!parse_hex_digit(src[k], tmp_hex)) {
+                            out_end = p;
+                            out_err_off = p;
+                            return ERR_INVALID_ESCAPE;
+                        }
+                        k += 1;
+                    }
+                    out_end = p;
+                    out_err_off = src.len;
+                    return ERR_UNEXPECTED_EOF;
+                }
+                u32 u1 = 0u32;
+                if (!parse_hex4(src, p + 2, u1)) {
+                    out_end = p;
+                    out_err_off = p;
+                    return ERR_INVALID_ESCAPE;
+                }
+                if (u1 >= 0xdc00u32 && u1 <= 0xdfffu32) {
+                    out_end = p;
+                    out_err_off = p;
+                    return ERR_INVALID_SURROGATE;
+                }
+                if (u1 >= 0xd800u32 && u1 <= 0xdbffu32) {
+                    const usize p2 = p + 6;
+                    if (src.len - p2 < 2 || src[p2] != b'\\' || src[p2 + 1] != b'u') {
+                        out_end = p;
+                        out_err_off = p;
+                        return ERR_INVALID_SURROGATE;
+                    }
+                    if (src.len - p2 < 6) {
+                        usize k2 = p2 + 2;
+                        while (k2 < src.len)
+                        invariant k2 >= p2 + 2
+                        invariant k2 <= src.len
+                        decreases src.len - k2 {
+                            u32 tmp_hex2 = 0u32;
+                            if (!parse_hex_digit(src[k2], tmp_hex2)) {
+                                out_end = p;
+                                out_err_off = p2;
+                                return ERR_INVALID_ESCAPE;
+                            }
+                            k2 += 1;
+                        }
+                        out_end = p;
+                        out_err_off = src.len;
+                        return ERR_UNEXPECTED_EOF;
+                    }
+                    u32 u2 = 0u32;
+                    if (!parse_hex4(src, p2 + 2, u2)) {
+                        out_end = p;
+                        out_err_off = p2;
+                        return ERR_INVALID_ESCAPE;
+                    }
+                    if (u2 < 0xdc00u32 || u2 > 0xdfffu32) {
+                        out_end = p;
+                        out_err_off = p;
+                        return ERR_INVALID_SURROGATE;
+                    }
+                    const u32 cp = combine_surrogates(u1, u2);
+                    const usize enc = encode_utf8_scalar(cp, pool, w);
+                    delta += enc;
+                    p += 12;
+                    continue;
+                }
+                const usize enc = encode_utf8_scalar(u1, pool, w);
+                delta += enc;
+                p += 6;
+                continue;
+            }
+            out_end = p;
+            out_err_off = p;
+            return ERR_INVALID_ESCAPE;
+        }
+        if (c < 0x20u8) {
+            out_end = p;
+            out_err_off = p;
+            return ERR_UNESCAPED_CONTROL;
+        }
+        if (c < 0x80u8) {
+            put_u8(pool, w, c);
+            delta += 1;
+            p += 1;
+            continue;
+        }
+        u32 cp = 0u32;
+        usize next = p;
+        const bool ok = next_codepoint(src, p, cp, next);
+        if (!ok || next <= p) {
+            out_end = p;
+            out_err_off = p;
+            return ERR_INVALID_UTF8;
+        }
+        const usize old_p = p;
+        const usize old_delta = delta;
+        assert old_delta <= old_p - start;
+        put_slice(pool, w, src[old_p..next]);
+        const usize step = next - old_p;
+        delta = old_delta + step;
+        p = next;
+    }
+
+    out_end = src.len;
+    out_err_off = src.len;
+    return ERR_UNEXPECTED_EOF;
+}
+
+// ============================================================================
+// SIMD Serializer String Escaping (AVX2 32B & Portable 16B)
+// ============================================================================
+
+inline usize min_usize(usize a, usize b)
+ensures result <= a
+ensures result <= b
+{
+    if (a <= b) {
+        return a;
+    }
+    return b;
+}
+
+inline target_feature("avx2") usize emit_clean_ser_run_avx2(
+    noalias const u8[] s,
+    usize start,
+    usize limit,
+    noalias u8[] dst,
+    out Writer w,
+    out usize out_adv
+)
+requires start <= limit
+requires limit <= s.len
+requires w.cap == dst.len
+ensures result >= start
+ensures result <= limit
+ensures out_adv == result - start
+ensures out_adv <= limit - start
+ensures w.cap == dst.len
+modifies dst, w, out_adv
+{
+    usize pos = start;
+    if (!w.overflow) {
+        usize wp = w.pos;
+        while (limit - pos >= 32 && dst.len - wp >= 32)
+        invariant pos >= start
+        invariant pos <= limit
+        invariant wp <= dst.len
+        invariant wp <= w.cap
+        decreases limit - pos {
+            const u8x32 v = vload(u8x32, s, pos);
+            const mask32 bad = (v == u8x32(b'"')) | (v == u8x32(b'\\'))
+                | (vbitcast(i8x32, v) < i8x32(32i8));
+            vstore(dst, wp, v);
+            const u32 m = u32(vmovemask(bad));
+            if (m == 0u32) {
+                pos += 32;
+                wp += 32;
+                continue;
+            }
+            const usize off = usize(ctz32(m));
+            if (off < 32) {
+                const usize np = pos + off;
+                const usize nwp = wp + off;
+                w.pos = nwp;
+                out_adv = np - start;
+                return np;
+            }
+            w.pos = wp;
+            out_adv = pos - start;
+            return pos;
+        }
+        w.pos = wp;
+        out_adv = pos - start;
+        return pos;
+    }
+    while (limit - pos >= 32)
+    invariant pos >= start
+    invariant pos <= limit
+    decreases limit - pos {
+        const u8x32 v = vload(u8x32, s, pos);
+        const mask32 bad = (v == u8x32(b'"')) | (v == u8x32(b'\\'))
+            | (vbitcast(i8x32, v) < i8x32(32i8));
+        const u32 m = u32(vmovemask(bad));
+        if (m == 0u32) {
+            pos += 32;
+            continue;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 32) {
+            const usize np = pos + off;
+            out_adv = np - start;
+            return np;
+        }
+        out_adv = pos - start;
+        return pos;
+    }
+    out_adv = pos - start;
+    return pos;
+}
+
+inline usize emit_clean_ser_run_16(
+    noalias const u8[] s,
+    usize start,
+    usize limit,
+    noalias u8[] dst,
+    out Writer w,
+    out usize out_adv
+)
+requires start <= limit
+requires limit <= s.len
+requires w.cap == dst.len
+ensures result >= start
+ensures result <= limit
+ensures out_adv == result - start
+ensures out_adv <= limit - start
+ensures w.cap == dst.len
+modifies dst, w, out_adv
+{
+    usize pos = start;
+    if (!w.overflow) {
+        usize wp = w.pos;
+        while (limit - pos >= 16 && dst.len - wp >= 16)
+        invariant pos >= start
+        invariant pos <= limit
+        invariant wp <= dst.len
+        invariant wp <= w.cap
+        decreases limit - pos {
+            const u8x16 v = vload(u8x16, s, pos);
+            const mask16 bad = (v == u8x16(b'"')) | (v == u8x16(b'\\'))
+                | (vbitcast(i8x16, v) < i8x16(32i8));
+            vstore(dst, wp, v);
+            const u32 m = u32(vmovemask(bad));
+            if (m == 0u32) {
+                pos += 16;
+                wp += 16;
+                continue;
+            }
+            const usize off = usize(ctz32(m));
+            if (off < 16) {
+                const usize np = pos + off;
+                const usize nwp = wp + off;
+                w.pos = nwp;
+                out_adv = np - start;
+                return np;
+            }
+            w.pos = wp;
+            out_adv = pos - start;
+            return pos;
+        }
+        w.pos = wp;
+        out_adv = pos - start;
+        return pos;
+    }
+    while (limit - pos >= 16)
+    invariant pos >= start
+    invariant pos <= limit
+    decreases limit - pos {
+        const u8x16 v = vload(u8x16, s, pos);
+        const mask16 bad = (v == u8x16(b'"')) | (v == u8x16(b'\\'))
+            | (vbitcast(i8x16, v) < i8x16(32i8));
+        const u32 m = u32(vmovemask(bad));
+        if (m == 0u32) {
+            pos += 16;
+            continue;
+        }
+        const usize off = usize(ctz32(m));
+        if (off < 16) {
+            const usize np = pos + off;
+            out_adv = np - start;
+            return np;
+        }
+        out_adv = pos - start;
+        return pos;
+    }
+    out_adv = pos - start;
+    return pos;
+}
+
+inline usize emit_clean_ser_short(
+    noalias const u8[] s,
+    usize start,
+    usize limit,
+    noalias u8[] dst,
+    out Writer w,
+    out usize out_adv
+)
+requires start <= limit
+requires limit <= s.len
+requires w.cap == dst.len
+ensures result >= start
+ensures result <= limit
+ensures out_adv == result - start
+ensures out_adv <= limit - start
+ensures w.cap == dst.len
+modifies dst, w, out_adv
+{
+    if (w.overflow) {
+        out_adv = 0;
+        return start;
+    }
+    usize pos = start;
+    usize wp = w.pos;
+    while (pos < limit && wp < dst.len)
+    invariant pos >= start
+    invariant pos <= limit
+    invariant wp <= dst.len
+    invariant wp <= w.cap
+    decreases limit - pos {
+        const u8 ch = s[pos];
+        if (kSerByteClass[usize(ch)] != 0u8) {
+            break;
+        }
+        dst[wp] = ch;
+        wp += 1;
+        pos += 1;
+    }
+    w.pos = wp;
+    out_adv = pos - start;
+    return pos;
+}
+
+/// Escapes and writes the contents of UTF-8 string `s` (without surrounding quotes) into `dst`.
+///
+/// Enforces `remaining_budget` on logical output bytes without overflowing arithmetic.
+/// If `replace_invalid_utf8` is `false`, returns `ERR_INVALID_UTF8` at the first invalid byte;
+/// otherwise replaces each Unicode D93b maximal ill-formed subpart with U+FFFD (`EF BF BD`).
+pub u32 put_escaped_string_contents(
+    noalias const u8[] s,
+    bool replace_invalid_utf8,
+    usize remaining_budget,
+    noalias u8[] dst,
+    out Writer w,
+    out usize out_delta,
+    out usize out_err_off
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_delta <= remaining_budget
+ensures out_err_off <= s.len
+modifies dst, w, out_delta, out_err_off
+{
+    const u8[16] hex = b"0123456789abcdef";
+    usize pos = 0;
+    usize delta = 0;
+    out_delta = 0;
+    out_err_off = 0;
+
+    while (pos < s.len)
+    invariant pos <= s.len
+    invariant delta <= remaining_budget
+    invariant w.cap == dst.len
+    decreases s.len - pos {
+        const usize rem_s = s.len - pos;
+        const usize old_delta = delta;
+        const usize rem_b = remaining_budget - old_delta;
+        const usize run_cap = min_usize(rem_s, rem_b);
+        const usize run_limit = pos + run_cap;
+        if (target_has("avx2")) {
+            if (run_cap >= 32) {
+                usize adv = 0;
+                const usize np = emit_clean_ser_run_avx2(s, pos, run_limit, dst, w, adv);
+                if (adv > 0 && adv <= remaining_budget - old_delta && np <= s.len) {
+                    delta = old_delta + adv;
+                    pos = np;
+                    continue;
+                }
+            }
+        }
+        if (run_cap >= 16) {
+            usize adv16 = 0;
+            const usize np16 = emit_clean_ser_run_16(s, pos, run_limit, dst, w, adv16);
+            if (adv16 > 0 && adv16 <= remaining_budget - old_delta && np16 <= s.len) {
+                delta = old_delta + adv16;
+                pos = np16;
+                continue;
+            }
+        }
+
+        // Tight clean-ASCII inner loop for short strings / tails (< 16 bytes).
+        if (!w.overflow && run_cap > 0) {
+            usize adv_s = 0;
+            const usize nps = emit_clean_ser_short(s, pos, run_limit, dst, w, adv_s);
+            if (adv_s > 0 && adv_s <= remaining_budget - old_delta && nps <= s.len) {
+                delta = old_delta + adv_s;
+                pos = nps;
+                continue;
+            }
+        }
+
+        const u8 c = s[pos];
+        const u8 cls = kSerByteClass[usize(c)];
+        if (cls == 0u8) {
+            if (1 > remaining_budget - delta) {
+                out_delta = delta;
+                out_err_off = pos;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            put_u8(dst, w, c);
+            delta += 1;
+            pos += 1;
+            continue;
+        }
+        if (cls == 1u8) {
+            u8 esc_ch = 0u8;
+            if (c == b'"') {
+                esc_ch = b'"';
+            } else if (c == b'\\') {
+                esc_ch = b'\\';
+            } else if (c == 0x0au8) {
+                esc_ch = b'n';
+            } else if (c == 0x0du8) {
+                esc_ch = b'r';
+            } else if (c == 0x09u8) {
+                esc_ch = b't';
+            } else if (c == 0x08u8) {
+                esc_ch = b'b';
+            } else if (c == 0x0cu8) {
+                esc_ch = b'f';
+            }
+            if (esc_ch != 0u8) {
+                if (2 > remaining_budget - delta) {
+                    out_delta = delta;
+                    out_err_off = pos;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                if (!w.overflow) {
+                    if (w.cap - w.pos < 2) {
+                        w.overflow = true;
+                    } else {
+                        const usize wp = w.pos;
+                        dst[wp] = b'\\';
+                        dst[wp + 1] = esc_ch;
+                        w.pos = wp + 2;
+                    }
+                }
+                delta += 2;
+                pos += 1;
+                continue;
+            }
+            // Control byte 0x00..0x1F -> \u00xx
+            if (6 > remaining_budget - delta) {
+                out_delta = delta;
+                out_err_off = pos;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            const usize hi = usize((c >> 4u8) & 0x0fu8);
+            const usize lo = usize(c & 0x0fu8);
+            if (!w.overflow) {
+                if (w.cap - w.pos < 6) {
+                    w.overflow = true;
+                } else {
+                    const usize wp = w.pos;
+                    dst[wp] = b'\\';
+                    dst[wp + 1] = b'u';
+                    dst[wp + 2] = b'0';
+                    dst[wp + 3] = b'0';
+                    dst[wp + 4] = hex[hi];
+                    dst[wp + 5] = hex[lo];
+                    w.pos = wp + 6;
+                }
+            }
+            delta += 6;
+            pos += 1;
+            continue;
+        }
+
+        // Non-ASCII byte (`c >= 0x80`).
+        u32 cp = 0u32;
+        usize next = pos;
+        const bool ok = next_codepoint(s, pos, cp, next);
+        if (!ok || next <= pos) {
+            if (!replace_invalid_utf8) {
+                out_delta = delta;
+                out_err_off = pos;
+                return ERR_INVALID_UTF8;
+            }
+            if (3 > remaining_budget - delta) {
+                out_delta = delta;
+                out_err_off = pos;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (!w.overflow) {
+                if (w.cap - w.pos < 3) {
+                    w.overflow = true;
+                } else {
+                    const usize wp = w.pos;
+                    dst[wp] = 0xefu8;
+                    dst[wp + 1] = 0xbfu8;
+                    dst[wp + 2] = 0xbdu8;
+                    w.pos = wp + 3;
+                }
+            }
+            delta += 3;
+            const usize step = maximal_subpart_len(s, pos);
+            pos += step;
+            continue;
+        }
+        const usize span_len = next - pos;
+        if (span_len > remaining_budget - delta) {
+            out_delta = delta;
+            out_err_off = pos;
+            return ERR_LIMIT_EXCEEDED;
+        }
+        put_slice(dst, w, s[pos..next]);
+        delta += span_len;
+        pos = next;
+    }
+
+    out_delta = delta;
+    out_err_off = 0;
+    return ERR_OK;
+}
+
+/// Escapes and writes a full JSON string literal (including surrounding `"..."`) into `dst`.
+pub u32 write_escaped_string(
+    noalias const u8[] s,
+    bool replace_invalid_utf8,
+    usize remaining_budget,
+    noalias u8[] dst,
+    out Writer w,
+    out usize out_delta,
+    out usize out_err_off
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_delta <= remaining_budget
+modifies dst, w, out_delta, out_err_off
+{
+    out_delta = 0;
+    out_err_off = 0;
+    if (remaining_budget < 2) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    put_u8(dst, w, b'"');
+    usize inner_delta = 0;
+    usize inner_err = 0;
+    const u32 rc = put_escaped_string_contents(
+        s,
+        replace_invalid_utf8,
+        remaining_budget - 2,
+        dst,
+        w,
+        inner_delta,
+        inner_err
+    );
+    if (rc != ERR_OK) {
+        out_delta = inner_delta + 1;
+        out_err_off = inner_err;
+        return rc;
+    }
+    put_u8(dst, w, b'"');
+    out_delta = inner_delta + 2;
+    out_err_off = 0;
+    return ERR_OK;
+}
