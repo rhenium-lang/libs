@@ -31,7 +31,7 @@
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), statically proved
 //! with kernel-only proofs (`domain_step=0`), `--verify-translation`, and
 //! `--checked-exports`.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module net.packet;
 

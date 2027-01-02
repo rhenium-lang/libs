@@ -20,7 +20,7 @@
 //!     `--no-abort-alloc`, kernel-only proof certificates (`domain_step=0`),
 //!     `--verify-translation`, `--checked-exports`, empty `nm -u`, zero trap instructions,
 //!     and `<= 4096 B` stack.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
 //
 // Attribution:

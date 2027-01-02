@@ -28,7 +28,7 @@
 //!   - Runtime `cpu_has` dispatch automatically upgrades multi-chunk hashing to 16-chunk
 //!     AVX-512 (`u32x16`, 16 KiB/call) and 8-chunk AVX2 (`u32x8`, 8 KiB/call) on capable
 //!     x86-64 CPUs; cross-architecture feature checks fold to `false` at codegen.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND (CC0-1.0 OR Apache-2.0)
 //
 // Attribution: implements the BLAKE3 specification and Merkle-tree

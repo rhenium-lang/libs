@@ -16,7 +16,7 @@
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero Rhenium runtime
 //! dependencies (`nm -u` references only compiler-emitted freestanding `memset`),
 //! certified with kernel-only proofs (`domain_step=0`) and `--verify-translation`.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module gif.decoder;
 

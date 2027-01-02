@@ -18,7 +18,7 @@
  *   6. Incremental `Mp3StreamDecoder` chunk-streaming parity (1 B..4 KiB chunks,
  *      >16 KiB ID3v2, garbage resync, format-change detection, retry).
  *
- * Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+ * Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 

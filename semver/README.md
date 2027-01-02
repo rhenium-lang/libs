@@ -57,4 +57,4 @@ make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verif
 
 ## License
 
-Dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`). See repository root `LICENSE-APACHE` and `LICENSE-MIT`.
+Dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors`). See repository root `LICENSE-APACHE` and `LICENSE-MIT`.

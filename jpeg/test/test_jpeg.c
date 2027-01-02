@@ -4,7 +4,7 @@
  * --checked-exports, CMYK/YCCK, 12-bit Extended, Arithmetic (SOF9/SOF10 + DAC),
  * row-band streaming (`JpegStreamDecoder`), and portable non-AVX2 test suite for `jpeg.codec`.
  *
- * Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+ * Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 #define _POSIX_C_SOURCE 200809L

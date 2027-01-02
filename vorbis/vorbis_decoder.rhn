@@ -38,7 +38,7 @@
 //! Attribution:
 //!   Decoding algorithms and the `FLOOR1_fromdB_LOOKUP` table follow the Xiph.Org
 //!   Foundation Vorbis I Specification and BSD-3-Clause `libvorbis` reference.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
 //
 // Xiph.Org Foundation BSD-3-Clause notice (`libvorbis` / Vorbis I):

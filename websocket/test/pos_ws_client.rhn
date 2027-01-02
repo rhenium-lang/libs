@@ -2,7 +2,7 @@
 //! verifies frame header parsing, SIMD unmasking/copy-masking, Close payload
 //! validation, canonical encoding, and streaming fragmented message state machine
 //! compose cleanly under `--check --minimal-tcb` using the generated `.rhi` interface.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module websocket.pos_ws_client;
 

@@ -23,7 +23,7 @@
 //!
 //! Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), certified with kernel-only
 //! `.rhcert` proofs (`domain_step=0`), `--verify-translation`, and `--checked-exports`.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
 //
 // Attribution (RFC 6386, `libvpx` & Google `libwebp`):

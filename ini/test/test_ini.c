@@ -1,4 +1,4 @@
-/* Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+/* Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  *
  * Comprehensive C ABI + --checked-exports test suite for `ini.parser`:

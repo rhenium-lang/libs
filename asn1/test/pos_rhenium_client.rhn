@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Native Rhenium composition check importing `asn1.der` and `asn1.x509` via `.rhi`.
 module asn1.pos_rhenium_client;

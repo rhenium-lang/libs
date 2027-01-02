@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Original Rhenium code in `rhenium-lang/libs` is dual-licensed under **Apache-2.0 OR MIT** (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`; see [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE-MIT](LICENSE-MIT)).
+Original Rhenium code in `rhenium-lang/libs` is dual-licensed under **Apache-2.0 OR MIT** (`Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors`; see [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE-MIT](LICENSE-MIT)).
 
 Where modules in `rhenium-lang/libs` port upstream code, adapt fixed-point routines or specification tables, or draw from the algorithms, data structures, or designs of permissive upstream reference implementations, the corresponding upstream copyright and license notices are preserved below and referenced inline in the `.rhn` source files. All upstream licenses collected here (`Zlib`, `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `IJG`, `libpng-2.0`, `CC0-1.0`) are permissive and compatible with `Apache-2.0 OR MIT`.
 

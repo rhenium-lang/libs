@@ -1,5 +1,5 @@
 //! Negative compile-time constant-time test: branching on a `secret` Ed25519 private scalar bit MUST be rejected.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module crypto.neg_ed25519_scalar_branch;
 

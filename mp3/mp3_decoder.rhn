@@ -34,7 +34,7 @@
 //!   band tables, factored Lee IMDCT36/12, and 32-band QMF synthesis coefficients are
 //!   adapted from `minimp3` (https://github.com/lieff/minimp3), dedicated to the public
 //!   domain under CC0-1.0 Universal (<https://creativecommons.org/publicdomain/zero/1.0/>).
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND CC0-1.0
 module mp3.decoder;
 pub const i32 ERR_NEED_MORE_DATA = 2; // Positive status: feed more bytes via mp3_stream_feed

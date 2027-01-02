@@ -2,7 +2,7 @@
 //! Verifies that `zip_validate_archive`, `zip_entry_iter_*`, `zip_entry_is_safe_path`,
 //! `zip_entry_is_symlink`, `zip_extract_entry`, and statically proved zero-copy
 //! filename slicing compose cleanly under `--check --minimal-tcb` via `zip.reader.rhi`.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module zip.pos_zip_client;
 

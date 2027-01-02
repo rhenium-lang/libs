@@ -1,7 +1,7 @@
 // Companion C/C++ constants header for `wasm_bin.parser` (`wasm_parser.h`).
 // Mirrors every public status code, validation flag, section ID, value/reference
 // type, import/export kind, and segment mode constant exported by `wasm_parser.rhn`.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 #pragma once
 

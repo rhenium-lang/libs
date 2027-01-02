@@ -1,5 +1,5 @@
 //! Negative compile-time constant-time test: indexing a precomputed Ed25519 point table by `secret` nibble MUST be rejected.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module crypto.neg_ed25519_table_index;
 

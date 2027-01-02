@@ -47,7 +47,7 @@ make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verif
 
 ## License & Attribution
 
-Original Rhenium code is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`), with overall effective SPDX `(Apache-2.0 OR MIT) AND BSD-3-Clause`. Implements IETF RFC 9639 (*Free Lossless Audio Codec (FLAC)*) and preserves the Xiph.Org Foundation `libFLAC` BSD-3-Clause notice below and in [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md):
+Original Rhenium code is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors`), with overall effective SPDX `(Apache-2.0 OR MIT) AND BSD-3-Clause`. Implements IETF RFC 9639 (*Free Lossless Audio Codec (FLAC)*) and preserves the Xiph.Org Foundation `libFLAC` BSD-3-Clause notice below and in [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md):
 
 ```text
 Copyright (C) 2000-2009 Josh Coalson

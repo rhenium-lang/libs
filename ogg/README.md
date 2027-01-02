@@ -36,7 +36,7 @@ make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verif
 
 ## Licensing & Xiph.Org Foundation BSD-3-Clause Notice
 
-This Rhenium implementation is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`), with SPDX expression `(Apache-2.0 OR MIT) AND BSD-3-Clause`.
+This Rhenium implementation is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors`), with SPDX expression `(Apache-2.0 OR MIT) AND BSD-3-Clause`.
 
 The framing rules and checksum algorithm implement IETF RFC 3533 (Ogg Encapsulation Format Version 0) and IETF RFC 7845 (Ogg Encapsulation for the Opus Audio Codec), following the Xiph.Org Foundation BSD-3-Clause `libogg` reference:
 

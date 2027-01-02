@@ -205,7 +205,7 @@ All **45 libraries (74 modules, 111,482 kernel-only proof obligations, `domain_s
 
 ### Licensing & Attribution
 
-Original Rhenium code in this repository is dual-licensed under **Apache-2.0 OR MIT** (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`; see [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE-MIT](LICENSE-MIT)). Ported code, reference tables, and published algorithms are attributed in the `.rhn` headers; license notices and references are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md):
+Original Rhenium code in this repository is dual-licensed under **Apache-2.0 OR MIT** (`Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors`; see [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE-MIT](LICENSE-MIT)). Ported code, reference tables, and published algorithms are attributed in the `.rhn` headers; license notices and references are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md):
 
 - **Direct ports, lineage & adapted reference tables:**
   - `zlib/zlib_deflate.rhn` (v1) — altered Rhenium port of `zlib 1.2.11` (`deflate.c` / `trees.c`, Zlib License).

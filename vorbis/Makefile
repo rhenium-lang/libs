@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 .DELETE_ON_ERROR:
 .PHONY: all ogg-deps lib verify check-symbols check-traps check-stack check-cxx-headers check test test-rhenium-clients clean

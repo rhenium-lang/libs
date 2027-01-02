@@ -1,7 +1,7 @@
 //! Native Rhenium streaming-client composition test across all four streaming states:
 //! verifies consecutive `update` calls + `final`/`finalize_seek` compose cleanly under
 //! `--check --minimal-tcb` using the generated `.rhi` module interfaces.
-// Copyright (c) 2026 Stanislav Pidhorskyi
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module crypto.pos_streaming_clients;
 

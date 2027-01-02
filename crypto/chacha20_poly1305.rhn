@@ -24,7 +24,7 @@
 //!   - Buffers passed to `noalias` C ABI entrypoints must not overlap.
 //!   - ChaCha20 rejects any `(init_counter, len)` pair whose 32-bit block counter would
 //!     wrap past `0xFFFFFFFF`.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //
 // Attribution: implements Daniel J. Bernstein's ChaCha20 stream cipher

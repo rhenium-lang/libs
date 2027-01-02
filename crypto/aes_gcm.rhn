@@ -19,7 +19,7 @@
 //!     survive `-O2`/`-O3`; internal stack temporary wipes are source-level defense-in-depth
 //!     subject to LLVM dead-store elimination until a volatile-zeroize intrinsic is exposed.
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero Rhenium runtime symbols.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module crypto.aes_gcm;
 

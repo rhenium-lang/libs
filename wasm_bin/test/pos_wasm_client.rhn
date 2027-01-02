@@ -3,7 +3,7 @@
 //! (Custom, Type, Import, Global, Export, Element + ElemItem, Code + Local, Data),
 //! error propagation, and statically proved zero-copy slicing compose cleanly under
 //! `--check --minimal-tcb` via the generated `wasm_bin.parser.rhi` interface.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module wasm_bin.pos_wasm_client;
 

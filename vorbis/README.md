@@ -46,7 +46,7 @@ make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verif
 
 ## Licensing & Xiph.Org Foundation BSD-3-Clause Notice
 
-This Rhenium implementation is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`), with SPDX expression `(Apache-2.0 OR MIT) AND BSD-3-Clause`.
+This Rhenium implementation is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors`), with SPDX expression `(Apache-2.0 OR MIT) AND BSD-3-Clause`.
 
 The decoding algorithms and the 256-entry `FLOOR1_fromdB_LOOKUP` table follow the Xiph.Org Foundation Vorbis I Specification and BSD-3-Clause `libvorbis` reference:
 

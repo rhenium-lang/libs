@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Verified pure-Rhenium RFC 4180 streaming zero-allocation CSV pull parser (`CsvReader`),
 //! quoted-field unescaper (`unescape_field`), and escaping CSV writer (`CsvWriter`).

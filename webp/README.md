@@ -92,7 +92,7 @@ ASAN_OPTIONS=detect_leaks=1 make check CC=clang CFLAGS="-O2 -g -fsanitize=addres
 
 ## Attribution & Licensing
 
-Original Rhenium code is dual-licensed under **Apache-2.0 OR MIT** (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`), with overall effective SPDX `(Apache-2.0 OR MIT) AND BSD-3-Clause`.
+Original Rhenium code is dual-licensed under **Apache-2.0 OR MIT** (`Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors`), with overall effective SPDX `(Apache-2.0 OR MIT) AND BSD-3-Clause`.
 
 - **RFC 6386 / VP8 Tables & Reference Algorithms (`webp_vp8.rhn`):** Quantization/dequantization tables, default coefficient probabilities and update probabilities, zig-zag order, and transform/filter specifications follow IETF RFC 6386 / `libvpx` / `libwebp` (`Copyright (c) 2010, 2011, Google Inc.`, BSD-3-Clause per RFC 6386 §20.26; RFC 6386 code components `Copyright (c) 2011 IETF Trust and the persons identified as the document authors`, Revised BSD License).
 - **RFC 9649 / WebP Lossless & Container Conventions (`webp_vp8l.rhn`, `webp_codec.rhn`):** The 120-entry 2D LZ77 distance map (RFC 9649 §3.6.2.2.1), spatial transform definitions, `ALPH` filter conventions (RFC 9649 §2.7.1.2), and `ANIM`/`ANMF` non-premultiplied compositing follow IETF RFC 9649 (`Copyright (c) 2024 IETF Trust and the persons identified as authors of the code`, Revised BSD License) and Google's `libwebp` / `libwebpdemux` reference specification (`Copyright (c) 2010, 2011, Google Inc.`, BSD-3-Clause). See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for full license texts.

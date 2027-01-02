@@ -18,7 +18,7 @@
 //!     indices and unterminated tables.
 //!   - Stateful iterators revalidate memory bounds against `file.len` on every step
 //!     and enter a sticky inactive state on malformed entries or out-of-bounds state.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module elf.parser;
 

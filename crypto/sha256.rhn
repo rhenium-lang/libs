@@ -18,7 +18,7 @@
 //!     and constant-time `rhn_hmac_sha256_verify`).
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime
 //!     or `memset`/`memcpy` symbols (`nm -u` empty).
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module crypto.sha256;
 

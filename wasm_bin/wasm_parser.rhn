@@ -38,7 +38,7 @@
 //!   - Unknown flag bits are rejected with `ERR_INVALID_FLAGS` (fail-closed).
 //!   - All stateful iterators revalidate bounds against `wasm.len` on every step, reject
 //!     unconsumed trailing bytes on `ERR_EOF`, and enter a sticky inactive state on error.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module wasm_bin.parser;
 

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Native Rhenium composition check importing `bech32.codec` via `.rhi`.
 module bech32.pos_bech32_client;

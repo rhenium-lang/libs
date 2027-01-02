@@ -1,7 +1,7 @@
 //! Native Rhenium composition test across all 4 modern crypto modules:
 //! verifies `crypto.sha512`, `crypto.aes_gcm`, `crypto.x25519`, and `crypto.ed25519`
 //! compose cleanly under `--check --minimal-tcb` using their generated `.rhi` interfaces.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module crypto.pos_modern_clients;
 

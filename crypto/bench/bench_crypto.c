@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Stanislav Pidhorskyi
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 #define _POSIX_C_SOURCE 199309L
 #include <stdint.h>

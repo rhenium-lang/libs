@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 ifeq ($(filter 4.3,$(firstword $(sort 4.3 $(MAKE_VERSION)))),)
 $(error GNU Make 4.3 or later is required for grouped targets (&:); found $(MAKE_VERSION))

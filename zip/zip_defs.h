@@ -1,7 +1,7 @@
 // Companion C/C++ constants header for `zip.reader` (`zip_reader.h`).
 // Mirrors every public status code, policy flag, compression method, GP flag,
 // limit default, and workspace constant exported by `zip_reader.rhn`.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 #pragma once
 

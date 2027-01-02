@@ -16,7 +16,7 @@
 //!   - Exact wire-size calculation helpers for zero-reallocation single-pass serialization.
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), kernel-only proofs,
 //!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module protobuf.wire;
 

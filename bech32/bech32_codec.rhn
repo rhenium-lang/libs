@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Standalone pure-Rhenium, zero-allocation BIP-173 Bech32, BIP-350 Bech32m (+ SegWit
 //! v0..v16), RFC 4648 Base32 / Base32hex / Crockford Base32, and Bitcoin

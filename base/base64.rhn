@@ -11,7 +11,7 @@
 //!   - Exact output sizing helpers for zero-reallocation buffer pre-sizing.
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), kernel-only proofs,
 //!     `--verify-translation`, `--checked-exports`, and freestanding `nm -u` clean.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-2-Clause
 //
 // Attribution: SIMD Base64 lane-reordering formulation draws from

@@ -53,7 +53,7 @@ Generated headers (`build/zlib_*.h`) export C functions validating buffer sizes 
 
 ## Attribution & Licensing
 
-Original Rhenium code is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>`).
+Original Rhenium code is dual-licensed under `Apache-2.0 OR MIT` (`Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors`).
 
 - `zlib_deflate.rhn` (v1) is an altered source port derived from upstream `zlib 1.2.11` (`deflate.c` and `trees.c`) by Jean-loup Gailly and Mark Adler (`(Apache-2.0 OR MIT) AND Zlib`) and retains the verbatim zlib copyright and license notice inline and in [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
 - `zlib_inflate_v2.rhn` and `zlib_deflate_v2.rhn` (`(Apache-2.0 OR MIT) AND MIT AND Zlib`) draw on established DEFLATE/Zlib algorithmic designs from `libdeflate` (Eric Biggers / Google LLC, MIT License) and `zlib` (Jean-loup Gailly and Mark Adler, zlib License), preserving both verbatim upstream copyright and license notices inline (reproduced below) and in [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md). `zlib_inflate.rhn` (`(Apache-2.0 OR MIT) AND MIT AND Zlib`) carries an attribution header referencing [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).

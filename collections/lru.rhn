@@ -17,7 +17,7 @@
 //!   - Memory-, bounds-, arithmetic-, and termination-safety verified under
 //!     zero `unsafe`, `--no-abort-alloc`, kernel-only proofs (`domain_step=0`),
 //!     `--verify-translation`, `--checked-exports`, and empty `nm -u`.
-// Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
+// Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 module collections.lru;
 
