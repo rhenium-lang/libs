@@ -2,7 +2,7 @@
 
 Statically verified, zero-`unsafe`, `--no-abort-alloc` codec, media, crypto, networking, and parsing libraries written in pure Rhenium. Each library compiles to a native static archive (`.a`), binary `.rhi` module interfaces, drop-in C ABI headers (`.h`), and offline-verifiable kernel-only `.rhcert` proof certificates (`domain_step=0`, 100% elementary kernel-checked witnesses) with `--verify-translation` and zero Rhenium runtime dependencies (43 of 45 libraries and `zlib` v2 / `png.filters` also have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`).
 
-All **45 standalone libraries (74 modules, 113,153 kernel-only proof obligations, `domain_step=0`)** are continuously built, certified, and tested on both `x86_64` and `aarch64`.
+All **45 standalone libraries (74 modules, 115,769 kernel-only proof obligations, `domain_step=0`)** are continuously built, certified, and tested on both `x86_64` and `aarch64`.
 
 ---
 
@@ -36,7 +36,7 @@ All **45 standalone libraries (74 modules, 113,153 kernel-only proof obligations
 | --- | --- | --- | ---: |
 | [`wav/`](wav/README.md) | `wav.codec` | Zero-allocation, freestanding (`nm -u` empty) RIFF/WAVE PCM/IEEE-float/Extensible reader, zero-`libm` PCM16/PCM24/F32 sample codec, and atomic writer with `--checked-exports` | 469 |
 | [`flac/`](flac/README.md) | `flac.meta`, `flac.decoder`, `flac.encoder` | Zero-allocation, freestanding (`nm -u` empty) RFC 9639 FLAC metadata validator, SIMD-accelerated bit-exact lossless decoder (`CONSTANT`/`VERBATIM`/`FIXED 0..4`/`LPC 1..32`, `RICE`/`RICE2` + escape, wasted bits, 4..32-bit, all stereo modes, O(1)-RAM `FlacStreamDecoder`), and adaptive L0..8 encoder (`flac.encoder` with RFC 1321 MD5 signatures and O(1)-RAM `FlacStreamEncoder`) with `--checked-exports` | 7,099 (425 + 4,524 + 2,150) |
-| [`mp3/`](mp3/README.md) | `mp3.decoder` | Zero-allocation, freestanding (`nm -u` empty) SIMD-accelerated ISO/IEC 11172-3 / 13818-3 MPEG-1/2/2.5 Layer III decoder (ID3v2/v1, Xing/VBRI/LAME, CRC-16, bounds-proved bit reservoir, 64-bit Huffman decode across all 32 ISO tables, zero-`libm` requantization, MS/IS stereo, SIMD 36/12-pt IMDCT & 32-band DCT-II/QMF F32 & PCM16, plus incremental `Mp3StreamDecoder`) with `--checked-exports` | 5,054 |
+| [`mp3/`](mp3/README.md) | `mp3.decoder` | Zero-allocation, freestanding (`nm -u` empty) SIMD-accelerated ISO/IEC 11172-3 / 13818-3 MPEG-1/2/2.5 Layer III decoder (ID3v2/v1, Xing/VBRI/LAME, CRC-16, bounds-proved bit reservoir, 64-bit Huffman decode across all 32 ISO tables with runtime-dispatched BMI2 & AVX2+FMA DSP plus portable 128-bit SSE2/NEON fallback, zero-`libm` requantization, MS/IS stereo, 36/12-pt IMDCT & 32-band DCT-II/QMF F32 & fused PCM16 — 1.64×–1.88× `libmpg123` AVX throughput on `x86_64`, see [`mp3/README.md`](mp3/README.md#benchmark-results-single-threaded-x86_64), plus incremental `Mp3StreamDecoder`) with `--checked-exports` | 7,670 |
 | [`ogg/`](ogg/README.md) | `ogg.stream` | Zero-allocation, freestanding (`nm -u` empty) RFC 3533 Ogg one-shot (`OggDemuxer`) & arbitrary-chunk streaming (`OggStreamDemuxer`) container demuxers, atomic page writer, unreflected `0x04c11db7` CRC-32, and stream header inspectors (`OpusHead`/`OpusTags`, Vorbis I, Ogg FLAC 1.0) with `--checked-exports` | 1,014 |
 | [`vorbis/`](vorbis/README.md) | `vorbis.decoder` | Zero-allocation, zero-`libm` SIMD-accelerated Xiph Ogg Vorbis I audio decoder over `ogg.stream` (1..8 channels, complete Floor 0 Bark-scale LSP & Floor 1, Residue 0/1/2, SIMD polar coupling, precomputed-twiddle SIMD Radix-4/2 FFT-IMDCT, Appendix A.2 granule trimming & chaining, plus incremental `VorbisStreamDecoder`) with `--checked-exports` | 5,983 |
 
@@ -202,7 +202,7 @@ For reproducible same-LLVM head-to-head benchmarks against `fast_float`, `liblz4
 
 ### Language & Runtime Footprint
 
-All **45 libraries (74 modules, 113,153 kernel-only proof obligations, `domain_step=0`)** are written in pure Rhenium with zero `unsafe` blocks and zero external C/C++ codec runtime dependencies. **43 of 45 libraries** (plus `zlib` v2 and `png.filters`) have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`.
+All **45 libraries (74 modules, 115,769 kernel-only proof obligations, `domain_step=0`)** are written in pure Rhenium with zero `unsafe` blocks and zero external C/C++ codec runtime dependencies. **43 of 45 libraries** (plus `zlib` v2 and `png.filters`) have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`.
 
 ### Licensing & Attribution
 

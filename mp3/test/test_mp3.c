@@ -4,8 +4,9 @@
  *   1. Unit tests for ID3v2.2/2.3/2.4 + footer + chained tags, ID3v1 trailer,
  *      frame header validation (MPEG-1/2/2.5), and ISO CRC-16.
  *   2. Real `ffmpeg` (`libmp3lame` vs `mp3float`) differential tests across
- *      14 encoded streams plus 2 crafted MPEG-2 mixed-block / intensity-stereo
- *      fixtures (16 total): CBR 128k/320k, VBR -q:a 2, Mono, Stereo,
+ *      14 encoded streams plus 5 crafted MPEG-2 mixed-block, intensity-stereo,
+ *      and `count1` boundary fixtures (19 total), plus incomplete-quad and
+ *      rejected-frame isolation tests: CBR 128k/320k, VBR -q:a 2, Mono, Stereo,
  *      Joint-Stereo (MS + Intensity Stereo), 44.1/48/32 kHz (MPEG-1),
  *      22.05/24/16 kHz (MPEG-2), 11.025/8 kHz (MPEG-2.5), ID3v2.3/2.4 +
  *      ID3v1 + Xing/LAME tags, sine sweeps, stereo chords, and sharp
@@ -745,11 +746,221 @@ static void test_crafted_mpeg2_mixed_and_intensity_stereo(void) {
         verify_crafted_vs_ffmpeg("m2_mpeg2_is_ch1_sfc505_preflag", stream, sizeof(stream), 2);
     }
 
-    printf("  [PASS] Crafted MPEG-2 mixed-block (M1) & intensity-stereo preflag (M2) differential tests vs ffmpeg\n");
+    /* Case M3: MPEG-2 22.05 kHz mixed-block Intensity Stereo & IS+MS with
+     * distinct short-window boundaries (ch1 nonzero in short window 0 only; windows 1 & 2 IS). */
+    for (int mode_ext = 1; mode_ext <= 3; mode_ext += 2) {
+        uint8_t frame[208];
+        memset(frame, 0, sizeof(frame));
+        frame[0] = 0xff; frame[1] = 0xf3; frame[2] = 0x80; /* MPEG-2 L3 64k 22.05k */
+        frame[3] = (uint8_t)(0x40 | ((mode_ext & 3) << 4)); /* Joint Stereo + IS (or IS+MS) */
+        Mp3BitWriter si_bw = { frame + 4, 0, 17 * 8 };
+        mp3_bw_put(&si_bw, 0, 8); /* main_data_begin = 0 */
+        mp3_bw_put(&si_bw, 0, 2); /* private_bits */
+        /* Ch0: mixed block (btype=2, mixed=1), 6 long SFBs (36 lines) + short SFBs */
+        /* big_values = 54 pairs (108 lines -> covers long 0..35 + first short bands 36..107) */
+        mp3_bw_put(&si_bw, 270, 12); /* part2_3_length = 54 * 5 = 270 bits */
+        mp3_bw_put(&si_bw, 54, 9);   /* big_values = 54 pairs */
+        mp3_bw_put(&si_bw, 174, 8);  /* global_gain */
+        mp3_bw_put(&si_bw, 0, 9);    /* scalefac_compress = 0 (0-bit scf) */
+        mp3_bw_put(&si_bw, 1, 1);    /* window_switching = 1 */
+        mp3_bw_put(&si_bw, 2, 2);    /* block_type = 2 (short) */
+        mp3_bw_put(&si_bw, 1, 1);    /* mixed_block_flag = 1 */
+        mp3_bw_put(&si_bw, 1, 5);    /* table_select[0] = 1 */
+        mp3_bw_put(&si_bw, 1, 5);    /* table_select[1] = 1 */
+        mp3_bw_put(&si_bw, 0, 3); mp3_bw_put(&si_bw, 0, 3); mp3_bw_put(&si_bw, 0, 3);
+        mp3_bw_put(&si_bw, 0, 1);    /* scalefac_scale */
+        mp3_bw_put(&si_bw, 1, 1);    /* count1table_select */
+        /* Ch1: mixed block, scalefac_compress = 36*2 + 6*2 + 2 -> (2,2,2) bits for IS partitions (6,15,12) = 66 bits,
+         * plus 24 pairs in table 1: pairs 0..17 (long 0..35) = 0, pair 18..20 (short sfb 6 win0, width 6) = (+1,+1),
+         * pairs 21..23 (short sfb 7 win1, width 6) = 0 -> win0 nonzero at sfb 6, win1/win2 all zero! */
+        mp3_bw_put(&si_bw, 66 + 21 * 1 + 3 * 5, 12); /* part2_3_length = 66 + 36 = 102 bits */
+        mp3_bw_put(&si_bw, 24, 9);   /* big_values = 24 pairs = 48 lines (36 long + 6 win0 + 6 win1) */
+        mp3_bw_put(&si_bw, 174, 8);  /* global_gain */
+        /* IS ch1: sfc_raw >> 1 = 2*36 + 2*6 + 2 = 86 -> sfc_raw = 172 (even -> mpeg2_sh = 0) */
+        mp3_bw_put(&si_bw, 172, 9);
+        mp3_bw_put(&si_bw, 1, 1);    /* window_switching = 1 */
+        mp3_bw_put(&si_bw, 2, 2);    /* block_type = 2 */
+        mp3_bw_put(&si_bw, 1, 1);    /* mixed_block_flag = 1 */
+        mp3_bw_put(&si_bw, 1, 5);    /* table_select[0] = 1 */
+        mp3_bw_put(&si_bw, 1, 5);    /* table_select[1] = 1 */
+        mp3_bw_put(&si_bw, 0, 3); mp3_bw_put(&si_bw, 0, 3); mp3_bw_put(&si_bw, 0, 3);
+        mp3_bw_put(&si_bw, 0, 1);    /* scalefac_scale */
+        mp3_bw_put(&si_bw, 1, 1);    /* count1table_select */
+        CHECK(si_bw.bit_pos == 136);
+
+        Mp3BitWriter md_bw = { frame + 21, 0, 187 * 8 };
+        /* Ch0: 54 pairs of table 1 (+1,+1) = 000 00 */
+        for (int p = 0; p < 54; p++) mp3_bw_put(&md_bw, 0x00u, 5);
+        /* Ch1: 33 scalefactors of 2 bits each (use valid IS pos=1 for short bands, 0 for long) */
+        for (int s = 0; s < 33; s++) mp3_bw_put(&md_bw, (s >= 6) ? 1u : 0u, 2);
+        /* Ch1 Huffman (table 1: (0,0) = 1 bit '1', (+1,+1) = 5 bits '00000'):
+         * pairs 0..17 (long 0..35): (0,0)
+         * pairs 18..20 (short sfb 6, win0): (+1,+1)
+         * pairs 21..23 (short sfb 7, win1): (0,0) */
+        for (int p = 0; p < 18; p++) mp3_bw_put(&md_bw, 1u, 1);
+        for (int p = 0; p < 3; p++) mp3_bw_put(&md_bw, 0x00u, 5);
+        for (int p = 0; p < 3; p++) mp3_bw_put(&md_bw, 1u, 1);
+        CHECK(md_bw.bit_pos == 270 + 102);
+
+        uint8_t stream[208 * 3];
+        for (int f = 0; f < 3; f++) memcpy(stream + f * 208, frame, 208);
+        verify_crafted_vs_ffmpeg(
+            (mode_ext == 1) ? "m3_mpeg2_mixed_is_shortwin" : "m4_mpeg2_mixed_isms_shortwin",
+            stream, sizeof(stream), 2);
+    }
+
+    /* Case M5: count1 boundary tests at 572, 574, and 576 for both count1 tables A & B */
+    {
+        Mp3Decoder* dec = (Mp3Decoder*)malloc(sizeof(Mp3Decoder));
+        CHECK(dec != NULL);
+        float pcm_f[2304];
+        int16_t pcm_i[2304];
+        Mp3FrameInfo fi;
+        for (int c1 = 0; c1 <= 1; c1++) {
+            /* (a) big_values = 287 (574 lines), table 0, 12 zero bits -> incomplete 574-line quad MUST output 0 */
+            /* (b) big_values = 286 (572 lines), table 0, 1 bit short of quad (c1=0: 8<9, c1=1: 7<8) -> MUST output 0 */
+            /* (c) big_values = 288 (576 lines), table 0, 16 zero bits -> 0 available lines MUST output 0 */
+            const int bvs[3] = { 287, 286, 288 };
+            const int p23s[3] = { 12, (c1 == 1) ? 7 : 8, 16 };
+            for (int k = 0; k < 3; k++) {
+                uint8_t frame[208];
+                memset(frame, 0, sizeof(frame));
+                frame[0] = 0xff; frame[1] = 0xf3; frame[2] = 0x80; frame[3] = 0xc0; /* MPEG-2 L3 64k 22.05k Mono */
+                Mp3BitWriter si_bw = { frame + 4, 0, 9 * 8 };
+                mp3_bw_put(&si_bw, 0, 8); /* mdb */
+                mp3_bw_put(&si_bw, 0, 1); /* priv */
+                mp3_bw_put(&si_bw, (uint32_t)p23s[k], 12);
+                mp3_bw_put(&si_bw, (uint32_t)bvs[k], 9);
+                mp3_bw_put(&si_bw, 190, 8); /* global_gain */
+                mp3_bw_put(&si_bw, 0, 9);   /* scf_compress = 0 */
+                mp3_bw_put(&si_bw, 0, 1);   /* ws = 0 */
+                mp3_bw_put(&si_bw, 0, 5); mp3_bw_put(&si_bw, 0, 5); mp3_bw_put(&si_bw, 0, 5); /* tab 0 */
+                mp3_bw_put(&si_bw, 15, 4); mp3_bw_put(&si_bw, 5, 3);
+                mp3_bw_put(&si_bw, 0, 1);
+                mp3_bw_put(&si_bw, (uint32_t)c1, 1);
+                CHECK(si_bw.bit_pos == 72);
+
+                rhn_mp3_decoder_init(dec);
+                CHECK_EQ_I32(rhn_mp3_decode_frame_f32(dec, frame, sizeof(frame), pcm_f, 2304, &fi), ERR_OK);
+                for (uint32_t s = 0; s < fi.samples_per_channel; s++) CHECK(pcm_f[s] == 0.0f);
+
+                rhn_mp3_decoder_init(dec);
+                CHECK_EQ_I32(rhn_mp3_decode_frame_pcm16(dec, frame, sizeof(frame), pcm_i, 2304, &fi), ERR_OK);
+                for (uint32_t s = 0; s < fi.samples_per_channel; s++) CHECK(pcm_i[s] == 0);
+            }
+        }
+        /* Complete 8-bit quad at 572 lines (big_values=286, c1=1, 8 zero bits) matches FFmpeg */
+        {
+            uint8_t frame[208];
+            memset(frame, 0, sizeof(frame));
+            frame[0] = 0xff; frame[1] = 0xf3; frame[2] = 0x80; frame[3] = 0xc0;
+            Mp3BitWriter si_bw = { frame + 4, 0, 9 * 8 };
+            mp3_bw_put(&si_bw, 0, 8); mp3_bw_put(&si_bw, 0, 1);
+            mp3_bw_put(&si_bw, 8, 12);
+            mp3_bw_put(&si_bw, 286, 9);
+            mp3_bw_put(&si_bw, 190, 8);
+            mp3_bw_put(&si_bw, 0, 9);
+            mp3_bw_put(&si_bw, 0, 1);
+            mp3_bw_put(&si_bw, 0, 5); mp3_bw_put(&si_bw, 0, 5); mp3_bw_put(&si_bw, 0, 5);
+            mp3_bw_put(&si_bw, 15, 4); mp3_bw_put(&si_bw, 5, 3);
+            mp3_bw_put(&si_bw, 0, 1); mp3_bw_put(&si_bw, 1, 1);
+            uint8_t stream[208 * 3];
+            for (int f = 0; f < 3; f++) memcpy(stream + f * 208, frame, 208);
+            verify_crafted_vs_ffmpeg("m5_count1_complete_572", stream, sizeof(stream), 1);
+        }
+        free(dec);
+    }
+
+    /* Case M6: Rejected MPEG-1 frame (nonzero gr0, invalid gr1) must NOT contaminate
+     * subsequent silent frames (both one-shot f32/pcm16 and Mp3StreamDecoder resync). */
+    {
+        uint8_t bad_frame[417];
+        memset(bad_frame, 0, sizeof(bad_frame));
+        bad_frame[0] = 0xff; bad_frame[1] = 0xfb; bad_frame[2] = 0x90; bad_frame[3] = 0xc0; /* MPEG-1 128k 44.1k Mono */
+        Mp3BitWriter si_bw = { bad_frame + 4, 0, 17 * 8 };
+        mp3_bw_put(&si_bw, 0, 9); /* mdb */
+        mp3_bw_put(&si_bw, 0, 5); /* priv */
+        mp3_bw_put(&si_bw, 0, 4); /* scfsi */
+        /* gr0: valid nonzero big_values=32 pairs in table 1 (+1,+1 = 5 bits '00000') */
+        mp3_bw_put(&si_bw, 160, 12); /* part2_3_length */
+        mp3_bw_put(&si_bw, 32, 9);   /* big_values */
+        mp3_bw_put(&si_bw, 180, 8);  /* global_gain */
+        mp3_bw_put(&si_bw, 0, 4);    /* scf_compress = 0 */
+        mp3_bw_put(&si_bw, 0, 1);    /* ws = 0 */
+        mp3_bw_put(&si_bw, 1, 5); mp3_bw_put(&si_bw, 1, 5); mp3_bw_put(&si_bw, 1, 5);
+        mp3_bw_put(&si_bw, 15, 4); mp3_bw_put(&si_bw, 5, 3);
+        mp3_bw_put(&si_bw, 0, 1); mp3_bw_put(&si_bw, 0, 1); mp3_bw_put(&si_bw, 1, 1);
+        /* gr1: forbidden table 4 with big_values=10 -> triggers ERR_INVALID_HUFFMAN AFTER gr0 synth! */
+        mp3_bw_put(&si_bw, 16, 12);
+        mp3_bw_put(&si_bw, 10, 9);
+        mp3_bw_put(&si_bw, 180, 8);
+        mp3_bw_put(&si_bw, 0, 4);
+        mp3_bw_put(&si_bw, 0, 1);
+        mp3_bw_put(&si_bw, 4, 5); mp3_bw_put(&si_bw, 0, 5); mp3_bw_put(&si_bw, 0, 5);
+        mp3_bw_put(&si_bw, 15, 4); mp3_bw_put(&si_bw, 5, 3);
+        mp3_bw_put(&si_bw, 0, 1); mp3_bw_put(&si_bw, 0, 1); mp3_bw_put(&si_bw, 1, 1);
+        CHECK(si_bw.bit_pos == 136);
+
+        uint8_t silent_frame[417];
+        memset(silent_frame, 0, sizeof(silent_frame));
+        silent_frame[0] = 0xff; silent_frame[1] = 0xfb; silent_frame[2] = 0x90; silent_frame[3] = 0xc0;
+
+        Mp3Decoder* dec = (Mp3Decoder*)malloc(sizeof(Mp3Decoder));
+        Mp3StreamDecoder* st = (Mp3StreamDecoder*)malloc(sizeof(Mp3StreamDecoder));
+        CHECK(dec != NULL && st != NULL);
+        float pcm_f[2304];
+        int16_t pcm_i[2304];
+        Mp3FrameInfo fi;
+
+        /* One-shot f32 */
+        rhn_mp3_decoder_init(dec);
+        CHECK_EQ_I32(rhn_mp3_decode_frame_f32(dec, bad_frame, sizeof(bad_frame), pcm_f, 2304, &fi), ERR_INVALID_HUFFMAN);
+        for (int f = 0; f < 2; f++) {
+            CHECK_EQ_I32(rhn_mp3_decode_frame_f32(dec, silent_frame, sizeof(silent_frame), pcm_f, 2304, &fi), ERR_OK);
+            for (uint32_t s = 0; s < fi.samples_per_channel; s++) CHECK(pcm_f[s] == 0.0f);
+        }
+        /* One-shot pcm16 */
+        rhn_mp3_decoder_init(dec);
+        CHECK_EQ_I32(rhn_mp3_decode_frame_pcm16(dec, bad_frame, sizeof(bad_frame), pcm_i, 2304, &fi), ERR_INVALID_HUFFMAN);
+        for (int f = 0; f < 2; f++) {
+            CHECK_EQ_I32(rhn_mp3_decode_frame_pcm16(dec, silent_frame, sizeof(silent_frame), pcm_i, 2304, &fi), ERR_OK);
+            for (uint32_t s = 0; s < fi.samples_per_channel; s++) CHECK(pcm_i[s] == 0);
+        }
+        /* Incremental Mp3StreamDecoder resync (both f32 and pcm16) */
+        uint8_t seq[417 * 3];
+        memcpy(seq, bad_frame, 417);
+        memcpy(seq + 417, silent_frame, 417);
+        memcpy(seq + 834, silent_frame, 417);
+        for (int is_s16 = 0; is_s16 < 2; is_s16++) {
+            rhn_mp3_stream_init(st);
+            size_t cons = 0;
+            CHECK_EQ_I32(rhn_mp3_stream_feed(st, seq, sizeof(seq), &cons), ERR_OK);
+            CHECK(cons == sizeof(seq));
+            CHECK_EQ_I32(rhn_mp3_stream_set_eof(st), ERR_OK);
+            int decoded_frames = 0;
+            for (int k = 0; k < 64; k++) {
+                int32_t rc = is_s16 ? rhn_mp3_stream_decode_frame_pcm16(st, pcm_i, 2304, &fi)
+                                    : rhn_mp3_stream_decode_frame_f32(st, pcm_f, 2304, &fi);
+                if (rc == ERR_EOF) break;
+                if (rc == ERR_NEED_MORE_DATA) continue;
+                CHECK_EQ_I32(rc, ERR_OK);
+                decoded_frames++;
+                for (uint32_t s = 0; s < fi.samples_per_channel; s++) {
+                    if (is_s16) CHECK(pcm_i[s] == 0);
+                    else CHECK(pcm_f[s] == 0.0f);
+                }
+            }
+            CHECK(decoded_frames == 2);
+        }
+        free(dec);
+        free(st);
+    }
+
+    printf("  [PASS] Crafted MPEG-2 mixed-block & count1 differential tests vs ffmpeg (M1-M5) + incomplete-quad & rejected-frame isolation (M5-M6)\n");
 }
 
 /* ============================================================================
- * 3. Adversarial MP3 CVE Suite (38+ crafted & fuzzed payloads)
+ * 3. Adversarial MP3 CVE Suite (41 crafted & 64 fuzzed payloads)
  * ============================================================================ */
 
 static void test_adversarial_cves(const uint8_t* valid_mp3, size_t valid_len) {
