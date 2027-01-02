@@ -26,3 +26,7 @@ Verified, zero-`unsafe`, zero-allocation RFC 8259 streaming pull parser written 
 ```bash
 make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verify-cert
 ```
+
+## License
+
+Dual-licensed under [Apache-2.0](../LICENSE-APACHE) or [MIT](../LICENSE-MIT), at your option. See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for upstream copyright and license notices.

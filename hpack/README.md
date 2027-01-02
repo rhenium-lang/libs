@@ -88,3 +88,7 @@ Requires GNU Make 4.3+ (`&:` grouped targets), `rheniumc`, `rhenium-verify-cert`
 make lib    # Builds librhenium_hpack.a, build/hpack_codec.h, ifaces/hpack.codec.rhi, and verifies `.rhcert`
 make check  # Runs native Rhenium .rhi client check and C ABI RFC 7541 Appendix A/B/C + adversarial suite
 ```
+
+## License
+
+Dual-licensed under [Apache-2.0](../LICENSE-APACHE) or [MIT](../LICENSE-MIT), at your option. See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for upstream copyright and license notices.

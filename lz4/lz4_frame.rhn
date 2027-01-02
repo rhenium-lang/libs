@@ -3,7 +3,8 @@
 //
 // Attribution:
 //   Implements Yann Collet's LZ4 Frame Format (v1.6.4) and xxHash32 specifications
-//   (`lz4` & `xxHash`, Copyright (c) 2011-2024 Yann Collet, BSD-2-Clause).
+//   (`lz4`, Copyright (c) 2011-2020, Yann Collet; `xxHash`, Copyright (c) 2012-2021
+//   Yann Collet; BSD-2-Clause).
 //   See `../THIRD_PARTY_NOTICES.md` for the full BSD-2-Clause notice.
 //! Verified pure-Rhenium LZ4 Frame Format (v1.6.4) encoder/decoder and xxHash32.
 //!

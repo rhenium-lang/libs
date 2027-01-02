@@ -78,3 +78,7 @@ make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verif
 ```
 
 The C test suite (`test/test_collections.c`, compiled with `-Wall -Wextra -Werror`) runs unit tests, dirty-padding write & read masking checks, adversarial corruption & fail-closed tests, 15,000-op LRU tombstone churn + rehash stress, SipHash-2-4 seeded LRU tests, Bloom empirical false-positive validation at `1e-2`, `1e-4`, and `1e-6` plus `libm` estimator comparisons, reference-model differential fuzzing across all 5 modules, `--checked-exports` boundary checks, and native Rhenium `.rhi` client composition (`test/pos_collections_clients.rhn`).
+
+## License
+
+Dual-licensed under [Apache-2.0](../LICENSE-APACHE) or [MIT](../LICENSE-MIT), at your option. See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for upstream copyright and license notices.

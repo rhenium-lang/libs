@@ -37,7 +37,7 @@
 //   (`jidctint.c`/`jfdctint.c`/`jdarith.c`, IJG License) and `libjpeg-turbo`
 //   (BSD-3-Clause / Zlib, Copyright (C) 2009-2024 D. R. Commander and contributors).
 //   Standard quantization, Huffman, and arithmetic tables follow ITU-T T.81 Annex D/K.
-//   See `README.md` and `../THIRD_PARTY_NOTICES.md`.
+//   See `README.ijg`, `README.md`, and `../THIRD_PARTY_NOTICES.md`.
 module jpeg.codec;
 
 pub const i32 ERR_OK = 0;

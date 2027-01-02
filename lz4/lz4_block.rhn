@@ -3,7 +3,7 @@
 //
 // Attribution:
 //   Implements Yann Collet's LZ4 Block Format specification (`lz4`,
-//   https://github.com/lz4/lz4, Copyright (c) 2011-2024 Yann Collet, BSD-2-Clause).
+//   https://github.com/lz4/lz4, Copyright (c) 2011-2020, Yann Collet, BSD-2-Clause).
 //   See `../THIRD_PARTY_NOTICES.md` for the full BSD-2-Clause notice.
 //! Verified pure-Rhenium LZ4 block compressor and decompressor.
 //!

@@ -15,7 +15,7 @@
 //
 // Attribution:
 //   Implements Yann Collet's xxHash64 algorithm and specification
-//   (`xxHash`, https://github.com/Cyan4973/xxHash, Copyright (c) 2012-2024
+//   (`xxHash`, https://github.com/Cyan4973/xxHash, Copyright (c) 2012-2021
 //   Yann Collet, BSD-2-Clause). See `../THIRD_PARTY_NOTICES.md`.
 module hash.xxh64;
 

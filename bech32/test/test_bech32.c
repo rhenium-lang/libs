@@ -1,5 +1,11 @@
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-2-Clause AND MIT
+//
+// Third-party test vectors embedded in this file:
+//   - BIP-173 Bech32 & SegWit test vectors (Pieter Wuille, Greg Maxwell; BSD-2-Clause)
+//   - BIP-350 Bech32m & SegWit v1+ test vectors (Pieter Wuille; BSD-2-Clause)
+//   - Bitcoin Core Base58 test vectors (The Bitcoin Core developers; MIT)
+//   See `../../THIRD_PARTY_NOTICES.md` for full copyright and license texts.
 #include <stdalign.h>
 #include <stdint.h>
 #include <stdio.h>

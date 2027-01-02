@@ -28,7 +28,15 @@
 //! with kernel-only proofs (`domain_step=0`), `--verify-translation`, and
 //! `--checked-exports`.
 // Copyright (c) 2026 Stanislav Pidhorskyi <stpidhorskyi@gmail.com>
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
+//
+// Attribution (IETF RFC 7541):
+//   Static header table (Appendix A, 61 entries) and canonical Huffman code
+//   table (Appendix B, 256 symbols) follow IETF RFC 7541 ("HPACK: Header
+//   Compression for HTTP/2", Copyright (c) 2015 IETF Trust and the persons
+//   identified as authors of the code, Revised BSD License — referred to as
+//   "Simplified BSD License" in RFC 7541's boilerplate). See
+//   `../THIRD_PARTY_NOTICES.md`.
 module hpack.codec;
 
 // ============================================================================

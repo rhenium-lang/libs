@@ -32,9 +32,11 @@
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause
 //
 // Attribution (RFC 9649 & Google `libwebp`):
-//   Implements IETF RFC 9649 ("WebP Image Format", including §3.6.2.2.1's 120-entry
-//   2D plane-code distance table and spatial transforms) and aligns with Google's
-//   `libwebp` reference behavior (Copyright (c) 2010, 2011, Google Inc., BSD-3-Clause).
+//   Implements IETF RFC 9649 ("WebP Image Format", Copyright (c) 2024 IETF Trust
+//   and the persons identified as authors of the code, Revised BSD License,
+//   including §3.6.2.2.1's 120-entry 2D plane-code distance table and spatial
+//   transforms) and aligns with Google's `libwebp` reference behavior
+//   (Copyright (c) 2010, 2011, Google Inc., BSD-3-Clause).
 //   See `webp/README.md` and `../THIRD_PARTY_NOTICES.md`.
 module webp.vp8l;
 

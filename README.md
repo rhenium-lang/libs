@@ -165,7 +165,17 @@ All C-exported `rhn_*` entry points validate buffer sizes, metadata, and bounds 
 
 ## Build, Verify, and Test
 
-Prerequisites: `rheniumc`, `rhenium-verify-cert`, GNU Make, a C compiler (`cc`/`clang`/`gcc`), `ar`, and system `zlib-devel` + `libpng-devel` + `libjpeg-dev` (or runtime `libjpeg.so.62`) + `libwebp7` + `libwebpdemux2` + `libsnappy1v5` + `ffmpeg` + OpenSSL (`libssl-dev`/`openssl`) for differential C test suites.
+Prerequisites: `rheniumc`, `rhenium-verify-cert`, GNU Make, a C compiler (`cc`/`clang`/`gcc`), `ar`, and the optional system libraries/tools below for running differential C test suites and benchmarks (none of these are vendored in the repository or linked into any Rhenium library archive):
+
+| External Test / Benchmark Tool | License | Used By |
+| --- | --- | --- |
+| **zlib** (`-lz`, `<zlib.h>`) | `Zlib` | Differential cross-verification and benchmarking in `zlib/test/test_zlib.c`, `png/test/test_png_vs_libpng.c`, and `png/bench/bench_png.c` |
+| **libpng** (`-lpng`, `<png.h>`) | `libpng-2.0` | Differential cross-verification and benchmarking in `png/test/test_png_vs_libpng.c` and `png/bench/bench_png.c` |
+| **OpenSSL (`libcrypto`)** (`-lcrypto`) | `Apache-2.0` | Optional differential cross-verification and benchmarking in `crypto/test/test_crypto*.c`, `crypto/bench/bench_crypto.c`, and `asn1/test/test_asn1.c` |
+| **libjpeg / libjpeg-turbo** (`-ljpeg` / `libjpeg.so.62`) | `IJG` / `BSD-3-Clause` / `Zlib` | Differential cross-verification and encoder interop testing in `jpeg/test/test_jpeg.c` |
+| **libwebp & libwebpdemux** (`libwebp.so.7`, `libwebpdemux.so.2` via `dlopen`) | `BSD-3-Clause` | Optional still & animated WebP differential cross-verification and benchmarking in `webp/test/test_webp.c` and `webp/bench/bench_webp.c` |
+| **Snappy** (`libsnappy.so.1` via `dlopen`) | `BSD-3-Clause` | Optional differential cross-verification in `snappy/test/test_snappy.c` |
+| **FFmpeg** (`ffmpeg` CLI) | `LGPL-2.1-or-later` / `GPL-2.0-or-later` | Optional reference bitstream generation and differential audio/image testing in `ogg/test/test_ogg.c`, `vorbis/test/test_vorbis.c`, `flac/test/test_flac.c`, `mp3/test/test_mp3.c`, `webp/test/test_webp.c`, and `jpeg/test/test_jpeg.c` |
 
 ```bash
 # Build static archives, .rhi interfaces, C headers, and verify all 71 kernel-only .rhcert certificates
@@ -198,13 +208,16 @@ Original Rhenium code in this repository is dual-licensed under **Apache-2.0 OR 
 - **Direct ports, lineage & adapted reference tables:**
   - `zlib/zlib_deflate.rhn` (v1) — altered Rhenium port of `zlib 1.2.11` (`deflate.c` / `trees.c`, Zlib License).
   - `bdelta/` (`bdelta_codec.rhn`, `bdelta_range.rhn`) — verified pure-Rhenium port of Stanislav Pidhorskyi's modified C++ `bdelta` carrying lineage from Joseph Adams' original 2011 MIT-licensed `bdelta`.
-  - `jpeg/jpeg_codec.rhn` — 13-bit fixed-point Loeffler IDCT/FDCT, colorspace precedence, fancy upsampling, and Huffman/arithmetic decoding conventions following the Independent JPEG Group (`jidctint.c`/`jfdctint.c`/`jdarith.c`, IJG License) and `libjpeg-turbo` (BSD-3-Clause / Zlib).
+  - `jpeg/jpeg_codec.rhn` — 13-bit fixed-point Loeffler IDCT/FDCT, colorspace precedence, fancy upsampling, and Huffman/arithmetic decoding conventions following the Independent JPEG Group (`jidctint.c`/`jfdctint.c`/`jdarith.c`, IJG License; `libjpeg-turbo` 3.1.0 [`jpeg/README.ijg`](jpeg/README.ijg) included unmodified) and `libjpeg-turbo` (BSD-3-Clause / Zlib).
   - `ogg/ogg_stream.rhn`, `vorbis/vorbis_decoder.rhn`, `flac/` — RFC 3533 / Vorbis I / RFC 9639 implementations preserving Xiph.Org Foundation `libogg`, `libvorbis` (including `FLOOR1_fromdB_LOOKUP`), and `libFLAC` notices (BSD-3-Clause).
-  - `webp/` — RFC 6386 normative VP8 tables (`webp_vp8.rhn`, Google Inc. BSD-3-Clause per RFC 6386 §20.26 & IETF Trust Revised BSD License) and RFC 9649 VP8L / container (`webp_vp8l.rhn`, `webp_codec.rhn`) preserving Google Inc. `libwebp` notices (BSD-3-Clause).
+  - `webp/` — RFC 6386 normative VP8 tables (`webp_vp8.rhn`, Google Inc. BSD-3-Clause per RFC 6386 §20.26 & IETF Trust Revised BSD License) and RFC 9649 VP8L / container (`webp_vp8l.rhn`, `webp_codec.rhn`, IETF Trust Revised BSD License & Google Inc. `libwebp` BSD-3-Clause).
+  - `hpack/hpack_codec.rhn` — RFC 7541 Appendix A static header table and Appendix B Huffman code table (IETF Trust Revised BSD License).
   - `mp3/mp3_decoder.rhn` — compact ISO/IEC 11172-3 / 13818-3 Layer III tables and transforms adapted from `minimp3` (CC0-1.0).
 - **Algorithm- & specification-reference attributions:**
-  - `zlib` inflate v1/v2 & deflate v2 (`libdeflate`, MIT + `zlib`, Zlib); `decimal` (`fast_float`, Apache-2.0 / MIT / BSL-1.0); `json_pull` (`simdjson`, Apache-2.0 / MIT); `lz4` & `hash/xxh64` (Yann Collet `lz4`/`xxHash`, BSD-2-Clause); `png` (`libpng`, `libpng-2.0`); `snappy` (Google `snappy`, BSD-3-Clause); `qoi` (Dominic Szablewski `qoi`, MIT); `regex` (Google/Russ Cox `RE2` & Thompson NFA, BSD-3-Clause); `crypto` (BLAKE3, CC0-1.0 / Apache-2.0; Daniel J. Bernstein Curve25519/Ed25519/ChaCha20/Poly1305); `hash/siphash` (Aumasson & Bernstein, CC0-1.0); `base/base64` (Muła & Lemire `fastbase64`, BSD-2-Clause); and `time/time_rfc3339` (Howard Hinnant civil-calendar algorithms, Public Domain / MIT).
+  - `zlib` inflate v1/v2 & deflate v2 (`libdeflate`, MIT + `zlib`, Zlib); `decimal` (`fast_float`, Apache-2.0 / MIT); `json_pull` (`simdjson`, Apache-2.0 / MIT); `lz4` & `hash/xxh64` (Yann Collet `lz4`/`xxHash`, BSD-2-Clause); `png` (`libpng`, `libpng-2.0`); `snappy` (Google `snappy`, BSD-3-Clause); `qoi` (Dominic Szablewski `qoi`, MIT); `regex` (Google/Russ Cox `RE2` & Thompson NFA, BSD-3-Clause); `crypto` (BLAKE3, CC0-1.0 / Apache-2.0; Daniel J. Bernstein Curve25519/Ed25519/ChaCha20/Poly1305); `hash/siphash` & `collections/lru` (SipHash by Aumasson & Bernstein); `base/base64` (Muła, Klomp & Lemire `fastbase64`, BSD-2-Clause); and `time/time_rfc3339` (Howard Hinnant civil-calendar algorithms, Public Domain / MIT).
+- **Test vectors:**
+  - `crypto/test/blake3_official_vectors.h` (BLAKE3 official test vectors, `CC0-1.0 OR Apache-2.0`) and `bech32/test/test_bech32.c` (BIP-173 / BIP-350 `BSD-2-Clause` and Bitcoin Core Base58 `MIT` test vectors).
 - **Public-specification modules:**
   - Remaining modules implement public IETF RFC, ISO/IEC, ITU-T, NIST FIPS/SP, W3C, System V gABI, PKWARE APPNOTE, BIP-173/350, SemVer, TOML, MessagePack, GIF/BMP/WAV, and CSV/INI standards, differentially cross-verified against system reference binaries in test suites.
 
-All preserved upstream licenses (`Zlib`, `MIT`, `Apache-2.0`, `BSL-1.0`, `BSD-2-Clause`, `BSD-3-Clause`, `IJG`, `libpng-2.0`, `CC0-1.0`) are permissive, compatible with `Apache-2.0 OR MIT`, and documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+All preserved upstream licenses (`Zlib`, `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `IJG`, `libpng-2.0`, `CC0-1.0`) are permissive, compatible with `Apache-2.0 OR MIT`, and documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -15,9 +15,10 @@
 // SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-2-Clause
 //
 // Attribution: SIMD Base64 lane-reordering formulation draws from
-// Wojciech Muła & Daniel Lemire (`fastbase64`, Copyright (c) 2015-2018
-// Wojciech Muła and Daniel Lemire, BSD-2-Clause). Full notice in
-// THIRD_PARTY_NOTICES.md.
+// Wojciech Muła, Alfred Klomp & Daniel Lemire (`fastbase64`,
+// https://github.com/lemire/fastbase64, Copyright (c) 2015-2016 Wojciech Muła,
+// Alfred Klomp, Daniel Lemire, BSD-2-Clause). Full notice in
+// `../THIRD_PARTY_NOTICES.md`.
 module base.base64;
 
 pub const i32 ERR_OK = 0;

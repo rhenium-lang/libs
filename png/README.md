@@ -82,3 +82,7 @@ Pass `--target aarch64-unknown-linux-gnu` to cross-compile all 5 modules to ARM6
 | Gray8 (1 MiB) Decode L1+Sub | 151.0 MiB/s (6.6 ms) | 89.1 MiB/s (11.2 ms) | — | Byte-exact |
 
 Path A (default) emits 8 KiB IDAT chunks with the `zlib 1.2.11` deflate bitstream and is verified SHA-256 byte-identical to `libpng 1.6.37` / `zlib 1.2.11` on all four 1024×1024 L1/L6 benchmark fixtures above (images where `libpng` selects a smaller zlib window header or edge settings such as level 0 stored-block framing can differ in framing bytes while decoding identically). Path B (`--cfg fast_encode` or `rhn_png_encode_fast`) trades strict byte-identity for single-IDAT framing and shorter hash-chain search at L6 (e.g., 2.05× faster on Photo-like L6+Adaptive with a +4.17% / +39,401 B file-size increase, while remaining RFC 2083 compliant).
+
+## License
+
+Dual-licensed under [Apache-2.0](../LICENSE-APACHE) or [MIT](../LICENSE-MIT), at your option. See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for upstream copyright and license notices.

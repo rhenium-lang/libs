@@ -40,3 +40,7 @@ Every `export c` symbol ships with a `<sym>_checked` wrapper (`--checked-exports
 ```bash
 make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verify-cert
 ```
+
+## License
+
+Dual-licensed under [Apache-2.0](../LICENSE-APACHE) or [MIT](../LICENSE-MIT), at your option.

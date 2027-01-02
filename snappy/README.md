@@ -53,3 +53,7 @@ make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verif
 ```
 
 If system `libsnappy.so.1` is present at runtime, `test_snappy` automatically runs bidirectional differential verification against `libsnappy` in addition to golden byte-level spec vectors, mutation fuzzing, and 60+ adversarial tests.
+
+## License
+
+Dual-licensed under [Apache-2.0](../LICENSE-APACHE) or [MIT](../LICENSE-MIT), at your option. See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for upstream copyright and license notices.
