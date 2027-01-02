@@ -223,3 +223,19 @@ Original Rhenium code in this repository is dual-licensed under **Apache-2.0 OR 
   - Remaining modules implement public IETF RFC, ISO/IEC, ITU-T, NIST FIPS/SP, W3C, System V gABI, PKWARE APPNOTE, BIP-173/350, SemVer, TOML, MessagePack, GIF/BMP/WAV, and CSV/INI standards, differentially cross-verified against system reference binaries in test suites.
 
 All preserved upstream licenses (`Zlib`, `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `IJG`, `libpng-2.0`, `CC0-1.0`) are permissive, compatible with `Apache-2.0 OR MIT`, and documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### Vendoring Individual Libraries
+
+If you copy one or more library folders into another repository instead of consuming the full `rhenium-lang/libs` tree, keep the root license and notice files alongside the copied directories so all relative `../THIRD_PARTY_NOTICES.md` references remain valid:
+
+```text
+vendor/rhenium-libs/
+  LICENSE-APACHE
+  LICENSE-MIT
+  THIRD_PARTY_NOTICES.md
+  <lib>/
+```
+
+- **Sibling dependencies:** Copy any sibling library folder imported by the library you vendor — `archive/`, `png/`, and `zip/` import `zlib/`; `vorbis/` imports `ogg/`; `bdelta/` imports `hash/` and `lz4/`; `bech32/` imports `crypto/`; and `json_pull/` and `toml/` import `decimal/`.
+- **IJG notice for `jpeg/`:** Keep `jpeg/README.ijg` unmodified alongside `jpeg/jpeg_codec.rhn` when vendoring `jpeg/`.
+- **Binary distributions:** When distributing compiled executables or archives built from libraries with upstream notices, reproduce the applicable copyright notices and license conditions from [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (and the IJG acknowledgment for `jpeg/`) in your product documentation.

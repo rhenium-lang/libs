@@ -13,7 +13,7 @@ Where modules in `rhenium-lang/libs` port upstream code, adapt fixed-point routi
 - **Upstream project:** [https://www.zlib.net/](https://www.zlib.net/)
 - **Upstream version:** 1.2.11 (January 15, 2017)
 - **Effective SPDX:** `(Apache-2.0 OR MIT) AND Zlib` (`zlib_deflate.rhn`); `(Apache-2.0 OR MIT) AND MIT AND Zlib` (`zlib_inflate.rhn`, `zlib_inflate_v2.rhn`, `zlib_deflate_v2.rhn`)
-- **Altered-source notice:** `zlib/zlib_deflate.rhn` is an altered Rhenium port of zlib 1.2.11's `deflate.c` (hash-chain LZ77 matcher and level configuration table) and `trees.c` (Huffman tree construction, bit-length limiting, and block flushing), rewritten in statically verified Rhenium with explicit SIMD match extension, optional `--cfg fast_encode` presets, and static safety proofs. It is **not** the original C `zlib` software. `zlib_inflate_v2.rhn` and `zlib_deflate_v2.rhn` also retain the zlib notice inline alongside `libdeflate`, while `zlib_inflate.rhn` carries an attribution pointer to this file.
+- **Altered-source notice:** `zlib/zlib_deflate.rhn` is an altered Rhenium port of zlib 1.2.11's `deflate.c` (hash-chain LZ77 matcher and level configuration table) and `trees.c` (Huffman tree construction, bit-length limiting, and block flushing), rewritten in statically verified Rhenium with explicit SIMD match extension, optional `--cfg fast_encode` presets, and static safety proofs. It is **not** the original C `zlib` software. `zlib_inflate.rhn`, `zlib_inflate_v2.rhn`, and `zlib_deflate_v2.rhn` also retain the `zlib` and `libdeflate` notices inline.
 - **License:** zlib License (verbatim notice below, preserved unaltered per clause 3):
 
 ```text
@@ -257,7 +257,7 @@ notice, this list of conditions and the following disclaimer.
 notice, this list of conditions and the following disclaimer in the
 documentation and/or other materials provided with the distribution.
 
-- Neither the name of the Xiph.Org Foundation nor the names of its
+- Neither the name of the Xiph.org Foundation nor the names of its
 contributors may be used to endorse or promote products derived from
 this software without specific prior written permission.
 
@@ -278,7 +278,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 - **Upstream project & specifications:** [https://chromium.googlesource.com/webm/libwebp](https://chromium.googlesource.com/webm/libwebp), [IETF RFC 6386](https://www.rfc-editor.org/rfc/rfc6386) (*VP8 Data Format and Decoding Guide*, November 2011, §20.26), and [IETF RFC 9649](https://www.rfc-editor.org/rfc/rfc9649) (*WebP Image Format*)
 - **Effective SPDX:** `(Apache-2.0 OR MIT) AND BSD-3-Clause`
-- **Attribution notice:** `webp/webp_vp8.rhn` incorporates the normative VP8 probability, dequantization, zigzag, and coefficient-band tables from RFC 6386 for lossy keyframe decoding and encoding; `webp/webp_vp8l.rhn` and `webp/webp_codec.rhn` implement RFC 9649 (including the §3.6.2.2.1 120-entry 2D distance map, spatial/alpha transforms, `RIFF/WEBP` container, and `ANIM`/`ANMF` non-premultiplied compositing following `libwebp`/`libwebpdemux`). Both Google Inc.'s `libwebp` / RFC 6386 §20.26 BSD-3-Clause notice and the IETF Trust RFC 6386 code-component Revised BSD License notice are reproduced below:
+- **Attribution notice:** `webp/webp_vp8.rhn` incorporates the normative VP8 probability, dequantization, zigzag, and coefficient-band tables from RFC 6386 for lossy keyframe decoding and encoding; `webp/webp_vp8l.rhn` and `webp/webp_codec.rhn` implement RFC 9649 (including the §3.6.2.2.1 120-entry 2D distance map, spatial/alpha transforms, `RIFF/WEBP` container, and `ANIM`/`ANMF` non-premultiplied compositing following `libwebp`/`libwebpdemux`). The Google Inc. `libwebp` / RFC 6386 §20.26 BSD-3-Clause notice and the IETF Trust RFC 6386 and RFC 9649 code-component Revised BSD License notices are reproduced below:
 
 #### Google Inc. `libwebp` & IETF RFC 6386 §20.26 (BSD-3-Clause)
 
