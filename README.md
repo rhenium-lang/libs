@@ -2,7 +2,7 @@
 
 Statically verified, zero-`unsafe`, `--no-abort-alloc` codec, media, crypto, networking, and parsing libraries written in pure Rhenium. Each library compiles to a native static archive (`.a`), binary `.rhi` module interfaces, drop-in C ABI headers (`.h`), and offline-verifiable kernel-only `.rhcert` proof certificates (`domain_step=0`, 100% elementary kernel-checked witnesses) with `--verify-translation` and zero Rhenium runtime dependencies (43 of 45 libraries and `zlib` v2 / `png.filters` also have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`).
 
-All **45 standalone libraries (74 modules, 115,769 kernel-only proof obligations, `domain_step=0`)** are continuously built, certified, and tested on both `x86_64` and `aarch64`.
+All **45 standalone libraries (74 modules, 117,462 kernel-only proof obligations, `domain_step=0`)** are continuously built, certified, and tested on both `x86_64` and `aarch64`.
 
 ---
 
@@ -44,7 +44,7 @@ All **45 standalone libraries (74 modules, 115,769 kernel-only proof obligations
 
 | Library | Modules | Description | Verified Obligations |
 | --- | --- | --- | ---: |
-| [`crypto/`](crypto/README.md) | `crypto.chacha20_poly1305`, `crypto.sha256`, `crypto.blake3`, `crypto.sha512`, `crypto.aes_gcm`, `crypto.x25519`, `crypto.ed25519` | Constant-time `secret`-typed RFC 8439 ChaCha20-Poly1305, FIPS 180-4 SHA-256/384/512 + RFC 4231 HMAC + RFC 5869 HKDF, SIMD BLAKE3, table-free bitsliced AES-128/256-GCM, RFC 7748 X25519, and RFC 8032 strict Ed25519 with `--checked-exports` | 6,813 (1,356 + 479 + 2,123 + 885 + 1,245 + 310 + 415) |
+| [`crypto/`](crypto/README.md) | `crypto.chacha20_poly1305`, `crypto.sha256`, `crypto.blake3`, `crypto.sha512`, `crypto.aes_gcm`, `crypto.x25519`, `crypto.ed25519` | Constant-time `secret`-typed RFC 8439 ChaCha20-Poly1305 (runtime-dispatched AVX-512 / AVX-512VL / AVX2 ChaCha20 & radix-$2^{26}$ Poly1305 with 8 KiB pipelined `seal`, fused small-message `seal`, and portable 128-bit SSE2/NEON ChaCha20 + scalar radix-$2^{64}$ Poly1305 fallback), FIPS 180-4 SHA-256 (runtime-dispatched 2-block SIMD schedule + BMI2 `rorx`) & SHA-384/512 + RFC 4231 HMAC + RFC 5869 HKDF, SIMD BLAKE3, table-free bitsliced AES-128/256-GCM, RFC 7748 X25519, and RFC 8032 strict Ed25519 with `--checked-exports` | 8,506 (2,385 + 1,143 + 2,123 + 885 + 1,245 + 310 + 415) |
 | [`asn1/`](asn1/README.md) | `asn1.der`, `asn1.x509` | Strict ITU-T X.690 DER cursor parser and RFC 5280 X.509v3 certificate inspector (zero-alloc spans, inner/outer alg-ID match, duplicate extension rejection, BasicConstraints, KeyUsage, SAN, UTC/GeneralizedTime epoch parsing) with `--checked-exports` | 1,608 (923 + 685) |
 | [`hash/`](hash/README.md) | `hash.crc32c`, `hash.xxh64`, `hash.siphash` | Slice-by-8 RFC 3720 CRC-32C (Castagnoli), streaming + one-shot xxHash64, and `secret`-typed constant-time SipHash-2-4 & SipHash-1-3 keyed PRF with `--checked-exports` | 502 (63 + 201 + 238) |
 
@@ -202,7 +202,7 @@ For reproducible same-LLVM head-to-head benchmarks against `fast_float`, `liblz4
 
 ### Language & Runtime Footprint
 
-All **45 libraries (74 modules, 115,769 kernel-only proof obligations, `domain_step=0`)** are written in pure Rhenium with zero `unsafe` blocks and zero external C/C++ codec runtime dependencies. **43 of 45 libraries** (plus `zlib` v2 and `png.filters`) have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`.
+All **45 libraries (74 modules, 117,462 kernel-only proof obligations, `domain_step=0`)** are written in pure Rhenium with zero `unsafe` blocks and zero external C/C++ codec runtime dependencies. **43 of 45 libraries** (plus `zlib` v2 and `png.filters`) have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`.
 
 ### Licensing & Attribution
 

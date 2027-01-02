@@ -1,7 +1,7 @@
 # Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 .DELETE_ON_ERROR:
-.PHONY: all lib verify check test test-negative test-rhenium-clients bench clean
+.PHONY: all lib verify check test test-portable test-negative test-rhenium-clients bench clean
 
 RHENIUMC            ?= rheniumc
 RHENIUM_VERIFY_CERT ?= rhenium-verify-cert
@@ -111,7 +111,7 @@ $(LIB): $(OBJS)
 
 verify: $(CERTS)
 	@for c in $(CERTS); do \
-		echo "Verifying $$c (--minimal-tcb)..."; \
+		echo "Verifying $$c (kernel-only)..."; \
 		"$(RHENIUM_VERIFY_CERT)" --minimal-tcb "$$c" || exit 1; \
 	done
 
@@ -168,11 +168,17 @@ test-negative:
 test-rhenium-clients: $(IFACES)
 	"$(RHENIUMC)" test/pos_streaming_clients.rhn --check --minimal-tcb -I "$(IFACE_DIR)"
 	"$(RHENIUMC)" test/pos_modern_clients.rhn --check --minimal-tcb -I "$(IFACE_DIR)"
-	@echo "PASS: native Rhenium streaming & modern crypto client contracts compose cleanly under --minimal-tcb"
+	@echo "PASS: native Rhenium streaming & modern crypto client contracts compose cleanly under kernel-only verification"
 
 test: lib test-negative test-rhenium-clients $(BUILD_DIR)/test_crypto $(BUILD_DIR)/test_crypto_modern
 	"$(RUN_DIR)/test_crypto"
 	"$(RUN_DIR)/test_crypto_modern"
+
+test-portable:
+	"$(MAKE)" test \
+		BUILD_DIR="$(BUILD_DIR)_portable" \
+		IFACE_DIR="$(IFACE_DIR)_portable" \
+		RHN_FLAGS="$(RHN_FLAGS) -D FORCE_PORTABLE_CRYPTO"
 
 check: test
 
@@ -180,4 +186,4 @@ bench: lib $(BUILD_DIR)/bench_crypto
 	"$(RUN_DIR)/bench_crypto"
 
 clean:
-	rm -rf "$(BUILD_DIR)" "$(IFACE_DIR)"
+	rm -rf "$(BUILD_DIR)" "$(IFACE_DIR)" "$(BUILD_DIR)_portable" "$(IFACE_DIR)_portable"

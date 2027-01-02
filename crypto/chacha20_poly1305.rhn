@@ -12,12 +12,23 @@
 //!     the 10 double-rounds and vectorized 4x4 `vzip`/`vshuffle` transpose) compiles to
 //!     native SSE2 on baseline x86-64 and NEON on AArch64 with zero `unsafe`.
 //!   - Portable 1-block 128-bit SIMD (`secret u32x4`) handles 64-byte blocks and tails.
-//!   - Runtime `cpu_has` dispatch automatically upgrades to 16-block AVX-512 (`u32x16`)
-//!     and 8-block AVX2 (`u32x8`) on capable x86-64 CPUs; cross-architecture feature
-//!     checks fold to `false` at codegen.
-//!   - AEAD `seal` pipelines encryption and Poly1305 authentication in 4 KiB L1-resident
-//!     chunks with zero stack bounce buffer.
-//!   - Radix-2^64 Poly1305 uses `mul_wide_u64`, `addc_u64`, and branchless `ct_select`.
+//!   - Runtime `cpu_has` dispatch upgrades bulk ChaCha20 (>= 512 B) to 8-block 256-bit
+//!     AVX-512VL / AVX2 (`u32x8`) and bulk Poly1305 (>= 256 B) to 2x4-way AVX-512VL
+//!     (`u64x4`) or 4-way AVX2 radix-2^26 kernels. On baseline `--mcpu=generic` or
+//!     AVX-512 target builds (`!target_has("avx2") || target_has("avx512f")`), runtime
+//!     `cpu_has("avx512f,avx512vl")` further upgrades bulk ChaCha20 (>= 1024 B) to
+//!     16-block 512-bit AVX-512 (`u32x16`) and bulk Poly1305 (>= 512 B) to 2x8-way
+//!     AVX-512 (`u64x8`); AVX2-baseline non-AVX-512 targets (such as `--mcpu=x86-64-v3`)
+//!     select the 256-bit AVX-512VL kernels to avoid 512-bit vector splitting.
+//!   - When `cpu_has("avx2")` is available, AEAD `seal` fuses block-0 OTP and block-1
+//!     payload encryption for 1..64-byte messages (2-block `u32x8` SIMD, upgrading to
+//!     AVX-512VL when available) and streams messages >= 512 B through an 8 KiB
+//!     ChaCha20 + Poly1305 pipeline with precomputed key powers and no stack bounce
+//!     buffer. Portable builds retain 4 KiB chunks.
+//!   - Scalar tails and portable builds use radix-2^64 Poly1305 with `mul_wide_u64`,
+//!     `addc_u64`, and branchless `ct_select`.
+//!   - Cross-architecture `cpu_has` checks fold to `false` at codegen, and compiling
+//!     with `-D FORCE_PORTABLE_CRYPTO` disables x86 runtime SIMD dispatch for testing.
 //!
 //! Security notes for callers:
 //!   - Nonces MUST be unique per key (RFC 8439 Section 2.8).
@@ -60,6 +71,11 @@ pub const u64 CHACHA20_MAX_STREAM_BYTES = 274_877_906_944u64;
 inline secret u8 ct_opaque_zero_u8() {
     const secret bool f = false;
     return ct_select(f, 1u8, 0u8);
+}
+
+inline secret u32 ct_opaque_zero_u32() {
+    const secret bool f = false;
+    return ct_select(f, 1u32, 0u32);
 }
 
 inline secret u64 ct_opaque_zero_u64() {
@@ -133,6 +149,14 @@ requires shift >= 1 && shift <= 31
     }
 }
 
+inline target_feature("avx512f,avx512vl") secret u32x8 vrotl32_8_vl(secret u32x8 v, u32 shift)
+requires shift >= 1 && shift <= 31
+{
+    wrapping {
+        return (v << shift) | (v >> (32u32 - shift));
+    }
+}
+
 inline target_feature("avx512f,avx512vl") secret u32x16 vrotl32_16(secret u32x16 v, u32 shift)
 requires shift >= 1 && shift <= 31
 {
@@ -170,6 +194,39 @@ inline void qround_x4(
     b = vrotl32_4(b, 7u32);
 }
 
+inline target_feature("avx2") void qround4_x8(
+    out secret u32x8 a0, out secret u32x8 a1, out secret u32x8 a2, out secret u32x8 a3,
+    out secret u32x8 b0, out secret u32x8 b1, out secret u32x8 b2, out secret u32x8 b3,
+    out secret u32x8 c0, out secret u32x8 c1, out secret u32x8 c2, out secret u32x8 c3,
+    out secret u32x8 d0, out secret u32x8 d1, out secret u32x8 d2, out secret u32x8 d3
+)
+{
+    wrapping {
+        a0 += b0; a1 += b1; a2 += b2; a3 += b3;
+        d0 ^= a0; d1 ^= a1; d2 ^= a2; d3 ^= a3;
+    }
+    d0 = vrotl32_8(d0, 16u32); d1 = vrotl32_8(d1, 16u32);
+    d2 = vrotl32_8(d2, 16u32); d3 = vrotl32_8(d3, 16u32);
+    wrapping {
+        c0 += d0; c1 += d1; c2 += d2; c3 += d3;
+        b0 ^= c0; b1 ^= c1; b2 ^= c2; b3 ^= c3;
+    }
+    b0 = vrotl32_8(b0, 12u32); b1 = vrotl32_8(b1, 12u32);
+    b2 = vrotl32_8(b2, 12u32); b3 = vrotl32_8(b3, 12u32);
+    wrapping {
+        a0 += b0; a1 += b1; a2 += b2; a3 += b3;
+        d0 ^= a0; d1 ^= a1; d2 ^= a2; d3 ^= a3;
+    }
+    d0 = vrotl32_8(d0, 8u32); d1 = vrotl32_8(d1, 8u32);
+    d2 = vrotl32_8(d2, 8u32); d3 = vrotl32_8(d3, 8u32);
+    wrapping {
+        c0 += d0; c1 += d1; c2 += d2; c3 += d3;
+        b0 ^= c0; b1 ^= c1; b2 ^= c2; b3 ^= c3;
+    }
+    b0 = vrotl32_8(b0, 7u32); b1 = vrotl32_8(b1, 7u32);
+    b2 = vrotl32_8(b2, 7u32); b3 = vrotl32_8(b3, 7u32);
+}
+
 inline target_feature("avx2") void qround_x8(
     out secret u32x8 a,
     out secret u32x8 b,
@@ -199,33 +256,101 @@ inline target_feature("avx2") void qround_x8(
     b = vrotl32_8(b, 7u32);
 }
 
-inline target_feature("avx512f,avx512vl") void qround_x16(
-    out secret u32x16 a,
-    out secret u32x16 b,
-    out secret u32x16 c,
-    out secret u32x16 d
+// Interleaved 4-column ChaCha20 quarter-round executing all 4 independent
+// columns in lockstep to expose instruction-level parallelism.
+inline target_feature("avx512f,avx512vl") void qround4_x8_vl(
+    out secret u32x8 a0, out secret u32x8 a1, out secret u32x8 a2, out secret u32x8 a3,
+    out secret u32x8 b0, out secret u32x8 b1, out secret u32x8 b2, out secret u32x8 b3,
+    out secret u32x8 c0, out secret u32x8 c1, out secret u32x8 c2, out secret u32x8 c3,
+    out secret u32x8 d0, out secret u32x8 d1, out secret u32x8 d2, out secret u32x8 d3
+)
+{
+    wrapping {
+        a0 += b0; a1 += b1; a2 += b2; a3 += b3;
+        d0 ^= a0; d1 ^= a1; d2 ^= a2; d3 ^= a3;
+    }
+    d0 = vrotl32_8_vl(d0, 16u32); d1 = vrotl32_8_vl(d1, 16u32);
+    d2 = vrotl32_8_vl(d2, 16u32); d3 = vrotl32_8_vl(d3, 16u32);
+    wrapping {
+        c0 += d0; c1 += d1; c2 += d2; c3 += d3;
+        b0 ^= c0; b1 ^= c1; b2 ^= c2; b3 ^= c3;
+    }
+    b0 = vrotl32_8_vl(b0, 12u32); b1 = vrotl32_8_vl(b1, 12u32);
+    b2 = vrotl32_8_vl(b2, 12u32); b3 = vrotl32_8_vl(b3, 12u32);
+    wrapping {
+        a0 += b0; a1 += b1; a2 += b2; a3 += b3;
+        d0 ^= a0; d1 ^= a1; d2 ^= a2; d3 ^= a3;
+    }
+    d0 = vrotl32_8_vl(d0, 8u32); d1 = vrotl32_8_vl(d1, 8u32);
+    d2 = vrotl32_8_vl(d2, 8u32); d3 = vrotl32_8_vl(d3, 8u32);
+    wrapping {
+        c0 += d0; c1 += d1; c2 += d2; c3 += d3;
+        b0 ^= c0; b1 ^= c1; b2 ^= c2; b3 ^= c3;
+    }
+    b0 = vrotl32_8_vl(b0, 7u32); b1 = vrotl32_8_vl(b1, 7u32);
+    b2 = vrotl32_8_vl(b2, 7u32); b3 = vrotl32_8_vl(b3, 7u32);
+}
+
+inline target_feature("avx512f,avx512vl") void qround_x8_vl(
+    out secret u32x8 a,
+    out secret u32x8 b,
+    out secret u32x8 c,
+    out secret u32x8 d
 )
 {
     wrapping {
         a += b;
         d ^= a;
     }
-    d = vrotl32_16(d, 16u32);
+    d = vrotl32_8_vl(d, 16u32);
     wrapping {
         c += d;
         b ^= c;
     }
-    b = vrotl32_16(b, 12u32);
+    b = vrotl32_8_vl(b, 12u32);
     wrapping {
         a += b;
         d ^= a;
     }
-    d = vrotl32_16(d, 8u32);
+    d = vrotl32_8_vl(d, 8u32);
     wrapping {
         c += d;
         b ^= c;
     }
-    b = vrotl32_16(b, 7u32);
+    b = vrotl32_8_vl(b, 7u32);
+}
+
+inline target_feature("avx512f,avx512vl") void qround4_x16(
+    out secret u32x16 a0, out secret u32x16 a1, out secret u32x16 a2, out secret u32x16 a3,
+    out secret u32x16 b0, out secret u32x16 b1, out secret u32x16 b2, out secret u32x16 b3,
+    out secret u32x16 c0, out secret u32x16 c1, out secret u32x16 c2, out secret u32x16 c3,
+    out secret u32x16 d0, out secret u32x16 d1, out secret u32x16 d2, out secret u32x16 d3
+)
+{
+    wrapping {
+        a0 += b0; a1 += b1; a2 += b2; a3 += b3;
+        d0 ^= a0; d1 ^= a1; d2 ^= a2; d3 ^= a3;
+    }
+    d0 = vrotl32_16(d0, 16u32); d1 = vrotl32_16(d1, 16u32);
+    d2 = vrotl32_16(d2, 16u32); d3 = vrotl32_16(d3, 16u32);
+    wrapping {
+        c0 += d0; c1 += d1; c2 += d2; c3 += d3;
+        b0 ^= c0; b1 ^= c1; b2 ^= c2; b3 ^= c3;
+    }
+    b0 = vrotl32_16(b0, 12u32); b1 = vrotl32_16(b1, 12u32);
+    b2 = vrotl32_16(b2, 12u32); b3 = vrotl32_16(b3, 12u32);
+    wrapping {
+        a0 += b0; a1 += b1; a2 += b2; a3 += b3;
+        d0 ^= a0; d1 ^= a1; d2 ^= a2; d3 ^= a3;
+    }
+    d0 = vrotl32_16(d0, 8u32); d1 = vrotl32_16(d1, 8u32);
+    d2 = vrotl32_16(d2, 8u32); d3 = vrotl32_16(d3, 8u32);
+    wrapping {
+        c0 += d0; c1 += d1; c2 += d2; c3 += d3;
+        b0 ^= c0; b1 ^= c1; b2 ^= c2; b3 ^= c3;
+    }
+    b0 = vrotl32_16(b0, 7u32); b1 = vrotl32_16(b1, 7u32);
+    b2 = vrotl32_16(b2, 7u32); b3 = vrotl32_16(b3, 7u32);
 }
 
 // ============================================================================
@@ -546,138 +671,276 @@ modifies output
 }
 
 // ============================================================================
-// High-Throughput AVX2 8-Block Parallel ChaCha20 (512 bytes/call)
-// Vectorized in-lane 4x4 transpose (`vpunpckldq`/`vpunpckhdq`/`vpunpcklqdq`).
+// AVX2 & AVX-512VL 8-Block Parallel ChaCha20 (512 bytes/iter)
+// Full-width 256-bit `u32x8` transpose directly into 32-byte half-blocks.
 // ============================================================================
 
-inline target_feature("avx2") void store_t8x4_secret(
-    secret u32x8 a,
-    secret u32x8 b,
-    secret u32x8 c,
-    secret u32x8 d,
+inline target_feature("avx2") void store_t8x8_secret_avx2(
+    secret u32x8 a0, secret u32x8 a1, secret u32x8 a2, secret u32x8 a3,
+    secret u32x8 b0, secret u32x8 b1, secret u32x8 b2, secret u32x8 b3,
     const secret u8[] input,
     usize base_off,
-    usize row_byte_off,
+    usize half_byte_off,
     noalias secret u8[] output
 )
 requires input.len <= MAX_MSG_SIZE
 requires output.len == input.len
 requires base_off <= input.len
 requires base_off + 512 <= input.len
-requires row_byte_off <= 48
+requires half_byte_off <= 32
 modifies output
 {
-    const secret u32x8 t0 = vshuffle(a, b, 0, 8, 1, 9, 4, 12, 5, 13);
-    const secret u32x8 t1 = vshuffle(a, b, 2, 10, 3, 11, 6, 14, 7, 15);
-    const secret u32x8 t2 = vshuffle(c, d, 0, 8, 1, 9, 4, 12, 5, 13);
-    const secret u32x8 t3 = vshuffle(c, d, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 t0 = vshuffle(a0, a1, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 t2 = vshuffle(a2, a3, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 r0 = vshuffle(b0, b1, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 r2 = vshuffle(b2, b3, 0, 8, 1, 9, 4, 12, 5, 13);
+
     const secret u32x8 u0 = vshuffle(t0, t2, 0, 1, 8, 9, 4, 5, 12, 13);
+    const secret u32x8 w0 = vshuffle(r0, r2, 0, 1, 8, 9, 4, 5, 12, 13);
+    const usize p0 = base_off + half_byte_off;
+    const usize p4 = base_off + 256 + half_byte_off;
+    assert p0 + 32 <= input.len && p4 + 32 <= input.len;
+    assert p0 + 32 <= output.len && p4 + 32 <= output.len;
+    vstore_bytes(output, p0, vload_bytes(u32x8, input, p0) ^ vshuffle(u0, w0, 0, 1, 2, 3, 8, 9, 10, 11));
+    vstore_bytes(output, p4, vload_bytes(u32x8, input, p4) ^ vshuffle(u0, w0, 4, 5, 6, 7, 12, 13, 14, 15));
+
     const secret u32x8 u1 = vshuffle(t0, t2, 2, 3, 10, 11, 6, 7, 14, 15);
+    const secret u32x8 w1 = vshuffle(r0, r2, 2, 3, 10, 11, 6, 7, 14, 15);
+    const usize p1 = base_off + 64 + half_byte_off;
+    const usize p5 = base_off + 320 + half_byte_off;
+    assert p1 + 32 <= input.len && p5 + 32 <= input.len;
+    assert p1 + 32 <= output.len && p5 + 32 <= output.len;
+    vstore_bytes(output, p1, vload_bytes(u32x8, input, p1) ^ vshuffle(u1, w1, 0, 1, 2, 3, 8, 9, 10, 11));
+    vstore_bytes(output, p5, vload_bytes(u32x8, input, p5) ^ vshuffle(u1, w1, 4, 5, 6, 7, 12, 13, 14, 15));
+
+    const secret u32x8 t1 = vshuffle(a0, a1, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 t3 = vshuffle(a2, a3, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 r1 = vshuffle(b0, b1, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 r3 = vshuffle(b2, b3, 2, 10, 3, 11, 6, 14, 7, 15);
+
     const secret u32x8 u2 = vshuffle(t1, t3, 0, 1, 8, 9, 4, 5, 12, 13);
+    const secret u32x8 w2 = vshuffle(r1, r3, 0, 1, 8, 9, 4, 5, 12, 13);
+    const usize p2 = base_off + 128 + half_byte_off;
+    const usize p6 = base_off + 384 + half_byte_off;
+    assert p2 + 32 <= input.len && p6 + 32 <= input.len;
+    assert p2 + 32 <= output.len && p6 + 32 <= output.len;
+    vstore_bytes(output, p2, vload_bytes(u32x8, input, p2) ^ vshuffle(u2, w2, 0, 1, 2, 3, 8, 9, 10, 11));
+    vstore_bytes(output, p6, vload_bytes(u32x8, input, p6) ^ vshuffle(u2, w2, 4, 5, 6, 7, 12, 13, 14, 15));
+
     const secret u32x8 u3 = vshuffle(t1, t3, 2, 3, 10, 11, 6, 7, 14, 15);
-    secret u8[32] tmp;
-    vstore_bytes(tmp, 0, u0);
-    const usize p0 = base_off + row_byte_off;
-    const usize p4 = base_off + 256 + row_byte_off;
-    assert p0 + 16 <= input.len && p4 + 16 <= input.len;
-    vstore_bytes(output, p0, vload_bytes(u32x4, input, p0) ^ vload_bytes(u32x4, tmp, 0));
-    vstore_bytes(output, p4, vload_bytes(u32x4, input, p4) ^ vload_bytes(u32x4, tmp, 16));
-    vstore_bytes(tmp, 0, u1);
-    const usize p1 = base_off + 64 + row_byte_off;
-    const usize p5 = base_off + 320 + row_byte_off;
-    assert p1 + 16 <= input.len && p5 + 16 <= input.len;
-    vstore_bytes(output, p1, vload_bytes(u32x4, input, p1) ^ vload_bytes(u32x4, tmp, 0));
-    vstore_bytes(output, p5, vload_bytes(u32x4, input, p5) ^ vload_bytes(u32x4, tmp, 16));
-    vstore_bytes(tmp, 0, u2);
-    const usize p2 = base_off + 128 + row_byte_off;
-    const usize p6 = base_off + 384 + row_byte_off;
-    assert p2 + 16 <= input.len && p6 + 16 <= input.len;
-    vstore_bytes(output, p2, vload_bytes(u32x4, input, p2) ^ vload_bytes(u32x4, tmp, 0));
-    vstore_bytes(output, p6, vload_bytes(u32x4, input, p6) ^ vload_bytes(u32x4, tmp, 16));
-    vstore_bytes(tmp, 0, u3);
-    const usize p3 = base_off + 192 + row_byte_off;
-    const usize p7 = base_off + 448 + row_byte_off;
-    assert p3 + 16 <= input.len && p7 + 16 <= input.len;
-    assert p3 + 16 <= output.len && p7 + 16 <= output.len;
-    vstore_bytes(output, p3, vload_bytes(u32x4, input, p3) ^ vload_bytes(u32x4, tmp, 0));
-    vstore_bytes(output, p7, vload_bytes(u32x4, input, p7) ^ vload_bytes(u32x4, tmp, 16));
-    wipe_secret_slice(tmp);
+    const secret u32x8 w3 = vshuffle(r1, r3, 2, 3, 10, 11, 6, 7, 14, 15);
+    const usize p3 = base_off + 192 + half_byte_off;
+    const usize p7 = base_off + 448 + half_byte_off;
+    assert p3 + 32 <= input.len && p7 + 32 <= input.len;
+    assert p3 + 32 <= output.len && p7 + 32 <= output.len;
+    vstore_bytes(output, p3, vload_bytes(u32x8, input, p3) ^ vshuffle(u3, w3, 0, 1, 2, 3, 8, 9, 10, 11));
+    vstore_bytes(output, p7, vload_bytes(u32x8, input, p7) ^ vshuffle(u3, w3, 4, 5, 6, 7, 12, 13, 14, 15));
 }
 
-inline target_feature("avx2") void store_t8x4_wire(
-    secret u32x8 a,
-    secret u32x8 b,
-    secret u32x8 c,
-    secret u32x8 d,
+inline target_feature("avx2") void store_t8x8_wire_avx2(
+    secret u32x8 a0, secret u32x8 a1, secret u32x8 a2, secret u32x8 a3,
+    secret u32x8 b0, secret u32x8 b1, secret u32x8 b2, secret u32x8 b3,
     const secret u8[] input,
     usize base_off,
-    usize row_byte_off,
+    usize half_byte_off,
     noalias u8[] output
 )
 requires input.len <= MAX_MSG_SIZE
 requires output.len == input.len
 requires base_off <= input.len
 requires base_off + 512 <= input.len
-requires row_byte_off <= 48
+requires half_byte_off <= 32
 modifies output
 {
-    const secret u32x8 t0 = vshuffle(a, b, 0, 8, 1, 9, 4, 12, 5, 13);
-    const secret u32x8 t1 = vshuffle(a, b, 2, 10, 3, 11, 6, 14, 7, 15);
-    const secret u32x8 t2 = vshuffle(c, d, 0, 8, 1, 9, 4, 12, 5, 13);
-    const secret u32x8 t3 = vshuffle(c, d, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 t0 = vshuffle(a0, a1, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 t2 = vshuffle(a2, a3, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 r0 = vshuffle(b0, b1, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 r2 = vshuffle(b2, b3, 0, 8, 1, 9, 4, 12, 5, 13);
+
     const secret u32x8 u0 = vshuffle(t0, t2, 0, 1, 8, 9, 4, 5, 12, 13);
+    const secret u32x8 w0 = vshuffle(r0, r2, 0, 1, 8, 9, 4, 5, 12, 13);
+    const usize p0 = base_off + half_byte_off;
+    const usize p4 = base_off + 256 + half_byte_off;
+    assert p0 + 32 <= input.len && p4 + 32 <= input.len;
+    assert p0 + 32 <= output.len && p4 + 32 <= output.len;
+    vstore_bytes(output, p0, declassify(vload_bytes(u32x8, input, p0) ^ vshuffle(u0, w0, 0, 1, 2, 3, 8, 9, 10, 11)));
+    vstore_bytes(output, p4, declassify(vload_bytes(u32x8, input, p4) ^ vshuffle(u0, w0, 4, 5, 6, 7, 12, 13, 14, 15)));
+
     const secret u32x8 u1 = vshuffle(t0, t2, 2, 3, 10, 11, 6, 7, 14, 15);
+    const secret u32x8 w1 = vshuffle(r0, r2, 2, 3, 10, 11, 6, 7, 14, 15);
+    const usize p1 = base_off + 64 + half_byte_off;
+    const usize p5 = base_off + 320 + half_byte_off;
+    assert p1 + 32 <= input.len && p5 + 32 <= input.len;
+    assert p1 + 32 <= output.len && p5 + 32 <= output.len;
+    vstore_bytes(output, p1, declassify(vload_bytes(u32x8, input, p1) ^ vshuffle(u1, w1, 0, 1, 2, 3, 8, 9, 10, 11)));
+    vstore_bytes(output, p5, declassify(vload_bytes(u32x8, input, p5) ^ vshuffle(u1, w1, 4, 5, 6, 7, 12, 13, 14, 15)));
+
+    const secret u32x8 t1 = vshuffle(a0, a1, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 t3 = vshuffle(a2, a3, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 r1 = vshuffle(b0, b1, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 r3 = vshuffle(b2, b3, 2, 10, 3, 11, 6, 14, 7, 15);
+
     const secret u32x8 u2 = vshuffle(t1, t3, 0, 1, 8, 9, 4, 5, 12, 13);
+    const secret u32x8 w2 = vshuffle(r1, r3, 0, 1, 8, 9, 4, 5, 12, 13);
+    const usize p2 = base_off + 128 + half_byte_off;
+    const usize p6 = base_off + 384 + half_byte_off;
+    assert p2 + 32 <= input.len && p6 + 32 <= input.len;
+    assert p2 + 32 <= output.len && p6 + 32 <= output.len;
+    vstore_bytes(output, p2, declassify(vload_bytes(u32x8, input, p2) ^ vshuffle(u2, w2, 0, 1, 2, 3, 8, 9, 10, 11)));
+    vstore_bytes(output, p6, declassify(vload_bytes(u32x8, input, p6) ^ vshuffle(u2, w2, 4, 5, 6, 7, 12, 13, 14, 15)));
+
     const secret u32x8 u3 = vshuffle(t1, t3, 2, 3, 10, 11, 6, 7, 14, 15);
-    secret u8[32] tmp;
-    vstore_bytes(tmp, 0, u0);
-    const usize p0 = base_off + row_byte_off;
-    const usize p4 = base_off + 256 + row_byte_off;
-    assert p0 + 16 <= input.len && p4 + 16 <= input.len;
-    vstore_bytes(output, p0, declassify(vload_bytes(u32x4, input, p0) ^ vload_bytes(u32x4, tmp, 0)));
-    vstore_bytes(output, p4, declassify(vload_bytes(u32x4, input, p4) ^ vload_bytes(u32x4, tmp, 16)));
-    vstore_bytes(tmp, 0, u1);
-    const usize p1 = base_off + 64 + row_byte_off;
-    const usize p5 = base_off + 320 + row_byte_off;
-    assert p1 + 16 <= input.len && p5 + 16 <= input.len;
-    vstore_bytes(output, p1, declassify(vload_bytes(u32x4, input, p1) ^ vload_bytes(u32x4, tmp, 0)));
-    vstore_bytes(output, p5, declassify(vload_bytes(u32x4, input, p5) ^ vload_bytes(u32x4, tmp, 16)));
-    vstore_bytes(tmp, 0, u2);
-    const usize p2 = base_off + 128 + row_byte_off;
-    const usize p6 = base_off + 384 + row_byte_off;
-    assert p2 + 16 <= input.len && p6 + 16 <= input.len;
-    vstore_bytes(output, p2, declassify(vload_bytes(u32x4, input, p2) ^ vload_bytes(u32x4, tmp, 0)));
-    vstore_bytes(output, p6, declassify(vload_bytes(u32x4, input, p6) ^ vload_bytes(u32x4, tmp, 16)));
-    vstore_bytes(tmp, 0, u3);
-    const usize p3 = base_off + 192 + row_byte_off;
-    const usize p7 = base_off + 448 + row_byte_off;
-    assert p3 + 16 <= input.len && p7 + 16 <= input.len;
-    assert p3 + 16 <= output.len && p7 + 16 <= output.len;
-    vstore_bytes(output, p3, declassify(vload_bytes(u32x4, input, p3) ^ vload_bytes(u32x4, tmp, 0)));
-    vstore_bytes(output, p7, declassify(vload_bytes(u32x4, input, p7) ^ vload_bytes(u32x4, tmp, 16)));
-    wipe_secret_slice(tmp);
+    const secret u32x8 w3 = vshuffle(r1, r3, 2, 3, 10, 11, 6, 7, 14, 15);
+    const usize p3 = base_off + 192 + half_byte_off;
+    const usize p7 = base_off + 448 + half_byte_off;
+    assert p3 + 32 <= input.len && p7 + 32 <= input.len;
+    assert p3 + 32 <= output.len && p7 + 32 <= output.len;
+    vstore_bytes(output, p3, declassify(vload_bytes(u32x8, input, p3) ^ vshuffle(u3, w3, 0, 1, 2, 3, 8, 9, 10, 11)));
+    vstore_bytes(output, p7, declassify(vload_bytes(u32x8, input, p7) ^ vshuffle(u3, w3, 4, 5, 6, 7, 12, 13, 14, 15)));
 }
 
-target_feature("avx2") void chacha20_xor_8blocks_avx2(
+inline target_feature("avx512f,avx512vl") void store_t8x8_secret_vl(
+    secret u32x8 a0, secret u32x8 a1, secret u32x8 a2, secret u32x8 a3,
+    secret u32x8 b0, secret u32x8 b1, secret u32x8 b2, secret u32x8 b3,
+    const secret u8[] input,
+    usize base_off,
+    usize half_byte_off,
+    noalias secret u8[] output
+)
+requires input.len <= MAX_MSG_SIZE
+requires output.len == input.len
+requires base_off <= input.len
+requires base_off + 512 <= input.len
+requires half_byte_off <= 32
+modifies output
+{
+    const secret u32x8 t0 = vshuffle(a0, a1, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 t2 = vshuffle(a2, a3, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 r0 = vshuffle(b0, b1, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 r2 = vshuffle(b2, b3, 0, 8, 1, 9, 4, 12, 5, 13);
+
+    const secret u32x8 u0 = vshuffle(t0, t2, 0, 1, 8, 9, 4, 5, 12, 13);
+    const secret u32x8 w0 = vshuffle(r0, r2, 0, 1, 8, 9, 4, 5, 12, 13);
+    const usize p0 = base_off + half_byte_off;
+    const usize p4 = base_off + 256 + half_byte_off;
+    assert p0 + 32 <= input.len && p4 + 32 <= input.len;
+    assert p0 + 32 <= output.len && p4 + 32 <= output.len;
+    vstore_bytes(output, p0, vload_bytes(u32x8, input, p0) ^ vshuffle(u0, w0, 0, 1, 2, 3, 8, 9, 10, 11));
+    vstore_bytes(output, p4, vload_bytes(u32x8, input, p4) ^ vshuffle(u0, w0, 4, 5, 6, 7, 12, 13, 14, 15));
+
+    const secret u32x8 u1 = vshuffle(t0, t2, 2, 3, 10, 11, 6, 7, 14, 15);
+    const secret u32x8 w1 = vshuffle(r0, r2, 2, 3, 10, 11, 6, 7, 14, 15);
+    const usize p1 = base_off + 64 + half_byte_off;
+    const usize p5 = base_off + 320 + half_byte_off;
+    assert p1 + 32 <= input.len && p5 + 32 <= input.len;
+    assert p1 + 32 <= output.len && p5 + 32 <= output.len;
+    vstore_bytes(output, p1, vload_bytes(u32x8, input, p1) ^ vshuffle(u1, w1, 0, 1, 2, 3, 8, 9, 10, 11));
+    vstore_bytes(output, p5, vload_bytes(u32x8, input, p5) ^ vshuffle(u1, w1, 4, 5, 6, 7, 12, 13, 14, 15));
+
+    const secret u32x8 t1 = vshuffle(a0, a1, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 t3 = vshuffle(a2, a3, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 r1 = vshuffle(b0, b1, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 r3 = vshuffle(b2, b3, 2, 10, 3, 11, 6, 14, 7, 15);
+
+    const secret u32x8 u2 = vshuffle(t1, t3, 0, 1, 8, 9, 4, 5, 12, 13);
+    const secret u32x8 w2 = vshuffle(r1, r3, 0, 1, 8, 9, 4, 5, 12, 13);
+    const usize p2 = base_off + 128 + half_byte_off;
+    const usize p6 = base_off + 384 + half_byte_off;
+    assert p2 + 32 <= input.len && p6 + 32 <= input.len;
+    assert p2 + 32 <= output.len && p6 + 32 <= output.len;
+    vstore_bytes(output, p2, vload_bytes(u32x8, input, p2) ^ vshuffle(u2, w2, 0, 1, 2, 3, 8, 9, 10, 11));
+    vstore_bytes(output, p6, vload_bytes(u32x8, input, p6) ^ vshuffle(u2, w2, 4, 5, 6, 7, 12, 13, 14, 15));
+
+    const secret u32x8 u3 = vshuffle(t1, t3, 2, 3, 10, 11, 6, 7, 14, 15);
+    const secret u32x8 w3 = vshuffle(r1, r3, 2, 3, 10, 11, 6, 7, 14, 15);
+    const usize p3 = base_off + 192 + half_byte_off;
+    const usize p7 = base_off + 448 + half_byte_off;
+    assert p3 + 32 <= input.len && p7 + 32 <= input.len;
+    assert p3 + 32 <= output.len && p7 + 32 <= output.len;
+    vstore_bytes(output, p3, vload_bytes(u32x8, input, p3) ^ vshuffle(u3, w3, 0, 1, 2, 3, 8, 9, 10, 11));
+    vstore_bytes(output, p7, vload_bytes(u32x8, input, p7) ^ vshuffle(u3, w3, 4, 5, 6, 7, 12, 13, 14, 15));
+}
+
+inline target_feature("avx512f,avx512vl") void store_t8x8_wire_vl(
+    secret u32x8 a0, secret u32x8 a1, secret u32x8 a2, secret u32x8 a3,
+    secret u32x8 b0, secret u32x8 b1, secret u32x8 b2, secret u32x8 b3,
+    const secret u8[] input,
+    usize base_off,
+    usize half_byte_off,
+    noalias u8[] output
+)
+requires input.len <= MAX_MSG_SIZE
+requires output.len == input.len
+requires base_off <= input.len
+requires base_off + 512 <= input.len
+requires half_byte_off <= 32
+modifies output
+{
+    const secret u32x8 t0 = vshuffle(a0, a1, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 t2 = vshuffle(a2, a3, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 r0 = vshuffle(b0, b1, 0, 8, 1, 9, 4, 12, 5, 13);
+    const secret u32x8 r2 = vshuffle(b2, b3, 0, 8, 1, 9, 4, 12, 5, 13);
+
+    const secret u32x8 u0 = vshuffle(t0, t2, 0, 1, 8, 9, 4, 5, 12, 13);
+    const secret u32x8 w0 = vshuffle(r0, r2, 0, 1, 8, 9, 4, 5, 12, 13);
+    const usize p0 = base_off + half_byte_off;
+    const usize p4 = base_off + 256 + half_byte_off;
+    assert p0 + 32 <= input.len && p4 + 32 <= input.len;
+    assert p0 + 32 <= output.len && p4 + 32 <= output.len;
+    vstore_bytes(output, p0, declassify(vload_bytes(u32x8, input, p0) ^ vshuffle(u0, w0, 0, 1, 2, 3, 8, 9, 10, 11)));
+    vstore_bytes(output, p4, declassify(vload_bytes(u32x8, input, p4) ^ vshuffle(u0, w0, 4, 5, 6, 7, 12, 13, 14, 15)));
+
+    const secret u32x8 u1 = vshuffle(t0, t2, 2, 3, 10, 11, 6, 7, 14, 15);
+    const secret u32x8 w1 = vshuffle(r0, r2, 2, 3, 10, 11, 6, 7, 14, 15);
+    const usize p1 = base_off + 64 + half_byte_off;
+    const usize p5 = base_off + 320 + half_byte_off;
+    assert p1 + 32 <= input.len && p5 + 32 <= input.len;
+    assert p1 + 32 <= output.len && p5 + 32 <= output.len;
+    vstore_bytes(output, p1, declassify(vload_bytes(u32x8, input, p1) ^ vshuffle(u1, w1, 0, 1, 2, 3, 8, 9, 10, 11)));
+    vstore_bytes(output, p5, declassify(vload_bytes(u32x8, input, p5) ^ vshuffle(u1, w1, 4, 5, 6, 7, 12, 13, 14, 15)));
+
+    const secret u32x8 t1 = vshuffle(a0, a1, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 t3 = vshuffle(a2, a3, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 r1 = vshuffle(b0, b1, 2, 10, 3, 11, 6, 14, 7, 15);
+    const secret u32x8 r3 = vshuffle(b2, b3, 2, 10, 3, 11, 6, 14, 7, 15);
+
+    const secret u32x8 u2 = vshuffle(t1, t3, 0, 1, 8, 9, 4, 5, 12, 13);
+    const secret u32x8 w2 = vshuffle(r1, r3, 0, 1, 8, 9, 4, 5, 12, 13);
+    const usize p2 = base_off + 128 + half_byte_off;
+    const usize p6 = base_off + 384 + half_byte_off;
+    assert p2 + 32 <= input.len && p6 + 32 <= input.len;
+    assert p2 + 32 <= output.len && p6 + 32 <= output.len;
+    vstore_bytes(output, p2, declassify(vload_bytes(u32x8, input, p2) ^ vshuffle(u2, w2, 0, 1, 2, 3, 8, 9, 10, 11)));
+    vstore_bytes(output, p6, declassify(vload_bytes(u32x8, input, p6) ^ vshuffle(u2, w2, 4, 5, 6, 7, 12, 13, 14, 15)));
+
+    const secret u32x8 u3 = vshuffle(t1, t3, 2, 3, 10, 11, 6, 7, 14, 15);
+    const secret u32x8 w3 = vshuffle(r1, r3, 2, 3, 10, 11, 6, 7, 14, 15);
+    const usize p3 = base_off + 192 + half_byte_off;
+    const usize p7 = base_off + 448 + half_byte_off;
+    assert p3 + 32 <= input.len && p7 + 32 <= input.len;
+    assert p3 + 32 <= output.len && p7 + 32 <= output.len;
+    vstore_bytes(output, p3, declassify(vload_bytes(u32x8, input, p3) ^ vshuffle(u3, w3, 0, 1, 2, 3, 8, 9, 10, 11)));
+    vstore_bytes(output, p7, declassify(vload_bytes(u32x8, input, p7) ^ vshuffle(u3, w3, 4, 5, 6, 7, 12, 13, 14, 15)));
+}
+
+target_feature("avx2") void chacha20_xor_bulk_avx2(
     const secret u8[] key,
     u32 base_counter,
     const u8[] nonce,
     const secret u8[] input,
-    usize offset,
+    usize start_off,
+    usize chunks,
     noalias secret u8[] output
 )
 requires key.len == 32
 requires nonce.len == 12
 requires input.len <= MAX_MSG_SIZE
 requires output.len == input.len
-requires offset <= input.len
-requires offset + 512 <= input.len
+requires start_off <= input.len
+requires chunks <= MAX_MSG_SIZE / 512
+requires start_off + chunks * 512 <= input.len
 modifies output
 {
-    const secret u32x8 s0 = u32x8(SIGMA0);
-    const secret u32x8 s1 = u32x8(SIGMA1);
-    const secret u32x8 s2 = u32x8(SIGMA2);
-    const secret u32x8 s3 = u32x8(SIGMA3);
     const secret u32x8 s4 = u32x8(load_le32(key, 0));
     const secret u32x8 s5 = u32x8(load_le32(key, 4));
     const secret u32x8 s6 = u32x8(load_le32(key, 8));
@@ -687,6 +950,7 @@ modifies output
     const secret u32x8 s10 = u32x8(load_le32(key, 24));
     const secret u32x8 s11 = u32x8(load_le32(key, 28));
     const u32x8 lane_offs = u32x8{ 0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32 };
+    const u32x8 step8 = u32x8(8u32);
     secret u32x8 s12 = u32x8(0u32);
     wrapping {
         s12 = u32x8(base_counter) + lane_offs;
@@ -694,78 +958,54 @@ modifies output
     const secret u32x8 s13 = u32x8(load_le32(nonce, 0));
     const secret u32x8 s14 = u32x8(load_le32(nonce, 4));
     const secret u32x8 s15 = u32x8(load_le32(nonce, 8));
-    secret u32x8 x0 = s0;
-    secret u32x8 x1 = s1;
-    secret u32x8 x2 = s2;
-    secret u32x8 x3 = s3;
-    secret u32x8 x4 = s4;
-    secret u32x8 x5 = s5;
-    secret u32x8 x6 = s6;
-    secret u32x8 x7 = s7;
-    secret u32x8 x8 = s8;
-    secret u32x8 x9 = s9;
-    secret u32x8 x10 = s10;
-    secret u32x8 x11 = s11;
-    secret u32x8 x12 = s12;
-    secret u32x8 x13 = s13;
-    secret u32x8 x14 = s14;
-    secret u32x8 x15 = s15;
-    for (usize r = 0; r < 10; r++)
-    invariant r <= 10
-    decreases 10 - r {
-        qround_x8(x0, x4, x8, x12);
-        qround_x8(x1, x5, x9, x13);
-        qround_x8(x2, x6, x10, x14);
-        qround_x8(x3, x7, x11, x15);
-        qround_x8(x0, x5, x10, x15);
-        qround_x8(x1, x6, x11, x12);
-        qround_x8(x2, x7, x8, x13);
-        qround_x8(x3, x4, x9, x14);
+
+    for (usize ci = 0; ci < chunks; ci++)
+    invariant ci <= chunks
+    decreases chunks - ci {
+        const usize offset = start_off + ci * 512;
+        assert offset + 512 <= input.len;
+        secret u32x8 x0 = u32x8(SIGMA0); secret u32x8 x1 = u32x8(SIGMA1);
+        secret u32x8 x2 = u32x8(SIGMA2); secret u32x8 x3 = u32x8(SIGMA3);
+        secret u32x8 x4 = s4;  secret u32x8 x5 = s5;  secret u32x8 x6 = s6;  secret u32x8 x7 = s7;
+        secret u32x8 x8 = s8;  secret u32x8 x9 = s9;  secret u32x8 x10 = s10; secret u32x8 x11 = s11;
+        secret u32x8 x12 = s12; secret u32x8 x13 = s13; secret u32x8 x14 = s14; secret u32x8 x15 = s15;
+        for (usize r = 0; r < 10; r++)
+        invariant r <= 10
+        decreases 10 - r {
+            qround4_x8(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15);
+            qround4_x8(x0, x1, x2, x3, x5, x6, x7, x4, x10, x11, x8, x9, x15, x12, x13, x14);
+        }
+        wrapping {
+            x0 += u32x8(SIGMA0); x1 += u32x8(SIGMA1);
+            x2 += u32x8(SIGMA2); x3 += u32x8(SIGMA3);
+            x4 += s4;  x5 += s5;  x6 += s6;  x7 += s7;
+            x8 += s8;  x9 += s9;  x10 += s10; x11 += s11;
+            x12 += s12; x13 += s13; x14 += s14; x15 += s15;
+            s12 += step8;
+        }
+        store_t8x8_secret_avx2(x0, x1, x2, x3, x4, x5, x6, x7, input, offset, 0, output);
+        store_t8x8_secret_avx2(x8, x9, x10, x11, x12, x13, x14, x15, input, offset, 32, output);
     }
-    wrapping {
-        x0 += s0;
-        x1 += s1;
-        x2 += s2;
-        x3 += s3;
-        x4 += s4;
-        x5 += s5;
-        x6 += s6;
-        x7 += s7;
-        x8 += s8;
-        x9 += s9;
-        x10 += s10;
-        x11 += s11;
-        x12 += s12;
-        x13 += s13;
-        x14 += s14;
-        x15 += s15;
-    }
-    store_t8x4_secret(x0, x1, x2, x3, input, offset, 0, output);
-    store_t8x4_secret(x4, x5, x6, x7, input, offset, 16, output);
-    store_t8x4_secret(x8, x9, x10, x11, input, offset, 32, output);
-    store_t8x4_secret(x12, x13, x14, x15, input, offset, 48, output);
 }
 
-target_feature("avx2") void chacha20_xor_8blocks_avx2_wire(
+target_feature("avx2") void chacha20_xor_bulk_avx2_wire(
     const secret u8[] key,
     u32 base_counter,
     const u8[] nonce,
     const secret u8[] input,
-    usize offset,
+    usize start_off,
+    usize chunks,
     noalias u8[] output
 )
 requires key.len == 32
 requires nonce.len == 12
 requires input.len <= MAX_MSG_SIZE
 requires output.len == input.len
-requires offset <= input.len
-requires offset + 512 <= input.len
+requires start_off <= input.len
+requires chunks <= MAX_MSG_SIZE / 512
+requires start_off + chunks * 512 <= input.len
 modifies output
 {
-    const secret u32x8 s0 = u32x8(SIGMA0);
-    const secret u32x8 s1 = u32x8(SIGMA1);
-    const secret u32x8 s2 = u32x8(SIGMA2);
-    const secret u32x8 s3 = u32x8(SIGMA3);
     const secret u32x8 s4 = u32x8(load_le32(key, 0));
     const secret u32x8 s5 = u32x8(load_le32(key, 4));
     const secret u32x8 s6 = u32x8(load_le32(key, 8));
@@ -775,6 +1015,7 @@ modifies output
     const secret u32x8 s10 = u32x8(load_le32(key, 24));
     const secret u32x8 s11 = u32x8(load_le32(key, 28));
     const u32x8 lane_offs = u32x8{ 0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32 };
+    const u32x8 step8 = u32x8(8u32);
     secret u32x8 s12 = u32x8(0u32);
     wrapping {
         s12 = u32x8(base_counter) + lane_offs;
@@ -782,204 +1023,276 @@ modifies output
     const secret u32x8 s13 = u32x8(load_le32(nonce, 0));
     const secret u32x8 s14 = u32x8(load_le32(nonce, 4));
     const secret u32x8 s15 = u32x8(load_le32(nonce, 8));
-    secret u32x8 x0 = s0;
-    secret u32x8 x1 = s1;
-    secret u32x8 x2 = s2;
-    secret u32x8 x3 = s3;
-    secret u32x8 x4 = s4;
-    secret u32x8 x5 = s5;
-    secret u32x8 x6 = s6;
-    secret u32x8 x7 = s7;
-    secret u32x8 x8 = s8;
-    secret u32x8 x9 = s9;
-    secret u32x8 x10 = s10;
-    secret u32x8 x11 = s11;
-    secret u32x8 x12 = s12;
-    secret u32x8 x13 = s13;
-    secret u32x8 x14 = s14;
-    secret u32x8 x15 = s15;
-    for (usize r = 0; r < 10; r++)
-    invariant r <= 10
-    decreases 10 - r {
-        qround_x8(x0, x4, x8, x12);
-        qround_x8(x1, x5, x9, x13);
-        qround_x8(x2, x6, x10, x14);
-        qround_x8(x3, x7, x11, x15);
-        qround_x8(x0, x5, x10, x15);
-        qround_x8(x1, x6, x11, x12);
-        qround_x8(x2, x7, x8, x13);
-        qround_x8(x3, x4, x9, x14);
+
+    for (usize ci = 0; ci < chunks; ci++)
+    invariant ci <= chunks
+    decreases chunks - ci {
+        const usize offset = start_off + ci * 512;
+        assert offset + 512 <= input.len;
+        secret u32x8 x0 = u32x8(SIGMA0); secret u32x8 x1 = u32x8(SIGMA1);
+        secret u32x8 x2 = u32x8(SIGMA2); secret u32x8 x3 = u32x8(SIGMA3);
+        secret u32x8 x4 = s4;  secret u32x8 x5 = s5;  secret u32x8 x6 = s6;  secret u32x8 x7 = s7;
+        secret u32x8 x8 = s8;  secret u32x8 x9 = s9;  secret u32x8 x10 = s10; secret u32x8 x11 = s11;
+        secret u32x8 x12 = s12; secret u32x8 x13 = s13; secret u32x8 x14 = s14; secret u32x8 x15 = s15;
+        for (usize r = 0; r < 10; r++)
+        invariant r <= 10
+        decreases 10 - r {
+            qround4_x8(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15);
+            qround4_x8(x0, x1, x2, x3, x5, x6, x7, x4, x10, x11, x8, x9, x15, x12, x13, x14);
+        }
+        wrapping {
+            x0 += u32x8(SIGMA0); x1 += u32x8(SIGMA1);
+            x2 += u32x8(SIGMA2); x3 += u32x8(SIGMA3);
+            x4 += s4;  x5 += s5;  x6 += s6;  x7 += s7;
+            x8 += s8;  x9 += s9;  x10 += s10; x11 += s11;
+            x12 += s12; x13 += s13; x14 += s14; x15 += s15;
+            s12 += step8;
+        }
+        store_t8x8_wire_avx2(x0, x1, x2, x3, x4, x5, x6, x7, input, offset, 0, output);
+        store_t8x8_wire_avx2(x8, x9, x10, x11, x12, x13, x14, x15, input, offset, 32, output);
     }
-    wrapping {
-        x0 += s0;
-        x1 += s1;
-        x2 += s2;
-        x3 += s3;
-        x4 += s4;
-        x5 += s5;
-        x6 += s6;
-        x7 += s7;
-        x8 += s8;
-        x9 += s9;
-        x10 += s10;
-        x11 += s11;
-        x12 += s12;
-        x13 += s13;
-        x14 += s14;
-        x15 += s15;
-    }
-    store_t8x4_wire(x0, x1, x2, x3, input, offset, 0, output);
-    store_t8x4_wire(x4, x5, x6, x7, input, offset, 16, output);
-    store_t8x4_wire(x8, x9, x10, x11, input, offset, 32, output);
-    store_t8x4_wire(x12, x13, x14, x15, input, offset, 48, output);
 }
 
-// ============================================================================
-// High-Throughput AVX-512 16-Block Parallel ChaCha20 (1,024 bytes/call)
-// ============================================================================
-
-inline target_feature("avx512f,avx512vl") void store_t16x4_secret(
-    secret u32x16 a,
-    secret u32x16 b,
-    secret u32x16 c,
-    secret u32x16 d,
-    const secret u8[] input,
-    usize base_off,
-    usize row_byte_off,
-    noalias secret u8[] output
-)
-requires input.len <= MAX_MSG_SIZE
-requires output.len == input.len
-requires base_off <= input.len
-requires base_off + 1024 <= input.len
-requires row_byte_off <= 48
-modifies output
-{
-    const secret u32x16 t0 = vshuffle(a, b, 0, 16, 1, 17, 4, 20, 5, 21, 8, 24, 9, 25, 12, 28, 13, 29);
-    const secret u32x16 t1 = vshuffle(a, b, 2, 18, 3, 19, 6, 22, 7, 23, 10, 26, 11, 27, 14, 30, 15, 31);
-    const secret u32x16 t2 = vshuffle(c, d, 0, 16, 1, 17, 4, 20, 5, 21, 8, 24, 9, 25, 12, 28, 13, 29);
-    const secret u32x16 t3 = vshuffle(c, d, 2, 18, 3, 19, 6, 22, 7, 23, 10, 26, 11, 27, 14, 30, 15, 31);
-    const secret u32x16 u0 = vshuffle(t0, t2, 0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29);
-    const secret u32x16 u1 = vshuffle(t0, t2, 2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31);
-    const secret u32x16 u2 = vshuffle(t1, t3, 0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29);
-    const secret u32x16 u3 = vshuffle(t1, t3, 2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31);
-    secret u8[64] tmp;
-    vstore_bytes(tmp, 0, u0);
-    for (usize g = 0; g < 4; g++)
-    invariant g <= 4
-    decreases 4 - g {
-        const usize p = base_off + g * 256 + row_byte_off;
-        assert p + 16 <= input.len && g * 16 + 16 <= 64;
-        vstore_bytes(output, p, vload_bytes(u32x4, input, p) ^ vload_bytes(u32x4, tmp, g * 16));
-    }
-    vstore_bytes(tmp, 0, u1);
-    for (usize g = 0; g < 4; g++)
-    invariant g <= 4
-    decreases 4 - g {
-        const usize p = base_off + 64 + g * 256 + row_byte_off;
-        assert p + 16 <= input.len && g * 16 + 16 <= 64;
-        vstore_bytes(output, p, vload_bytes(u32x4, input, p) ^ vload_bytes(u32x4, tmp, g * 16));
-    }
-    vstore_bytes(tmp, 0, u2);
-    for (usize g = 0; g < 4; g++)
-    invariant g <= 4
-    decreases 4 - g {
-        const usize p = base_off + 128 + g * 256 + row_byte_off;
-        assert p + 16 <= input.len && g * 16 + 16 <= 64;
-        vstore_bytes(output, p, vload_bytes(u32x4, input, p) ^ vload_bytes(u32x4, tmp, g * 16));
-    }
-    vstore_bytes(tmp, 0, u3);
-    for (usize g = 0; g < 4; g++)
-    invariant g <= 4
-    decreases 4 - g {
-        const usize p = base_off + 192 + g * 256 + row_byte_off;
-        assert p + 16 <= input.len && g * 16 + 16 <= 64;
-        vstore_bytes(output, p, vload_bytes(u32x4, input, p) ^ vload_bytes(u32x4, tmp, g * 16));
-    }
-    wipe_secret_slice(tmp);
-}
-
-inline target_feature("avx512f,avx512vl") void store_t16x4_wire(
-    secret u32x16 a,
-    secret u32x16 b,
-    secret u32x16 c,
-    secret u32x16 d,
-    const secret u8[] input,
-    usize base_off,
-    usize row_byte_off,
-    noalias u8[] output
-)
-requires input.len <= MAX_MSG_SIZE
-requires output.len == input.len
-requires base_off <= input.len
-requires base_off + 1024 <= input.len
-requires row_byte_off <= 48
-modifies output
-{
-    const secret u32x16 t0 = vshuffle(a, b, 0, 16, 1, 17, 4, 20, 5, 21, 8, 24, 9, 25, 12, 28, 13, 29);
-    const secret u32x16 t1 = vshuffle(a, b, 2, 18, 3, 19, 6, 22, 7, 23, 10, 26, 11, 27, 14, 30, 15, 31);
-    const secret u32x16 t2 = vshuffle(c, d, 0, 16, 1, 17, 4, 20, 5, 21, 8, 24, 9, 25, 12, 28, 13, 29);
-    const secret u32x16 t3 = vshuffle(c, d, 2, 18, 3, 19, 6, 22, 7, 23, 10, 26, 11, 27, 14, 30, 15, 31);
-    const secret u32x16 u0 = vshuffle(t0, t2, 0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29);
-    const secret u32x16 u1 = vshuffle(t0, t2, 2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31);
-    const secret u32x16 u2 = vshuffle(t1, t3, 0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29);
-    const secret u32x16 u3 = vshuffle(t1, t3, 2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31);
-    secret u8[64] tmp;
-    vstore_bytes(tmp, 0, u0);
-    for (usize g = 0; g < 4; g++)
-    invariant g <= 4
-    decreases 4 - g {
-        const usize p = base_off + g * 256 + row_byte_off;
-        assert p + 16 <= input.len && g * 16 + 16 <= 64;
-        vstore_bytes(output, p, declassify(vload_bytes(u32x4, input, p) ^ vload_bytes(u32x4, tmp, g * 16)));
-    }
-    vstore_bytes(tmp, 0, u1);
-    for (usize g = 0; g < 4; g++)
-    invariant g <= 4
-    decreases 4 - g {
-        const usize p = base_off + 64 + g * 256 + row_byte_off;
-        assert p + 16 <= input.len && g * 16 + 16 <= 64;
-        vstore_bytes(output, p, declassify(vload_bytes(u32x4, input, p) ^ vload_bytes(u32x4, tmp, g * 16)));
-    }
-    vstore_bytes(tmp, 0, u2);
-    for (usize g = 0; g < 4; g++)
-    invariant g <= 4
-    decreases 4 - g {
-        const usize p = base_off + 128 + g * 256 + row_byte_off;
-        assert p + 16 <= input.len && g * 16 + 16 <= 64;
-        vstore_bytes(output, p, declassify(vload_bytes(u32x4, input, p) ^ vload_bytes(u32x4, tmp, g * 16)));
-    }
-    vstore_bytes(tmp, 0, u3);
-    for (usize g = 0; g < 4; g++)
-    invariant g <= 4
-    decreases 4 - g {
-        const usize p = base_off + 192 + g * 256 + row_byte_off;
-        assert p + 16 <= input.len && g * 16 + 16 <= 64;
-        vstore_bytes(output, p, declassify(vload_bytes(u32x4, input, p) ^ vload_bytes(u32x4, tmp, g * 16)));
-    }
-    wipe_secret_slice(tmp);
-}
-
-target_feature("avx512f,avx512vl") void chacha20_xor_16blocks_avx512(
+// 8-block 256-bit AVX-512VL ChaCha20 with full-width 256-bit `store_t8x8` transpose.
+target_feature("avx512f,avx512vl") void chacha20_xor_bulk_vl(
     const secret u8[] key,
     u32 base_counter,
     const u8[] nonce,
     const secret u8[] input,
-    usize offset,
+    usize start_off,
+    usize chunks,
     noalias secret u8[] output
 )
 requires key.len == 32
 requires nonce.len == 12
 requires input.len <= MAX_MSG_SIZE
 requires output.len == input.len
-requires offset <= input.len
-requires offset + 1024 <= input.len
+requires start_off <= input.len
+requires chunks <= MAX_MSG_SIZE / 512
+requires start_off + chunks * 512 <= input.len
 modifies output
 {
-    const secret u32x16 s0 = u32x16(SIGMA0);
-    const secret u32x16 s1 = u32x16(SIGMA1);
-    const secret u32x16 s2 = u32x16(SIGMA2);
-    const secret u32x16 s3 = u32x16(SIGMA3);
+    const secret u32x8 s4 = u32x8(load_le32(key, 0));
+    const secret u32x8 s5 = u32x8(load_le32(key, 4));
+    const secret u32x8 s6 = u32x8(load_le32(key, 8));
+    const secret u32x8 s7 = u32x8(load_le32(key, 12));
+    const secret u32x8 s8 = u32x8(load_le32(key, 16));
+    const secret u32x8 s9 = u32x8(load_le32(key, 20));
+    const secret u32x8 s10 = u32x8(load_le32(key, 24));
+    const secret u32x8 s11 = u32x8(load_le32(key, 28));
+    const u32x8 lane_offs = u32x8{ 0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32 };
+    const u32x8 step8 = u32x8(8u32);
+    secret u32x8 s12 = u32x8(0u32);
+    wrapping {
+        s12 = u32x8(base_counter) + lane_offs;
+    }
+    const secret u32x8 s13 = u32x8(load_le32(nonce, 0));
+    const secret u32x8 s14 = u32x8(load_le32(nonce, 4));
+    const secret u32x8 s15 = u32x8(load_le32(nonce, 8));
+
+    for (usize ci = 0; ci < chunks; ci++)
+    invariant ci <= chunks
+    decreases chunks - ci {
+        const usize offset = start_off + ci * 512;
+        assert offset + 512 <= input.len;
+        secret u32x8 x0 = u32x8(SIGMA0); secret u32x8 x1 = u32x8(SIGMA1);
+        secret u32x8 x2 = u32x8(SIGMA2); secret u32x8 x3 = u32x8(SIGMA3);
+        secret u32x8 x4 = s4;  secret u32x8 x5 = s5;  secret u32x8 x6 = s6;  secret u32x8 x7 = s7;
+        secret u32x8 x8 = s8;  secret u32x8 x9 = s9;  secret u32x8 x10 = s10; secret u32x8 x11 = s11;
+        secret u32x8 x12 = s12; secret u32x8 x13 = s13; secret u32x8 x14 = s14; secret u32x8 x15 = s15;
+        for (usize r = 0; r < 10; r++)
+        invariant r <= 10
+        decreases 10 - r {
+            qround4_x8_vl(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15);
+            qround4_x8_vl(x0, x1, x2, x3, x5, x6, x7, x4, x10, x11, x8, x9, x15, x12, x13, x14);
+        }
+        wrapping {
+            x0 += u32x8(SIGMA0); x1 += u32x8(SIGMA1);
+            x2 += u32x8(SIGMA2); x3 += u32x8(SIGMA3);
+            x4 += s4;  x5 += s5;  x6 += s6;  x7 += s7;
+            x8 += s8;  x9 += s9;  x10 += s10; x11 += s11;
+            x12 += s12; x13 += s13; x14 += s14; x15 += s15;
+            s12 += step8;
+        }
+        store_t8x8_secret_vl(x0, x1, x2, x3, x4, x5, x6, x7, input, offset, 0, output);
+        store_t8x8_secret_vl(x8, x9, x10, x11, x12, x13, x14, x15, input, offset, 32, output);
+    }
+}
+
+target_feature("avx512f,avx512vl") void chacha20_xor_bulk_vl_wire(
+    const secret u8[] key,
+    u32 base_counter,
+    const u8[] nonce,
+    const secret u8[] input,
+    usize start_off,
+    usize chunks,
+    noalias u8[] output
+)
+requires key.len == 32
+requires nonce.len == 12
+requires input.len <= MAX_MSG_SIZE
+requires output.len == input.len
+requires start_off <= input.len
+requires chunks <= MAX_MSG_SIZE / 512
+requires start_off + chunks * 512 <= input.len
+modifies output
+{
+    const secret u32x8 s4 = u32x8(load_le32(key, 0));
+    const secret u32x8 s5 = u32x8(load_le32(key, 4));
+    const secret u32x8 s6 = u32x8(load_le32(key, 8));
+    const secret u32x8 s7 = u32x8(load_le32(key, 12));
+    const secret u32x8 s8 = u32x8(load_le32(key, 16));
+    const secret u32x8 s9 = u32x8(load_le32(key, 20));
+    const secret u32x8 s10 = u32x8(load_le32(key, 24));
+    const secret u32x8 s11 = u32x8(load_le32(key, 28));
+    const u32x8 lane_offs = u32x8{ 0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32 };
+    const u32x8 step8 = u32x8(8u32);
+    secret u32x8 s12 = u32x8(0u32);
+    wrapping {
+        s12 = u32x8(base_counter) + lane_offs;
+    }
+    const secret u32x8 s13 = u32x8(load_le32(nonce, 0));
+    const secret u32x8 s14 = u32x8(load_le32(nonce, 4));
+    const secret u32x8 s15 = u32x8(load_le32(nonce, 8));
+
+    for (usize ci = 0; ci < chunks; ci++)
+    invariant ci <= chunks
+    decreases chunks - ci {
+        const usize offset = start_off + ci * 512;
+        assert offset + 512 <= input.len;
+        secret u32x8 x0 = u32x8(SIGMA0); secret u32x8 x1 = u32x8(SIGMA1);
+        secret u32x8 x2 = u32x8(SIGMA2); secret u32x8 x3 = u32x8(SIGMA3);
+        secret u32x8 x4 = s4;  secret u32x8 x5 = s5;  secret u32x8 x6 = s6;  secret u32x8 x7 = s7;
+        secret u32x8 x8 = s8;  secret u32x8 x9 = s9;  secret u32x8 x10 = s10; secret u32x8 x11 = s11;
+        secret u32x8 x12 = s12; secret u32x8 x13 = s13; secret u32x8 x14 = s14; secret u32x8 x15 = s15;
+        for (usize r = 0; r < 10; r++)
+        invariant r <= 10
+        decreases 10 - r {
+            qround4_x8_vl(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15);
+            qround4_x8_vl(x0, x1, x2, x3, x5, x6, x7, x4, x10, x11, x8, x9, x15, x12, x13, x14);
+        }
+        wrapping {
+            x0 += u32x8(SIGMA0); x1 += u32x8(SIGMA1);
+            x2 += u32x8(SIGMA2); x3 += u32x8(SIGMA3);
+            x4 += s4;  x5 += s5;  x6 += s6;  x7 += s7;
+            x8 += s8;  x9 += s9;  x10 += s10; x11 += s11;
+            x12 += s12; x13 += s13; x14 += s14; x15 += s15;
+            s12 += step8;
+        }
+        store_t8x8_wire_vl(x0, x1, x2, x3, x4, x5, x6, x7, input, offset, 0, output);
+        store_t8x8_wire_vl(x8, x9, x10, x11, x12, x13, x14, x15, input, offset, 32, output);
+    }
+}
+
+// ============================================================================
+// AVX-512 16-Block Parallel ChaCha20 (1,024 bytes/iter)
+// Full 512-bit ZMM transpose directly into 64-byte ChaCha20 blocks (`u32x16`).
+// Selected on `--mcpu=generic` and AVX-512 target builds.
+// ============================================================================
+
+inline target_feature("avx512f,avx512vl") void transpose4_x16_inlane(
+    secret u32x16 a, secret u32x16 b, secret u32x16 c, secret u32x16 d,
+    out secret u32x16 o0, out secret u32x16 o1, out secret u32x16 o2, out secret u32x16 o3
+)
+{
+    const secret u32x16 t0 = vshuffle(a, b, 0, 16, 1, 17, 4, 20, 5, 21, 8, 24, 9, 25, 12, 28, 13, 29);
+    const secret u32x16 t1 = vshuffle(a, b, 2, 18, 3, 19, 6, 22, 7, 23, 10, 26, 11, 27, 14, 30, 15, 31);
+    const secret u32x16 t2 = vshuffle(c, d, 0, 16, 1, 17, 4, 20, 5, 21, 8, 24, 9, 25, 12, 28, 13, 29);
+    const secret u32x16 t3 = vshuffle(c, d, 2, 18, 3, 19, 6, 22, 7, 23, 10, 26, 11, 27, 14, 30, 15, 31);
+    o0 = vshuffle(t0, t2, 0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29);
+    o1 = vshuffle(t0, t2, 2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31);
+    o2 = vshuffle(t1, t3, 0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29);
+    o3 = vshuffle(t1, t3, 2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31);
+}
+
+inline target_feature("avx512f,avx512vl") void store_4blk_x16_secret(
+    secret u32x16 u, secret u32x16 v, secret u32x16 w, secret u32x16 z,
+    const secret u8[] input,
+    usize base_off,
+    usize blk_idx,
+    noalias secret u8[] output
+)
+requires input.len <= MAX_MSG_SIZE
+requires output.len == input.len
+requires base_off <= input.len
+requires base_off + 1024 <= input.len
+requires blk_idx <= 3
+modifies output
+{
+    const secret u32x16 p0 = vshuffle(u, v, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
+    const secret u32x16 p1 = vshuffle(u, v, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
+    const secret u32x16 q0 = vshuffle(w, z, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
+    const secret u32x16 q1 = vshuffle(w, z, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
+
+    const secret u32x16 b0  = vshuffle(p0, q0, 0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27);
+    const secret u32x16 b4  = vshuffle(p0, q0, 4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31);
+    const secret u32x16 b8  = vshuffle(p1, q1, 0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27);
+    const secret u32x16 b12 = vshuffle(p1, q1, 4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31);
+
+    const usize o0 = base_off + blk_idx * 64;
+    const usize o4 = o0 + 256;
+    const usize o8 = o0 + 512;
+    const usize o12 = o0 + 768;
+    assert o12 + 64 <= input.len && o12 + 64 <= output.len;
+    vstore_bytes(output, o0,  vload_bytes(u32x16, input, o0)  ^ b0);
+    vstore_bytes(output, o4,  vload_bytes(u32x16, input, o4)  ^ b4);
+    vstore_bytes(output, o8,  vload_bytes(u32x16, input, o8)  ^ b8);
+    vstore_bytes(output, o12, vload_bytes(u32x16, input, o12) ^ b12);
+}
+
+inline target_feature("avx512f,avx512vl") void store_4blk_x16_wire(
+    secret u32x16 u, secret u32x16 v, secret u32x16 w, secret u32x16 z,
+    const secret u8[] input,
+    usize base_off,
+    usize blk_idx,
+    noalias u8[] output
+)
+requires input.len <= MAX_MSG_SIZE
+requires output.len == input.len
+requires base_off <= input.len
+requires base_off + 1024 <= input.len
+requires blk_idx <= 3
+modifies output
+{
+    const secret u32x16 p0 = vshuffle(u, v, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
+    const secret u32x16 p1 = vshuffle(u, v, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
+    const secret u32x16 q0 = vshuffle(w, z, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
+    const secret u32x16 q1 = vshuffle(w, z, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
+
+    const secret u32x16 b0  = vshuffle(p0, q0, 0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27);
+    const secret u32x16 b4  = vshuffle(p0, q0, 4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31);
+    const secret u32x16 b8  = vshuffle(p1, q1, 0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27);
+    const secret u32x16 b12 = vshuffle(p1, q1, 4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31);
+
+    const usize o0 = base_off + blk_idx * 64;
+    const usize o4 = o0 + 256;
+    const usize o8 = o0 + 512;
+    const usize o12 = o0 + 768;
+    assert o12 + 64 <= input.len && o12 + 64 <= output.len;
+    vstore_bytes(output, o0,  declassify(vload_bytes(u32x16, input, o0)  ^ b0));
+    vstore_bytes(output, o4,  declassify(vload_bytes(u32x16, input, o4)  ^ b4));
+    vstore_bytes(output, o8,  declassify(vload_bytes(u32x16, input, o8)  ^ b8));
+    vstore_bytes(output, o12, declassify(vload_bytes(u32x16, input, o12) ^ b12));
+}
+
+target_feature("avx512f,avx512vl") void chacha20_xor_bulk_avx512(
+    const secret u8[] key,
+    u32 base_counter,
+    const u8[] nonce,
+    const secret u8[] input,
+    usize start_off,
+    usize chunks,
+    noalias secret u8[] output
+)
+requires key.len == 32
+requires nonce.len == 12
+requires input.len <= MAX_MSG_SIZE
+requires output.len == input.len
+requires start_off <= input.len
+requires chunks <= MAX_MSG_SIZE / 1024
+requires start_off + chunks * 1024 <= input.len
+modifies output
+{
     const secret u32x16 s4 = u32x16(load_le32(key, 0));
     const secret u32x16 s5 = u32x16(load_le32(key, 4));
     const secret u32x16 s6 = u32x16(load_le32(key, 8));
@@ -992,6 +1305,7 @@ modifies output
         0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32,
         8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32,
     };
+    const u32x16 step16 = u32x16(16u32);
     secret u32x16 s12 = u32x16(0u32);
     wrapping {
         s12 = u32x16(base_counter) + lane_offs;
@@ -999,78 +1313,68 @@ modifies output
     const secret u32x16 s13 = u32x16(load_le32(nonce, 0));
     const secret u32x16 s14 = u32x16(load_le32(nonce, 4));
     const secret u32x16 s15 = u32x16(load_le32(nonce, 8));
-    secret u32x16 x0 = s0;
-    secret u32x16 x1 = s1;
-    secret u32x16 x2 = s2;
-    secret u32x16 x3 = s3;
-    secret u32x16 x4 = s4;
-    secret u32x16 x5 = s5;
-    secret u32x16 x6 = s6;
-    secret u32x16 x7 = s7;
-    secret u32x16 x8 = s8;
-    secret u32x16 x9 = s9;
-    secret u32x16 x10 = s10;
-    secret u32x16 x11 = s11;
-    secret u32x16 x12 = s12;
-    secret u32x16 x13 = s13;
-    secret u32x16 x14 = s14;
-    secret u32x16 x15 = s15;
-    for (usize r = 0; r < 10; r++)
-    invariant r <= 10
-    decreases 10 - r {
-        qround_x16(x0, x4, x8, x12);
-        qround_x16(x1, x5, x9, x13);
-        qround_x16(x2, x6, x10, x14);
-        qround_x16(x3, x7, x11, x15);
-        qround_x16(x0, x5, x10, x15);
-        qround_x16(x1, x6, x11, x12);
-        qround_x16(x2, x7, x8, x13);
-        qround_x16(x3, x4, x9, x14);
+
+    for (usize ci = 0; ci < chunks; ci++)
+    invariant ci <= chunks
+    decreases chunks - ci {
+        const usize offset = start_off + ci * 1024;
+        assert offset + 1024 <= input.len;
+        secret u32x16 x0 = u32x16(SIGMA0); secret u32x16 x1 = u32x16(SIGMA1);
+        secret u32x16 x2 = u32x16(SIGMA2); secret u32x16 x3 = u32x16(SIGMA3);
+        secret u32x16 x4 = s4;  secret u32x16 x5 = s5;  secret u32x16 x6 = s6;  secret u32x16 x7 = s7;
+        secret u32x16 x8 = s8;  secret u32x16 x9 = s9;  secret u32x16 x10 = s10; secret u32x16 x11 = s11;
+        secret u32x16 x12 = s12; secret u32x16 x13 = s13; secret u32x16 x14 = s14; secret u32x16 x15 = s15;
+        for (usize r = 0; r < 10; r++)
+        invariant r <= 10
+        decreases 10 - r {
+            qround4_x16(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15);
+            qround4_x16(x0, x1, x2, x3, x5, x6, x7, x4, x10, x11, x8, x9, x15, x12, x13, x14);
+        }
+        wrapping {
+            x0 += u32x16(SIGMA0); x1 += u32x16(SIGMA1);
+            x2 += u32x16(SIGMA2); x3 += u32x16(SIGMA3);
+            x4 += s4;  x5 += s5;  x6 += s6;  x7 += s7;
+            x8 += s8;  x9 += s9;  x10 += s10; x11 += s11;
+            x12 += s12; x13 += s13; x14 += s14; x15 += s15;
+            s12 += step16;
+        }
+        secret u32x16 u0 = u32x16(0u32); secret u32x16 u1 = u32x16(0u32);
+        secret u32x16 u2 = u32x16(0u32); secret u32x16 u3 = u32x16(0u32);
+        secret u32x16 v0 = u32x16(0u32); secret u32x16 v1 = u32x16(0u32);
+        secret u32x16 v2 = u32x16(0u32); secret u32x16 v3 = u32x16(0u32);
+        secret u32x16 w0 = u32x16(0u32); secret u32x16 w1 = u32x16(0u32);
+        secret u32x16 w2 = u32x16(0u32); secret u32x16 w3 = u32x16(0u32);
+        secret u32x16 z0 = u32x16(0u32); secret u32x16 z1 = u32x16(0u32);
+        secret u32x16 z2 = u32x16(0u32); secret u32x16 z3 = u32x16(0u32);
+        transpose4_x16_inlane(x0, x1, x2, x3, u0, u1, u2, u3);
+        transpose4_x16_inlane(x4, x5, x6, x7, v0, v1, v2, v3);
+        transpose4_x16_inlane(x8, x9, x10, x11, w0, w1, w2, w3);
+        transpose4_x16_inlane(x12, x13, x14, x15, z0, z1, z2, z3);
+        store_4blk_x16_secret(u0, v0, w0, z0, input, offset, 0, output);
+        store_4blk_x16_secret(u1, v1, w1, z1, input, offset, 1, output);
+        store_4blk_x16_secret(u2, v2, w2, z2, input, offset, 2, output);
+        store_4blk_x16_secret(u3, v3, w3, z3, input, offset, 3, output);
     }
-    wrapping {
-        x0 += s0;
-        x1 += s1;
-        x2 += s2;
-        x3 += s3;
-        x4 += s4;
-        x5 += s5;
-        x6 += s6;
-        x7 += s7;
-        x8 += s8;
-        x9 += s9;
-        x10 += s10;
-        x11 += s11;
-        x12 += s12;
-        x13 += s13;
-        x14 += s14;
-        x15 += s15;
-    }
-    store_t16x4_secret(x0, x1, x2, x3, input, offset, 0, output);
-    store_t16x4_secret(x4, x5, x6, x7, input, offset, 16, output);
-    store_t16x4_secret(x8, x9, x10, x11, input, offset, 32, output);
-    store_t16x4_secret(x12, x13, x14, x15, input, offset, 48, output);
 }
 
-target_feature("avx512f,avx512vl") void chacha20_xor_16blocks_avx512_wire(
+target_feature("avx512f,avx512vl") void chacha20_xor_bulk_avx512_wire(
     const secret u8[] key,
     u32 base_counter,
     const u8[] nonce,
     const secret u8[] input,
-    usize offset,
+    usize start_off,
+    usize chunks,
     noalias u8[] output
 )
 requires key.len == 32
 requires nonce.len == 12
 requires input.len <= MAX_MSG_SIZE
 requires output.len == input.len
-requires offset <= input.len
-requires offset + 1024 <= input.len
+requires start_off <= input.len
+requires chunks <= MAX_MSG_SIZE / 1024
+requires start_off + chunks * 1024 <= input.len
 modifies output
 {
-    const secret u32x16 s0 = u32x16(SIGMA0);
-    const secret u32x16 s1 = u32x16(SIGMA1);
-    const secret u32x16 s2 = u32x16(SIGMA2);
-    const secret u32x16 s3 = u32x16(SIGMA3);
     const secret u32x16 s4 = u32x16(load_le32(key, 0));
     const secret u32x16 s5 = u32x16(load_le32(key, 4));
     const secret u32x16 s6 = u32x16(load_le32(key, 8));
@@ -1083,6 +1387,7 @@ modifies output
         0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32,
         8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32,
     };
+    const u32x16 step16 = u32x16(16u32);
     secret u32x16 s12 = u32x16(0u32);
     wrapping {
         s12 = u32x16(base_counter) + lane_offs;
@@ -1090,104 +1395,221 @@ modifies output
     const secret u32x16 s13 = u32x16(load_le32(nonce, 0));
     const secret u32x16 s14 = u32x16(load_le32(nonce, 4));
     const secret u32x16 s15 = u32x16(load_le32(nonce, 8));
-    secret u32x16 x0 = s0;
-    secret u32x16 x1 = s1;
-    secret u32x16 x2 = s2;
-    secret u32x16 x3 = s3;
-    secret u32x16 x4 = s4;
-    secret u32x16 x5 = s5;
-    secret u32x16 x6 = s6;
-    secret u32x16 x7 = s7;
-    secret u32x16 x8 = s8;
-    secret u32x16 x9 = s9;
-    secret u32x16 x10 = s10;
-    secret u32x16 x11 = s11;
-    secret u32x16 x12 = s12;
-    secret u32x16 x13 = s13;
-    secret u32x16 x14 = s14;
-    secret u32x16 x15 = s15;
-    for (usize r = 0; r < 10; r++)
-    invariant r <= 10
-    decreases 10 - r {
-        qround_x16(x0, x4, x8, x12);
-        qround_x16(x1, x5, x9, x13);
-        qround_x16(x2, x6, x10, x14);
-        qround_x16(x3, x7, x11, x15);
-        qround_x16(x0, x5, x10, x15);
-        qround_x16(x1, x6, x11, x12);
-        qround_x16(x2, x7, x8, x13);
-        qround_x16(x3, x4, x9, x14);
+
+    for (usize ci = 0; ci < chunks; ci++)
+    invariant ci <= chunks
+    decreases chunks - ci {
+        const usize offset = start_off + ci * 1024;
+        assert offset + 1024 <= input.len;
+        secret u32x16 x0 = u32x16(SIGMA0); secret u32x16 x1 = u32x16(SIGMA1);
+        secret u32x16 x2 = u32x16(SIGMA2); secret u32x16 x3 = u32x16(SIGMA3);
+        secret u32x16 x4 = s4;  secret u32x16 x5 = s5;  secret u32x16 x6 = s6;  secret u32x16 x7 = s7;
+        secret u32x16 x8 = s8;  secret u32x16 x9 = s9;  secret u32x16 x10 = s10; secret u32x16 x11 = s11;
+        secret u32x16 x12 = s12; secret u32x16 x13 = s13; secret u32x16 x14 = s14; secret u32x16 x15 = s15;
+        for (usize r = 0; r < 10; r++)
+        invariant r <= 10
+        decreases 10 - r {
+            qround4_x16(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15);
+            qround4_x16(x0, x1, x2, x3, x5, x6, x7, x4, x10, x11, x8, x9, x15, x12, x13, x14);
+        }
+        wrapping {
+            x0 += u32x16(SIGMA0); x1 += u32x16(SIGMA1);
+            x2 += u32x16(SIGMA2); x3 += u32x16(SIGMA3);
+            x4 += s4;  x5 += s5;  x6 += s6;  x7 += s7;
+            x8 += s8;  x9 += s9;  x10 += s10; x11 += s11;
+            x12 += s12; x13 += s13; x14 += s14; x15 += s15;
+            s12 += step16;
+        }
+        secret u32x16 u0 = u32x16(0u32); secret u32x16 u1 = u32x16(0u32);
+        secret u32x16 u2 = u32x16(0u32); secret u32x16 u3 = u32x16(0u32);
+        secret u32x16 v0 = u32x16(0u32); secret u32x16 v1 = u32x16(0u32);
+        secret u32x16 v2 = u32x16(0u32); secret u32x16 v3 = u32x16(0u32);
+        secret u32x16 w0 = u32x16(0u32); secret u32x16 w1 = u32x16(0u32);
+        secret u32x16 w2 = u32x16(0u32); secret u32x16 w3 = u32x16(0u32);
+        secret u32x16 z0 = u32x16(0u32); secret u32x16 z1 = u32x16(0u32);
+        secret u32x16 z2 = u32x16(0u32); secret u32x16 z3 = u32x16(0u32);
+        transpose4_x16_inlane(x0, x1, x2, x3, u0, u1, u2, u3);
+        transpose4_x16_inlane(x4, x5, x6, x7, v0, v1, v2, v3);
+        transpose4_x16_inlane(x8, x9, x10, x11, w0, w1, w2, w3);
+        transpose4_x16_inlane(x12, x13, x14, x15, z0, z1, z2, z3);
+        store_4blk_x16_wire(u0, v0, w0, z0, input, offset, 0, output);
+        store_4blk_x16_wire(u1, v1, w1, z1, input, offset, 1, output);
+        store_4blk_x16_wire(u2, v2, w2, z2, input, offset, 2, output);
+        store_4blk_x16_wire(u3, v3, w3, z3, input, offset, 3, output);
+    }
+}
+
+// 2-block in-lane 256-bit SIMD ChaCha20 for small AEAD messages (<= 64 B):
+// computes block 0 (32-byte Poly1305 OTP) and block 1 (64-byte keystream)
+// simultaneously in a single 20-round pass.
+target_feature("avx512f,avx512vl") void chacha20_otp_and_block1_vl(
+    const secret u8[] key,
+    const u8[] nonce,
+    const secret u8[] plaintext,
+    noalias secret u8[] otp32,
+    noalias u8[] ciphertext
+)
+requires key.len == 32
+requires nonce.len == 12
+requires otp32.len == 32
+requires plaintext.len >= 1 && plaintext.len <= 64
+requires ciphertext.len == plaintext.len
+modifies otp32, ciphertext
+{
+    const secret u32 k0 = load_le32(key, 0);
+    const secret u32 k1 = load_le32(key, 4);
+    const secret u32 k2 = load_le32(key, 8);
+    const secret u32 k3 = load_le32(key, 12);
+    const secret u32 k4 = load_le32(key, 16);
+    const secret u32 k5 = load_le32(key, 20);
+    const secret u32 k6 = load_le32(key, 24);
+    const secret u32 k7 = load_le32(key, 28);
+    const u32 n0 = load_le32(nonce, 0);
+    const u32 n1 = load_le32(nonce, 4);
+    const u32 n2 = load_le32(nonce, 8);
+
+    const secret u32x8 init0 = u32x8{ SIGMA0, SIGMA1, SIGMA2, SIGMA3, SIGMA0, SIGMA1, SIGMA2, SIGMA3 };
+    const secret u32x8 init1 = u32x8{ k0, k1, k2, k3, k0, k1, k2, k3 };
+    const secret u32x8 init2 = u32x8{ k4, k5, k6, k7, k4, k5, k6, k7 };
+    const secret u32x8 init3 = u32x8{ 0u32, n0, n1, n2, 1u32, n0, n1, n2 };
+
+    secret u32x8 r0 = init0;
+    secret u32x8 r1 = init1;
+    secret u32x8 r2 = init2;
+    secret u32x8 r3 = init3;
+    for (usize round = 0; round < 10; round++)
+    invariant round <= 10
+    decreases 10 - round {
+        qround_x8_vl(r0, r1, r2, r3);
+        r1 = vshuffle(r1, r1, 1, 2, 3, 0, 5, 6, 7, 4);
+        r2 = vshuffle(r2, r2, 2, 3, 0, 1, 6, 7, 4, 5);
+        r3 = vshuffle(r3, r3, 3, 0, 1, 2, 7, 4, 5, 6);
+        qround_x8_vl(r0, r1, r2, r3);
+        r1 = vshuffle(r1, r1, 3, 0, 1, 2, 7, 4, 5, 6);
+        r2 = vshuffle(r2, r2, 2, 3, 0, 1, 6, 7, 4, 5);
+        r3 = vshuffle(r3, r3, 1, 2, 3, 0, 5, 6, 7, 4);
     }
     wrapping {
-        x0 += s0;
-        x1 += s1;
-        x2 += s2;
-        x3 += s3;
-        x4 += s4;
-        x5 += s5;
-        x6 += s6;
-        x7 += s7;
-        x8 += s8;
-        x9 += s9;
-        x10 += s10;
-        x11 += s11;
-        x12 += s12;
-        x13 += s13;
-        x14 += s14;
-        x15 += s15;
+        r0 += init0;
+        r1 += init1;
+        r2 += init2;
+        r3 += init3;
     }
-    store_t16x4_wire(x0, x1, x2, x3, input, offset, 0, output);
-    store_t16x4_wire(x4, x5, x6, x7, input, offset, 16, output);
-    store_t16x4_wire(x8, x9, x10, x11, input, offset, 32, output);
-    store_t16x4_wire(x12, x13, x14, x15, input, offset, 48, output);
+    vstore_bytes(otp32, 0, vshuffle(r0, r1, 0, 1, 2, 3, 8, 9, 10, 11));
+    const secret u32x8 b1_lo = vshuffle(r0, r1, 4, 5, 6, 7, 12, 13, 14, 15);
+    const secret u32x8 b1_hi = vshuffle(r2, r3, 4, 5, 6, 7, 12, 13, 14, 15);
+    if (plaintext.len == 64) {
+        vstore_bytes(ciphertext, 0,  declassify(vload_bytes(u32x8, plaintext, 0)  ^ b1_lo));
+        vstore_bytes(ciphertext, 32, declassify(vload_bytes(u32x8, plaintext, 32) ^ b1_hi));
+        return;
+    }
+    secret u8[64] b1;
+    vstore_bytes(b1, 0, b1_lo);
+    vstore_bytes(b1, 32, b1_hi);
+    const usize n = plaintext.len;
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        ciphertext[i] = declassify(plaintext[i] ^ b1[i]);
+    }
+    wipe_secret_slice(b1);
+}
+
+target_feature("avx2") void chacha20_otp_and_block1_avx2(
+    const secret u8[] key,
+    const u8[] nonce,
+    const secret u8[] plaintext,
+    noalias secret u8[] otp32,
+    noalias u8[] ciphertext
+)
+requires key.len == 32
+requires nonce.len == 12
+requires otp32.len == 32
+requires plaintext.len >= 1 && plaintext.len <= 64
+requires ciphertext.len == plaintext.len
+modifies otp32, ciphertext
+{
+    const secret u32 k0 = load_le32(key, 0);
+    const secret u32 k1 = load_le32(key, 4);
+    const secret u32 k2 = load_le32(key, 8);
+    const secret u32 k3 = load_le32(key, 12);
+    const secret u32 k4 = load_le32(key, 16);
+    const secret u32 k5 = load_le32(key, 20);
+    const secret u32 k6 = load_le32(key, 24);
+    const secret u32 k7 = load_le32(key, 28);
+    const u32 n0 = load_le32(nonce, 0);
+    const u32 n1 = load_le32(nonce, 4);
+    const u32 n2 = load_le32(nonce, 8);
+
+    const secret u32x8 init0 = u32x8{ SIGMA0, SIGMA1, SIGMA2, SIGMA3, SIGMA0, SIGMA1, SIGMA2, SIGMA3 };
+    const secret u32x8 init1 = u32x8{ k0, k1, k2, k3, k0, k1, k2, k3 };
+    const secret u32x8 init2 = u32x8{ k4, k5, k6, k7, k4, k5, k6, k7 };
+    const secret u32x8 init3 = u32x8{ 0u32, n0, n1, n2, 1u32, n0, n1, n2 };
+
+    secret u32x8 r0 = init0;
+    secret u32x8 r1 = init1;
+    secret u32x8 r2 = init2;
+    secret u32x8 r3 = init3;
+    for (usize round = 0; round < 10; round++)
+    invariant round <= 10
+    decreases 10 - round {
+        qround_x8(r0, r1, r2, r3);
+        r1 = vshuffle(r1, r1, 1, 2, 3, 0, 5, 6, 7, 4);
+        r2 = vshuffle(r2, r2, 2, 3, 0, 1, 6, 7, 4, 5);
+        r3 = vshuffle(r3, r3, 3, 0, 1, 2, 7, 4, 5, 6);
+        qround_x8(r0, r1, r2, r3);
+        r1 = vshuffle(r1, r1, 3, 0, 1, 2, 7, 4, 5, 6);
+        r2 = vshuffle(r2, r2, 2, 3, 0, 1, 6, 7, 4, 5);
+        r3 = vshuffle(r3, r3, 1, 2, 3, 0, 5, 6, 7, 4);
+    }
+    wrapping {
+        r0 += init0;
+        r1 += init1;
+        r2 += init2;
+        r3 += init3;
+    }
+    vstore_bytes(otp32, 0, vshuffle(r0, r1, 0, 1, 2, 3, 8, 9, 10, 11));
+    const secret u32x8 b1_lo = vshuffle(r0, r1, 4, 5, 6, 7, 12, 13, 14, 15);
+    const secret u32x8 b1_hi = vshuffle(r2, r3, 4, 5, 6, 7, 12, 13, 14, 15);
+    if (plaintext.len == 64) {
+        vstore_bytes(ciphertext, 0,  declassify(vload_bytes(u32x8, plaintext, 0)  ^ b1_lo));
+        vstore_bytes(ciphertext, 32, declassify(vload_bytes(u32x8, plaintext, 32) ^ b1_hi));
+        return;
+    }
+    secret u8[64] b1;
+    vstore_bytes(b1, 0, b1_lo);
+    vstore_bytes(b1, 32, b1_hi);
+    const usize n = plaintext.len;
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        ciphertext[i] = declassify(plaintext[i] ^ b1[i]);
+    }
+    wipe_secret_slice(b1);
 }
 
 // ============================================================================
 // ChaCha20 Stream Dispatch (secret -> secret and secret -> public wire)
 // ============================================================================
 
-/// Encrypt or decrypt `input` into `output` using RFC 8439 ChaCha20.
-pub void chacha20_xor(
+void chacha20_xor_tail(
     const secret u8[] key,
     u32 init_counter,
     const u8[] nonce,
     const secret u8[] input,
+    usize start_pos,
     noalias secret u8[] output
 )
 requires key.len == 32
 requires nonce.len == 12
 requires input.len <= MAX_MSG_SIZE
 requires output.len == input.len
-requires u64(init_counter) * 64u64 + u64(input.len) <= CHACHA20_MAX_STREAM_BYTES
+requires start_pos <= input.len
 modifies output
 {
-    usize pos = 0;
+    usize pos = start_pos;
     u32 ctr = init_counter;
     const usize n = input.len;
-    if (n >= 1024 && cpu_has("avx512f,avx512vl")) {
-        while (n - pos >= 1024)
-        invariant pos <= n
-        decreases n - pos {
-            assert pos + 1024 <= input.len;
-            chacha20_xor_16blocks_avx512(key, ctr, nonce, input, pos, output);
-            pos += 1024;
-            wrapping {
-                ctr += 16u32;
-            }
-        }
-    }
-    if (n - pos >= 512 && cpu_has("avx2")) {
-        while (n - pos >= 512)
-        invariant pos <= n
-        decreases n - pos {
-            assert pos + 512 <= input.len;
-            chacha20_xor_8blocks_avx2(key, ctr, nonce, input, pos, output);
-            pos += 512;
-            wrapping {
-                ctr += 8u32;
-            }
-        }
-    }
     while (n - pos >= 256)
     invariant pos <= n
     decreases n - pos {
@@ -1233,13 +1655,13 @@ modifies output
     wipe_secret_slice(block);
 }
 
-// Direct secret plaintext -> public wire ciphertext encryption (zero bounce buffer).
-void chacha20_xor_to_wire(
+/// Encrypt or decrypt `input` into `output` using RFC 8439 ChaCha20.
+pub void chacha20_xor(
     const secret u8[] key,
     u32 init_counter,
     const u8[] nonce,
     const secret u8[] input,
-    noalias u8[] output
+    noalias secret u8[] output
 )
 requires key.len == 32
 requires nonce.len == 12
@@ -1248,33 +1670,60 @@ requires output.len == input.len
 requires u64(init_counter) * 64u64 + u64(input.len) <= CHACHA20_MAX_STREAM_BYTES
 modifies output
 {
-    usize pos = 0;
+    const usize n = input.len;
+    if (!cfg("FORCE_PORTABLE_CRYPTO") && n >= 512 && cpu_has("avx2")) {
+        if ((!target_has("avx2") || target_has("avx512f")) && n >= 1024 && cpu_has("avx512f,avx512vl")) {
+            const usize chunks16 = n / 1024;
+            const usize bulk16 = chunks16 * 1024;
+            assert bulk16 <= input.len;
+            chacha20_xor_bulk_avx512(key, init_counter, nonce, input, 0, chunks16, output);
+            u32 next_ctr = init_counter;
+            wrapping {
+                next_ctr += u32(chunks16 * 16);
+            }
+            if (bulk16 < n) {
+                chacha20_xor_tail(key, next_ctr, nonce, input, bulk16, output);
+            }
+            return;
+        }
+        const usize chunks = n / 512;
+        const usize bulk = chunks * 512;
+        assert bulk <= input.len;
+        if (cpu_has("avx512f,avx512vl")) {
+            chacha20_xor_bulk_vl(key, init_counter, nonce, input, 0, chunks, output);
+        } else {
+            chacha20_xor_bulk_avx2(key, init_counter, nonce, input, 0, chunks, output);
+        }
+        u32 next_ctr = init_counter;
+        wrapping {
+            next_ctr += u32(chunks * 8);
+        }
+        if (bulk < n) {
+            chacha20_xor_tail(key, next_ctr, nonce, input, bulk, output);
+        }
+        return;
+    }
+    chacha20_xor_tail(key, init_counter, nonce, input, 0, output);
+}
+
+void chacha20_xor_to_wire_tail(
+    const secret u8[] key,
+    u32 init_counter,
+    const u8[] nonce,
+    const secret u8[] input,
+    usize start_pos,
+    noalias u8[] output
+)
+requires key.len == 32
+requires nonce.len == 12
+requires input.len <= MAX_MSG_SIZE
+requires output.len == input.len
+requires start_pos <= input.len
+modifies output
+{
+    usize pos = start_pos;
     u32 ctr = init_counter;
     const usize n = input.len;
-    if (n >= 1024 && cpu_has("avx512f,avx512vl")) {
-        while (n - pos >= 1024)
-        invariant pos <= n
-        decreases n - pos {
-            assert pos + 1024 <= input.len;
-            chacha20_xor_16blocks_avx512_wire(key, ctr, nonce, input, pos, output);
-            pos += 1024;
-            wrapping {
-                ctr += 16u32;
-            }
-        }
-    }
-    if (n - pos >= 512 && cpu_has("avx2")) {
-        while (n - pos >= 512)
-        invariant pos <= n
-        decreases n - pos {
-            assert pos + 512 <= input.len;
-            chacha20_xor_8blocks_avx2_wire(key, ctr, nonce, input, pos, output);
-            pos += 512;
-            wrapping {
-                ctr += 8u32;
-            }
-        }
-    }
     while (n - pos >= 256)
     invariant pos <= n
     decreases n - pos {
@@ -1319,6 +1768,57 @@ modifies output
         }
     }
     wipe_secret_slice(block);
+}
+
+// Direct secret plaintext -> public wire ciphertext encryption (zero bounce buffer).
+void chacha20_xor_to_wire(
+    const secret u8[] key,
+    u32 init_counter,
+    const u8[] nonce,
+    const secret u8[] input,
+    noalias u8[] output
+)
+requires key.len == 32
+requires nonce.len == 12
+requires input.len <= MAX_MSG_SIZE
+requires output.len == input.len
+requires u64(init_counter) * 64u64 + u64(input.len) <= CHACHA20_MAX_STREAM_BYTES
+modifies output
+{
+    const usize n = input.len;
+    if (!cfg("FORCE_PORTABLE_CRYPTO") && n >= 512 && cpu_has("avx2")) {
+        if ((!target_has("avx2") || target_has("avx512f")) && n >= 1024 && cpu_has("avx512f,avx512vl")) {
+            const usize chunks16 = n / 1024;
+            const usize bulk16 = chunks16 * 1024;
+            assert bulk16 <= input.len;
+            chacha20_xor_bulk_avx512_wire(key, init_counter, nonce, input, 0, chunks16, output);
+            u32 next_ctr = init_counter;
+            wrapping {
+                next_ctr += u32(chunks16 * 16);
+            }
+            if (bulk16 < n) {
+                chacha20_xor_to_wire_tail(key, next_ctr, nonce, input, bulk16, output);
+            }
+            return;
+        }
+        const usize chunks = n / 512;
+        const usize bulk = chunks * 512;
+        assert bulk <= input.len;
+        if (cpu_has("avx512f,avx512vl")) {
+            chacha20_xor_bulk_vl_wire(key, init_counter, nonce, input, 0, chunks, output);
+        } else {
+            chacha20_xor_bulk_avx2_wire(key, init_counter, nonce, input, 0, chunks, output);
+        }
+        u32 next_ctr = init_counter;
+        wrapping {
+            next_ctr += u32(chunks * 8);
+        }
+        if (bulk < n) {
+            chacha20_xor_to_wire_tail(key, next_ctr, nonce, input, bulk, output);
+        }
+        return;
+    }
+    chacha20_xor_to_wire_tail(key, init_counter, nonce, input, 0, output);
 }
 
 // ============================================================================
@@ -1464,14 +1964,1021 @@ modifies st
     st.h2 = h2;
 }
 
-void poly1305_update_from_empty_buf(out Poly1305State st, const u8[] data)
+// ============================================================================
+// Vectorized 4-Way Radix-2^26 Poly1305 (`u64x4` `vpmuludq`, AVX-512VL & AVX2)
+// ============================================================================
+
+// Constant-time scalar radix-2^26 multiplication mod (2^130 - 5) with strict
+// canonicalization so all 5 output limbs are strictly < 2^26.
+inline void poly26_mul_scalar(
+    secret u32 a0_in, secret u32 a1_in, secret u32 a2_in, secret u32 a3_in, secret u32 a4_in,
+    secret u32 b0_in, secret u32 b1_in, secret u32 b2_in, secret u32 b3_in, secret u32 b4_in,
+    out secret u32 o0, out secret u32 o1, out secret u32 o2, out secret u32 o3, out secret u32 o4
+)
+{
+    wrapping {
+        const u64 m26 = 0x3ffffffu64;
+        const secret u64 a0 = u64(a0_in); const secret u64 a1 = u64(a1_in);
+        const secret u64 a2 = u64(a2_in); const secret u64 a3 = u64(a3_in); const secret u64 a4 = u64(a4_in);
+        const secret u64 b0 = u64(b0_in); const secret u64 b1 = u64(b1_in);
+        const secret u64 b2 = u64(b2_in); const secret u64 b3 = u64(b3_in); const secret u64 b4 = u64(b4_in);
+        const secret u64 s1 = b1 * 5u64;
+        const secret u64 s2 = b2 * 5u64;
+        const secret u64 s3 = b3 * 5u64;
+        const secret u64 s4 = b4 * 5u64;
+        secret u64 d0 = a0 * b0 + a1 * s4 + a2 * s3 + a3 * s2 + a4 * s1;
+        secret u64 d1 = a0 * b1 + a1 * b0 + a2 * s4 + a3 * s3 + a4 * s2;
+        secret u64 d2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * s4 + a4 * s3;
+        secret u64 d3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * s4;
+        secret u64 d4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
+        secret u64 c = d0 >> 26u64; d0 &= m26; d1 += c;
+        c = d1 >> 26u64; d1 &= m26; d2 += c;
+        c = d2 >> 26u64; d2 &= m26; d3 += c;
+        c = d3 >> 26u64; d3 &= m26; d4 += c;
+        c = d4 >> 26u64; d4 &= m26; d0 += c + (c << 2u64);
+        c = d0 >> 26u64; d0 &= m26; d1 += c;
+        c = d1 >> 26u64; d1 &= m26; d2 += c;
+        c = d2 >> 26u64; d2 &= m26; d3 += c;
+        c = d3 >> 26u64; d3 &= m26; d4 += c;
+        c = d4 >> 26u64; d4 &= m26; d0 += c + (c << 2u64);
+        c = d0 >> 26u64; d0 &= m26; d1 += c;
+        o0 = u32(d0); o1 = u32(d1); o2 = u32(d2); o3 = u32(d3); o4 = u32(d4);
+    }
+}
+
+// Convert scalar Poly1305State accumulator (h0, h1, h2 <= 4) into 5 radix-2^26 limbs
+// (hi0, hi2, hi3, hi4 < 2^26; hi1 < 2^26 + 1).
+inline void poly26_state_to_limbs(
+    const Poly1305State st,
+    out secret u64 h0,
+    out secret u64 h1,
+    out secret u64 h2,
+    out secret u64 h3,
+    out secret u64 h4
+)
+{
+    wrapping {
+        const u64 m26 = 0x3ffffffu64;
+        h0 = st.h0 & m26;
+        h1 = (st.h0 >> 26u64) & m26;
+        h2 = ((st.h0 >> 52u64) | (st.h1 << 12u64)) & m26;
+        h3 = (st.h1 >> 14u64) & m26;
+        h4 = (st.h1 >> 40u64) | (st.h2 << 24u64);
+        secret u64 c = h4 >> 26u64;
+        h4 &= m26;
+        h0 += c + (c << 2u64);
+        c = h0 >> 26u64;
+        h0 &= m26;
+        h1 += c;
+    }
+}
+
+// Reduce 5 radix-2^26 scalar limbs (< 9 * 2^26 < 2^30) to canonical < 2^26
+// and pack into radix-2^64 Poly1305State (st.h2 <= 3).
+inline void poly26_limbs_to_state(
+    out Poly1305State st,
+    secret u64 s0,
+    secret u64 s1,
+    secret u64 s2,
+    secret u64 s3,
+    secret u64 s4
+)
+modifies st
+{
+    wrapping {
+        const u64 m26 = 0x3ffffffu64;
+        secret u64 c = s0 >> 26u64; s0 &= m26; s1 += c;
+        c = s1 >> 26u64; s1 &= m26; s2 += c;
+        c = s2 >> 26u64; s2 &= m26; s3 += c;
+        c = s3 >> 26u64; s3 &= m26; s4 += c;
+        c = s4 >> 26u64; s4 &= m26; s0 += c + (c << 2u64);
+        c = s0 >> 26u64; s0 &= m26; s1 += c;
+        c = s1 >> 26u64; s1 &= m26; s2 += c;
+        c = s2 >> 26u64; s2 &= m26; s3 += c;
+        c = s3 >> 26u64; s3 &= m26; s4 += c;
+        c = s4 >> 26u64; s4 &= m26; s0 += c + (c << 2u64);
+        c = s0 >> 26u64; s0 &= m26; s1 += c;
+        st.h0 = s0 | (s1 << 26u64) | (s2 << 52u64);
+        st.h1 = (s2 >> 12u64) | (s3 << 14u64) | (s4 << 40u64);
+        st.h2 = s4 >> 24u64;
+    }
+}
+
+// Load 4 consecutive 16-byte blocks into 5 radix-2^26 `u64x4` lanes in
+// in-lane unpack order `[blk0, blk2, blk1, blk3]`. Lane 0 remains blk0 and
+// the final reduction applies matching powers `{r^4, r^2, r^3, r^1}`.
+inline target_feature("avx2") void poly_load4_26_avx2(
+    const u8[] data,
+    usize pos,
+    out secret u64x4 b0,
+    out secret u64x4 b1,
+    out secret u64x4 b2,
+    out secret u64x4 b3,
+    out secret u64x4 b4
+)
+requires pos <= data.len && data.len - pos >= 64
+{
+    const u64x4 m26 = u64x4(0x3ffffffu64);
+    const u64x4 hib = u64x4(16777216u64); // 1 << 24 (2^128)
+    const secret u64x4 v0 = vload_bytes(u64x4, data, pos);
+    const secret u64x4 v1 = vload_bytes(u64x4, data, pos + 32);
+    const secret u64x4 m0 = vshuffle(v0, v1, 0, 4, 2, 6);
+    const secret u64x4 m1 = vshuffle(v0, v1, 1, 5, 3, 7);
+    wrapping {
+        b0 = m0 & m26;
+        b1 = (m0 >> 26u64) & m26;
+        b2 = ((m0 >> 52u64) | (m1 << 12u64)) & m26;
+        b3 = (m1 >> 14u64) & m26;
+        b4 = (m1 >> 40u64) | hib;
+    }
+}
+
+inline target_feature("avx512f,avx512vl") void poly_load4_26_vl(
+    const u8[] data,
+    usize pos,
+    out secret u64x4 b0,
+    out secret u64x4 b1,
+    out secret u64x4 b2,
+    out secret u64x4 b3,
+    out secret u64x4 b4
+)
+requires pos <= data.len && data.len - pos >= 64
+{
+    const u64x4 m26 = u64x4(0x3ffffffu64);
+    const u64x4 hib = u64x4(16777216u64); // 1 << 24 (2^128)
+    const secret u64x4 v0 = vload_bytes(u64x4, data, pos);
+    const secret u64x4 v1 = vload_bytes(u64x4, data, pos + 32);
+    const secret u64x4 m0 = vshuffle(v0, v1, 0, 4, 2, 6);
+    const secret u64x4 m1 = vshuffle(v0, v1, 1, 5, 3, 7);
+    wrapping {
+        b0 = m0 & m26;
+        b1 = (m0 >> 26u64) & m26;
+        b2 = ((m0 >> 52u64) | (m1 << 12u64)) & m26;
+        b3 = (m1 >> 14u64) & m26;
+        b4 = (m1 >> 40u64) | hib;
+    }
+}
+
+// 4-way parallel radix-2^26 multiply + carry + fused block addition mod (2^130 - 5).
+// Accumulator and key limbs are kept in `u32x4` across loop phis and zero-extended
+// via `vcast(u64x4, ...)` for 32x32->64 widening vector multiplies.
+inline target_feature("avx2") void poly_mul_add_carry4_avx2(
+    out secret u32x4 h0,
+    out secret u32x4 h1,
+    out secret u32x4 h2,
+    out secret u32x4 h3,
+    out secret u32x4 h4,
+    secret u32x4 r0, secret u32x4 r1, secret u32x4 r2, secret u32x4 r3, secret u32x4 r4,
+    secret u32x4 s1, secret u32x4 s2, secret u32x4 s3, secret u32x4 s4,
+    secret u64x4 b0, secret u64x4 b1, secret u64x4 b2, secret u64x4 b3, secret u64x4 b4
+)
+{
+    const secret u64x4 a0 = vcast(u64x4, h0);
+    const secret u64x4 a1 = vcast(u64x4, h1);
+    const secret u64x4 a2 = vcast(u64x4, h2);
+    const secret u64x4 a3 = vcast(u64x4, h3);
+    const secret u64x4 a4 = vcast(u64x4, h4);
+    const secret u64x4 k0 = vcast(u64x4, r0);
+    const secret u64x4 k1 = vcast(u64x4, r1);
+    const secret u64x4 k2 = vcast(u64x4, r2);
+    const secret u64x4 k3 = vcast(u64x4, r3);
+    const secret u64x4 k4 = vcast(u64x4, r4);
+    const secret u64x4 q1 = vcast(u64x4, s1);
+    const secret u64x4 q2 = vcast(u64x4, s2);
+    const secret u64x4 q3 = vcast(u64x4, s3);
+    const secret u64x4 q4 = vcast(u64x4, s4);
+    wrapping {
+        const u64x4 m26 = u64x4(0x3ffffffu64);
+        secret u64x4 d0 = a0 * k0 + a1 * q4 + a2 * q3 + a3 * q2 + a4 * q1;
+        secret u64x4 d1 = a0 * k1 + a1 * k0 + a2 * q4 + a3 * q3 + a4 * q2;
+        secret u64x4 d2 = a0 * k2 + a1 * k1 + a2 * k0 + a3 * q4 + a4 * q3;
+        secret u64x4 d3 = a0 * k3 + a1 * k2 + a2 * k1 + a3 * k0 + a4 * q4;
+        secret u64x4 d4 = a0 * k4 + a1 * k3 + a2 * k2 + a3 * k1 + a4 * k0;
+
+        secret u64x4 c = d0 >> 26u64; secret u64x4 o0 = d0 & m26; d1 += c;
+        c = d1 >> 26u64; secret u64x4 o1 = d1 & m26; d2 += c;
+        c = d2 >> 26u64; const secret u64x4 o2 = d2 & m26; d3 += c;
+        c = d3 >> 26u64; const secret u64x4 o3 = d3 & m26; d4 += c;
+        c = d4 >> 26u64; const secret u64x4 o4 = d4 & m26;
+        o0 += c + (c << 2u64);
+        c = o0 >> 26u64; o0 &= m26; o1 += c;
+        h0 = vcast(u32x4, o0 + b0);
+        h1 = vcast(u32x4, o1 + b1);
+        h2 = vcast(u32x4, o2 + b2);
+        h3 = vcast(u32x4, o3 + b3);
+        h4 = vcast(u32x4, o4 + b4);
+    }
+}
+
+inline target_feature("avx2") void poly_mul_carry4_avx2(
+    out secret u32x4 h0,
+    out secret u32x4 h1,
+    out secret u32x4 h2,
+    out secret u32x4 h3,
+    out secret u32x4 h4,
+    secret u32x4 r0, secret u32x4 r1, secret u32x4 r2, secret u32x4 r3, secret u32x4 r4,
+    secret u32x4 s1, secret u32x4 s2, secret u32x4 s3, secret u32x4 s4
+)
+{
+    const u64x4 z = u64x4(0u64);
+    poly_mul_add_carry4_avx2(h0, h1, h2, h3, h4, r0, r1, r2, r3, r4, s1, s2, s3, s4, z, z, z, z, z);
+}
+
+inline target_feature("avx512f,avx512vl") void poly_mul_add_carry4_vl(
+    out secret u32x4 h0,
+    out secret u32x4 h1,
+    out secret u32x4 h2,
+    out secret u32x4 h3,
+    out secret u32x4 h4,
+    secret u32x4 r0, secret u32x4 r1, secret u32x4 r2, secret u32x4 r3, secret u32x4 r4,
+    secret u32x4 s1, secret u32x4 s2, secret u32x4 s3, secret u32x4 s4,
+    secret u64x4 b0, secret u64x4 b1, secret u64x4 b2, secret u64x4 b3, secret u64x4 b4
+)
+{
+    const secret u64x4 a0 = vcast(u64x4, h0);
+    const secret u64x4 a1 = vcast(u64x4, h1);
+    const secret u64x4 a2 = vcast(u64x4, h2);
+    const secret u64x4 a3 = vcast(u64x4, h3);
+    const secret u64x4 a4 = vcast(u64x4, h4);
+    const secret u64x4 k0 = vcast(u64x4, r0);
+    const secret u64x4 k1 = vcast(u64x4, r1);
+    const secret u64x4 k2 = vcast(u64x4, r2);
+    const secret u64x4 k3 = vcast(u64x4, r3);
+    const secret u64x4 k4 = vcast(u64x4, r4);
+    const secret u64x4 q1 = vcast(u64x4, s1);
+    const secret u64x4 q2 = vcast(u64x4, s2);
+    const secret u64x4 q3 = vcast(u64x4, s3);
+    const secret u64x4 q4 = vcast(u64x4, s4);
+    wrapping {
+        const u64x4 m26 = u64x4(0x3ffffffu64);
+        secret u64x4 d0 = a0 * k0 + a1 * q4 + a2 * q3 + a3 * q2 + a4 * q1;
+        secret u64x4 d1 = a0 * k1 + a1 * k0 + a2 * q4 + a3 * q3 + a4 * q2;
+        secret u64x4 d2 = a0 * k2 + a1 * k1 + a2 * k0 + a3 * q4 + a4 * q3;
+        secret u64x4 d3 = a0 * k3 + a1 * k2 + a2 * k1 + a3 * k0 + a4 * q4;
+        secret u64x4 d4 = a0 * k4 + a1 * k3 + a2 * k2 + a3 * k1 + a4 * k0;
+
+        secret u64x4 c = d0 >> 26u64; secret u64x4 o0 = d0 & m26; d1 += c;
+        c = d1 >> 26u64; secret u64x4 o1 = d1 & m26; d2 += c;
+        c = d2 >> 26u64; const secret u64x4 o2 = d2 & m26; d3 += c;
+        c = d3 >> 26u64; const secret u64x4 o3 = d3 & m26; d4 += c;
+        c = d4 >> 26u64; const secret u64x4 o4 = d4 & m26;
+        o0 += c + (c << 2u64);
+        c = o0 >> 26u64; o0 &= m26; o1 += c;
+        h0 = vcast(u32x4, o0 + b0);
+        h1 = vcast(u32x4, o1 + b1);
+        h2 = vcast(u32x4, o2 + b2);
+        h3 = vcast(u32x4, o3 + b3);
+        h4 = vcast(u32x4, o4 + b4);
+    }
+}
+
+inline target_feature("avx512f,avx512vl") void poly_mul_carry4_vl(
+    out secret u32x4 h0,
+    out secret u32x4 h1,
+    out secret u32x4 h2,
+    out secret u32x4 h3,
+    out secret u32x4 h4,
+    secret u32x4 r0, secret u32x4 r1, secret u32x4 r2, secret u32x4 r3, secret u32x4 r4,
+    secret u32x4 s1, secret u32x4 s2, secret u32x4 s3, secret u32x4 s4
+)
+{
+    const u64x4 z = u64x4(0u64);
+    poly_mul_add_carry4_vl(h0, h1, h2, h3, h4, r0, r1, r2, r3, r4, s1, s2, s3, s4, z, z, z, z, z);
+}
+
+// Persistent 4-way / 2x4-way Poly1305 pipeline state (stack-allocated).
+struct Poly26Pipe4 {
+    secret u32 p1_0; secret u32 p1_1; secret u32 p1_2; secret u32 p1_3; secret u32 p1_4;
+    secret u32 p2_0; secret u32 p2_1; secret u32 p2_2; secret u32 p2_3; secret u32 p2_4;
+    secret u32 p3_0; secret u32 p3_1; secret u32 p3_2; secret u32 p3_3; secret u32 p3_4;
+    secret u32 p4_0; secret u32 p4_1; secret u32 p4_2; secret u32 p4_3; secret u32 p4_4;
+    secret u32 p8_0; secret u32 p8_1; secret u32 p8_2; secret u32 p8_3; secret u32 p8_4;
+    secret u32x4 h0; secret u32x4 h1; secret u32x4 h2; secret u32x4 h3; secret u32x4 h4;
+    secret u32x4 g0; secret u32x4 g1; secret u32x4 g2; secret u32x4 g3; secret u32x4 g4;
+    u32 started;
+}
+
+inline void poly26_pipe4_zeroize(out Poly26Pipe4 p)
+modifies p
+{
+    const secret u32 z = ct_opaque_zero_u32();
+    const secret u32x4 zv = u32x4(z);
+    p.p1_0 = z; p.p1_1 = z; p.p1_2 = z; p.p1_3 = z; p.p1_4 = z;
+    p.p2_0 = z; p.p2_1 = z; p.p2_2 = z; p.p2_3 = z; p.p2_4 = z;
+    p.p3_0 = z; p.p3_1 = z; p.p3_2 = z; p.p3_3 = z; p.p3_4 = z;
+    p.p4_0 = z; p.p4_1 = z; p.p4_2 = z; p.p4_3 = z; p.p4_4 = z;
+    p.p8_0 = z; p.p8_1 = z; p.p8_2 = z; p.p8_3 = z; p.p8_4 = z;
+    p.h0 = zv; p.h1 = zv; p.h2 = zv; p.h3 = zv; p.h4 = zv;
+    p.g0 = zv; p.g1 = zv; p.g2 = zv; p.g3 = zv; p.g4 = zv;
+    p.started = 0u32;
+}
+
+inline void poly26_pipe4_init(out Poly26Pipe4 p, const Poly1305State st)
+modifies p
+{
+    const u64 m26 = 0x3ffffffu64;
+    const secret u32 p1_0 = u32(st.r0 & m26);
+    const secret u32 p1_1 = u32((st.r0 >> 26u64) & m26);
+    const secret u32 p1_2 = u32(((st.r0 >> 52u64) | ((st.r1 & 0x3fffu64) << 12u64)) & m26);
+    const secret u32 p1_3 = u32((st.r1 >> 14u64) & m26);
+    const secret u32 p1_4 = u32(st.r1 >> 40u64);
+
+    secret u32 p2_0 = 0u32; secret u32 p2_1 = 0u32; secret u32 p2_2 = 0u32; secret u32 p2_3 = 0u32; secret u32 p2_4 = 0u32;
+    secret u32 p3_0 = 0u32; secret u32 p3_1 = 0u32; secret u32 p3_2 = 0u32; secret u32 p3_3 = 0u32; secret u32 p3_4 = 0u32;
+    secret u32 p4_0 = 0u32; secret u32 p4_1 = 0u32; secret u32 p4_2 = 0u32; secret u32 p4_3 = 0u32; secret u32 p4_4 = 0u32;
+    secret u32 p8_0 = 0u32; secret u32 p8_1 = 0u32; secret u32 p8_2 = 0u32; secret u32 p8_3 = 0u32; secret u32 p8_4 = 0u32;
+    poly26_mul_scalar(p1_0, p1_1, p1_2, p1_3, p1_4, p1_0, p1_1, p1_2, p1_3, p1_4, p2_0, p2_1, p2_2, p2_3, p2_4);
+    poly26_mul_scalar(p2_0, p2_1, p2_2, p2_3, p2_4, p1_0, p1_1, p1_2, p1_3, p1_4, p3_0, p3_1, p3_2, p3_3, p3_4);
+    poly26_mul_scalar(p2_0, p2_1, p2_2, p2_3, p2_4, p2_0, p2_1, p2_2, p2_3, p2_4, p4_0, p4_1, p4_2, p4_3, p4_4);
+    poly26_mul_scalar(p4_0, p4_1, p4_2, p4_3, p4_4, p4_0, p4_1, p4_2, p4_3, p4_4, p8_0, p8_1, p8_2, p8_3, p8_4);
+    p.p1_0 = p1_0; p.p1_1 = p1_1; p.p1_2 = p1_2; p.p1_3 = p1_3; p.p1_4 = p1_4;
+    p.p2_0 = p2_0; p.p2_1 = p2_1; p.p2_2 = p2_2; p.p2_3 = p2_3; p.p2_4 = p2_4;
+    p.p3_0 = p3_0; p.p3_1 = p3_1; p.p3_2 = p3_2; p.p3_3 = p3_3; p.p3_4 = p3_4;
+    p.p4_0 = p4_0; p.p4_1 = p4_1; p.p4_2 = p4_2; p.p4_3 = p4_3; p.p4_4 = p4_4;
+    p.p8_0 = p8_0; p.p8_1 = p8_1; p.p8_2 = p8_2; p.p8_3 = p8_3; p.p8_4 = p8_4;
+
+    secret u64 hi0 = 0u64; secret u64 hi1 = 0u64; secret u64 hi2 = 0u64; secret u64 hi3 = 0u64; secret u64 hi4 = 0u64;
+    poly26_state_to_limbs(st, hi0, hi1, hi2, hi3, hi4);
+    wrapping {
+        p.h0 = u32x4{ u32(hi0), 0u32, 0u32, 0u32 };
+        p.h1 = u32x4{ u32(hi1), 0u32, 0u32, 0u32 };
+        p.h2 = u32x4{ u32(hi2), 0u32, 0u32, 0u32 };
+        p.h3 = u32x4{ u32(hi3), 0u32, 0u32, 0u32 };
+        p.h4 = u32x4{ u32(hi4), 0u32, 0u32, 0u32 };
+    }
+    p.g0 = u32x4(0u32); p.g1 = u32x4(0u32); p.g2 = u32x4(0u32); p.g3 = u32x4(0u32); p.g4 = u32x4(0u32);
+    p.started = 0u32;
+}
+
+target_feature("avx2") void poly26_pipe4_step_avx2(
+    out Poly26Pipe4 p,
+    const u8[] data,
+    usize start_off,
+    usize n_groups
+)
 requires data.len <= MAX_MSG_SIZE
+requires start_off <= data.len
+requires n_groups >= 1 && n_groups <= MAX_MSG_SIZE / 64
+requires start_off + n_groups * 64 <= data.len
+modifies p
+{
+    const secret u32x4 r4_0 = u32x4(p.p4_0);
+    const secret u32x4 r4_1 = u32x4(p.p4_1);
+    const secret u32x4 r4_2 = u32x4(p.p4_2);
+    const secret u32x4 r4_3 = u32x4(p.p4_3);
+    const secret u32x4 r4_4 = u32x4(p.p4_4);
+    secret u32x4 s4_1 = u32x4(0u32); secret u32x4 s4_2 = u32x4(0u32);
+    secret u32x4 s4_3 = u32x4(0u32); secret u32x4 s4_4 = u32x4(0u32);
+    wrapping {
+        s4_1 = r4_1 + (r4_1 << 2u32);
+        s4_2 = r4_2 + (r4_2 << 2u32);
+        s4_3 = r4_3 + (r4_3 << 2u32);
+        s4_4 = r4_4 + (r4_4 << 2u32);
+    }
+
+    secret u32x4 h0 = p.h0; secret u32x4 h1 = p.h1;
+    secret u32x4 h2 = p.h2; secret u32x4 h3 = p.h3; secret u32x4 h4 = p.h4;
+    usize gi = 0;
+    if (p.started == 0u32) {
+        assert start_off + 64 <= data.len;
+        secret u64x4 b0 = u64x4(0u64); secret u64x4 b1 = u64x4(0u64);
+        secret u64x4 b2 = u64x4(0u64); secret u64x4 b3 = u64x4(0u64); secret u64x4 b4 = u64x4(0u64);
+        poly_load4_26_avx2(data, start_off, b0, b1, b2, b3, b4);
+        wrapping {
+            h0 += vcast(u32x4, b0); h1 += vcast(u32x4, b1);
+            h2 += vcast(u32x4, b2); h3 += vcast(u32x4, b3); h4 += vcast(u32x4, b4);
+        }
+        p.started = 1u32;
+        gi = 1;
+    }
+    while (gi < n_groups)
+    invariant gi <= n_groups
+    decreases n_groups - gi {
+        const usize pos = start_off + gi * 64;
+        assert pos + 64 <= data.len;
+        secret u64x4 b0 = u64x4(0u64); secret u64x4 b1 = u64x4(0u64);
+        secret u64x4 b2 = u64x4(0u64); secret u64x4 b3 = u64x4(0u64); secret u64x4 b4 = u64x4(0u64);
+        poly_load4_26_avx2(data, pos, b0, b1, b2, b3, b4);
+        poly_mul_add_carry4_avx2(h0, h1, h2, h3, h4, r4_0, r4_1, r4_2, r4_3, r4_4, s4_1, s4_2, s4_3, s4_4, b0, b1, b2, b3, b4);
+        gi += 1;
+    }
+    p.h0 = h0; p.h1 = h1; p.h2 = h2; p.h3 = h3; p.h4 = h4;
+}
+
+target_feature("avx2") void poly26_pipe4_finish_avx2(out Poly26Pipe4 p, out Poly1305State st)
+ensures st.buf_len == old(st.buf_len)
+ensures st.active == old(st.active)
+modifies p, st
+{
+    secret u32x4 h0 = p.h0; secret u32x4 h1 = p.h1;
+    secret u32x4 h2 = p.h2; secret u32x4 h3 = p.h3; secret u32x4 h4 = p.h4;
+    const secret u32x4 rf0 = u32x4{ p.p4_0, p.p2_0, p.p3_0, p.p1_0 };
+    const secret u32x4 rf1 = u32x4{ p.p4_1, p.p2_1, p.p3_1, p.p1_1 };
+    const secret u32x4 rf2 = u32x4{ p.p4_2, p.p2_2, p.p3_2, p.p1_2 };
+    const secret u32x4 rf3 = u32x4{ p.p4_3, p.p2_3, p.p3_3, p.p1_3 };
+    const secret u32x4 rf4 = u32x4{ p.p4_4, p.p2_4, p.p3_4, p.p1_4 };
+    secret u32x4 sf1 = u32x4(0u32); secret u32x4 sf2 = u32x4(0u32);
+    secret u32x4 sf3 = u32x4(0u32); secret u32x4 sf4 = u32x4(0u32);
+    wrapping {
+        sf1 = rf1 + (rf1 << 2u32); sf2 = rf2 + (rf2 << 2u32);
+        sf3 = rf3 + (rf3 << 2u32); sf4 = rf4 + (rf4 << 2u32);
+    }
+    poly_mul_carry4_avx2(h0, h1, h2, h3, h4, rf0, rf1, rf2, rf3, rf4, sf1, sf2, sf3, sf4);
+
+    secret u64 f0 = 0u64; secret u64 f1 = 0u64; secret u64 f2 = 0u64; secret u64 f3 = 0u64; secret u64 f4 = 0u64;
+    wrapping {
+        f0 = (u64(h0[0]) + u64(h0[1])) + (u64(h0[2]) + u64(h0[3]));
+        f1 = (u64(h1[0]) + u64(h1[1])) + (u64(h1[2]) + u64(h1[3]));
+        f2 = (u64(h2[0]) + u64(h2[1])) + (u64(h2[2]) + u64(h2[3]));
+        f3 = (u64(h3[0]) + u64(h3[1])) + (u64(h3[2]) + u64(h3[3]));
+        f4 = (u64(h4[0]) + u64(h4[1])) + (u64(h4[2]) + u64(h4[3]));
+    }
+    poly26_limbs_to_state(st, f0, f1, f2, f3, f4);
+    poly26_pipe4_zeroize(p);
+}
+
+// 4-way radix-2^26 multiply + 4-stage parallel carry + block add in `u64x4`.
+// Accumulators remain in `u64x4` across the loop; masking `h & 0xffffffff`
+// preserves 32x32->64 widening vector multiplication without u64<->u32 narrowing.
+inline target_feature("avx512f,avx512vl") void poly_mul_add_carry4_vl_u64(
+    out secret u64x4 h0,
+    out secret u64x4 h1,
+    out secret u64x4 h2,
+    out secret u64x4 h3,
+    out secret u64x4 h4,
+    secret u32x4 r0, secret u32x4 r1, secret u32x4 r2, secret u32x4 r3, secret u32x4 r4,
+    secret u32x4 s1, secret u32x4 s2, secret u32x4 s3, secret u32x4 s4,
+    secret u64x4 b0, secret u64x4 b1, secret u64x4 b2, secret u64x4 b3, secret u64x4 b4
+)
+{
+    const secret u64x4 k0 = vcast(u64x4, r0);
+    const secret u64x4 k1 = vcast(u64x4, r1);
+    const secret u64x4 k2 = vcast(u64x4, r2);
+    const secret u64x4 k3 = vcast(u64x4, r3);
+    const secret u64x4 k4 = vcast(u64x4, r4);
+    const secret u64x4 q1 = vcast(u64x4, s1);
+    const secret u64x4 q2 = vcast(u64x4, s2);
+    const secret u64x4 q3 = vcast(u64x4, s3);
+    const secret u64x4 q4 = vcast(u64x4, s4);
+    wrapping {
+        const u64x4 m32 = u64x4(0xffffffffu64);
+        const u64x4 m26 = u64x4(0x3ffffffu64);
+        const secret u64x4 a0 = h0 & m32;
+        const secret u64x4 a1 = h1 & m32;
+        const secret u64x4 a2 = h2 & m32;
+        const secret u64x4 a3 = h3 & m32;
+        const secret u64x4 a4 = h4 & m32;
+
+        secret u64x4 d0 = a0 * k0 + a1 * q4 + a2 * q3 + a3 * q2 + a4 * q1;
+        secret u64x4 d1 = a0 * k1 + a1 * k0 + a2 * q4 + a3 * q3 + a4 * q2;
+        secret u64x4 d2 = a0 * k2 + a1 * k1 + a2 * k0 + a3 * q4 + a4 * q3;
+        secret u64x4 d3 = a0 * k3 + a1 * k2 + a2 * k1 + a3 * k0 + a4 * q4;
+        secret u64x4 d4 = a0 * k4 + a1 * k3 + a2 * k2 + a3 * k1 + a4 * k0;
+
+        // 4-stage parallel carry chain (splits d0..d2 and d3..d4 carries).
+        secret u64x4 o0 = d0 & m26; d1 += d0 >> 26u64;
+        secret u64x4 o3 = d3 & m26; d4 += d3 >> 26u64;
+
+        secret u64x4 o1 = d1 & m26; d2 += d1 >> 26u64;
+        const secret u64x4 c4 = d4 >> 26u64;
+        secret u64x4 o4 = d4 & m26; o0 += c4 + (c4 << 2u64);
+
+        const secret u64x4 o2 = d2 & m26; o3 += d2 >> 26u64;
+        o1 += o0 >> 26u64; o0 &= m26;
+
+        o4 += o3 >> 26u64; o3 &= m26;
+
+        h0 = o0 + b0;
+        h1 = o1 + b1;
+        h2 = o2 + b2;
+        h3 = o3 + b3;
+        h4 = o4 + b4;
+    }
+}
+
+// 2x4-way AVX-512VL Poly1305 step (128 B/iter) using two interleaved `u64x4`
+// accumulators across the loop.
+target_feature("avx512f,avx512vl") void poly26_pipe4_step_vl(
+    out Poly26Pipe4 p,
+    const u8[] data,
+    usize start_off,
+    usize n_pairs
+)
+requires data.len <= MAX_MSG_SIZE
+requires start_off <= data.len
+requires n_pairs >= 1 && n_pairs <= MAX_MSG_SIZE / 128
+requires start_off + n_pairs * 128 <= data.len
+modifies p
+{
+    const secret u32x4 r8_0 = u32x4(p.p8_0);
+    const secret u32x4 r8_1 = u32x4(p.p8_1);
+    const secret u32x4 r8_2 = u32x4(p.p8_2);
+    const secret u32x4 r8_3 = u32x4(p.p8_3);
+    const secret u32x4 r8_4 = u32x4(p.p8_4);
+    secret u32x4 s8_1 = u32x4(0u32); secret u32x4 s8_2 = u32x4(0u32);
+    secret u32x4 s8_3 = u32x4(0u32); secret u32x4 s8_4 = u32x4(0u32);
+    wrapping {
+        s8_1 = r8_1 + (r8_1 << 2u32);
+        s8_2 = r8_2 + (r8_2 << 2u32);
+        s8_3 = r8_3 + (r8_3 << 2u32);
+        s8_4 = r8_4 + (r8_4 << 2u32);
+    }
+
+    secret u64x4 h0 = vcast(u64x4, p.h0); secret u64x4 h1 = vcast(u64x4, p.h1);
+    secret u64x4 h2 = vcast(u64x4, p.h2); secret u64x4 h3 = vcast(u64x4, p.h3); secret u64x4 h4 = vcast(u64x4, p.h4);
+    secret u64x4 g0 = vcast(u64x4, p.g0); secret u64x4 g1 = vcast(u64x4, p.g1);
+    secret u64x4 g2 = vcast(u64x4, p.g2); secret u64x4 g3 = vcast(u64x4, p.g3); secret u64x4 g4 = vcast(u64x4, p.g4);
+    usize pi = 0;
+    if (p.started == 0u32) {
+        assert start_off + 128 <= data.len;
+        secret u64x4 a0 = u64x4(0u64); secret u64x4 a1 = u64x4(0u64);
+        secret u64x4 a2 = u64x4(0u64); secret u64x4 a3 = u64x4(0u64); secret u64x4 a4 = u64x4(0u64);
+        poly_load4_26_vl(data, start_off, a0, a1, a2, a3, a4);
+        secret u64x4 b0 = u64x4(0u64); secret u64x4 b1 = u64x4(0u64);
+        secret u64x4 b2 = u64x4(0u64); secret u64x4 b3 = u64x4(0u64); secret u64x4 b4 = u64x4(0u64);
+        poly_load4_26_vl(data, start_off + 64, b0, b1, b2, b3, b4);
+        wrapping {
+            h0 += a0; h1 += a1; h2 += a2; h3 += a3; h4 += a4;
+            g0 += b0; g1 += b1; g2 += b2; g3 += b3; g4 += b4;
+        }
+        p.started = 1u32;
+        pi = 1;
+    }
+    while (pi < n_pairs)
+    invariant pi <= n_pairs
+    decreases n_pairs - pi {
+        const usize pos0 = start_off + pi * 128;
+        const usize pos1 = pos0 + 64;
+        assert pos1 + 64 <= data.len;
+        secret u64x4 a0 = u64x4(0u64); secret u64x4 a1 = u64x4(0u64);
+        secret u64x4 a2 = u64x4(0u64); secret u64x4 a3 = u64x4(0u64); secret u64x4 a4 = u64x4(0u64);
+        poly_load4_26_vl(data, pos0, a0, a1, a2, a3, a4);
+        poly_mul_add_carry4_vl_u64(h0, h1, h2, h3, h4, r8_0, r8_1, r8_2, r8_3, r8_4, s8_1, s8_2, s8_3, s8_4, a0, a1, a2, a3, a4);
+        secret u64x4 b0 = u64x4(0u64); secret u64x4 b1 = u64x4(0u64);
+        secret u64x4 b2 = u64x4(0u64); secret u64x4 b3 = u64x4(0u64); secret u64x4 b4 = u64x4(0u64);
+        poly_load4_26_vl(data, pos1, b0, b1, b2, b3, b4);
+        poly_mul_add_carry4_vl_u64(g0, g1, g2, g3, g4, r8_0, r8_1, r8_2, r8_3, r8_4, s8_1, s8_2, s8_3, s8_4, b0, b1, b2, b3, b4);
+        pi += 1;
+    }
+    wrapping {
+        p.h0 = vcast(u32x4, h0); p.h1 = vcast(u32x4, h1);
+        p.h2 = vcast(u32x4, h2); p.h3 = vcast(u32x4, h3); p.h4 = vcast(u32x4, h4);
+        p.g0 = vcast(u32x4, g0); p.g1 = vcast(u32x4, g1);
+        p.g2 = vcast(u32x4, g2); p.g3 = vcast(u32x4, g3); p.g4 = vcast(u32x4, g4);
+    }
+}
+
+target_feature("avx512f,avx512vl") void poly26_pipe4_finish_vl(out Poly26Pipe4 p, out Poly1305State st)
+ensures st.buf_len == old(st.buf_len)
+ensures st.active == old(st.active)
+modifies p, st
+{
+    secret u32x4 h0 = p.h0; secret u32x4 h1 = p.h1;
+    secret u32x4 h2 = p.h2; secret u32x4 h3 = p.h3; secret u32x4 h4 = p.h4;
+    const secret u32x4 r4_0 = u32x4(p.p4_0); const secret u32x4 r4_1 = u32x4(p.p4_1);
+    const secret u32x4 r4_2 = u32x4(p.p4_2); const secret u32x4 r4_3 = u32x4(p.p4_3); const secret u32x4 r4_4 = u32x4(p.p4_4);
+    secret u32x4 s4_1 = u32x4(0u32); secret u32x4 s4_2 = u32x4(0u32);
+    secret u32x4 s4_3 = u32x4(0u32); secret u32x4 s4_4 = u32x4(0u32);
+    wrapping {
+        s4_1 = r4_1 + (r4_1 << 2u32); s4_2 = r4_2 + (r4_2 << 2u32);
+        s4_3 = r4_3 + (r4_3 << 2u32); s4_4 = r4_4 + (r4_4 << 2u32);
+    }
+    poly_mul_add_carry4_vl(
+        h0, h1, h2, h3, h4,
+        r4_0, r4_1, r4_2, r4_3, r4_4, s4_1, s4_2, s4_3, s4_4,
+        vcast(u64x4, p.g0), vcast(u64x4, p.g1), vcast(u64x4, p.g2), vcast(u64x4, p.g3), vcast(u64x4, p.g4)
+    );
+
+    const secret u32x4 rf0 = u32x4{ p.p4_0, p.p2_0, p.p3_0, p.p1_0 };
+    const secret u32x4 rf1 = u32x4{ p.p4_1, p.p2_1, p.p3_1, p.p1_1 };
+    const secret u32x4 rf2 = u32x4{ p.p4_2, p.p2_2, p.p3_2, p.p1_2 };
+    const secret u32x4 rf3 = u32x4{ p.p4_3, p.p2_3, p.p3_3, p.p1_3 };
+    const secret u32x4 rf4 = u32x4{ p.p4_4, p.p2_4, p.p3_4, p.p1_4 };
+    secret u32x4 sf1 = u32x4(0u32); secret u32x4 sf2 = u32x4(0u32);
+    secret u32x4 sf3 = u32x4(0u32); secret u32x4 sf4 = u32x4(0u32);
+    wrapping {
+        sf1 = rf1 + (rf1 << 2u32); sf2 = rf2 + (rf2 << 2u32);
+        sf3 = rf3 + (rf3 << 2u32); sf4 = rf4 + (rf4 << 2u32);
+    }
+    poly_mul_carry4_vl(h0, h1, h2, h3, h4, rf0, rf1, rf2, rf3, rf4, sf1, sf2, sf3, sf4);
+
+    secret u64 f0 = 0u64; secret u64 f1 = 0u64; secret u64 f2 = 0u64; secret u64 f3 = 0u64; secret u64 f4 = 0u64;
+    wrapping {
+        f0 = (u64(h0[0]) + u64(h0[1])) + (u64(h0[2]) + u64(h0[3]));
+        f1 = (u64(h1[0]) + u64(h1[1])) + (u64(h1[2]) + u64(h1[3]));
+        f2 = (u64(h2[0]) + u64(h2[1])) + (u64(h2[2]) + u64(h2[3]));
+        f3 = (u64(h3[0]) + u64(h3[1])) + (u64(h3[2]) + u64(h3[3]));
+        f4 = (u64(h4[0]) + u64(h4[1])) + (u64(h4[2]) + u64(h4[3]));
+    }
+    poly26_limbs_to_state(st, f0, f1, f2, f3, f4);
+    poly26_pipe4_zeroize(p);
+}
+
+target_feature("avx2") void poly1305_update_bulk_avx2(
+    out Poly1305State st,
+    const u8[] data,
+    usize n_groups
+)
+requires data.len <= MAX_MSG_SIZE
+requires n_groups >= 1 && n_groups <= MAX_MSG_SIZE / 64
+requires n_groups * 64 <= data.len
+ensures st.buf_len == old(st.buf_len)
+ensures st.active == old(st.active)
+modifies st
+{
+    Poly26Pipe4 pipe;
+    poly26_pipe4_init(pipe, st);
+    poly26_pipe4_step_avx2(pipe, data, 0, n_groups);
+    poly26_pipe4_finish_avx2(pipe, st);
+}
+
+target_feature("avx512f,avx512vl") void poly1305_update_bulk_vl(
+    out Poly1305State st,
+    const u8[] data,
+    usize n_pairs
+)
+requires data.len <= MAX_MSG_SIZE
+requires n_pairs >= 1 && n_pairs <= MAX_MSG_SIZE / 128
+requires n_pairs * 128 <= data.len
+ensures st.buf_len == old(st.buf_len)
+ensures st.active == old(st.active)
+modifies st
+{
+    Poly26Pipe4 pipe;
+    poly26_pipe4_init(pipe, st);
+    poly26_pipe4_step_vl(pipe, data, 0, n_pairs);
+    poly26_pipe4_finish_vl(pipe, st);
+}
+
+// ============================================================================
+// Vectorized 2x8-Way 512-Bit ZMM Radix-2^26 Poly1305 (`u32x8 -> u64x8`)
+// Selected on `--mcpu=generic` and AVX-512 target builds.
+// In-lane unpack order `[0, 4, 1, 5, 2, 6, 3, 7]`.
+// ============================================================================
+
+inline target_feature("avx512f,avx512vl") void poly_load8_26_zmm(
+    const u8[] data,
+    usize pos,
+    out secret u64x8 b0,
+    out secret u64x8 b1,
+    out secret u64x8 b2,
+    out secret u64x8 b3,
+    out secret u64x8 b4
+)
+requires pos <= data.len && data.len - pos >= 128
+{
+    const u64x8 m26 = u64x8(0x3ffffffu64);
+    const u64x8 hib = u64x8(16777216u64);
+    const secret u64x8 v0 = vload_bytes(u64x8, data, pos);
+    const secret u64x8 v1 = vload_bytes(u64x8, data, pos + 64);
+    const secret u64x8 m0 = vshuffle(v0, v1, 0, 8, 2, 10, 4, 12, 6, 14);
+    const secret u64x8 m1 = vshuffle(v0, v1, 1, 9, 3, 11, 5, 13, 7, 15);
+    wrapping {
+        b0 = m0 & m26;
+        b1 = (m0 >> 26u64) & m26;
+        b2 = ((m0 >> 52u64) | (m1 << 12u64)) & m26;
+        b3 = (m1 >> 14u64) & m26;
+        b4 = (m1 >> 40u64) | hib;
+    }
+}
+
+inline target_feature("avx512f,avx512vl") void poly_mul_add_carry8_zmm(
+    out secret u32x8 h0,
+    out secret u32x8 h1,
+    out secret u32x8 h2,
+    out secret u32x8 h3,
+    out secret u32x8 h4,
+    secret u32x8 r0, secret u32x8 r1, secret u32x8 r2, secret u32x8 r3, secret u32x8 r4,
+    secret u32x8 s1, secret u32x8 s2, secret u32x8 s3, secret u32x8 s4,
+    secret u64x8 b0, secret u64x8 b1, secret u64x8 b2, secret u64x8 b3, secret u64x8 b4
+)
+{
+    const secret u64x8 a0 = vcast(u64x8, h0);
+    const secret u64x8 a1 = vcast(u64x8, h1);
+    const secret u64x8 a2 = vcast(u64x8, h2);
+    const secret u64x8 a3 = vcast(u64x8, h3);
+    const secret u64x8 a4 = vcast(u64x8, h4);
+    const secret u64x8 k0 = vcast(u64x8, r0);
+    const secret u64x8 k1 = vcast(u64x8, r1);
+    const secret u64x8 k2 = vcast(u64x8, r2);
+    const secret u64x8 k3 = vcast(u64x8, r3);
+    const secret u64x8 k4 = vcast(u64x8, r4);
+    const secret u64x8 q1 = vcast(u64x8, s1);
+    const secret u64x8 q2 = vcast(u64x8, s2);
+    const secret u64x8 q3 = vcast(u64x8, s3);
+    const secret u64x8 q4 = vcast(u64x8, s4);
+    wrapping {
+        const u64x8 m26 = u64x8(0x3ffffffu64);
+        secret u64x8 d0 = a0 * k0 + a1 * q4 + a2 * q3 + a3 * q2 + a4 * q1;
+        secret u64x8 d1 = a0 * k1 + a1 * k0 + a2 * q4 + a3 * q3 + a4 * q2;
+        secret u64x8 d2 = a0 * k2 + a1 * k1 + a2 * k0 + a3 * q4 + a4 * q3;
+        secret u64x8 d3 = a0 * k3 + a1 * k2 + a2 * k1 + a3 * k0 + a4 * q4;
+        secret u64x8 d4 = a0 * k4 + a1 * k3 + a2 * k2 + a3 * k1 + a4 * k0;
+
+        secret u64x8 c = d0 >> 26u64; secret u64x8 o0 = d0 & m26; d1 += c;
+        c = d1 >> 26u64; secret u64x8 o1 = d1 & m26; d2 += c;
+        c = d2 >> 26u64; const secret u64x8 o2 = d2 & m26; d3 += c;
+        c = d3 >> 26u64; const secret u64x8 o3 = d3 & m26; d4 += c;
+        c = d4 >> 26u64; const secret u64x8 o4 = d4 & m26;
+        o0 += c + (c << 2u64);
+        c = o0 >> 26u64; o0 &= m26; o1 += c;
+        h0 = vcast(u32x8, o0 + b0);
+        h1 = vcast(u32x8, o1 + b1);
+        h2 = vcast(u32x8, o2 + b2);
+        h3 = vcast(u32x8, o3 + b3);
+        h4 = vcast(u32x8, o4 + b4);
+    }
+}
+
+inline target_feature("avx512f,avx512vl") void poly_mul_carry8_zmm(
+    out secret u32x8 h0,
+    out secret u32x8 h1,
+    out secret u32x8 h2,
+    out secret u32x8 h3,
+    out secret u32x8 h4,
+    secret u32x8 r0, secret u32x8 r1, secret u32x8 r2, secret u32x8 r3, secret u32x8 r4,
+    secret u32x8 s1, secret u32x8 s2, secret u32x8 s3, secret u32x8 s4
+)
+{
+    const u64x8 z = u64x8(0u64);
+    poly_mul_add_carry8_zmm(h0, h1, h2, h3, h4, r0, r1, r2, r3, r4, s1, s2, s3, s4, z, z, z, z, z);
+}
+
+// Persistent 2x8-way ZMM Poly1305 pipeline state (stack-allocated).
+struct Poly26Pipe8 {
+    secret u32 p1_0; secret u32 p1_1; secret u32 p1_2; secret u32 p1_3; secret u32 p1_4;
+    secret u32 p2_0; secret u32 p2_1; secret u32 p2_2; secret u32 p2_3; secret u32 p2_4;
+    secret u32 p3_0; secret u32 p3_1; secret u32 p3_2; secret u32 p3_3; secret u32 p3_4;
+    secret u32 p4_0; secret u32 p4_1; secret u32 p4_2; secret u32 p4_3; secret u32 p4_4;
+    secret u32 p8_0; secret u32 p8_1; secret u32 p8_2; secret u32 p8_3; secret u32 p8_4;
+    secret u32 p16_0; secret u32 p16_1; secret u32 p16_2; secret u32 p16_3; secret u32 p16_4;
+    secret u32x8 h0; secret u32x8 h1; secret u32x8 h2; secret u32x8 h3; secret u32x8 h4;
+    secret u32x8 g0; secret u32x8 g1; secret u32x8 g2; secret u32x8 g3; secret u32x8 g4;
+    u32 started;
+}
+
+inline target_feature("avx512f,avx512vl") void poly26_pipe8_zeroize(out Poly26Pipe8 p)
+modifies p
+{
+    const secret u32 z = ct_opaque_zero_u32();
+    const secret u32x8 zv = u32x8(z);
+    p.p1_0 = z; p.p1_1 = z; p.p1_2 = z; p.p1_3 = z; p.p1_4 = z;
+    p.p2_0 = z; p.p2_1 = z; p.p2_2 = z; p.p2_3 = z; p.p2_4 = z;
+    p.p3_0 = z; p.p3_1 = z; p.p3_2 = z; p.p3_3 = z; p.p3_4 = z;
+    p.p4_0 = z; p.p4_1 = z; p.p4_2 = z; p.p4_3 = z; p.p4_4 = z;
+    p.p8_0 = z; p.p8_1 = z; p.p8_2 = z; p.p8_3 = z; p.p8_4 = z;
+    p.p16_0 = z; p.p16_1 = z; p.p16_2 = z; p.p16_3 = z; p.p16_4 = z;
+    p.h0 = zv; p.h1 = zv; p.h2 = zv; p.h3 = zv; p.h4 = zv;
+    p.g0 = zv; p.g1 = zv; p.g2 = zv; p.g3 = zv; p.g4 = zv;
+    p.started = 0u32;
+}
+
+inline target_feature("avx512f,avx512vl") void poly26_pipe8_init(out Poly26Pipe8 p, const Poly1305State st)
+modifies p
+{
+    const u64 m26 = 0x3ffffffu64;
+    const secret u32 p1_0 = u32(st.r0 & m26);
+    const secret u32 p1_1 = u32((st.r0 >> 26u64) & m26);
+    const secret u32 p1_2 = u32(((st.r0 >> 52u64) | ((st.r1 & 0x3fffu64) << 12u64)) & m26);
+    const secret u32 p1_3 = u32((st.r1 >> 14u64) & m26);
+    const secret u32 p1_4 = u32(st.r1 >> 40u64);
+
+    secret u32 p2_0 = 0u32; secret u32 p2_1 = 0u32; secret u32 p2_2 = 0u32; secret u32 p2_3 = 0u32; secret u32 p2_4 = 0u32;
+    secret u32 p3_0 = 0u32; secret u32 p3_1 = 0u32; secret u32 p3_2 = 0u32; secret u32 p3_3 = 0u32; secret u32 p3_4 = 0u32;
+    secret u32 p4_0 = 0u32; secret u32 p4_1 = 0u32; secret u32 p4_2 = 0u32; secret u32 p4_3 = 0u32; secret u32 p4_4 = 0u32;
+    secret u32 p8_0 = 0u32; secret u32 p8_1 = 0u32; secret u32 p8_2 = 0u32; secret u32 p8_3 = 0u32; secret u32 p8_4 = 0u32;
+    secret u32 p16_0 = 0u32; secret u32 p16_1 = 0u32; secret u32 p16_2 = 0u32; secret u32 p16_3 = 0u32; secret u32 p16_4 = 0u32;
+    poly26_mul_scalar(p1_0, p1_1, p1_2, p1_3, p1_4, p1_0, p1_1, p1_2, p1_3, p1_4, p2_0, p2_1, p2_2, p2_3, p2_4);
+    poly26_mul_scalar(p2_0, p2_1, p2_2, p2_3, p2_4, p1_0, p1_1, p1_2, p1_3, p1_4, p3_0, p3_1, p3_2, p3_3, p3_4);
+    poly26_mul_scalar(p2_0, p2_1, p2_2, p2_3, p2_4, p2_0, p2_1, p2_2, p2_3, p2_4, p4_0, p4_1, p4_2, p4_3, p4_4);
+    poly26_mul_scalar(p4_0, p4_1, p4_2, p4_3, p4_4, p4_0, p4_1, p4_2, p4_3, p4_4, p8_0, p8_1, p8_2, p8_3, p8_4);
+    poly26_mul_scalar(p8_0, p8_1, p8_2, p8_3, p8_4, p8_0, p8_1, p8_2, p8_3, p8_4, p16_0, p16_1, p16_2, p16_3, p16_4);
+    p.p1_0 = p1_0; p.p1_1 = p1_1; p.p1_2 = p1_2; p.p1_3 = p1_3; p.p1_4 = p1_4;
+    p.p2_0 = p2_0; p.p2_1 = p2_1; p.p2_2 = p2_2; p.p2_3 = p2_3; p.p2_4 = p2_4;
+    p.p3_0 = p3_0; p.p3_1 = p3_1; p.p3_2 = p3_2; p.p3_3 = p3_3; p.p3_4 = p3_4;
+    p.p4_0 = p4_0; p.p4_1 = p4_1; p.p4_2 = p4_2; p.p4_3 = p4_3; p.p4_4 = p4_4;
+    p.p8_0 = p8_0; p.p8_1 = p8_1; p.p8_2 = p8_2; p.p8_3 = p8_3; p.p8_4 = p8_4;
+    p.p16_0 = p16_0; p.p16_1 = p16_1; p.p16_2 = p16_2; p.p16_3 = p16_3; p.p16_4 = p16_4;
+
+    secret u64 hi0 = 0u64; secret u64 hi1 = 0u64; secret u64 hi2 = 0u64; secret u64 hi3 = 0u64; secret u64 hi4 = 0u64;
+    poly26_state_to_limbs(st, hi0, hi1, hi2, hi3, hi4);
+    wrapping {
+        p.h0 = u32x8{ u32(hi0), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32 };
+        p.h1 = u32x8{ u32(hi1), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32 };
+        p.h2 = u32x8{ u32(hi2), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32 };
+        p.h3 = u32x8{ u32(hi3), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32 };
+        p.h4 = u32x8{ u32(hi4), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32 };
+    }
+    p.g0 = u32x8(0u32); p.g1 = u32x8(0u32); p.g2 = u32x8(0u32); p.g3 = u32x8(0u32); p.g4 = u32x8(0u32);
+    p.started = 0u32;
+}
+
+inline target_feature("avx512f,avx512vl") void poly_mul_add_carry8_zmm_u64(
+    out secret u64x8 h0,
+    out secret u64x8 h1,
+    out secret u64x8 h2,
+    out secret u64x8 h3,
+    out secret u64x8 h4,
+    secret u32x8 r0, secret u32x8 r1, secret u32x8 r2, secret u32x8 r3, secret u32x8 r4,
+    secret u32x8 s1, secret u32x8 s2, secret u32x8 s3, secret u32x8 s4,
+    secret u64x8 b0, secret u64x8 b1, secret u64x8 b2, secret u64x8 b3, secret u64x8 b4
+)
+{
+    const secret u64x8 k0 = vcast(u64x8, r0);
+    const secret u64x8 k1 = vcast(u64x8, r1);
+    const secret u64x8 k2 = vcast(u64x8, r2);
+    const secret u64x8 k3 = vcast(u64x8, r3);
+    const secret u64x8 k4 = vcast(u64x8, r4);
+    const secret u64x8 q1 = vcast(u64x8, s1);
+    const secret u64x8 q2 = vcast(u64x8, s2);
+    const secret u64x8 q3 = vcast(u64x8, s3);
+    const secret u64x8 q4 = vcast(u64x8, s4);
+    wrapping {
+        const u64x8 m32 = u64x8(0xffffffffu64);
+        const u64x8 m26 = u64x8(0x3ffffffu64);
+        const secret u64x8 a0 = h0 & m32;
+        const secret u64x8 a1 = h1 & m32;
+        const secret u64x8 a2 = h2 & m32;
+        const secret u64x8 a3 = h3 & m32;
+        const secret u64x8 a4 = h4 & m32;
+
+        secret u64x8 d0 = a0 * k0 + a1 * q4 + a2 * q3 + a3 * q2 + a4 * q1;
+        secret u64x8 d1 = a0 * k1 + a1 * k0 + a2 * q4 + a3 * q3 + a4 * q2;
+        secret u64x8 d2 = a0 * k2 + a1 * k1 + a2 * k0 + a3 * q4 + a4 * q3;
+        secret u64x8 d3 = a0 * k3 + a1 * k2 + a2 * k1 + a3 * k0 + a4 * q4;
+        secret u64x8 d4 = a0 * k4 + a1 * k3 + a2 * k2 + a3 * k1 + a4 * k0;
+
+        secret u64x8 o0 = d0 & m26; d1 += d0 >> 26u64;
+        secret u64x8 o3 = d3 & m26; d4 += d3 >> 26u64;
+
+        secret u64x8 o1 = d1 & m26; d2 += d1 >> 26u64;
+        const secret u64x8 c4 = d4 >> 26u64;
+        secret u64x8 o4 = d4 & m26; o0 += c4 + (c4 << 2u64);
+
+        const secret u64x8 o2 = d2 & m26; o3 += d2 >> 26u64;
+        o1 += o0 >> 26u64; o0 &= m26;
+
+        o4 += o3 >> 26u64; o3 &= m26;
+
+        h0 = o0 + b0;
+        h1 = o1 + b1;
+        h2 = o2 + b2;
+        h3 = o3 + b3;
+        h4 = o4 + b4;
+    }
+}
+
+target_feature("avx512f,avx512vl") void poly26_pipe8_step_zmm(
+    out Poly26Pipe8 p,
+    const u8[] data,
+    usize start_off,
+    usize n_pairs
+)
+requires data.len <= MAX_MSG_SIZE
+requires start_off <= data.len
+requires n_pairs >= 1 && n_pairs <= MAX_MSG_SIZE / 256
+requires start_off + n_pairs * 256 <= data.len
+modifies p
+{
+    const secret u32x8 r16_0 = u32x8(p.p16_0);
+    const secret u32x8 r16_1 = u32x8(p.p16_1);
+    const secret u32x8 r16_2 = u32x8(p.p16_2);
+    const secret u32x8 r16_3 = u32x8(p.p16_3);
+    const secret u32x8 r16_4 = u32x8(p.p16_4);
+    secret u32x8 s16_1 = u32x8(0u32); secret u32x8 s16_2 = u32x8(0u32);
+    secret u32x8 s16_3 = u32x8(0u32); secret u32x8 s16_4 = u32x8(0u32);
+    wrapping {
+        s16_1 = r16_1 + (r16_1 << 2u32);
+        s16_2 = r16_2 + (r16_2 << 2u32);
+        s16_3 = r16_3 + (r16_3 << 2u32);
+        s16_4 = r16_4 + (r16_4 << 2u32);
+    }
+
+    secret u64x8 h0 = vcast(u64x8, p.h0); secret u64x8 h1 = vcast(u64x8, p.h1);
+    secret u64x8 h2 = vcast(u64x8, p.h2); secret u64x8 h3 = vcast(u64x8, p.h3); secret u64x8 h4 = vcast(u64x8, p.h4);
+    secret u64x8 g0 = vcast(u64x8, p.g0); secret u64x8 g1 = vcast(u64x8, p.g1);
+    secret u64x8 g2 = vcast(u64x8, p.g2); secret u64x8 g3 = vcast(u64x8, p.g3); secret u64x8 g4 = vcast(u64x8, p.g4);
+    usize pi = 0;
+    if (p.started == 0u32) {
+        assert start_off + 256 <= data.len;
+        secret u64x8 a0 = u64x8(0u64); secret u64x8 a1 = u64x8(0u64);
+        secret u64x8 a2 = u64x8(0u64); secret u64x8 a3 = u64x8(0u64); secret u64x8 a4 = u64x8(0u64);
+        poly_load8_26_zmm(data, start_off, a0, a1, a2, a3, a4);
+        secret u64x8 b0 = u64x8(0u64); secret u64x8 b1 = u64x8(0u64);
+        secret u64x8 b2 = u64x8(0u64); secret u64x8 b3 = u64x8(0u64); secret u64x8 b4 = u64x8(0u64);
+        poly_load8_26_zmm(data, start_off + 128, b0, b1, b2, b3, b4);
+        wrapping {
+            h0 += a0; h1 += a1; h2 += a2; h3 += a3; h4 += a4;
+            g0 += b0; g1 += b1; g2 += b2; g3 += b3; g4 += b4;
+        }
+        p.started = 1u32;
+        pi = 1;
+    }
+    while (pi < n_pairs)
+    invariant pi <= n_pairs
+    decreases n_pairs - pi {
+        const usize pos0 = start_off + pi * 256;
+        const usize pos1 = pos0 + 128;
+        assert pos1 + 128 <= data.len;
+        secret u64x8 a0 = u64x8(0u64); secret u64x8 a1 = u64x8(0u64);
+        secret u64x8 a2 = u64x8(0u64); secret u64x8 a3 = u64x8(0u64); secret u64x8 a4 = u64x8(0u64);
+        poly_load8_26_zmm(data, pos0, a0, a1, a2, a3, a4);
+        poly_mul_add_carry8_zmm_u64(h0, h1, h2, h3, h4, r16_0, r16_1, r16_2, r16_3, r16_4, s16_1, s16_2, s16_3, s16_4, a0, a1, a2, a3, a4);
+        secret u64x8 b0 = u64x8(0u64); secret u64x8 b1 = u64x8(0u64);
+        secret u64x8 b2 = u64x8(0u64); secret u64x8 b3 = u64x8(0u64); secret u64x8 b4 = u64x8(0u64);
+        poly_load8_26_zmm(data, pos1, b0, b1, b2, b3, b4);
+        poly_mul_add_carry8_zmm_u64(g0, g1, g2, g3, g4, r16_0, r16_1, r16_2, r16_3, r16_4, s16_1, s16_2, s16_3, s16_4, b0, b1, b2, b3, b4);
+        pi += 1;
+    }
+    wrapping {
+        p.h0 = vcast(u32x8, h0); p.h1 = vcast(u32x8, h1);
+        p.h2 = vcast(u32x8, h2); p.h3 = vcast(u32x8, h3); p.h4 = vcast(u32x8, h4);
+        p.g0 = vcast(u32x8, g0); p.g1 = vcast(u32x8, g1);
+        p.g2 = vcast(u32x8, g2); p.g3 = vcast(u32x8, g3); p.g4 = vcast(u32x8, g4);
+    }
+}
+
+target_feature("avx512f,avx512vl") void poly26_pipe8_finish_zmm(out Poly26Pipe8 p, out Poly1305State st)
+ensures st.buf_len == old(st.buf_len)
+ensures st.active == old(st.active)
+modifies p, st
+{
+    secret u32x8 h0 = p.h0; secret u32x8 h1 = p.h1;
+    secret u32x8 h2 = p.h2; secret u32x8 h3 = p.h3; secret u32x8 h4 = p.h4;
+    const secret u32x8 r8_0 = u32x8(p.p8_0); const secret u32x8 r8_1 = u32x8(p.p8_1);
+    const secret u32x8 r8_2 = u32x8(p.p8_2); const secret u32x8 r8_3 = u32x8(p.p8_3); const secret u32x8 r8_4 = u32x8(p.p8_4);
+    secret u32x8 s8_1 = u32x8(0u32); secret u32x8 s8_2 = u32x8(0u32);
+    secret u32x8 s8_3 = u32x8(0u32); secret u32x8 s8_4 = u32x8(0u32);
+    wrapping {
+        s8_1 = r8_1 + (r8_1 << 2u32); s8_2 = r8_2 + (r8_2 << 2u32);
+        s8_3 = r8_3 + (r8_3 << 2u32); s8_4 = r8_4 + (r8_4 << 2u32);
+    }
+    poly_mul_add_carry8_zmm(
+        h0, h1, h2, h3, h4,
+        r8_0, r8_1, r8_2, r8_3, r8_4, s8_1, s8_2, s8_3, s8_4,
+        vcast(u64x8, p.g0), vcast(u64x8, p.g1), vcast(u64x8, p.g2), vcast(u64x8, p.g3), vcast(u64x8, p.g4)
+    );
+
+    secret u32 p5_0 = 0u32; secret u32 p5_1 = 0u32; secret u32 p5_2 = 0u32; secret u32 p5_3 = 0u32; secret u32 p5_4 = 0u32;
+    secret u32 p6_0 = 0u32; secret u32 p6_1 = 0u32; secret u32 p6_2 = 0u32; secret u32 p6_3 = 0u32; secret u32 p6_4 = 0u32;
+    secret u32 p7_0 = 0u32; secret u32 p7_1 = 0u32; secret u32 p7_2 = 0u32; secret u32 p7_3 = 0u32; secret u32 p7_4 = 0u32;
+    poly26_mul_scalar(p.p4_0, p.p4_1, p.p4_2, p.p4_3, p.p4_4, p.p1_0, p.p1_1, p.p1_2, p.p1_3, p.p1_4, p5_0, p5_1, p5_2, p5_3, p5_4);
+    poly26_mul_scalar(p.p4_0, p.p4_1, p.p4_2, p.p4_3, p.p4_4, p.p2_0, p.p2_1, p.p2_2, p.p2_3, p.p2_4, p6_0, p6_1, p6_2, p6_3, p6_4);
+    poly26_mul_scalar(p.p4_0, p.p4_1, p.p4_2, p.p4_3, p.p4_4, p.p3_0, p.p3_1, p.p3_2, p.p3_3, p.p3_4, p7_0, p7_1, p7_2, p7_3, p7_4);
+
+    // Matching powers for in-lane order `[blk0, blk4, blk1, blk5, blk2, blk6, blk3, blk7]`.
+    const secret u32x8 rf0 = u32x8{ p.p8_0, p.p4_0, p7_0, p.p3_0, p6_0, p.p2_0, p5_0, p.p1_0 };
+    const secret u32x8 rf1 = u32x8{ p.p8_1, p.p4_1, p7_1, p.p3_1, p6_1, p.p2_1, p5_1, p.p1_1 };
+    const secret u32x8 rf2 = u32x8{ p.p8_2, p.p4_2, p7_2, p.p3_2, p6_2, p.p2_2, p5_2, p.p1_2 };
+    const secret u32x8 rf3 = u32x8{ p.p8_3, p.p4_3, p7_3, p.p3_3, p6_3, p.p2_3, p5_3, p.p1_3 };
+    const secret u32x8 rf4 = u32x8{ p.p8_4, p.p4_4, p7_4, p.p3_4, p6_4, p.p2_4, p5_4, p.p1_4 };
+    secret u32x8 sf1 = u32x8(0u32); secret u32x8 sf2 = u32x8(0u32);
+    secret u32x8 sf3 = u32x8(0u32); secret u32x8 sf4 = u32x8(0u32);
+    wrapping {
+        sf1 = rf1 + (rf1 << 2u32); sf2 = rf2 + (rf2 << 2u32);
+        sf3 = rf3 + (rf3 << 2u32); sf4 = rf4 + (rf4 << 2u32);
+    }
+    poly_mul_carry8_zmm(h0, h1, h2, h3, h4, rf0, rf1, rf2, rf3, rf4, sf1, sf2, sf3, sf4);
+
+    secret u64 f0 = 0u64; secret u64 f1 = 0u64; secret u64 f2 = 0u64; secret u64 f3 = 0u64; secret u64 f4 = 0u64;
+    wrapping {
+        f0 = ((u64(h0[0]) + u64(h0[1])) + (u64(h0[2]) + u64(h0[3]))) + ((u64(h0[4]) + u64(h0[5])) + (u64(h0[6]) + u64(h0[7])));
+        f1 = ((u64(h1[0]) + u64(h1[1])) + (u64(h1[2]) + u64(h1[3]))) + ((u64(h1[4]) + u64(h1[5])) + (u64(h1[6]) + u64(h1[7])));
+        f2 = ((u64(h2[0]) + u64(h2[1])) + (u64(h2[2]) + u64(h2[3]))) + ((u64(h2[4]) + u64(h2[5])) + (u64(h2[6]) + u64(h2[7])));
+        f3 = ((u64(h3[0]) + u64(h3[1])) + (u64(h3[2]) + u64(h3[3]))) + ((u64(h3[4]) + u64(h3[5])) + (u64(h3[6]) + u64(h3[7])));
+        f4 = ((u64(h4[0]) + u64(h4[1])) + (u64(h4[2]) + u64(h4[3]))) + ((u64(h4[4]) + u64(h4[5])) + (u64(h4[6]) + u64(h4[7])));
+    }
+    poly26_limbs_to_state(st, f0, f1, f2, f3, f4);
+    poly26_pipe8_zeroize(p);
+}
+
+target_feature("avx512f,avx512vl") void poly1305_update_bulk_zmm(
+    out Poly1305State st,
+    const u8[] data,
+    usize n_pairs
+)
+requires data.len <= MAX_MSG_SIZE
+requires n_pairs >= 1 && n_pairs <= MAX_MSG_SIZE / 256
+requires n_pairs * 256 <= data.len
+ensures st.buf_len == old(st.buf_len)
+ensures st.active == old(st.active)
+modifies st
+{
+    Poly26Pipe8 pipe;
+    poly26_pipe8_init(pipe, st);
+    poly26_pipe8_step_zmm(pipe, data, 0, n_pairs);
+    poly26_pipe8_finish_zmm(pipe, st);
+}
+
+void poly1305_update_scalar_tail(out Poly1305State st, const u8[] data, usize start_pos)
+requires data.len <= MAX_MSG_SIZE
+requires start_pos <= data.len
 ensures st.buf_len < 16u32
 ensures st.active == old(st.active)
 modifies st
 {
     const usize n = data.len;
-    usize pos = 0;
+    usize pos = start_pos;
     while (n - pos >= 16)
     invariant pos <= n
     decreases n - pos {
@@ -1495,6 +3002,40 @@ modifies st
         return;
     }
     st.buf_len = 0u32;
+}
+
+void poly1305_update_from_empty_buf(out Poly1305State st, const u8[] data)
+requires data.len <= MAX_MSG_SIZE
+ensures st.buf_len < 16u32
+ensures st.active == old(st.active)
+modifies st
+{
+    const usize n = data.len;
+    if (!cfg("FORCE_PORTABLE_CRYPTO") && n >= 256 && cpu_has("avx2")) {
+        if ((!target_has("avx2") || target_has("avx512f")) && n >= 512 && cpu_has("avx512f,avx512vl")) {
+            const usize n_pairs8 = n / 256;
+            const usize bulk8 = n_pairs8 * 256;
+            assert n_pairs8 >= 1 && bulk8 <= data.len;
+            poly1305_update_bulk_zmm(st, data, n_pairs8);
+            poly1305_update_scalar_tail(st, data, bulk8);
+            return;
+        }
+        if (cpu_has("avx512f,avx512vl")) {
+            const usize n_pairs = n / 128;
+            const usize bulk = n_pairs * 128;
+            assert n_pairs >= 1 && bulk <= data.len;
+            poly1305_update_bulk_vl(st, data, n_pairs);
+            poly1305_update_scalar_tail(st, data, bulk);
+            return;
+        }
+        const usize n_groups = n / 64;
+        const usize bulk = n_groups * 64;
+        assert n_groups >= 1 && bulk <= data.len;
+        poly1305_update_bulk_avx2(st, data, n_groups);
+        poly1305_update_scalar_tail(st, data, bulk);
+        return;
+    }
+    poly1305_update_scalar_tail(st, data, 0);
 }
 
 /// Feed arbitrary-length data into an active streaming `Poly1305State`.
@@ -1538,13 +3079,13 @@ modifies st
     poly1305_update_from_empty_buf(st, data);
 }
 
-// Feed a slice of full 16-byte blocks (used by AEAD pipelining).
-void poly1305_update_full_blocks(out Poly1305State st, const u8[] data)
+void poly1305_update_full_blocks_tail(out Poly1305State st, const u8[] data, usize start_pos)
 requires data.len <= MAX_MSG_SIZE
+requires start_pos <= data.len
 modifies st
 {
     const usize n = data.len;
-    usize pos = 0;
+    usize pos = start_pos;
     while (n - pos >= 16)
     invariant pos <= n
     decreases n - pos {
@@ -1556,13 +3097,46 @@ modifies st
     }
 }
 
-// Feed `data || pad16(data)` per RFC 8439 Section 2.8.
-void poly1305_update_padded(out Poly1305State st, const u8[] data)
+// Feed a slice of full 16-byte blocks (used by AEAD pipelining).
+void poly1305_update_full_blocks(out Poly1305State st, const u8[] data)
 requires data.len <= MAX_MSG_SIZE
 modifies st
 {
     const usize n = data.len;
-    usize pos = 0;
+    if (!cfg("FORCE_PORTABLE_CRYPTO") && n >= 256 && cpu_has("avx2")) {
+        if ((!target_has("avx2") || target_has("avx512f")) && n >= 512 && cpu_has("avx512f,avx512vl")) {
+            const usize n_pairs8 = n / 256;
+            const usize bulk8 = n_pairs8 * 256;
+            assert n_pairs8 >= 1 && bulk8 <= data.len;
+            poly1305_update_bulk_zmm(st, data, n_pairs8);
+            poly1305_update_full_blocks_tail(st, data, bulk8);
+            return;
+        }
+        if (cpu_has("avx512f,avx512vl")) {
+            const usize n_pairs = n / 128;
+            const usize bulk = n_pairs * 128;
+            assert n_pairs >= 1 && bulk <= data.len;
+            poly1305_update_bulk_vl(st, data, n_pairs);
+            poly1305_update_full_blocks_tail(st, data, bulk);
+            return;
+        }
+        const usize n_groups = n / 64;
+        const usize bulk = n_groups * 64;
+        assert n_groups >= 1 && bulk <= data.len;
+        poly1305_update_bulk_avx2(st, data, n_groups);
+        poly1305_update_full_blocks_tail(st, data, bulk);
+        return;
+    }
+    poly1305_update_full_blocks_tail(st, data, 0);
+}
+
+void poly1305_update_padded_tail(out Poly1305State st, const u8[] data, usize start_pos)
+requires data.len <= MAX_MSG_SIZE
+requires start_pos <= data.len
+modifies st
+{
+    const usize n = data.len;
+    usize pos = start_pos;
     while (n - pos >= 16)
     invariant pos <= n
     decreases n - pos {
@@ -1586,6 +3160,39 @@ modifies st
         }
         poly1305_block(st, load_le64(pad, 0), load_le64(pad, 8), 1u64);
     }
+}
+
+// Feed `data || pad16(data)` per RFC 8439 Section 2.8.
+void poly1305_update_padded(out Poly1305State st, const u8[] data)
+requires data.len <= MAX_MSG_SIZE
+modifies st
+{
+    const usize n = data.len;
+    if (!cfg("FORCE_PORTABLE_CRYPTO") && n >= 256 && cpu_has("avx2")) {
+        if ((!target_has("avx2") || target_has("avx512f")) && n >= 512 && cpu_has("avx512f,avx512vl")) {
+            const usize n_pairs8 = n / 256;
+            const usize bulk8 = n_pairs8 * 256;
+            assert n_pairs8 >= 1 && bulk8 <= data.len;
+            poly1305_update_bulk_zmm(st, data, n_pairs8);
+            poly1305_update_padded_tail(st, data, bulk8);
+            return;
+        }
+        if (cpu_has("avx512f,avx512vl")) {
+            const usize n_pairs = n / 128;
+            const usize bulk = n_pairs * 128;
+            assert n_pairs >= 1 && bulk <= data.len;
+            poly1305_update_bulk_vl(st, data, n_pairs);
+            poly1305_update_padded_tail(st, data, bulk);
+            return;
+        }
+        const usize n_groups = n / 64;
+        const usize bulk = n_groups * 64;
+        assert n_groups >= 1 && bulk <= data.len;
+        poly1305_update_bulk_avx2(st, data, n_groups);
+        poly1305_update_padded_tail(st, data, bulk);
+        return;
+    }
+    poly1305_update_padded_tail(st, data, 0);
 }
 
 // Constant-time final reduction mod (2^130 - 5) + add `s` mod 2^128.
@@ -1654,15 +3261,161 @@ modifies out_tag
 }
 
 // ============================================================================
+// 8 KiB Chunked Pipelined AEAD Seal Engines
+// Precomputes Poly1305 r^k powers once and streams 8 KiB chunks through
+// dedicated ChaCha20 and Poly1305 kernels.
+// ============================================================================
+
+target_feature("avx512f,avx512vl") void aead_seal_bulk_zmm(
+    const secret u8[] key,
+    const u8[] nonce,
+    const secret u8[] plaintext,
+    usize total_chunks,
+    out Poly1305State mac,
+    noalias u8[] ciphertext
+)
+requires key.len == 32
+requires nonce.len == 12
+requires plaintext.len <= MAX_MSG_SIZE
+requires ciphertext.len == plaintext.len
+requires total_chunks >= 1 && total_chunks <= MAX_MSG_SIZE / 1024
+requires total_chunks * 1024 <= plaintext.len
+modifies mac, ciphertext
+{
+    Poly26Pipe8 pipe;
+    poly26_pipe8_init(pipe, mac);
+
+    const usize n_super = total_chunks / 8;
+    for (usize si = 0; si < n_super; si++)
+    invariant si <= n_super
+    decreases n_super - si {
+        const usize off = si * 8192;
+        assert off + 8192 <= plaintext.len && off + 8192 <= ciphertext.len;
+        const u32 ctr = 1u32 + u32(si * 128);
+        chacha20_xor_bulk_avx512_wire(key, ctr, nonce, plaintext, off, 8, ciphertext);
+        poly26_pipe8_step_zmm(pipe, ciphertext, off, 32);
+    }
+
+    const usize done_chunks = n_super * 8;
+    assert done_chunks <= total_chunks;
+    const usize rem_chunks = total_chunks - done_chunks;
+    if (rem_chunks > 0) {
+        const usize off = done_chunks * 1024;
+        assert off + rem_chunks * 1024 == total_chunks * 1024;
+        assert off + rem_chunks * 1024 <= plaintext.len;
+        assert off + rem_chunks * 1024 <= ciphertext.len;
+        const u32 ctr = 1u32 + u32(done_chunks * 16);
+        chacha20_xor_bulk_avx512_wire(key, ctr, nonce, plaintext, off, rem_chunks, ciphertext);
+        poly26_pipe8_step_zmm(pipe, ciphertext, off, rem_chunks * 4);
+    }
+
+    poly26_pipe8_finish_zmm(pipe, mac);
+}
+
+target_feature("avx512f,avx512vl") void aead_seal_bulk_vl(
+    const secret u8[] key,
+    const u8[] nonce,
+    const secret u8[] plaintext,
+    usize total_chunks,
+    out Poly1305State mac,
+    noalias u8[] ciphertext
+)
+requires key.len == 32
+requires nonce.len == 12
+requires plaintext.len <= MAX_MSG_SIZE
+requires ciphertext.len == plaintext.len
+requires total_chunks >= 1 && total_chunks <= MAX_MSG_SIZE / 512
+requires total_chunks * 512 <= plaintext.len
+modifies mac, ciphertext
+{
+    Poly26Pipe4 pipe;
+    poly26_pipe4_init(pipe, mac);
+
+    const usize n_super = total_chunks / 16;
+    for (usize si = 0; si < n_super; si++)
+    invariant si <= n_super
+    decreases n_super - si {
+        const usize off = si * 8192;
+        assert off + 8192 <= plaintext.len && off + 8192 <= ciphertext.len;
+        const u32 ctr = 1u32 + u32(si * 128);
+        chacha20_xor_bulk_vl_wire(key, ctr, nonce, plaintext, off, 16, ciphertext);
+        poly26_pipe4_step_vl(pipe, ciphertext, off, 64);
+    }
+
+    const usize done_chunks = n_super * 16;
+    assert done_chunks <= total_chunks;
+    const usize rem_chunks = total_chunks - done_chunks;
+    if (rem_chunks > 0) {
+        const usize off = done_chunks * 512;
+        assert off + rem_chunks * 512 == total_chunks * 512;
+        assert off + rem_chunks * 512 <= plaintext.len;
+        assert off + rem_chunks * 512 <= ciphertext.len;
+        const u32 ctr = 1u32 + u32(done_chunks * 8);
+        chacha20_xor_bulk_vl_wire(key, ctr, nonce, plaintext, off, rem_chunks, ciphertext);
+        poly26_pipe4_step_vl(pipe, ciphertext, off, rem_chunks * 4);
+    }
+
+    poly26_pipe4_finish_vl(pipe, mac);
+}
+
+target_feature("avx2") void aead_seal_bulk_avx2(
+    const secret u8[] key,
+    const u8[] nonce,
+    const secret u8[] plaintext,
+    usize total_chunks,
+    out Poly1305State mac,
+    noalias u8[] ciphertext
+)
+requires key.len == 32
+requires nonce.len == 12
+requires plaintext.len <= MAX_MSG_SIZE
+requires ciphertext.len == plaintext.len
+requires total_chunks >= 1 && total_chunks <= MAX_MSG_SIZE / 512
+requires total_chunks * 512 <= plaintext.len
+modifies mac, ciphertext
+{
+    Poly26Pipe4 pipe;
+    poly26_pipe4_init(pipe, mac);
+
+    const usize n_super = total_chunks / 16;
+    for (usize si = 0; si < n_super; si++)
+    invariant si <= n_super
+    decreases n_super - si {
+        const usize off = si * 8192;
+        assert off + 8192 <= plaintext.len && off + 8192 <= ciphertext.len;
+        const u32 ctr = 1u32 + u32(si * 128);
+        chacha20_xor_bulk_avx2_wire(key, ctr, nonce, plaintext, off, 16, ciphertext);
+        poly26_pipe4_step_avx2(pipe, ciphertext, off, 128);
+    }
+
+    const usize done_chunks = n_super * 16;
+    assert done_chunks <= total_chunks;
+    const usize rem_chunks = total_chunks - done_chunks;
+    if (rem_chunks > 0) {
+        const usize off = done_chunks * 512;
+        assert off + rem_chunks * 512 == total_chunks * 512;
+        assert off + rem_chunks * 512 <= plaintext.len;
+        assert off + rem_chunks * 512 <= ciphertext.len;
+        const u32 ctr = 1u32 + u32(done_chunks * 8);
+        chacha20_xor_bulk_avx2_wire(key, ctr, nonce, plaintext, off, rem_chunks, ciphertext);
+        poly26_pipe4_step_avx2(pipe, ciphertext, off, rem_chunks * 8);
+    }
+
+    poly26_pipe4_finish_avx2(pipe, mac);
+}
+
+// ============================================================================
 // RFC 8439 Section 2.8 AEAD Seal & Verify-Then-Decrypt Open
 // ============================================================================
 
 /// Authenticated encryption (RFC 8439 Section 2.8).
 ///
 /// Derives the Poly1305 one-time key from block 0, encrypts `plaintext` directly to
-/// `ciphertext` starting at counter 1 in 4 KiB L1-pipelined chunks while feeding
-/// Poly1305, emits the 16-byte `tag`, and clears intermediate buffers in source
-/// (see `README.md` for `-O3` dead-store-elimination boundaries on non-escaping stack frames).
+/// `ciphertext` starting at counter 1 while authenticating ciphertext in chunked
+/// pipeline stages (2-block fused OTP+payload for 1..64 B on AVX2/AVX-512VL; 8 KiB
+/// chunks of 8-block/16-block ChaCha20 + 4-way/2x4-way/2x8-way Poly1305 for >= 512 B
+/// on AVX2/AVX-512; 4 KiB chunks on portable targets), emits the 16-byte `tag`, and
+/// clears intermediate buffers in source.
 /// Buffers must not overlap (`noalias`); in-place encryption is not supported.
 pub void aead_seal(
     const secret u8[] key,
@@ -1680,35 +3433,79 @@ requires ciphertext.len == plaintext.len
 requires tag.len == 16
 modifies ciphertext, tag
 {
-    // Step 1: Derive Poly1305 one-time key from ChaCha20 block 0.
-    secret u8[64] block0;
-    chacha20_block(key, 0u32, nonce, block0);
-    Poly1305State mac;
-    poly1305_init(mac, block0[0..32]);
-    wipe_secret_slice(block0);
-
-    // Step 2: Authenticate AAD || pad16(AAD).
-    poly1305_update_padded(mac, aad);
-
-    // Step 3: Pipeline encryption + Poly1305 in 4 KiB L1-resident chunks (zero bounce buffer).
     const usize n = plaintext.len;
-    const usize num_chunks = n / 4096;
-    for (usize ci = 0; ci < num_chunks; ci++)
-    invariant ci <= num_chunks
-    decreases num_chunks - ci {
-        const usize pos = ci * 4096;
-        const usize end_pos = pos + 4096;
-        assert end_pos <= plaintext.len;
-        assert end_pos <= ciphertext.len;
-        const u32 ctr = 1u32 + u32(ci * 64);
-        chacha20_xor_to_wire(key, ctr, nonce, plaintext[pos..end_pos], ciphertext[pos..end_pos]);
-        poly1305_update_full_blocks(mac, ciphertext[pos..end_pos]);
-    }
-    const usize tail_pos = num_chunks * 4096;
-    if (tail_pos < n) {
-        const u32 ctr = 1u32 + u32(num_chunks * 64);
-        chacha20_xor_to_wire(key, ctr, nonce, plaintext[tail_pos..n], ciphertext[tail_pos..n]);
-        poly1305_update_padded(mac, ciphertext[tail_pos..n]);
+    Poly1305State mac;
+
+    // Fast path for small messages (1..64 B): compute block 0 (Poly1305 OTP) and
+    // block 1 (payload keystream) in a single 256-bit 2-block ChaCha20 pass.
+    if (!cfg("FORCE_PORTABLE_CRYPTO") && n >= 1 && n <= 64 && cpu_has("avx2")) {
+        secret u8[32] otp;
+        if (cpu_has("avx512f,avx512vl")) {
+            chacha20_otp_and_block1_vl(key, nonce, plaintext, otp, ciphertext);
+        } else {
+            chacha20_otp_and_block1_avx2(key, nonce, plaintext, otp, ciphertext);
+        }
+        poly1305_init(mac, otp);
+        wipe_secret_slice(otp);
+        poly1305_update_padded(mac, aad);
+        poly1305_update_padded(mac, ciphertext);
+    } else {
+        // Step 1: Derive Poly1305 one-time key from ChaCha20 block 0.
+        secret u8[64] block0;
+        chacha20_block(key, 0u32, nonce, block0);
+        poly1305_init(mac, block0[0..32]);
+        wipe_secret_slice(block0);
+
+        // Step 2: Authenticate AAD || pad16(AAD).
+        poly1305_update_padded(mac, aad);
+
+        // Step 3: Encrypt plaintext + authenticate ciphertext in L1.
+        if (!cfg("FORCE_PORTABLE_CRYPTO") && n >= 512 && cpu_has("avx2")) {
+            if ((!target_has("avx2") || target_has("avx512f")) && n >= 1024 && cpu_has("avx512f,avx512vl")) {
+                const usize chunks16 = n / 1024;
+                const usize bulk16 = chunks16 * 1024;
+                assert chunks16 >= 1 && bulk16 <= plaintext.len;
+                aead_seal_bulk_zmm(key, nonce, plaintext, chunks16, mac, ciphertext);
+                if (bulk16 < n) {
+                    const u32 ctr = 1u32 + u32(chunks16 * 16);
+                    chacha20_xor_to_wire(key, ctr, nonce, plaintext[bulk16..n], ciphertext[bulk16..n]);
+                    poly1305_update_padded(mac, ciphertext[bulk16..n]);
+                }
+            } else {
+                const usize chunks = n / 512;
+                const usize bulk_len = chunks * 512;
+                assert chunks >= 1 && bulk_len <= plaintext.len;
+                if (cpu_has("avx512f,avx512vl")) {
+                    aead_seal_bulk_vl(key, nonce, plaintext, chunks, mac, ciphertext);
+                } else {
+                    aead_seal_bulk_avx2(key, nonce, plaintext, chunks, mac, ciphertext);
+                }
+                if (bulk_len < n) {
+                    const u32 ctr = 1u32 + u32(chunks * 8);
+                    chacha20_xor_to_wire(key, ctr, nonce, plaintext[bulk_len..n], ciphertext[bulk_len..n]);
+                    poly1305_update_padded(mac, ciphertext[bulk_len..n]);
+                }
+            }
+        } else {
+            const usize num_chunks = n / 4096;
+            for (usize ci = 0; ci < num_chunks; ci++)
+            invariant ci <= num_chunks
+            decreases num_chunks - ci {
+                const usize pos = ci * 4096;
+                const usize end_pos = pos + 4096;
+                assert end_pos <= plaintext.len;
+                assert end_pos <= ciphertext.len;
+                const u32 ctr = 1u32 + u32(ci * 64);
+                chacha20_xor_to_wire(key, ctr, nonce, plaintext[pos..end_pos], ciphertext[pos..end_pos]);
+                poly1305_update_full_blocks(mac, ciphertext[pos..end_pos]);
+            }
+            const usize tail_pos = num_chunks * 4096;
+            if (tail_pos < n) {
+                const u32 ctr = 1u32 + u32(num_chunks * 64);
+                chacha20_xor_to_wire(key, ctr, nonce, plaintext[tail_pos..n], ciphertext[tail_pos..n]);
+                poly1305_update_padded(mac, ciphertext[tail_pos..n]);
+            }
+        }
     }
 
     // Step 4: Authenticate le64(aad.len) || le64(ciphertext.len) and finalize tag.

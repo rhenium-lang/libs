@@ -13,6 +13,7 @@
 #ifdef WITH_OPENSSL
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/opensslv.h>
 #endif
 
 static uint64_t g_rng = 0x9e3779b97f4a7c15ULL;
@@ -525,7 +526,7 @@ static int test_poly1305_state_lifecycle(void) {
 
 // OpenSSL-independent large-input AEAD + SIMD parity test (always runs even with HAVE_OPENSSL=0):
 // cross-checks rhn_chacha20_poly1305_seal/open against block-by-block RFC 8439 reference construction
-// using rhn_chacha20_block + streaming rhn_poly1305_* across 4/8/16-block SIMD and 4 KiB pipelined boundaries.
+// using rhn_chacha20_block + streaming rhn_poly1305_* across 4/8/16-block SIMD and 4 KiB / 8 KiB pipelined boundaries.
 static int test_aead_self_consistency(void) {
     static const size_t lens[] = {
         0, 1, 15, 16, 17, 63, 64, 65, 255, 256, 257, 511, 512, 513,
@@ -588,7 +589,7 @@ static int test_aead_self_consistency(void) {
     }
 
     free(pt); free(ct); free(ref_ct); free(pt_out);
-    printf("PASS: ChaCha20-Poly1305 OpenSSL-independent SIMD & 4 KiB pipeline parity (%zu sizes up to 32 KiB)\n",
+    printf("PASS: ChaCha20-Poly1305 OpenSSL-independent SIMD & 4 KiB / 8 KiB pipeline parity (%zu sizes up to 32 KiB)\n",
            sizeof(lens) / sizeof(lens[0]));
     return 0;
 }
@@ -649,7 +650,438 @@ static int test_aead_vs_openssl(void) {
     printf("PASS: ChaCha20-Poly1305 differential vs OpenSSL (%zu cases, 0..65536 B)\n", total_iters);
     return 0;
 }
+
+static int ossl_chacha20_xor(
+    EVP_CIPHER_CTX *cctx,
+    const uint8_t key[32],
+    uint32_t counter,
+    const uint8_t nonce[12],
+    const uint8_t *in,
+    size_t len,
+    uint8_t *out
+) {
+    uint8_t iv16[16];
+    iv16[0] = (uint8_t)(counter & 0xffu);
+    iv16[1] = (uint8_t)((counter >> 8) & 0xffu);
+    iv16[2] = (uint8_t)((counter >> 16) & 0xffu);
+    iv16[3] = (uint8_t)((counter >> 24) & 0xffu);
+    memcpy(iv16 + 4, nonce, 12);
+    int outl = 0, tmpl = 0;
+    if (EVP_EncryptInit_ex(cctx, EVP_chacha20(), NULL, key, iv16) != 1) return 1;
+    if (len > 0 && EVP_EncryptUpdate(cctx, out, &outl, in, (int)len) != 1) return 1;
+    if (EVP_EncryptFinal_ex(cctx, out + outl, &tmpl) != 1) return 1;
+    return 0;
+}
+
+static int ossl_aead_seal(
+    EVP_CIPHER_CTX *ectx,
+    const uint8_t key[32],
+    const uint8_t nonce[12],
+    const uint8_t *aad,
+    size_t aad_len,
+    const uint8_t *pt,
+    size_t pt_len,
+    uint8_t *ct,
+    uint8_t tag[16]
+) {
+    int outl = 0, tmpl = 0;
+    if (EVP_EncryptInit_ex(ectx, EVP_chacha20_poly1305(), NULL, NULL, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ectx, EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) != 1 ||
+        EVP_EncryptInit_ex(ectx, NULL, NULL, key, nonce) != 1) return 1;
+    if (aad_len > 0 && EVP_EncryptUpdate(ectx, NULL, &outl, aad, (int)aad_len) != 1) return 1;
+    if (pt_len > 0 && EVP_EncryptUpdate(ectx, ct, &outl, pt, (int)pt_len) != 1) return 1;
+    if (EVP_EncryptFinal_ex(ectx, ct + outl, &tmpl) != 1) return 1;
+    if (EVP_CIPHER_CTX_ctrl(ectx, EVP_CTRL_AEAD_GET_TAG, 16, tag) != 1) return 1;
+    return 0;
+}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+static int ossl_poly1305_mac(
+    EVP_MAC *poly_mac,
+    const uint8_t key[32],
+    const uint8_t *msg,
+    size_t msg_len,
+    uint8_t tag[16]
+) {
+    EVP_MAC_CTX *mctx = EVP_MAC_CTX_new(poly_mac);
+    if (!mctx) return 1;
+    size_t outl = 0;
+    int ok = EVP_MAC_init(mctx, key, 32, NULL) == 1 &&
+             (msg_len == 0 || EVP_MAC_update(mctx, msg, msg_len) == 1) &&
+             EVP_MAC_final(mctx, tag, &outl, 16) == 1 &&
+             outl == 16;
+    EVP_MAC_CTX_free(mctx);
+    return ok ? 0 : 1;
+}
 #endif
+#endif
+
+// Exhaustive exact 0..4096 B byte-by-byte sweep across AEAD, ChaCha20, Poly1305, and SHA-256.
+static int test_exhaustive_0_4096(void) {
+    const size_t max_len = 4096;
+    const size_t max_aad = 260;
+    uint8_t *pt = (uint8_t *)malloc(max_len);
+    uint8_t *aad = (uint8_t *)malloc(max_aad);
+    uint8_t *ct = (uint8_t *)malloc(max_len);
+    uint8_t *dec = (uint8_t *)malloc(max_len);
+    uint8_t *rt = (uint8_t *)malloc(max_len);
+    if (!pt || !aad || !ct || !dec || !rt) return 1;
+
+    fill_rand(pt, max_len);
+    fill_rand(aad, max_aad);
+
+#ifdef WITH_OPENSSL
+    uint8_t *ref_ct = (uint8_t *)malloc(max_len);
+    EVP_CIPHER_CTX *aead_ctx = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX *cc_ctx = EVP_CIPHER_CTX_new();
+    EVP_MD_CTX *md_ctx = EVP_MD_CTX_new();
+    const EVP_MD *sha_md = EVP_sha256();
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    EVP_MAC *poly_mac = EVP_MAC_fetch(NULL, "POLY1305", NULL);
+    if (!poly_mac) return 1;
+#endif
+    if (!ref_ct || !aead_ctx || !cc_ctx || !md_ctx) return 1;
+#endif
+
+    for (size_t len = 0; len <= max_len; len++) {
+        uint8_t key[32], nonce[12], tag[16], d_rhn[32];
+        for (size_t i = 0; i < 32; i++) key[i] = (uint8_t)((len * 31u + i * 7u + 3u) & 0xffu);
+        for (size_t i = 0; i < 12; i++) nonce[i] = (uint8_t)((len * 17u + i * 13u + 5u) & 0xffu);
+        size_t aad_len = (len * 19u) % (max_aad + 1u);
+        uint32_t ctr = (uint32_t)(len & 7u);
+
+        // 1. AEAD seal + open roundtrip
+        if (rhn_chacha20_poly1305_seal(key, 32, nonce, 12, aad, aad_len, pt, len, ct, len, tag, 16) != 0) {
+            fprintf(stderr, "FAIL: 0..4096 seal failed at len=%zu aad=%zu\n", len, aad_len);
+            return 1;
+        }
+        if (rhn_chacha20_poly1305_open(key, 32, nonce, 12, aad, aad_len, ct, len, tag, 16, dec, len) != 0) {
+            fprintf(stderr, "FAIL: 0..4096 open failed at len=%zu aad=%zu\n", len, aad_len);
+            return 1;
+        }
+        if (expect_eq("0..4096 AEAD roundtrip", dec, pt, len)) return 1;
+
+        // 2. Standalone ChaCha20 xor + roundtrip
+        if (rhn_chacha20_xor(key, 32, ctr, nonce, 12, pt, len, dec, len) != 0) return 1;
+        if (rhn_chacha20_xor(key, 32, ctr, nonce, 12, dec, len, rt, len) != 0) return 1;
+        if (expect_eq("0..4096 ChaCha20 roundtrip", rt, pt, len)) return 1;
+
+        // 3. Standalone Poly1305 one-shot + verify (valid & tampered)
+        uint8_t ptag[16];
+        if (rhn_poly1305_mac(key, 32, pt, len, ptag, 16) != 0) return 1;
+        if (rhn_poly1305_verify(key, 32, pt, len, ptag, 16) != 0) return 1;
+        uint8_t bad_ptag[16];
+        memcpy(bad_ptag, ptag, 16);
+        bad_ptag[len & 15u] ^= 0x01;
+        if (rhn_poly1305_verify(key, 32, pt, len, bad_ptag, 16) != -2) return 1;
+
+        // 4. SHA-256 one-shot (+ streaming parity at key lengths even without OpenSSL)
+        if (rhn_sha256(pt, len, d_rhn, 32) != 0) return 1;
+        if (len <= 257 || (len & 63u) == 0 || (len & 63u) == 63) {
+            Sha256State sst;
+            uint8_t d_str[32];
+            size_t half = len / 2;
+            rhn_sha256_init(&sst);
+            if (half > 0 && rhn_sha256_update(&sst, pt, half) != 0) return 1;
+            if (len > half && rhn_sha256_update(&sst, pt + half, len - half) != 0) return 1;
+            if (rhn_sha256_final(&sst, d_str, 32) != 0) return 1;
+            if (expect_eq("0..4096 SHA-256 streaming parity", d_str, d_rhn, 32)) return 1;
+        }
+
+#ifdef WITH_OPENSSL
+        uint8_t ref_tag[16];
+        if (ossl_aead_seal(aead_ctx, key, nonce, aad, aad_len, pt, len, ref_ct, ref_tag) != 0) return 1;
+        if (expect_eq("0..4096 AEAD ct vs OpenSSL", ct, ref_ct, len)) {
+            fprintf(stderr, "  at len=%zu aad=%zu\n", len, aad_len);
+            return 1;
+        }
+        if (expect_eq("0..4096 AEAD tag vs OpenSSL", tag, ref_tag, 16)) {
+            fprintf(stderr, "  at len=%zu aad=%zu\n", len, aad_len);
+            return 1;
+        }
+        if (ossl_chacha20_xor(cc_ctx, key, ctr, nonce, pt, len, ref_ct) != 0) return 1;
+        if (expect_eq("0..4096 ChaCha20 vs OpenSSL", dec, ref_ct, len)) {
+            fprintf(stderr, "  at len=%zu ctr=%u\n", len, ctr);
+            return 1;
+        }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+        if (ossl_poly1305_mac(poly_mac, key, pt, len, ref_tag) != 0) return 1;
+        if (expect_eq("0..4096 Poly1305 vs OpenSSL", ptag, ref_tag, 16)) {
+            fprintf(stderr, "  at len=%zu\n", len);
+            return 1;
+        }
+#endif
+        uint8_t d_ossl[32];
+        unsigned int olen = 0;
+        if (EVP_DigestInit_ex(md_ctx, sha_md, NULL) != 1 ||
+            (len > 0 && EVP_DigestUpdate(md_ctx, pt, len) != 1) ||
+            EVP_DigestFinal_ex(md_ctx, d_ossl, &olen) != 1 || olen != 32) return 1;
+        if (expect_eq("0..4096 SHA-256 vs OpenSSL", d_rhn, d_ossl, 32)) {
+            fprintf(stderr, "  at len=%zu\n", len);
+            return 1;
+        }
+#endif
+    }
+
+#ifdef WITH_OPENSSL
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    EVP_MAC_free(poly_mac);
+#endif
+    EVP_CIPHER_CTX_free(aead_ctx);
+    EVP_CIPHER_CTX_free(cc_ctx);
+    EVP_MD_CTX_free(md_ctx);
+    free(ref_ct);
+#endif
+    free(pt); free(aad); free(ct); free(dec); free(rt);
+    printf("PASS: exhaustive 0..4096 B sweep (4097 sizes) for AEAD, ChaCha20, Poly1305, and SHA-256\n");
+    return 0;
+}
+
+// AAD x ciphertext cross-product matrix hitting 4/8/16-way SIMD and 8 KiB pipeline stitch boundaries.
+static int test_aead_stitch_boundaries(void) {
+    static const size_t aad_lens[] = {
+        0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257,
+        511, 512, 513, 1024, 1025, 8192, 8193
+    };
+    static const size_t ct_lens[] = {
+        0, 1, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 257,
+        511, 512, 513, 1023, 1024, 1025, 2048, 4096, 8191, 8192, 8193, 16384, 16513
+    };
+    const size_t max_aad = 8193;
+    const size_t max_ct = 16513;
+    uint8_t *aad = (uint8_t *)malloc(max_aad);
+    uint8_t *pt = (uint8_t *)malloc(max_ct);
+    uint8_t *ct = (uint8_t *)malloc(max_ct);
+    uint8_t *dec = (uint8_t *)malloc(max_ct);
+    if (!aad || !pt || !ct || !dec) return 1;
+    fill_rand(aad, max_aad);
+    fill_rand(pt, max_ct);
+
+#ifdef WITH_OPENSSL
+    uint8_t *ref_ct = (uint8_t *)malloc(max_ct);
+    EVP_CIPHER_CTX *ectx = EVP_CIPHER_CTX_new();
+    if (!ref_ct || !ectx) return 1;
+#endif
+
+    size_t cases = 0;
+    for (size_t ai = 0; ai < sizeof(aad_lens) / sizeof(aad_lens[0]); ai++) {
+        for (size_t ci = 0; ci < sizeof(ct_lens) / sizeof(ct_lens[0]); ci++) {
+            size_t al = aad_lens[ai];
+            size_t cl = ct_lens[ci];
+            uint8_t key[32], nonce[12], tag[16];
+            for (size_t k = 0; k < 32; k++) key[k] = (uint8_t)((ai * 29u + ci * 11u + k) & 0xffu);
+            for (size_t k = 0; k < 12; k++) nonce[k] = (uint8_t)((ai * 7u + ci * 19u + k) & 0xffu);
+
+            if (rhn_chacha20_poly1305_seal(key, 32, nonce, 12, aad, al, pt, cl, ct, cl, tag, 16) != 0) return 1;
+            if (rhn_chacha20_poly1305_open(key, 32, nonce, 12, aad, al, ct, cl, tag, 16, dec, cl) != 0) return 1;
+            if (expect_eq("stitch matrix open", dec, pt, cl)) return 1;
+
+            uint8_t bad_tag[16];
+            memcpy(bad_tag, tag, 16);
+            bad_tag[(ai + ci) & 15u] ^= 0x01;
+            if (rhn_chacha20_poly1305_open(key, 32, nonce, 12, aad, al, ct, cl, bad_tag, 16, dec, cl) != -2) return 1;
+            if (cl > 0 && expect_all_zero("stitch matrix tamper zeroize", dec, cl)) return 1;
+
+#ifdef WITH_OPENSSL
+            uint8_t ref_tag[16];
+            if (ossl_aead_seal(ectx, key, nonce, aad, al, pt, cl, ref_ct, ref_tag) != 0) return 1;
+            if (expect_eq("stitch matrix ct vs OpenSSL", ct, ref_ct, cl)) {
+                fprintf(stderr, "  at aad=%zu ct=%zu\n", al, cl);
+                return 1;
+            }
+            if (expect_eq("stitch matrix tag vs OpenSSL", tag, ref_tag, 16)) {
+                fprintf(stderr, "  at aad=%zu ct=%zu\n", al, cl);
+                return 1;
+            }
+#endif
+            cases++;
+        }
+    }
+
+#ifdef WITH_OPENSSL
+    EVP_CIPHER_CTX_free(ectx);
+    free(ref_ct);
+#endif
+    free(aad); free(pt); free(ct); free(dec);
+    printf("PASS: AEAD AAD x CT stitch boundary matrix (%zu combinations up to 8 KiB AAD x 16 KiB CT)\n", cases);
+    return 0;
+}
+
+// 1 MiB + non-aligned (1 MiB + 137 B) differential test for AEAD, ChaCha20, Poly1305, and SHA-256.
+static int test_large_1mib_differential(void) {
+    static const size_t lens[] = { 1048576, 1048576 + 137 };
+    static const size_t aads[] = { 0, 12, 1025, 8205 };
+    const size_t max_len = 1048576 + 137;
+    const size_t max_aad = 8205;
+    uint8_t *pt = (uint8_t *)malloc(max_len);
+    uint8_t *ct = (uint8_t *)malloc(max_len);
+    uint8_t *dec = (uint8_t *)malloc(max_len);
+    uint8_t *aad = (uint8_t *)malloc(max_aad);
+    if (!pt || !ct || !dec || !aad) return 1;
+    fill_rand(pt, max_len);
+    fill_rand(aad, max_aad);
+
+#ifdef WITH_OPENSSL
+    uint8_t *ref_ct = (uint8_t *)malloc(max_len);
+    EVP_CIPHER_CTX *aead_ctx = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX *cc_ctx = EVP_CIPHER_CTX_new();
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    EVP_MAC *poly_mac = EVP_MAC_fetch(NULL, "POLY1305", NULL);
+    if (!poly_mac) return 1;
+#endif
+    if (!ref_ct || !aead_ctx || !cc_ctx) return 1;
+#endif
+
+    for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+        size_t len = lens[li];
+        uint8_t key[32], nonce[12], tag[16];
+        fill_rand(key, 32);
+        fill_rand(nonce, 12);
+
+        for (size_t ai = 0; ai < sizeof(aads) / sizeof(aads[0]); ai++) {
+            size_t al = aads[ai];
+            if (rhn_chacha20_poly1305_seal(key, 32, nonce, 12, aad, al, pt, len, ct, len, tag, 16) != 0) return 1;
+            if (rhn_chacha20_poly1305_open(key, 32, nonce, 12, aad, al, ct, len, tag, 16, dec, len) != 0) return 1;
+            if (expect_eq("1 MiB AEAD roundtrip", dec, pt, len)) return 1;
+
+            // Tamper near the tail -> must reject (-2) and zero all `len` bytes.
+            ct[len - 1] ^= 0x01;
+            memset(dec, 0xA5, len);
+            if (rhn_chacha20_poly1305_open(key, 32, nonce, 12, aad, al, ct, len, tag, 16, dec, len) != -2) return 1;
+            if (expect_all_zero("1 MiB AEAD tamper zeroize", dec, len)) return 1;
+            ct[len - 1] ^= 0x01;
+
+#ifdef WITH_OPENSSL
+            uint8_t ref_tag[16];
+            if (ossl_aead_seal(aead_ctx, key, nonce, aad, al, pt, len, ref_ct, ref_tag) != 0) return 1;
+            if (expect_eq("1 MiB AEAD ct vs OpenSSL", ct, ref_ct, len)) return 1;
+            if (expect_eq("1 MiB AEAD tag vs OpenSSL", tag, ref_tag, 16)) return 1;
+#endif
+        }
+
+        // Standalone 1 MiB ChaCha20
+        if (rhn_chacha20_xor(key, 32, 7u, nonce, 12, pt, len, ct, len) != 0) return 1;
+        if (rhn_chacha20_xor(key, 32, 7u, nonce, 12, ct, len, dec, len) != 0) return 1;
+        if (expect_eq("1 MiB ChaCha20 roundtrip", dec, pt, len)) return 1;
+#ifdef WITH_OPENSSL
+        if (ossl_chacha20_xor(cc_ctx, key, 7u, nonce, pt, len, ref_ct) != 0) return 1;
+        if (expect_eq("1 MiB ChaCha20 vs OpenSSL", ct, ref_ct, len)) return 1;
+#endif
+
+        // Standalone 1 MiB Poly1305 (one-shot vs streaming vs OpenSSL)
+        uint8_t ptag[16], stag[16];
+        if (rhn_poly1305_mac(key, 32, pt, len, ptag, 16) != 0) return 1;
+        {
+            Poly1305State pst;
+            if (rhn_poly1305_init(&pst, key, 32) != 0) return 1;
+            size_t pos = 0;
+            const size_t pattern[] = { 13, 64, 127, 256, 1025, 8192, 16385, 65536 };
+            size_t pi = 0;
+            while (pos < len) {
+                size_t step = pattern[pi++ % (sizeof(pattern) / sizeof(pattern[0]))];
+                if (step > len - pos) step = len - pos;
+                if (rhn_poly1305_update(&pst, pt + pos, step) != 0) return 1;
+                pos += step;
+            }
+            if (rhn_poly1305_final(&pst, stag, 16) != 0) return 1;
+            if (expect_eq("1 MiB Poly1305 streaming vs one-shot", stag, ptag, 16)) return 1;
+        }
+#if defined(WITH_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+        {
+            uint8_t ref_ptag[16];
+            if (ossl_poly1305_mac(poly_mac, key, pt, len, ref_ptag) != 0) return 1;
+            if (expect_eq("1 MiB Poly1305 vs OpenSSL", ptag, ref_ptag, 16)) return 1;
+        }
+#endif
+
+        // 1 MiB SHA-256 (one-shot vs streaming vs OpenSSL)
+        uint8_t d_one[32], d_str[32];
+        if (rhn_sha256(pt, len, d_one, 32) != 0) return 1;
+        {
+            Sha256State sst;
+            rhn_sha256_init(&sst);
+            size_t pos = 0;
+            const size_t pattern[] = { 1, 63, 64, 127, 128, 129, 255, 513, 4096, 16384, 65537 };
+            size_t pi = 0;
+            while (pos < len) {
+                size_t step = pattern[pi++ % (sizeof(pattern) / sizeof(pattern[0]))];
+                if (step > len - pos) step = len - pos;
+                if (rhn_sha256_update(&sst, pt + pos, step) != 0) return 1;
+                pos += step;
+            }
+            if (rhn_sha256_final(&sst, d_str, 32) != 0) return 1;
+            if (expect_eq("1 MiB SHA-256 streaming vs one-shot", d_str, d_one, 32)) return 1;
+        }
+#ifdef WITH_OPENSSL
+        uint8_t d_ossl[32];
+        unsigned int olen = 0;
+        if (EVP_Digest(pt, len, d_ossl, &olen, EVP_sha256(), NULL) != 1 || olen != 32) return 1;
+        if (expect_eq("1 MiB SHA-256 vs OpenSSL", d_one, d_ossl, 32)) return 1;
+#endif
+    }
+
+#ifdef WITH_OPENSSL
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    EVP_MAC_free(poly_mac);
+#endif
+    EVP_CIPHER_CTX_free(aead_ctx);
+    EVP_CIPHER_CTX_free(cc_ctx);
+    free(ref_ct);
+#endif
+    free(pt); free(ct); free(dec); free(aad);
+    printf("PASS: 1 MiB & 1 MiB + 137 B differential + tamper + streaming checks (AEAD, ChaCha20, Poly1305, SHA-256)\n");
+    return 0;
+}
+
+// Multi-chunk streaming SHA-256 & Poly1305 across exact SIMD & block boundary splits.
+static int test_streaming_boundaries(void) {
+    const size_t total_len = 32768 + 37;
+    uint8_t *buf = (uint8_t *)malloc(total_len);
+    if (!buf) return 1;
+    fill_rand(buf, total_len);
+    uint8_t key[32];
+    fill_rand(key, 32);
+
+    uint8_t sha_ref[32], poly_ref[16];
+    if (rhn_sha256(buf, total_len, sha_ref, 32) != 0) return 1;
+    if (rhn_poly1305_mac(key, 32, buf, total_len, poly_ref, 16) != 0) return 1;
+
+    static const size_t splits[] = {
+        1, 7, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257,
+        511, 512, 513, 1023, 1024, 1025, 4096, 8191, 8192, 8193
+    };
+    for (size_t s = 0; s < sizeof(splits) / sizeof(splits[0]); s++) {
+        size_t chunk = splits[s];
+        Sha256State sst;
+        Poly1305State pst;
+        rhn_sha256_init(&sst);
+        if (rhn_poly1305_init(&pst, key, 32) != 0) return 1;
+        size_t pos = 0;
+        while (pos < total_len) {
+            size_t step = total_len - pos;
+            if (step > chunk) step = chunk;
+            if (rhn_sha256_update(&sst, buf + pos, step) != 0) return 1;
+            if (rhn_poly1305_update(&pst, buf + pos, step) != 0) return 1;
+            pos += step;
+        }
+        uint8_t sha_got[32], poly_got[16];
+        if (rhn_sha256_final(&sst, sha_got, 32) != 0) return 1;
+        if (rhn_poly1305_final(&pst, poly_got, 16) != 0) return 1;
+        if (expect_eq("SHA-256 streaming split", sha_got, sha_ref, 32)) {
+            fprintf(stderr, "  at split=%zu\n", chunk);
+            return 1;
+        }
+        if (expect_eq("Poly1305 streaming split", poly_got, poly_ref, 16)) {
+            fprintf(stderr, "  at split=%zu\n", chunk);
+            return 1;
+        }
+    }
+
+    free(buf);
+    printf("PASS: multi-chunk streaming SHA-256 & Poly1305 parity across %zu boundary splits (32805 B)\n",
+           sizeof(splits) / sizeof(splits[0]));
+    return 0;
+}
 
 // ============================================================================
 // 2. FIPS 180-4 SHA-256 & RFC 4231 HMAC-SHA256 Test Vectors & Differential
@@ -1361,6 +1793,10 @@ int main(void) {
 #ifdef WITH_OPENSSL
     if (test_aead_vs_openssl()) return 1;
 #endif
+    if (test_exhaustive_0_4096()) return 1;
+    if (test_aead_stitch_boundaries()) return 1;
+    if (test_large_1mib_differential()) return 1;
+    if (test_streaming_boundaries()) return 1;
 
     if (test_sha256_official_vectors()) return 1;
     if (test_rfc4231_hmac_sha256()) return 1;

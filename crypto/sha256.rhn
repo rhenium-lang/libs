@@ -12,14 +12,21 @@
 //!     `init` / `update` / `final` / `zeroize`).
 //!   - Strict FIPS 180-4 message-length guard: rejects streams reaching `2^61` bytes
 //!     (`2^64` bits) with sticky `ERR_MSG_TOO_LONG` so `total_bytes * 8` never overflows.
-//!   - Pre-added 64-word `W[64]` / `WK[64]` message schedule with unrolled 8-round
-//!     register-rotated core using native `load_be32` and `rotr32`.
+//!   - Runtime `cpu_has("avx2,bmi1,bmi2")` dispatch upgrades multi-block compression
+//!     to a compact 2-block interleaved SIMD message schedule (`u32x8`, upgrading to
+//!     AVX-512VL when `cpu_has("avx512f,avx512vl")` is also available) paired with
+//!     BMI2 `rorx` 8-round scalar compression, and upgrades small one-shot inputs
+//!     (< 128 B) to a BMI2 `rorx` path. Portable targets and `-D FORCE_PORTABLE_CRYPTO`
+//!     builds use a rolling 16-word scalar schedule (`w[16]`) with native `load_be32`
+//!     and `rotr32`.
 //!   - Full RFC 2104 / RFC 4231 HMAC-SHA256 (one-shot, streaming `HmacSha256State`,
 //!     and constant-time `rhn_hmac_sha256_verify`).
 //!   - Zero `unsafe`, zero heap allocation (`--no-abort-alloc`), zero external runtime
 //!     or `memset`/`memcpy` symbols (`nm -u` empty).
 // Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
+//
+// Attribution: implements FIPS 180-4 SHA-256 and RFC 2104 / RFC 4231 HMAC-SHA256.
 module crypto.sha256;
 
 pub const i32 ERR_OK = 0;
@@ -147,12 +154,15 @@ inline bool ct_declassify_eq(secret bool eq) {
 // FIPS 180-4 SHA-256 Compression Core
 // ============================================================================
 
+const u8x32 BSWAP32_MASK_X8 = u8x32{
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+};
+
 inline secret u32 ch(secret u32 x, secret u32 y, secret u32 z) {
     return ((y ^ z) & x) ^ z;
-}
-
-inline secret u32 maj(secret u32 x, secret u32 y, secret u32 z) {
-    return (x & y) | (z & (x | y));
 }
 
 inline secret u32 big_sigma0(secret u32 x) {
@@ -171,27 +181,42 @@ inline secret u32 small_sigma1(secret u32 x) {
     return rotr32(x, 17u32) ^ rotr32(x, 19u32) ^ (x >> 10u32);
 }
 
-inline void sha256_round(
+// Low-latency SHA-256 round carrying `y == b ^ c` across consecutive rounds so
+// `maj(a, b, c) == ((a ^ b) & (b ^ c)) ^ b` reuses `a ^ b`, while `(h + kw) + ch`
+// executes in parallel with `big_sigma1(e)`.
+inline void sha256_round_y(
     secret u32 a,
     secret u32 b,
-    secret u32 c,
     out secret u32 d,
     secret u32 e,
     secret u32 f,
     secret u32 g,
     out secret u32 h,
+    out secret u32 y,
     secret u32 kw
 )
 {
+    wrapping {
+        h += kw;
+    }
     const secret u32 s1 = big_sigma1(e);
     const secret u32 cval = ch(e, f, g);
-    const secret u32 s0 = big_sigma0(a);
-    const secret u32 mval = maj(a, b, c);
     wrapping {
-        const secret u32 t1 = h + s1 + cval + kw;
-        const secret u32 t2 = s0 + mval;
-        d += t1;
-        h = t1 + t2;
+        h = (h + cval) + s1;
+        d += h;
+    }
+    const secret u32 s0 = big_sigma0(a);
+    const secret u32 ab = a ^ b;
+    const secret u32 mval = (ab & y) ^ b;
+    y = ab;
+    wrapping {
+        h += s0 + mval;
+    }
+}
+
+inline secret u32 wadd32(secret u32 a, u32 b) {
+    wrapping {
+        return a + b;
     }
 }
 
@@ -199,7 +224,535 @@ inline secret u32 sched_step(secret u32 w0, secret u32 w1, secret u32 w9, secret
     const secret u32 s1 = small_sigma1(w14);
     const secret u32 s0 = small_sigma0(w1);
     wrapping {
-        return s1 + w9 + s0 + w0;
+        return (w0 + w9) + (s0 + s1);
+    }
+}
+
+inline void sha256_compress_one_block_state(
+    secret u32[] state,
+    const secret u8[] data,
+    usize off
+)
+requires state.len == 8
+requires off <= data.len && data.len - off >= 64
+modifies state
+{
+    secret u32[16] w;
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        assert off + i * 4 + 4 <= data.len;
+        w[i] = load_be32(data, off + i * 4);
+    }
+
+    secret u32 a = state[0];
+    secret u32 b = state[1];
+    secret u32 c = state[2];
+    secret u32 d = state[3];
+    secret u32 e = state[4];
+    secret u32 f = state[5];
+    secret u32 g = state[6];
+    secret u32 h = state[7];
+    secret u32 y = b ^ c;
+
+    sha256_round_y(a, b, d, e, f, g, h, y, wadd32(w[0], K_SHA256[0]));
+    sha256_round_y(h, a, c, d, e, f, g, y, wadd32(w[1], K_SHA256[1]));
+    sha256_round_y(g, h, b, c, d, e, f, y, wadd32(w[2], K_SHA256[2]));
+    sha256_round_y(f, g, a, b, c, d, e, y, wadd32(w[3], K_SHA256[3]));
+    sha256_round_y(e, f, h, a, b, c, d, y, wadd32(w[4], K_SHA256[4]));
+    sha256_round_y(d, e, g, h, a, b, c, y, wadd32(w[5], K_SHA256[5]));
+    sha256_round_y(c, d, f, g, h, a, b, y, wadd32(w[6], K_SHA256[6]));
+    sha256_round_y(b, c, e, f, g, h, a, y, wadd32(w[7], K_SHA256[7]));
+
+    sha256_round_y(a, b, d, e, f, g, h, y, wadd32(w[8], K_SHA256[8]));
+    sha256_round_y(h, a, c, d, e, f, g, y, wadd32(w[9], K_SHA256[9]));
+    sha256_round_y(g, h, b, c, d, e, f, y, wadd32(w[10], K_SHA256[10]));
+    sha256_round_y(f, g, a, b, c, d, e, y, wadd32(w[11], K_SHA256[11]));
+    sha256_round_y(e, f, h, a, b, c, d, y, wadd32(w[12], K_SHA256[12]));
+    sha256_round_y(d, e, g, h, a, b, c, y, wadd32(w[13], K_SHA256[13]));
+    sha256_round_y(c, d, f, g, h, a, b, y, wadd32(w[14], K_SHA256[14]));
+    sha256_round_y(b, c, e, f, g, h, a, y, wadd32(w[15], K_SHA256[15]));
+
+    for (usize r = 1; r < 4; r++)
+    invariant r >= 1 && r <= 4
+    decreases 4 - r {
+        const usize t = r * 16;
+        assert t + 16 <= 64;
+        w[0] = sched_step(w[0], w[1], w[9], w[14]);
+        sha256_round_y(a, b, d, e, f, g, h, y, wadd32(w[0], K_SHA256[t + 0]));
+        w[1] = sched_step(w[1], w[2], w[10], w[15]);
+        sha256_round_y(h, a, c, d, e, f, g, y, wadd32(w[1], K_SHA256[t + 1]));
+        w[2] = sched_step(w[2], w[3], w[11], w[0]);
+        sha256_round_y(g, h, b, c, d, e, f, y, wadd32(w[2], K_SHA256[t + 2]));
+        w[3] = sched_step(w[3], w[4], w[12], w[1]);
+        sha256_round_y(f, g, a, b, c, d, e, y, wadd32(w[3], K_SHA256[t + 3]));
+        w[4] = sched_step(w[4], w[5], w[13], w[2]);
+        sha256_round_y(e, f, h, a, b, c, d, y, wadd32(w[4], K_SHA256[t + 4]));
+        w[5] = sched_step(w[5], w[6], w[14], w[3]);
+        sha256_round_y(d, e, g, h, a, b, c, y, wadd32(w[5], K_SHA256[t + 5]));
+        w[6] = sched_step(w[6], w[7], w[15], w[4]);
+        sha256_round_y(c, d, f, g, h, a, b, y, wadd32(w[6], K_SHA256[t + 6]));
+        w[7] = sched_step(w[7], w[8], w[0], w[5]);
+        sha256_round_y(b, c, e, f, g, h, a, y, wadd32(w[7], K_SHA256[t + 7]));
+
+        w[8] = sched_step(w[8], w[9], w[1], w[6]);
+        sha256_round_y(a, b, d, e, f, g, h, y, wadd32(w[8], K_SHA256[t + 8]));
+        w[9] = sched_step(w[9], w[10], w[2], w[7]);
+        sha256_round_y(h, a, c, d, e, f, g, y, wadd32(w[9], K_SHA256[t + 9]));
+        w[10] = sched_step(w[10], w[11], w[3], w[8]);
+        sha256_round_y(g, h, b, c, d, e, f, y, wadd32(w[10], K_SHA256[t + 10]));
+        w[11] = sched_step(w[11], w[12], w[4], w[9]);
+        sha256_round_y(f, g, a, b, c, d, e, y, wadd32(w[11], K_SHA256[t + 11]));
+        w[12] = sched_step(w[12], w[13], w[5], w[10]);
+        sha256_round_y(e, f, h, a, b, c, d, y, wadd32(w[12], K_SHA256[t + 12]));
+        w[13] = sched_step(w[13], w[14], w[6], w[11]);
+        sha256_round_y(d, e, g, h, a, b, c, y, wadd32(w[13], K_SHA256[t + 13]));
+        w[14] = sched_step(w[14], w[15], w[7], w[12]);
+        sha256_round_y(c, d, f, g, h, a, b, y, wadd32(w[14], K_SHA256[t + 14]));
+        w[15] = sched_step(w[15], w[0], w[8], w[13]);
+        sha256_round_y(b, c, e, f, g, h, a, y, wadd32(w[15], K_SHA256[t + 15]));
+    }
+
+    wrapping {
+        state[0] += a;
+        state[1] += b;
+        state[2] += c;
+        state[3] += d;
+        state[4] += e;
+        state[5] += f;
+        state[6] += g;
+        state[7] += h;
+    }
+
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        w[i] = w[i] & z32;
+    }
+}
+
+void sha256_compress_blocks_portable(secret u32[] state, const secret u8[] data, usize start_off, usize num_blocks)
+requires state.len == 8
+requires data.len <= MAX_MSG_SIZE
+requires start_off <= data.len
+requires num_blocks <= MAX_MSG_SIZE / 64
+requires start_off + num_blocks * 64 <= data.len
+modifies state
+{
+    for (usize blk = 0; blk < num_blocks; blk++)
+    invariant blk <= num_blocks
+    decreases num_blocks - blk {
+        const usize off = start_off + blk * 64;
+        assert off + 64 <= data.len;
+        sha256_compress_one_block_state(state, data, off);
+    }
+}
+
+// ============================================================================
+// Vectorized 2-Block Interleaved AVX-512VL & AVX2 + BMI1/BMI2 SHA-256 Engines
+// ============================================================================
+
+inline void sha256_rounds4_ptr(
+    out secret u32 a,
+    out secret u32 b,
+    out secret u32 c,
+    out secret u32 d,
+    out secret u32 e,
+    out secret u32 f,
+    out secret u32 g,
+    out secret u32 h,
+    out secret u32 y,
+    const secret u32[] w
+)
+requires w.len >= 4
+{
+    sha256_round_y(a, b, d, e, f, g, h, y, w[0]);
+    sha256_round_y(h, a, c, d, e, f, g, y, w[1]);
+    sha256_round_y(g, h, b, c, d, e, f, y, w[2]);
+    sha256_round_y(f, g, a, b, c, d, e, y, w[3]);
+}
+
+inline target_feature("avx2,bmi1,bmi2") secret u32x8 vrot_r32_8_avx2(secret u32x8 v, u32 shift)
+requires shift >= 1 && shift <= 31
+{
+    wrapping {
+        return (v >> shift) | (v << (32u32 - shift));
+    }
+}
+
+inline target_feature("avx2,bmi1,bmi2") secret u32x8 load_pair_be32x4_x8_avx2(
+    const secret u8[] data,
+    usize off_lo,
+    usize off_hi
+)
+requires off_lo <= data.len && data.len - off_lo >= 16
+requires off_hi <= data.len && data.len - off_hi >= 16
+{
+    const secret u32x4 lo = vload_bytes(u32x4, data, off_lo);
+    const secret u32x4 hi = vload_bytes(u32x4, data, off_hi);
+    const secret u32x8 pair = u32x8{ lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3] };
+    return vbitcast(u32x8, vpshufb(vbitcast(u8x32, pair), BSWAP32_MASK_X8));
+}
+
+// Duplicated 4-word round constants `[K[t..t+3], K[t..t+3]]` for 2-block SIMD `vpaddd`.
+const u32[128] K_SHA256_X2 = {
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+};
+
+inline target_feature("avx2,bmi1,bmi2") secret u32x8 add_k4_x8_avx2(secret u32x8 v, usize grp)
+requires grp < 16
+{
+    assert grp * 8 + 8 <= 128;
+    const u32x8 kv = vload(u32x8, K_SHA256_X2, grp * 8);
+    wrapping {
+        return v + kv;
+    }
+}
+
+// Compute next 4 schedule words simultaneously for 2 blocks (low/high 128-bit lanes)
+// using in-lane `vpalignr`, `vpshufd`, and `vpblendd` with only 4 live YMM state regs.
+inline target_feature("avx2,bmi1,bmi2") secret u32x8 sched4_x2_avx2(
+    secret u32x8 x0,
+    secret u32x8 x1,
+    secret u32x8 x2,
+    secret u32x8 x3
+)
+{
+    const secret u32x8 w_m15 = vshuffle(x0, x1, 1, 2, 3, 8, 5, 6, 7, 12);
+    const secret u32x8 w_m7 = vshuffle(x2, x3, 1, 2, 3, 8, 5, 6, 7, 12);
+    const secret u32x8 s0 = vrot_r32_8_avx2(w_m15, 7u32) ^ vrot_r32_8_avx2(w_m15, 18u32) ^ (w_m15 >> 3u32);
+    secret u32x8 t_base = x0;
+    wrapping {
+        t_base = (x0 + w_m7) + s0;
+    }
+    const secret u32x8 w_m2_lo = vshuffle(x3, x3, 2, 3, 2, 3, 6, 7, 6, 7);
+    const secret u32x8 s1_lo = vrot_r32_8_avx2(w_m2_lo, 17u32) ^ vrot_r32_8_avx2(w_m2_lo, 19u32) ^ (w_m2_lo >> 10u32);
+    secret u32x8 w_lo = t_base;
+    wrapping {
+        w_lo = t_base + s1_lo;
+    }
+    const secret u32x8 w_m2_hi = vshuffle(w_lo, w_lo, 0, 1, 0, 1, 4, 5, 4, 5);
+    const secret u32x8 s1_hi = vrot_r32_8_avx2(w_m2_hi, 17u32) ^ vrot_r32_8_avx2(w_m2_hi, 19u32) ^ (w_m2_hi >> 10u32);
+    secret u32x8 w_hi = t_base;
+    wrapping {
+        w_hi = t_base + s1_hi;
+    }
+    return vshuffle(w_lo, w_hi, 0, 1, 10, 11, 4, 5, 14, 15);
+}
+
+target_feature("avx2,bmi1,bmi2") void sha256_compress_2blocks_avx2(
+    secret u32[] state,
+    const secret u8[] data,
+    usize start_off,
+    usize pairs
+)
+requires state.len == 8
+requires data.len <= MAX_MSG_SIZE
+requires start_off <= data.len
+requires pairs >= 1 && pairs <= MAX_MSG_SIZE / 128
+requires start_off + pairs * 128 <= data.len
+modifies state
+{
+    secret u32[128] wk;
+    for (usize pi = 0; pi < pairs; pi++)
+    invariant pi <= pairs
+    decreases pairs - pi {
+        const usize off = start_off + pi * 128;
+        assert off + 128 <= data.len;
+        secret u32x8 x0 = load_pair_be32x4_x8_avx2(data, off + 0, off + 64);
+        secret u32x8 x1 = load_pair_be32x4_x8_avx2(data, off + 16, off + 80);
+        secret u32x8 x2 = load_pair_be32x4_x8_avx2(data, off + 32, off + 96);
+        secret u32x8 x3 = load_pair_be32x4_x8_avx2(data, off + 48, off + 112);
+        vstore(wk, 0, add_k4_x8_avx2(x0, 0));
+        vstore(wk, 8, add_k4_x8_avx2(x1, 1));
+        vstore(wk, 16, add_k4_x8_avx2(x2, 2));
+        vstore(wk, 24, add_k4_x8_avx2(x3, 3));
+
+        secret u32 a = state[0];
+        secret u32 b = state[1];
+        secret u32 c = state[2];
+        secret u32 d = state[3];
+        secret u32 e = state[4];
+        secret u32 f = state[5];
+        secret u32 g = state[6];
+        secret u32 h = state[7];
+        secret u32 y = b ^ c;
+
+        for (usize grp = 0; grp < 6; grp++)
+        invariant grp <= 6
+        decreases 6 - grp {
+            const usize g0 = grp * 2;
+            const usize d0 = g0 + 4;
+            const usize d1 = g0 + 5;
+            const usize base = grp * 16;
+            assert d0 < 16 && d1 < 16;
+            assert d0 * 8 + 8 <= 128 && d1 * 8 + 8 <= 128;
+            assert base + 12 <= 128;
+            const secret u32[] w_cur = wk[base..128];
+
+            const secret u32x8 xn0 = sched4_x2_avx2(x0, x1, x2, x3);
+            vstore(wk, d0 * 8, add_k4_x8_avx2(xn0, d0));
+            sha256_rounds4_ptr(a, b, c, d, e, f, g, h, y, w_cur);
+
+            const secret u32x8 xn1 = sched4_x2_avx2(x1, x2, x3, xn0);
+            vstore(wk, d1 * 8, add_k4_x8_avx2(xn1, d1));
+            sha256_rounds4_ptr(e, f, g, h, a, b, c, d, y, w_cur[8..w_cur.len]);
+
+            x0 = x2;
+            x1 = x3;
+            x2 = xn0;
+            x3 = xn1;
+        }
+
+        sha256_rounds4_ptr(a, b, c, d, e, f, g, h, y, wk[96..128]);
+        sha256_rounds4_ptr(e, f, g, h, a, b, c, d, y, wk[104..128]);
+        sha256_rounds4_ptr(a, b, c, d, e, f, g, h, y, wk[112..128]);
+        sha256_rounds4_ptr(e, f, g, h, a, b, c, d, y, wk[120..128]);
+
+        wrapping {
+            a += state[0];
+            b += state[1];
+            c += state[2];
+            d += state[3];
+            e += state[4];
+            f += state[5];
+            g += state[6];
+            h += state[7];
+        }
+        state[0] = a; state[1] = b; state[2] = c; state[3] = d;
+        state[4] = e; state[5] = f; state[6] = g; state[7] = h;
+        y = b ^ c;
+
+        for (usize grp = 0; grp < 8; grp++)
+        invariant grp <= 8
+        decreases 8 - grp {
+            const usize base = grp * 16 + 4;
+            assert base + 12 <= 128;
+            const secret u32[] w_cur = wk[base..128];
+            sha256_rounds4_ptr(a, b, c, d, e, f, g, h, y, w_cur);
+            sha256_rounds4_ptr(e, f, g, h, a, b, c, d, y, w_cur[8..w_cur.len]);
+        }
+
+        wrapping {
+            state[0] += a;
+            state[1] += b;
+            state[2] += c;
+            state[3] += d;
+            state[4] += e;
+            state[5] += f;
+            state[6] += g;
+            state[7] += h;
+        }
+    }
+
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 128; i++)
+    invariant i <= 128
+    decreases 128 - i {
+        wk[i] = wk[i] & z32;
+    }
+}
+
+// AVX-512VL 256-bit (`u32x8`) 2-block interleaved SHA-256 schedule and BMI2 compression.
+inline target_feature("avx512f,avx512vl,bmi1,bmi2") secret u32x8 vrot_r32_8_vl(secret u32x8 v, u32 shift)
+requires shift >= 1 && shift <= 31
+{
+    wrapping {
+        return (v >> shift) | (v << (32u32 - shift));
+    }
+}
+
+inline target_feature("avx512f,avx512vl,bmi1,bmi2") secret u32x8 load_pair_be32x4_x8_vl(
+    const secret u8[] data,
+    usize off_lo,
+    usize off_hi
+)
+requires off_lo <= data.len && data.len - off_lo >= 16
+requires off_hi <= data.len && data.len - off_hi >= 16
+{
+    const secret u32x4 lo = vload_bytes(u32x4, data, off_lo);
+    const secret u32x4 hi = vload_bytes(u32x4, data, off_hi);
+    const secret u32x8 pair = u32x8{ lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3] };
+    return vbitcast(u32x8, vpshufb(vbitcast(u8x32, pair), BSWAP32_MASK_X8));
+}
+
+inline target_feature("avx512f,avx512vl,bmi1,bmi2") secret u32x8 add_k4_x8_vl(secret u32x8 v, usize grp)
+requires grp < 16
+{
+    assert grp * 8 + 8 <= 128;
+    const u32x8 kv = vload(u32x8, K_SHA256_X2, grp * 8);
+    wrapping {
+        return v + kv;
+    }
+}
+
+inline target_feature("avx512f,avx512vl,bmi1,bmi2") secret u32x8 sched4_x2_vl(
+    secret u32x8 x0,
+    secret u32x8 x1,
+    secret u32x8 x2,
+    secret u32x8 x3
+)
+{
+    const secret u32x8 w_m15 = vshuffle(x0, x1, 1, 2, 3, 8, 5, 6, 7, 12);
+    const secret u32x8 w_m7 = vshuffle(x2, x3, 1, 2, 3, 8, 5, 6, 7, 12);
+    const secret u32x8 s0 = vrot_r32_8_vl(w_m15, 7u32) ^ vrot_r32_8_vl(w_m15, 18u32) ^ (w_m15 >> 3u32);
+    secret u32x8 t_base = x0;
+    wrapping {
+        t_base = (x0 + w_m7) + s0;
+    }
+    const secret u32x8 w_m2_lo = vshuffle(x3, x3, 2, 3, 2, 3, 6, 7, 6, 7);
+    const secret u32x8 s1_lo = vrot_r32_8_vl(w_m2_lo, 17u32) ^ vrot_r32_8_vl(w_m2_lo, 19u32) ^ (w_m2_lo >> 10u32);
+    secret u32x8 w_lo = t_base;
+    wrapping {
+        w_lo = t_base + s1_lo;
+    }
+    const secret u32x8 w_m2_hi = vshuffle(w_lo, w_lo, 0, 1, 0, 1, 4, 5, 4, 5);
+    const secret u32x8 s1_hi = vrot_r32_8_vl(w_m2_hi, 17u32) ^ vrot_r32_8_vl(w_m2_hi, 19u32) ^ (w_m2_hi >> 10u32);
+    secret u32x8 w_hi = t_base;
+    wrapping {
+        w_hi = t_base + s1_hi;
+    }
+    return vshuffle(w_lo, w_hi, 0, 1, 10, 11, 4, 5, 14, 15);
+}
+
+target_feature("avx512f,avx512vl,bmi1,bmi2") void sha256_compress_2blocks_vl(
+    secret u32[] state,
+    const secret u8[] data,
+    usize start_off,
+    usize pairs
+)
+requires state.len == 8
+requires data.len <= MAX_MSG_SIZE
+requires start_off <= data.len
+requires pairs >= 1 && pairs <= MAX_MSG_SIZE / 128
+requires start_off + pairs * 128 <= data.len
+modifies state
+{
+    secret u32[128] wk;
+    for (usize pi = 0; pi < pairs; pi++)
+    invariant pi <= pairs
+    decreases pairs - pi {
+        const usize off = start_off + pi * 128;
+        assert off + 128 <= data.len;
+        secret u32x8 x0 = load_pair_be32x4_x8_vl(data, off + 0, off + 64);
+        secret u32x8 x1 = load_pair_be32x4_x8_vl(data, off + 16, off + 80);
+        secret u32x8 x2 = load_pair_be32x4_x8_vl(data, off + 32, off + 96);
+        secret u32x8 x3 = load_pair_be32x4_x8_vl(data, off + 48, off + 112);
+        vstore(wk, 0, add_k4_x8_vl(x0, 0));
+        vstore(wk, 8, add_k4_x8_vl(x1, 1));
+        vstore(wk, 16, add_k4_x8_vl(x2, 2));
+        vstore(wk, 24, add_k4_x8_vl(x3, 3));
+
+        secret u32 a = state[0];
+        secret u32 b = state[1];
+        secret u32 c = state[2];
+        secret u32 d = state[3];
+        secret u32 e = state[4];
+        secret u32 f = state[5];
+        secret u32 g = state[6];
+        secret u32 h = state[7];
+        secret u32 y = b ^ c;
+
+        // Compact 6-iteration loop (8 scalar rounds + 2 vector schedule steps
+        // per iteration) with zero `a..h` register swaps.
+        for (usize grp = 0; grp < 6; grp++)
+        invariant grp <= 6
+        decreases 6 - grp {
+            const usize g0 = grp * 2;
+            const usize d0 = g0 + 4;
+            const usize d1 = g0 + 5;
+            const usize base = grp * 16;
+            assert d0 < 16 && d1 < 16;
+            assert d0 * 8 + 8 <= 128 && d1 * 8 + 8 <= 128;
+            assert base + 12 <= 128;
+            const secret u32[] w_cur = wk[base..128];
+
+            const secret u32x8 xn0 = sched4_x2_vl(x0, x1, x2, x3);
+            vstore(wk, d0 * 8, add_k4_x8_vl(xn0, d0));
+            sha256_rounds4_ptr(a, b, c, d, e, f, g, h, y, w_cur);
+
+            const secret u32x8 xn1 = sched4_x2_vl(x1, x2, x3, xn0);
+            vstore(wk, d1 * 8, add_k4_x8_vl(xn1, d1));
+            sha256_rounds4_ptr(e, f, g, h, a, b, c, d, y, w_cur[8..w_cur.len]);
+
+            x0 = x2;
+            x1 = x3;
+            x2 = xn0;
+            x3 = xn1;
+        }
+
+        sha256_rounds4_ptr(a, b, c, d, e, f, g, h, y, wk[96..128]);
+        sha256_rounds4_ptr(e, f, g, h, a, b, c, d, y, wk[104..128]);
+        sha256_rounds4_ptr(a, b, c, d, e, f, g, h, y, wk[112..128]);
+        sha256_rounds4_ptr(e, f, g, h, a, b, c, d, y, wk[120..128]);
+
+        wrapping {
+            a += state[0]; b += state[1]; c += state[2]; d += state[3];
+            e += state[4]; f += state[5]; g += state[6]; h += state[7];
+        }
+        state[0] = a; state[1] = b; state[2] = c; state[3] = d;
+        state[4] = e; state[5] = f; state[6] = g; state[7] = h;
+        y = b ^ c;
+
+        for (usize grp = 0; grp < 8; grp++)
+        invariant grp <= 8
+        decreases 8 - grp {
+            const usize base = grp * 16 + 4;
+            assert base + 12 <= 128;
+            const secret u32[] w_cur = wk[base..128];
+            sha256_rounds4_ptr(a, b, c, d, e, f, g, h, y, w_cur);
+            sha256_rounds4_ptr(e, f, g, h, a, b, c, d, y, w_cur[8..w_cur.len]);
+        }
+
+        wrapping {
+            state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+            state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+        }
+    }
+
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 128; i++)
+    invariant i <= 128
+    decreases 128 - i {
+        wk[i] = wk[i] & z32;
+    }
+}
+
+target_feature("avx2,bmi1,bmi2") void sha256_compress_small_bmi2(
+    secret u32[] state,
+    const secret u8[] data,
+    usize start_off,
+    usize num_blocks
+)
+requires state.len == 8
+requires data.len <= MAX_MSG_SIZE
+requires start_off <= data.len
+requires num_blocks <= MAX_MSG_SIZE / 64
+requires start_off + num_blocks * 64 <= data.len
+modifies state
+{
+    for (usize blk = 0; blk < num_blocks; blk++)
+    invariant blk <= num_blocks
+    decreases num_blocks - blk {
+        const usize off = start_off + blk * 64;
+        assert off + 64 <= data.len;
+        sha256_compress_one_block_state(state, data, off);
     }
 }
 
@@ -211,97 +764,92 @@ requires num_blocks <= MAX_MSG_SIZE / 64
 requires start_off + num_blocks * 64 <= data.len
 modifies state
 {
-    secret u32 s0 = state[0];
-    secret u32 s1 = state[1];
-    secret u32 s2 = state[2];
-    secret u32 s3 = state[3];
-    secret u32 s4 = state[4];
-    secret u32 s5 = state[5];
-    secret u32 s6 = state[6];
-    secret u32 s7 = state[7];
-
-    secret u32[64] w;
-    secret u32[64] wk;
-
-    for (usize blk = 0; blk < num_blocks; blk++)
-    invariant blk <= num_blocks
-    decreases num_blocks - blk {
-        const usize off = start_off + blk * 64;
-        assert off + 64 <= data.len;
-
-        for (usize i = 0; i < 16; i++)
-        invariant i <= 16
-        decreases 16 - i {
-            assert off + i * 4 + 4 <= data.len;
-            const secret u32 wi = load_be32(data, off + i * 4);
-            w[i] = wi;
-            wrapping {
-                wk[i] = wi + K_SHA256[i];
+    if (!cfg("FORCE_PORTABLE_CRYPTO") && cpu_has("avx2,bmi1,bmi2")) {
+        const usize pairs = num_blocks / 2;
+        const usize blk = pairs * 2;
+        if (pairs > 0) {
+            assert start_off + pairs * 128 <= data.len;
+            if (cpu_has("avx512f,avx512vl")) {
+                sha256_compress_2blocks_vl(state, data, start_off, pairs);
+            } else {
+                sha256_compress_2blocks_avx2(state, data, start_off, pairs);
             }
         }
-        for (usize i = 16; i < 64; i++)
-        invariant i >= 16 && i <= 64
-        decreases 64 - i {
-            const secret u32 wi = sched_step(w[i - 16], w[i - 15], w[i - 7], w[i - 2]);
-            w[i] = wi;
-            wrapping {
-                wk[i] = wi + K_SHA256[i];
-            }
+        if (blk < num_blocks) {
+            const usize rem = num_blocks - blk;
+            const usize off = start_off + blk * 64;
+            assert off + rem * 64 <= data.len;
+            sha256_compress_small_bmi2(state, data, off, rem);
         }
+        return;
+    }
+    sha256_compress_blocks_portable(state, data, start_off, num_blocks);
+}
 
-        secret u32 a = s0;
-        secret u32 b = s1;
-        secret u32 c = s2;
-        secret u32 d = s3;
-        secret u32 e = s4;
-        secret u32 f = s5;
-        secret u32 g = s6;
-        secret u32 h = s7;
+target_feature("avx2,bmi1,bmi2") void sha256_oneshot_small_bmi2(
+    const secret u8[] data,
+    noalias secret u8[] out_digest
+)
+requires data.len < 128
+requires out_digest.len == 32
+modifies out_digest
+{
+    secret u32[8] h;
+    h[0] = IV0;
+    h[1] = IV1;
+    h[2] = IV2;
+    h[3] = IV3;
+    h[4] = IV4;
+    h[5] = IV5;
+    h[6] = IV6;
+    h[7] = IV7;
 
-        // 8 iterations of 8 register-rotated rounds with pre-added `W[t] + K[t]`.
-        for (usize grp = 0; grp < 8; grp++)
-        invariant grp <= 8
-        decreases 8 - grp {
-            const usize t = grp * 8;
-            assert t + 8 <= 64;
-            sha256_round(a, b, c, d, e, f, g, h, wk[t + 0]);
-            sha256_round(h, a, b, c, d, e, f, g, wk[t + 1]);
-            sha256_round(g, h, a, b, c, d, e, f, wk[t + 2]);
-            sha256_round(f, g, h, a, b, c, d, e, wk[t + 3]);
-            sha256_round(e, f, g, h, a, b, c, d, wk[t + 4]);
-            sha256_round(d, e, f, g, h, a, b, c, wk[t + 5]);
-            sha256_round(c, d, e, f, g, h, a, b, wk[t + 6]);
-            sha256_round(b, c, d, e, f, g, h, a, wk[t + 7]);
-        }
-
-        wrapping {
-            s0 += a;
-            s1 += b;
-            s2 += c;
-            s3 += d;
-            s4 += e;
-            s5 += f;
-            s6 += g;
-            s7 += h;
-        }
+    const usize n = data.len;
+    usize pos = 0;
+    while (n - pos >= 64)
+    invariant pos <= n
+    decreases n - pos {
+        assert pos + 64 <= data.len;
+        sha256_compress_one_block_state(h, data, pos);
+        pos += 64;
     }
 
+    const usize rem = n - pos;
+    assert rem < 64;
+    const u64 total_bits = u64(n) * 8u64;
+    secret u8[64] tail;
+    const secret u8x16 z16 = ct_opaque_zero_u8x16();
+    vstore_bytes(tail, 0, z16);
+    vstore_bytes(tail, 16, z16);
+    vstore_bytes(tail, 32, z16);
+    vstore_bytes(tail, 48, z16);
+    if (rem > 0) {
+        copy_secret_small(tail, 0, data, pos, rem);
+    }
+    tail[rem] = 0x80u8;
+    if (rem >= 56) {
+        sha256_compress_one_block_state(h, tail, 0);
+        vstore_bytes(tail, 0, z16);
+        vstore_bytes(tail, 16, z16);
+        vstore_bytes(tail, 32, z16);
+        vstore_bytes(tail, 48, z16);
+    }
+    store_be64(tail, 56, total_bits);
+    sha256_compress_one_block_state(h, tail, 0);
+
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        assert i * 4 + 4 <= 32;
+        store_be32(out_digest, i * 4, h[i]);
+    }
     const secret u32 z32 = ct_opaque_zero_u32();
-    for (usize i = 0; i < 64; i++)
-    invariant i <= 64
-    decreases 64 - i {
-        w[i] = w[i] & z32;
-        wk[i] = wk[i] & z32;
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        h[i] = z32;
     }
-
-    state[0] = s0;
-    state[1] = s1;
-    state[2] = s2;
-    state[3] = s3;
-    state[4] = s4;
-    state[5] = s5;
-    state[6] = s6;
-    state[7] = s7;
+    wipe_secret_slice(tail);
 }
 
 // ============================================================================
@@ -512,10 +1060,66 @@ requires data.len <= MAX_MSG_SIZE
 requires out_digest.len == 32
 modifies out_digest
 {
-    Sha256State st;
-    sha256_init(st);
-    _ = sha256_update(st, data);
-    _ = sha256_final_secret(st, out_digest);
+    if (!cfg("FORCE_PORTABLE_CRYPTO") && data.len < 128 && cpu_has("avx2,bmi1,bmi2")) {
+        sha256_oneshot_small_bmi2(data, out_digest);
+        return;
+    }
+    secret u32[8] h;
+    h[0] = IV0;
+    h[1] = IV1;
+    h[2] = IV2;
+    h[3] = IV3;
+    h[4] = IV4;
+    h[5] = IV5;
+    h[6] = IV6;
+    h[7] = IV7;
+
+    const usize n = data.len;
+    const usize full_blocks = n / 64;
+    const usize consumed = full_blocks * 64;
+    if (full_blocks > 0) {
+        assert full_blocks <= MAX_MSG_SIZE / 64;
+        assert consumed <= data.len;
+        sha256_compress_blocks(h, data, 0, full_blocks);
+    }
+
+    const usize rem = n - consumed;
+    assert rem < 64;
+    const u64 total_bits = u64(n) * 8u64;
+    secret u8[64] tail;
+    const secret u8x16 z16 = ct_opaque_zero_u8x16();
+    vstore_bytes(tail, 0, z16);
+    vstore_bytes(tail, 16, z16);
+    vstore_bytes(tail, 32, z16);
+    vstore_bytes(tail, 48, z16);
+    if (rem > 0) {
+        copy_secret_small(tail, 0, data, consumed, rem);
+    }
+    tail[rem] = 0x80u8;
+    if (rem >= 56) {
+        sha256_compress_blocks(h, tail, 0, 1);
+        vstore_bytes(tail, 0, z16);
+        vstore_bytes(tail, 16, z16);
+        vstore_bytes(tail, 32, z16);
+        vstore_bytes(tail, 48, z16);
+    }
+    store_be64(tail, 56, total_bits);
+    sha256_compress_blocks(h, tail, 0, 1);
+
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        assert i * 4 + 4 <= 32;
+        store_be32(out_digest, i * 4, h[i]);
+    }
+
+    const secret u32 z32 = ct_opaque_zero_u32();
+    for (usize i = 0; i < 8; i++)
+    invariant i <= 8
+    decreases 8 - i {
+        h[i] = z32;
+    }
+    wipe_secret_slice(tail);
 }
 
 /// One-shot SHA-256 producing a 32-byte public digest.
@@ -526,10 +1130,11 @@ modifies out_digest
 {
     secret u8[32] sd;
     sha256_secret(data, sd);
-    for (usize i = 0; i < 32; i++)
-    invariant i <= 32
-    decreases 32 - i {
-        out_digest[i] = declassify(sd[i]);
+    for (usize j = 0; j < 2; j++)
+    invariant j <= 2
+    decreases 2 - j {
+        assert j * 16 + 16 <= 32;
+        vstore_bytes(out_digest, j * 16, declassify(vload_bytes(u8x16, sd, j * 16)));
     }
     wipe_secret_slice(sd);
 }

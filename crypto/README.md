@@ -6,11 +6,13 @@ Standalone pure-Rhenium, zero-`unsafe`, zero-allocation cryptographic primitives
 
 - **`crypto.chacha20_poly1305` (`chacha20_poly1305.rhn`):**
   - Full RFC 8439 ChaCha20 stream cipher, Poly1305 MAC (one-shot and streaming `Poly1305State`), and ChaCha20-Poly1305 AEAD (`seal` and verify-then-decrypt `open`).
-  - Portable 4-block interleaved 128-bit SIMD (`secret u32x4` with zero shuffles in the 10 double-rounds and `vzip`/`vshuffle` 4x4 transpose) compiling natively to SSE2 on x86-64 and NEON on AArch64, with runtime `cpu_has` dispatch to 8-block AVX2 (`u32x8`) and 16-block AVX-512 (`u32x16`, `avx512f,avx512vl`).
-  - L1-pipelined 4 KiB chunk encrypt-then-MAC in `seal` with zero stack bounce buffer.
-  - Constant-time radix-$2^{64}$ Poly1305 (`mul_wide_u64`, `addc_u64`, `ct_select`), strict 32-bit block-counter overflow rejection (`ERR_COUNTER_OVERFLOW = -3`), constant-time 16-byte tag verification (`ct_select` barrier), and full output zeroization on authentication failure.
+  - Portable 4-block interleaved 128-bit SIMD (`secret u32x4` with zero shuffles in the 10 double-rounds and `vzip`/`vshuffle` 4x4 transpose) compiling natively to SSE2 on x86-64 and NEON on AArch64, with runtime `cpu_has` dispatch to 8-block 256-bit AVX-512VL / AVX2 (`u32x8`) for messages >= 512 bytes. On baseline `--mcpu=generic` and AVX-512 target builds (`!target_has("avx2") || target_has("avx512f")`), runtime `cpu_has("avx512f,avx512vl")` upgrades bulk ChaCha20 (>= 1024 bytes) to 16-block 512-bit AVX-512 (`u32x16`); AVX2-baseline non-AVX-512 builds (such as `--mcpu=x86-64-v3`) select the 256-bit AVX-512VL kernels to avoid 512-bit vector splitting.
+  - Vectorized bulk Poly1305 via runtime `cpu_has` dispatch to 2x4-way AVX-512VL (`u64x4`) or 4-way AVX2 radix-$2^{26}$ kernels (>= 256 bytes), upgrading to 2x8-way 512-bit AVX-512 (`u64x8`, >= 512 bytes) on `--mcpu=generic` and AVX-512 target builds; short inputs, tails, and portable targets use constant-time radix-$2^{64}$ (`mul_wide_u64`, `addc_u64`, `ct_select`).
+  - When `cpu_has("avx2")` is available, AEAD `seal` uses a fused 2-block (`u32x8`) OTP + payload path for 1..64-byte messages (using AVX-512VL when available) and an 8 KiB ChaCha20 + Poly1305 pipeline with precomputed key powers and zero stack bounce buffer for messages >= 512 bytes; portable builds retain 4 KiB chunks.
+  - Strict 32-bit block-counter overflow rejection (`ERR_COUNTER_OVERFLOW = -3`), constant-time 16-byte tag verification (`ct_select` barrier), and full output zeroization on authentication failure.
 - **`crypto.sha256` (`sha256.rhn`):**
   - Full FIPS 180-4 SHA-256 (one-shot `rhn_sha256` and streaming `Sha256State`) and RFC 2104 / RFC 4231 HMAC-SHA256 (one-shot, streaming `HmacSha256State`, and constant-time `rhn_hmac_sha256_verify`).
+  - Runtime `cpu_has("avx2,bmi1,bmi2")` dispatch to a compact 2-block interleaved SIMD message schedule (`u32x8`, upgrading to AVX-512VL when `cpu_has("avx512f,avx512vl")` is also available) paired with BMI2 `rorx` 8-round scalar compression for multi-block inputs, plus a BMI2 `rorx` fast path for short one-shot inputs (< 128 bytes); portable targets use a rolling 16-word scalar engine.
   - Enforces the FIPS 180-4 $< 2^{64}$-bit ($< 2^{61}$-byte) message-length limit with sticky `ERR_MSG_TOO_LONG = -3` and validates streaming state integrity and post-finalization lifecycle on every C ABI call.
 - **`crypto.blake3` (`blake3.rhn`):**
   - Full BLAKE3 specification: standard hash, keyed MAC with `secret` 32-byte key (`rhn_blake3_keyed_hash`, constant-time `rhn_blake3_keyed_verify`), key derivation (`derive_key`), and seekable arbitrary-length XOF (`rhn_blake3_finalize_seek`).
@@ -83,8 +85,11 @@ if (st != RHENIUM_CHECKED_OK || rc != 0) {
 
 ```bash
 make check RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verify-cert
+make test-portable RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verify-cert
 make bench RHENIUMC=/path/to/rheniumc RHENIUM_VERIFY_CERT=/path/to/rhenium-verify-cert
 ```
+
+`make test-portable` builds and verifies the library with `-D FORCE_PORTABLE_CRYPTO`, disabling x86 runtime SIMD dispatch in `crypto.chacha20_poly1305` and `crypto.sha256` so the portable code paths are exercised on hosts with AVX2/AVX-512.
 
 ## License
 

@@ -275,7 +275,7 @@ int main(void) {
     printf("| Size       | Rhn Seal | Rhn Open | Rhn SHA2 | Rhn B3   | C-Scalar B3     |\n");
     printf("|------------|----------|----------|----------|----------|-----------------|\n");
 #endif
-    const size_t sizes[] = { 64, 1024, 16384, 1048576 };
+    const size_t sizes[] = { 64, 1024, 16384, 65536, 1048576 };
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         bench_size(sizes[i]);
     }
