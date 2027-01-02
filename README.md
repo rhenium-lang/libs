@@ -2,7 +2,7 @@
 
 Statically verified, zero-`unsafe`, `--no-abort-alloc` codec, media, crypto, networking, and parsing libraries written in pure Rhenium. Each library compiles to a native static archive (`.a`), binary `.rhi` module interfaces, drop-in C ABI headers (`.h`), and offline-verifiable kernel-only `.rhcert` proof certificates (`domain_step=0`, 100% elementary kernel-checked witnesses) with `--verify-translation` and zero Rhenium runtime dependencies (43 of 45 libraries and `zlib` v2 / `png.filters` also have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`).
 
-All **45 standalone libraries (74 modules, 111,482 kernel-only proof obligations, `domain_step=0`)** are continuously built, certified, and tested on both `x86_64` and `aarch64`.
+All **45 standalone libraries (74 modules, 113,153 kernel-only proof obligations, `domain_step=0`)** are continuously built, certified, and tested on both `x86_64` and `aarch64`.
 
 ---
 
@@ -12,7 +12,7 @@ All **45 standalone libraries (74 modules, 111,482 kernel-only proof obligations
 
 | Library | Modules | Description | Verified Obligations |
 | --- | --- | --- | ---: |
-| [`zlib/`](zlib/README.md) | `zlib.checksum`, `zlib.inflate`, `zlib.deflate`, `zlib.inflate_v2`, `zlib.deflate_v2` | RFC 1950/1951 Zlib & Deflate (v1 bit-exact `zlib 1.2.11` port + v2 high-speed workspace-reusing 3-engine SIMD Inflate v2 & SIMD-tagged bucketed Deflate v2 with L0 stored, L1–3 fast, L4–7 lazy, L8–9 bounded 4 KiB DP) with `--checked-exports` | 10,219 (442 + 1,146 + 1,592 + 3,008 + 4,031) |
+| [`zlib/`](zlib/README.md) | `zlib.checksum`, `zlib.inflate`, `zlib.deflate`, `zlib.inflate_v2`, `zlib.deflate_v2` | RFC 1950/1951 Zlib & Deflate (v1 bit-exact `zlib 1.2.11` port + v2 workspace-reusing 2-engine SIMD Inflate v2 with adaptive 12-bit compound root & 64 KiB incremental AVX2 Adler-32, and 4-hop 64-bit hash-chain Deflate v2 with L0 stored, L1–3 fast, L4–7 lazy + specialized L6 core, L8–9 bounded 4 KiB DP) with `--checked-exports` | 11,890 (442 + 1,146 + 1,592 + 4,392 + 4,318) |
 | [`lz4/`](lz4/README.md) | `lz4.block`, `lz4.frame` | High-speed SWAR/SIMD LZ4 block codec, LZ4 Frame v1.6.4 codec, and xxHash32 with caller-provided 16 KiB workspace and `--checked-exports` | 1,789 (1,440 + 349) |
 | [`snappy/`](snappy/README.md) | `snappy.codec` | Standalone pure-Rhenium Snappy raw block & Framing Format codec with 16 KiB caller `u16` hash workspace, Castagnoli CRC-32C masked chunk checksums, strict canonical varint & overlapping RLE copy verification, and `--checked-exports` | 1,107 |
 | [`bdelta/`](bdelta/README.md) | `bdelta.range`, `bdelta.codec` | Zero-allocation `BDLT` v1 binary delta codec (`Identical`, `Append`, `InPlaceXor`, `General`, `Auto`), `BDC1` buffer container, and Q11 adaptive binary range + LZMA-lite entropy coder composing `hash.xxh64` and `lz4.block` with `--checked-exports` | 5,466 (2,209 + 3,257) |
@@ -171,7 +171,8 @@ Prerequisites: `rheniumc`, `rhenium-verify-cert`, GNU Make, a C compiler (`cc`/`
 
 | External Test / Benchmark Tool | License | Used By |
 | --- | --- | --- |
-| **zlib** (`-lz`, `<zlib.h>`) | `Zlib` | Differential cross-verification and benchmarking in `zlib/test/test_zlib.c`, `png/test/test_png_vs_libpng.c`, and `png/bench/bench_png.c` |
+| **zlib** (`-lz`, `<zlib.h>`) | `Zlib` | Differential cross-verification and benchmarking in `zlib/test/test_zlib.c`, `zlib/test/test_zlib_v2.c`, `png/test/test_png_vs_libpng.c`, and `png/bench/bench_png.c` |
+| **libdeflate** (`-ldeflate`, `<libdeflate.h>`, opt-in `-DWITH_LIBDEFLATE`) | `MIT` | Optional differential cross-verification in `zlib/test/test_zlib_v2.c` |
 | **libpng** (`-lpng`, `<png.h>`) | `libpng-2.0` | Differential cross-verification and benchmarking in `png/test/test_png_vs_libpng.c` and `png/bench/bench_png.c` |
 | **OpenSSL (`libcrypto`)** (`-lcrypto`) | `Apache-2.0` | Optional differential cross-verification and benchmarking in `crypto/test/test_crypto*.c`, `crypto/bench/bench_crypto.c`, and `asn1/test/test_asn1.c` |
 | **libjpeg / libjpeg-turbo** (`-ljpeg` / `libjpeg.so.62`) | `IJG` / `BSD-3-Clause` / `Zlib` | Differential cross-verification and encoder interop testing in `jpeg/test/test_jpeg.c` |
@@ -201,7 +202,7 @@ For reproducible same-LLVM head-to-head benchmarks against `fast_float`, `liblz4
 
 ### Language & Runtime Footprint
 
-All **45 libraries (74 modules, 111,482 kernel-only proof obligations, `domain_step=0`)** are written in pure Rhenium with zero `unsafe` blocks and zero external C/C++ codec runtime dependencies. **43 of 45 libraries** (plus `zlib` v2 and `png.filters`) have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`.
+All **45 libraries (74 modules, 113,153 kernel-only proof obligations, `domain_step=0`)** are written in pure Rhenium with zero `unsafe` blocks and zero external C/C++ codec runtime dependencies. **43 of 45 libraries** (plus `zlib` v2 and `png.filters`) have zero heap-allocator dependencies; `zlib.deflate` v1 and `png.codec` use fallible `--no-abort-alloc` runtime arrays backed by `calloc`/`free`.
 
 ### Licensing & Attribution
 
